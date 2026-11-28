@@ -1777,6 +1777,9 @@ pub struct OpenedFromStore {
     pub committed: u64,
     /// The schema `meta` held before this open rewrote it.
     pub schema: u16,
+    /// [`crate::StoreLayout::adopting`]: load the secret `--assumehot` holds
+    /// back from `store.secret` until the adoption finishes.
+    pub adopting: bool,
 }
 
 impl TxTable {
@@ -1983,7 +1986,15 @@ impl TxTable {
                 }
             }
         };
-        let secret = crate::store_secret::StoreSecret::load_existing(dir)?;
+        let secret = match store {
+            Some(s) if s.adopting => crate::assumehot::adopting_secret(dir)?,
+            // `Store::open_layout` refused a store mid-adoption before writing.
+            Some(_) => crate::store_secret::StoreSecret::load_existing(dir)?,
+            None => {
+                crate::assumehot::refuse_unflagged_open(dir)?;
+                crate::store_secret::StoreSecret::load_existing(dir)?
+            }
+        };
         let spend_pages = open_spend_delta(dir, &spent, store.map(|s| s.schema))?;
         let t = Self {
             body,

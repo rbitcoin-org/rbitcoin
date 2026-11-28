@@ -296,7 +296,8 @@ index directories (`blockfilter.*`, `sp_tweaks.*`) and the Class A stems
 keep their class. `scripts/write-probe-classify.py` passes the classes that
 are safe by structure and fails CI on any other entry without a reviewed reason in
 its rule list: a Class A length past the synced floor, the `spent.body`
-fold that open replays, a hash-checked filter repair, and the few writes a
+fold that open replays, a hash-checked filter repair, the `--assumehot`
+re-key that a synced `assumehot.ahead` image covers, and the few writes a
 dirty flag or a fresh file covers. A new writer that needs a new rule gets
 one in the same change, with its reason. A log the probe cannot append to
 fails the test that wrote it.

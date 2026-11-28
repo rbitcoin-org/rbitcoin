@@ -297,6 +297,7 @@ fn open_cut_keeps_the_tx_head_segments_below_it() {
         Some(rbitcoin_store::tx_table::OpenedFromStore {
             committed: 300,
             schema: rbitcoin_primitives::SCHEMA_VERSION,
+            adopting: false,
         }),
     )
     .unwrap();

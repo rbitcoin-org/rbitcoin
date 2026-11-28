@@ -881,6 +881,22 @@ fn commit_appends_once(writes: &[Append<'_>]) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The files `mark` names, once each. A missing mark names none.
+pub(crate) fn marked_files(mark: &Path) -> Result<Vec<String>, StoreError> {
+    let raw = match std::fs::read(mark) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::io(mark, e)),
+    };
+    let mut names: Vec<String> = mark_group_pages(&raw)?
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
 fn mark_group_pages(raw: &[u8]) -> Result<Vec<(String, u64, usize)>, StoreError> {
     if raw.len() < HEAD || raw[..4] != STORE_MAGIC {
         return Err(StoreError::Corrupt("page guard mark is not a guard file"));

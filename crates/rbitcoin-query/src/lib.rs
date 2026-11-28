@@ -4,6 +4,8 @@ pub mod api_read_budget;
 #[doc(hidden)]
 pub mod archive;
 #[doc(hidden)]
+pub mod assumehot;
+#[doc(hidden)]
 pub mod batch_parents;
 #[doc(hidden)]
 pub mod block_filter;
