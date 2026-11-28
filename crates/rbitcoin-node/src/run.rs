@@ -406,15 +406,19 @@ pub fn run_node(config: NodeConfig) -> Result<NodeHandle, NodeError> {
     let dir_locks = crate::lock::lock_node_dirs(&config)?;
     let params = config.chain_params()?;
     let marker = DatadirNetwork::check(config.datadir.path(), config.network, &params)?;
+    // The adoption refuses before anything writes the store.
+    let mut adoption = crate::assumehot::before_open(&config, marker.first_start(), &params)?;
     request_forced_sh_rebuild(&config)?;
     let query = Query::open_or_create_layout_checkblocks(
-        config.store_layout(),
+        adoption.store_layout(&config),
         config.check_blocks_window(),
     )?;
     refuse_foreign_genesis(&query, &params)?;
+    let query = crate::assumehot::after_open(&mut adoption, query, &config, &params)?;
     marker.record()?;
     rbitcoin_query::replay_spend_annotations(&query)
         .map_err(|e| NodeError::Init(format!("spend annotation replay: {e}")))?;
+    crate::assumehot::finish(adoption, &config)?;
     Ok(NodeHandle {
         config,
         query,
@@ -476,6 +480,11 @@ impl DatadirNetwork {
             started,
             missing,
         })
+    }
+
+    /// No node has started on this datadir: it has no marker yet.
+    pub fn first_start(&self) -> bool {
+        self.missing
     }
 
     /// Write a missing or empty marker. A datadir from before the marker
@@ -688,7 +697,11 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     .map_err(|e| p2p_start_err("p2p start", e))?;
     if config.listen.i2p_sam.is_some() {
         node.peers.set_p2p_i2p_down(true);
-        let destination = config.datadir.path().join("i2p/p2p.priv");
+        let destination = config
+            .datadir
+            .path()
+            .join(crate::config::I2P_DIR)
+            .join("p2p.priv");
         match rbitcoin_net::i2p_sam::load_p2p_address(&destination) {
             Ok(Some(own)) => node.peers.set_p2p_i2p(own),
             Ok(None) => {}
@@ -977,10 +990,13 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         node.peers.set_i2p_reachable(true);
     }
     let _i2p_keeper = if let Some(addr) = config.listen.i2p_sam.filter(|_| !shutdown.requested()) {
-        let destination = config
-            .listen
-            .i2p_accept_incoming
-            .then(|| config.datadir.path().join("i2p/p2p.priv"));
+        let destination = config.listen.i2p_accept_incoming.then(|| {
+            config
+                .datadir
+                .path()
+                .join(crate::config::I2P_DIR)
+                .join("p2p.priv")
+        });
         Some(
             node.start_i2p(addr, destination)
                 .map_err(|e| NodeError::Init(format!("i2p P2P {addr}: {e}")))?,
@@ -1013,7 +1029,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             Arc::clone(&shutdown.flag),
         )
     });
-    let peers_path = config.datadir.path().join("peers");
+    let peers_path = config.datadir.path().join(crate::config::PEERS_FILE);
     let mut addrman = match AddrMan::load(&peers_path) {
         Ok(am) => {
             if !am.is_empty() {
@@ -3289,7 +3305,9 @@ pub async fn start_i2p_named_forward(
     name: &str,
     port: u16,
 ) -> Result<rbitcoin_net::I2pSam, NodeError> {
-    let dest = datadir.join("i2p").join(format!("{name}.priv"));
+    let dest = datadir
+        .join(crate::config::I2P_DIR)
+        .join(format!("{name}.priv"));
     let mut sam =
         rbitcoin_net::I2pSam::connect_persistent(sam_addr, &dest, rbitcoin_net::SAM_RETRY)
             .await

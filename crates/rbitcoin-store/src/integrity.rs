@@ -105,16 +105,20 @@ impl TipSeal {
     }
 
     pub fn load(dir: &Path) -> Result<Option<Self>, StoreError> {
-        let p = Self::path(dir);
+        Self::load_from(&Self::path(dir))
+    }
+
+    /// A seal at `p`, which need not be named [`TIP_SEAL_NAME`].
+    pub fn load_from(p: &Path) -> Result<Option<Self>, StoreError> {
         if !p.exists() {
             return Ok(None);
         }
         let mut f = OpenOptions::new()
             .read(true)
-            .open(&p)
-            .map_err(|e| StoreError::io(&p, e))?;
+            .open(p)
+            .map_err(|e| StoreError::io(p, e))?;
         let mut buf = [0u8; Self::BYTES];
-        f.read_exact(&mut buf).map_err(|e| StoreError::io(&p, e))?;
+        f.read_exact(&mut buf).map_err(|e| StoreError::io(p, e))?;
         if buf[0..4] != STORE_MAGIC {
             return Err(StoreError::BadMagic);
         }

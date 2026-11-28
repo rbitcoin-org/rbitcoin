@@ -211,10 +211,10 @@ where
     Ok(())
 }
 
+/// A new file at `tmp`. A leftover entry there (a crash's temp file, or a
+/// symlink or hard link a copied directory brought) is unlinked first, never
+/// opened, so the write cannot land in another file.
 fn open_tmp(tmp: &Path, private: bool) -> std::io::Result<File> {
-    if !private {
-        return File::create(tmp);
-    }
     match std::fs::remove_file(tmp) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -222,7 +222,11 @@ fn open_tmp(tmp: &Path, private: bool) -> std::io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
     opts.open(tmp)
 }
 

@@ -71,9 +71,14 @@ impl StoreSecret {
                 std::io::Error::from(std::io::ErrorKind::AlreadyExists),
             ));
         }
-        crate::file::write_private_synced_tmp_file(&path, |f| {
+        self.write_private(&path)
+    }
+
+    /// Persist at `path` by a synced rename of an owner-only temp file.
+    pub(crate) fn write_private(&self, path: &Path) -> Result<(), StoreError> {
+        crate::file::write_private_synced_tmp_file(path, |f| {
             f.write_all(&self.bytes)
-                .map_err(|e| StoreError::io(&path, e))
+                .map_err(|e| StoreError::io(path, e))
         })
     }
 

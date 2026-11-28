@@ -36,6 +36,10 @@ bitcoin_hashes = { workspace = true }
 io-uring = "0.7"
 # Sealed segment fuse8 is in-tree (`binary_fuse8` + `fuse8_filter`); no xorf/bincode.
 
+[target.'cfg(windows)'.dependencies]
+# assumehot.rs: a copied file's hard-link count (GetFileInformationByHandle).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
