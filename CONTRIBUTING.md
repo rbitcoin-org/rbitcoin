@@ -313,9 +313,8 @@ cargo test --workspace
 
 To match PR CI on Windows, run `./scripts/ci-os-smoke.sh` in Git Bash instead
 of the full workspace suite. On macOS, run `./scripts/ci-os-smoke.sh` (the
-`macos` job) and
-`cargo test --workspace --exclude rbitcoin-bench --features skip-flushes`
-(the optional `macos-test` job).
+`macos` job). The optional `macos-test` job is that same suite in two shards,
+`./scripts/ci-macos-shard.sh store` and `./scripts/ci-macos-shard.sh net`.
 
 ### Release binaries (portable static, byte-identical)
 

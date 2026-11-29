@@ -161,9 +161,9 @@ cargo test --workspace
 
 On Windows and macOS, every PR runs `./scripts/ci-os-smoke.sh` (store
 IO/RAM/mmap fuse, a few-block query confirm, `--smoke`). macOS also runs the
-optional `macos-test` job:
+optional `macos-test` job, two shards of
 `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes`
-(see Skip flushes below). See CONTRIBUTING (What works on each OS). No
+(`./scripts/ci-macos-shard.sh`). See Skip flushes below. See CONTRIBUTING (What works on each OS). No
 `libbitcoinconsensus` in the graph: `cargo tree -i bitcoinconsensus` must fail
 to resolve.
 

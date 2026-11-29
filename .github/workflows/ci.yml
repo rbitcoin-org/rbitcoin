@@ -26,12 +26,13 @@ env:
 # rustup auto-installs that toolchain and its components on first cargo.
 #
 # `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
-# test, windows, macos, and macos-test each have their own runner.
-# coverage, pread-release, toolchains, and nixos-module-eval wait for qc and test.
-# Balance: qc stays shorter than test, so it never holds that wait. The
-# release-profile check and rustdoc run in pread-release, and the fuzz-run
-# dry-run contract in toolchains: both finish well before coverage, the longest
-# job after the wait. Move a step out of qc before adding a runner.
+# test, windows, macos, macos-test, and coverage each start with the run.
+# cargo test runs one test binary at a time, so one runner's suite wall is
+# the sum. macos-test is two shards of that suite (scripts/ci-macos-shard.sh).
+# coverage does not wait on test: that wait was the span. pread-release,
+# toolchains, and nixos-module-eval wait for qc only. Move a step out of qc
+# before adding a runner. The release-profile check and rustdoc stay in
+# pread-release, and the fuzz-run dry-run stays in toolchains.
 # The module eval runs beside pread-release and toolchains. It does not gate coverage.
 # It is not a Protected status check until the ruleset names nixos-module-eval.
 # pread-release runs the Linux libc backend (`RBITCOIN_IO=pread`) for store and query.
@@ -145,6 +146,8 @@ jobs:
         run: ./scripts/mutants-queue.test.sh
       - name: workflow concurrency self-test
         run: ./scripts/workflow-concurrency.test.sh
+      - name: ci span self-test
+        run: ./scripts/ci-span.test.sh
       - name: tmpfs test runner self-test
         run: ./scripts/tmpfs-test-runner.test.sh
       - name: overlay-functional runner self-test
@@ -241,12 +244,17 @@ jobs:
   # drive (F_FULLFSYNC), and with flushes on the suites time out.
   # --features skip-flushes turns flushes off in the suites that support it
   # (TESTING.md). The macos job above still uses real flushes. It starts with
-  # the other jobs rather than after qc and test, so it ends near coverage.
+  # the other jobs rather than after qc and test. Two shards share that
+  # start: each excludes the other's packages, and the pair is the suite.
   # This check is not required until the ruleset names macos-test.
   macos-test:
     name: macos-test
     runs-on: macos-26
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [store, net]
     env:
       CARGO_TARGET_DIR: target/dev
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -268,15 +276,17 @@ jobs:
       - name: flock
         run: brew install flock
       - name: cargo test
-        run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes
+        env:
+          MACOS_SHARD: ${{ matrix.shard }}
+        run: ./scripts/ci-macos-shard.sh "$MACOS_SHARD"
 
-  # NixOS module eval. Same wait as pread-release and toolchains, so it takes a
-  # runner only after qc and test. coverage does not need this job.
+  # NixOS module eval. Same wait as pread-release and toolchains: after qc,
+  # beside coverage. coverage does not need this job.
   nixos-module-eval:
     name: nixos-module-eval
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [qc, test]
+    needs: [qc]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -293,13 +303,13 @@ jobs:
       - name: Evaluate NixOS module
         run: timeout 5m nix build .#checks.x86_64-linux.nixos-module-eval --no-link
 
-  # Linux libc pread. Same wait as coverage: a red `test` does not compile it.
-  # Store and query own bulk IO. The `test` job does not set `RBITCOIN_IO`.
+  # Linux libc pread. Waits for qc, not test. Store and query own bulk IO.
+  # The `test` job does not set `RBITCOIN_IO`.
   pread-release:
     name: pread-release
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [qc, test]
+    needs: [qc]
     env:
       CARGO_TARGET_DIR: target/dev
       RBITCOIN_IO: pread
@@ -316,9 +326,8 @@ jobs:
         run: cargo test -p rbitcoin-store -p rbitcoin-query
       # The suites behind --features skip-flushes (TESTING.md): the switch
       # builds and its before-main hook turns flushes off. The `test` job's
-      # suite still flushes. This job finishes well before coverage, so the
-      # extra build stays off the path coverage waits on. RBITCOIN_IO is
-      # unset so the flush the switch test counts goes through io_uring.
+      # suite still flushes. RBITCOIN_IO is unset so the flush the switch
+      # test counts goes through io_uring.
       - name: skip-flushes switch
         run: >-
           env -u RBITCOIN_IO
@@ -328,7 +337,7 @@ jobs:
           --features skip-flushes --test suite
           -- --quiet flushes_skipped_matches_the_skip_flushes_feature
       # Moved from qc, which must stay shorter than test. This job has the same
-      # stable toolchain and ends well before coverage.
+      # stable toolchain.
       # Both shapes TESTING.md names: workspace, and the product set that
       # nix/rbitcoin.nix and release.yml build (consensus without `corpus`).
       - name: cargo check --release
@@ -340,15 +349,15 @@ jobs:
         run: cargo doc --workspace --no-deps
 
   # Toolchains other than rust-toolchain.toml: the forward rustc check, and
-  # the fuzz runner's nightly contract. Same wait as pread-release: a red
-  # `test` does not compile it.
+  # the fuzz runner's nightly contract. Same wait as pread-release: qc,
+  # not test.
   # Product MSRV stays rust-toolchain.toml. This job checks the dialect still
   # builds on the channel in rust-forward.toml, beside pread-release.
   toolchains:
     name: toolchains
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [qc, test]
+    needs: [qc]
     env:
       CARGO_TARGET_DIR: target/forward
     steps:
@@ -374,13 +383,12 @@ jobs:
         run: cargo check --workspace --all-targets
 
   # Line-coverage 92% floor + CRAP --fail-above 30 (allowlist in .cargo-crap.toml).
-  # Slow; waits for qc and test so a red check does not start
-  # this job. Required. Job+step timeouts so a hung llvm-cov test binary
+  # Starts with test. Waiting for test made the span those two jobs in
+  # series. Required. Job+step timeouts so a hung llvm-cov test binary
   # cannot sit until the runner's 6h default.
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [qc, test]
     env:
       # coverage.sh also forces target/cov; set here so rust-cache keys match.
       CARGO_TARGET_DIR: target/cov

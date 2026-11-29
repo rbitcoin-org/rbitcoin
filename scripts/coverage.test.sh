@@ -92,8 +92,8 @@ assert_ok "required test job still pins the bench scripthash" \
   grep -q 'cargo test -p rbitcoin-bench --lib hot_corpus_includes_p2a' "$ROOT/.github/workflows/ci.yml"
 assert_ok "pread-release job runs the skip-flushes switch test" \
   bash -c 'awk "/^  pread-release:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "--features skip-flushes --test suite"' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "macos-test job runs the workspace suite with skip-flushes" \
-  bash -c 'awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: cargo test --workspace --exclude rbitcoin-bench --features skip-flushes$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "macos-test job runs the sharded workspace suite" \
+  bash -c 'awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q "scripts/ci-macos-shard.sh"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "macos-test job starts with the other jobs (no needs)" \
   bash -c '! awk "/^  macos-test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs:"' _ "$ROOT/.github/workflows/ci.yml"
 # coverage-gate.py owns the floor (FLOOR_PCT, written to gate.json). The badge
