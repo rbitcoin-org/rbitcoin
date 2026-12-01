@@ -5,7 +5,7 @@
   # Advance deliberately with `nix flake update` every ~6 months or near channel EOL —
   # not daily. Exact rev is frozen in flake.lock (never floating import <nixpkgs> {}).
   # See docs/reproducible-builds.md § pin policy.
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
   # Layered cargo builds: deps derivation + app derivation (faster rebuilds).
   # Crane ≥0.23 targets modern nixpkgs; keep in lockstep with the channel bump.
   inputs.crane.url = "github:ipetkov/crane/v0.24.0";
