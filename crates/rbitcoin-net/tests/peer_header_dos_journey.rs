@@ -5896,3 +5896,151 @@ async fn below_floor_stored_root_clears_no_base_in_pending_walk() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Removing a parked header in `drain_pending_once` must also drop its
+/// `pending_no_base` mark and `pending_no_base_kids` entry even when its body
+/// still needs a missing parent and stays in `pending_blocks`.
+#[tokio::test]
+async fn drain_pending_once_clears_parked_no_base_marks() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("drain-no-base-clean");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    hub.mine(1, op_true(), vec![]).unwrap();
+    let tip = hub.tip_header().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18630, 70, true);
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+
+    let chain = regtest_headers_after(&tip, 1);
+    let mut orphan = orphan_body(chain[0].block_hash(), 0);
+    orphan.header.time = tip.time + 2;
+    rbitcoin_consensus::grind_regtest_pow(&mut orphan.header);
+    let orphan_hash = orphan.block_hash();
+
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Headers(vec![orphan.header]),
+    )
+    .await;
+    assert!(follow.pending_headers.contains_key(&orphan_hash));
+    assert_eq!(follow.no_base_counts(), (1, 1, 1));
+
+    assert!(follow.requested_blocks.claim(&hub, orphan_hash));
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Block(orphan),
+    )
+    .await;
+    assert!(follow.pending_blocks.contains_key(&orphan_hash));
+
+    // A tip-extending block triggers `drain_after_accept` -> `drain_pending_once`,
+    // which pops `orphan_hash` from `pending_headers` and re-parks the body.
+    let mut tip_child = orphan_body(tip.block_hash(), 0);
+    let mut ss = rbitcoin_consensus::bip34_height_script(2);
+    while ss.len() < 2 {
+        ss.push(0x01);
+    }
+    tip_child.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(ss);
+    tip_child.header.merkle_root = tip_child.compute_merkle_root().unwrap();
+    tip_child.header.time = tip.time + 1;
+    rbitcoin_consensus::grind_regtest_pow(&mut tip_child.header);
+    let tip_child_hash = tip_child.block_hash();
+    assert!(follow.requested_blocks.claim(&hub, tip_child_hash));
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Block(tip_child),
+    )
+    .await;
+    assert_eq!(hub.tip_hash(), Some(tip_child_hash));
+    assert!(!follow.pending_headers.contains_key(&orphan_hash));
+    assert!(
+        hub.held_body(&orphan_hash).is_some(),
+        "body with missing parent stays held in hub until its parent connects"
+    );
+    assert_eq!(
+        follow.no_base_counts(),
+        (0, 0, 0),
+        "drain_pending_once must drop no-base marks with the pending header"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Rejecting an invalid header in `on_cmpctblock` must also drop its
+/// `pending_no_base` mark and `pending_no_base_kids` entry.
+#[tokio::test]
+async fn cmpctblock_invalid_header_clears_parked_no_base_marks() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-invalid-no-base");
+    let hub = std::sync::Arc::new(hub);
+    hub.ensure_genesis().unwrap();
+    hub.mine(1, op_true(), vec![]).unwrap();
+    let tip = hub.tip_header().unwrap();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let peer = live_peer(&peers, 18631, 71, true);
+    let (out_tx, _rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    follow.send_cmpct = true;
+    follow.cmpct_version = 2;
+
+    // Park `parent` off `root`, then supply `root` from another peer so
+    // `parent` stays marked at `root` while connecting to `hub`.
+    let chain = regtest_headers_after(&tip, 2);
+    let root = chain[0];
+    let parent = chain[1];
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        NetworkMessage::Headers(vec![parent]),
+    )
+    .await;
+    assert_eq!(follow.no_base_counts(), (1, 1, 1));
+
+    let other = live_peer(&peers, 18632, 72, true);
+    let (other_tx, _other_rx) = peer_out_channel();
+    push(
+        &hub,
+        &other_tx,
+        &mut PeerFollowState::new(),
+        Some(other.as_ref()),
+        NetworkMessage::Headers(vec![root]),
+    )
+    .await;
+    assert!(hub.knows_header(&root.block_hash()));
+
+    // `time = 1` passes `ensure_peer_header` (valid PoW, not future) and fails
+    // `persist_pending_header_path_in` (`time-too-old`) with a scoring reject.
+    let mut bad_child = orphan_body(parent.block_hash(), 0);
+    rbitcoin_consensus::grind_regtest_pow(&mut bad_child.header);
+    let bad_hash = bad_child.block_hash();
+    let score_before = follow.ban_score;
+    push(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(peer.as_ref()),
+        cmpct_of_header(&bad_child.header),
+    )
+    .await;
+    assert!(
+        follow.ban_score > score_before,
+        "invalid compact header must score peer"
+    );
+    assert!(!follow.pending_headers.contains_key(&bad_hash));
+    assert_eq!(
+        follow.no_base_counts(),
+        (1, 1, 1),
+        "invalid compact header must not leave a no-base mark behind beside parent"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

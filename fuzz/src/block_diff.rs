@@ -12,9 +12,9 @@ use rbitcoin_consensus::{
     genesis_block, mine_empty_regtest, mine_regtest_paying, prepare_regtest_candidate, ChainParams,
     REGTEST_BLOCK_SPACING,
 };
+use rbitcoin_net::peer::PeerFollowState;
 use rbitcoin_net::send_queue::peer_out_channel;
-use rbitcoin_net::{drain_pending_now, AcceptOutcome, ChainHub, NetError, PendingBlocks};
-use std::collections::HashMap;
+use rbitcoin_net::{drain_pending_now, AcceptOutcome, ChainHub, NetError};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1667,12 +1667,12 @@ pub fn compare_cmpct_reorg_one(
         extra,
     );
     let (tx, _rx) = peer_out_channel();
-    let mut pending = PendingBlocks::new();
-    pending.insert(child.block_hash(), child.clone(), None);
-    pending.insert(side.block_hash(), side, None);
-    let mut headers = HashMap::new();
-    let mut requested = rbitcoin_net::peer::RequestedBlocks::default();
-    if drain_pending_now(hub, &tx, &mut pending, &mut headers, &mut requested, true).is_err() {
+    let mut follow = PeerFollowState::new();
+    follow
+        .pending_blocks
+        .insert(child.block_hash(), child.clone(), None);
+    follow.pending_blocks.insert(side.block_hash(), side, None);
+    if drain_pending_now(hub, &tx, &mut follow, true).is_err() {
         return CompareOne::Harness("drain");
     }
     let ours = if hub.tip_hash() == Some(child.block_hash()) {

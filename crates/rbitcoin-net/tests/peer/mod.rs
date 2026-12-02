@@ -1315,18 +1315,9 @@ fn cmpct_helpers_without_mempool_and_queue_out_closed() {
     assert!(hdrs.is_empty() || !hdrs.is_empty());
 
     // drain_pending empty is a no-op.
-    let mut pb = PendingBlocks::new();
-    let mut ph = HashMap::new();
+    let mut follow = PeerFollowState::new();
     let (tx, _rx) = peer_out_channel();
-    drain_pending_now(
-        &hub,
-        &tx,
-        &mut pb,
-        &mut ph,
-        &mut RequestedBlocks::default(),
-        false,
-    )
-    .unwrap();
+    drain_pending_now(&hub, &tx, &mut follow, false).unwrap();
 
     // Invalid tip-extending body must not kill the session (001).
     use bitcoin::absolute::LockTime;
@@ -1392,17 +1383,9 @@ fn cmpct_helpers_without_mempool_and_queue_out_closed() {
         }
     }
     let bh = bad.block_hash();
-    pb.insert(bh, bad.clone(), None);
+    follow.pending_blocks.insert(bh, bad.clone(), None);
     let (tx, _rx) = peer_out_channel();
-    drain_pending_now(
-        &hub,
-        &tx,
-        &mut pb,
-        &mut ph,
-        &mut RequestedBlocks::default(),
-        false,
-    )
-    .expect("invalid block must not end session");
+    drain_pending_now(&hub, &tx, &mut follow, false).expect("invalid block must not end session");
     assert!(
         hub.is_block_invalid(&bh),
         "consensus-invalid body must be cached as failed"

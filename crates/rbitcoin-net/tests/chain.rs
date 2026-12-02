@@ -4833,15 +4833,16 @@ fn store_fault_on_block_releases_the_body_ask() {
     );
     assert_eq!(hub.tip_hash(), Some(t2.block_hash()));
 
-    let mut pending = rbitcoin_net::peer::PendingBlocks::new();
-    pending.insert(hash, b3, hub.claim_block_ask(&hash));
+    let mut drain_follow = rbitcoin_net::peer::PeerFollowState::new();
+    drain_follow
+        .pending_blocks
+        .insert(hash, b3, hub.claim_block_ask(&hash));
     assert!(
         hub.already_have_or_asked_block(&hash),
         "parked with its ask"
     );
-    let mut headers = HashMap::new();
     rt.block_on(async {
-        rbitcoin_net::peer::drain_pending_once(&hub, &mut pending, &mut headers, None)
+        rbitcoin_net::peer::drain_pending_once(&hub, &mut drain_follow, None)
             .await
             .expect("drain keeps the session");
     });
