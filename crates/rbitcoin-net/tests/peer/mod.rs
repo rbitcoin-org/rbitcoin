@@ -7581,12 +7581,14 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
         inbound_connect_and_handshake(
             server,
             Magic::REGTEST,
-            bind_addr,
-            their,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: their,
+                net: rbitcoin_net::NetAddr::from_socket(their),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_ok,
-            bind_addr,
         )
         .await
     });
@@ -7653,12 +7655,14 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
         inbound_connect_and_handshake(
             server,
             Magic::REGTEST,
-            bind_addr,
-            msg_attacker,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: msg_attacker,
+                net: rbitcoin_net::NetAddr::from_socket(msg_attacker),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_msg,
-            bind_addr,
         )
         .await
     });
@@ -7699,12 +7703,14 @@ async fn inbound_handshake_accepts_small_decoys_and_rejects_decoy_floods() {
         inbound_connect_and_handshake(
             server,
             Magic::REGTEST,
-            bind_addr,
-            byte_attacker,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: byte_attacker,
+                net: rbitcoin_net::NetAddr::from_socket(byte_attacker),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_byte,
-            bind_addr,
         )
         .await
     });
@@ -7790,12 +7796,14 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
             inbound_connect_and_handshake(
                 server,
                 Magic::REGTEST,
-                bind_addr,
-                their,
+                rbitcoin_net::peers::PeerEndpoint {
+                    addr: their,
+                    net: rbitcoin_net::NetAddr::from_socket(their),
+                    addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+                },
                 0,
                 "/rbitcoin:test/",
                 &peers,
-                bind_addr,
             )
             .await
         });
@@ -7872,12 +7880,14 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
         inbound_connect_and_handshake(
             server,
             Magic::REGTEST,
-            bind_addr,
-            their,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: their,
+                net: rbitcoin_net::NetAddr::from_socket(their),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_wtxid,
-            bind_addr,
         )
         .await
     });
@@ -7913,12 +7923,14 @@ async fn inbound_handshake_rejects_pre_verack_frame_floods_and_tracks_strikes() 
         inbound_connect_and_handshake(
             server,
             Magic::REGTEST,
-            bind_addr,
-            their,
+            rbitcoin_net::peers::PeerEndpoint {
+                addr: their,
+                net: rbitcoin_net::NetAddr::from_socket(their),
+                addrbind: rbitcoin_net::NetAddr::from_socket(bind_addr),
+            },
             0,
             "/rbitcoin:test/",
             &peers_bytes,
-            bind_addr,
         )
         .await
     });
