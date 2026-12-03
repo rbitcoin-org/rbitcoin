@@ -2519,14 +2519,10 @@ async fn queued_decode_keeps_the_block_ahead_of_ping_and_disconnect() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
-async fn hold_decode_permits() -> Vec<tokio::sync::OwnedSemaphorePermit> {
-    let n = rbitcoin_net::block_decode_permits();
+async fn hold_decode_permits() -> tokio::sync::OwnedSemaphorePermit {
+    let n = u32::try_from(rbitcoin_net::block_decode_permits()).unwrap();
     let sem = rbitcoin_net::msg_decode::block_decode_semaphore().clone();
-    let mut held = Vec::with_capacity(n);
-    for _ in 0..n {
-        held.push(sem.clone().acquire_owned().await.expect("decode permit"));
-    }
-    held
+    sem.acquire_many_owned(n).await.expect("decode permit")
 }
 
 async fn wait_decode_enqueued(peer: &rbitcoin_net::peers::LivePeer, n: usize) {
