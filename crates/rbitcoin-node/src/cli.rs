@@ -185,7 +185,10 @@ pub fn apply_operator_kvs(
 }
 
 fn merge_external_endpoints(endpoints: &mut Vec<ExternalEndpoint>, file_count: usize) {
-    if file_count == 0 || file_count == endpoints.len() {
+    if file_count == 0 {
+        return;
+    }
+    if file_count == endpoints.len() {
         return;
     }
     let cli = endpoints.split_off(file_count);

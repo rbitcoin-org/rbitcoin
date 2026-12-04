@@ -129,9 +129,16 @@ pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            let again = err.raw_os_error() == Some(libc::EAGAIN)
-                || err.raw_os_error() == Some(libc::EWOULDBLOCK);
-            if !again || attempt + 1 == 8 {
+            let mut again = false;
+            if err.raw_os_error() == Some(libc::EAGAIN) {
+                again = true;
+            } else if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                again = true;
+            }
+            if !again {
+                return Err(LockBusy);
+            }
+            if attempt + 1 == 8 {
                 return Err(LockBusy);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -157,7 +164,10 @@ fn unlock(file: &File) {
         for _ in 0..64 {
             // SAFETY: `file` is open. `LOCK_UN` releases this description's flock.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-            if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            if rc == 0 {
+                break;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 break;
             }
         }

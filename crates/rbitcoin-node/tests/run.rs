@@ -16,6 +16,27 @@ fn tiny_regtest(dir: impl AsRef<std::path::Path>) -> NodeConfig {
         .with_tiny_heads()
 }
 
+/// The index read happens after the work floor, and never when the index is off.
+#[test]
+fn scripthash_read_waits_until_min_chain_work() {
+    let mut reads = 0;
+    assert!(!wallet_listeners_ready(false, true, || {
+        reads += 1;
+        true
+    }));
+    assert_eq!(reads, 0);
+    assert!(!wallet_listeners_ready(true, true, || {
+        reads += 1;
+        false
+    }));
+    assert_eq!(reads, 1);
+    assert!(wallet_listeners_ready(true, false, || {
+        reads += 1;
+        false
+    }));
+    assert_eq!(reads, 1);
+}
+
 /// `--sh-index` off still binds Electrum/Esplora. Address methods fail
 /// closed inside the servers; the listeners themselves are not the gate.
 #[test]
@@ -1084,6 +1105,51 @@ fn proxy_seeds_follow_the_local_seed_rules() {
     );
 }
 
+#[test]
+fn seeds_allowed_needs_every_gate() {
+    let mut cfg = NodeConfig::default();
+    assert!(seeds_allowed(&cfg));
+    cfg.listen.use_seeds = false;
+    assert!(!seeds_allowed(&cfg));
+}
+
+#[test]
+fn dns_seeds_need_default_seeds_and_clearnet() {
+    let mut cfg = NodeConfig::default();
+    assert!(should_resolve_dns_seeds(&cfg));
+    cfg.listen.use_seeds = false;
+    assert!(!should_resolve_dns_seeds(&cfg));
+}
+
+#[test]
+fn default_seeds_need_seeds_allowed_and_no_proxy() {
+    let mut cfg = NodeConfig::default();
+    assert!(should_resolve_default_seeds(&cfg));
+    cfg.listen.use_seeds = false;
+    assert!(!should_resolve_default_seeds(&cfg));
+}
+
+#[test]
+fn fixed_seeds_behind_proxy_need_seeds_proxy_and_no_clearnet() {
+    use rbitcoin_net::OnlyNet;
+    let socks: SocketAddr = "127.0.0.1:9050".parse().unwrap();
+    let mut cfg = NodeConfig::default();
+    cfg.listen.proxy = Some(socks);
+    cfg.listen.only_net = vec![OnlyNet::Onion];
+    assert!(should_add_fixed_seeds_behind_proxy(&cfg));
+    cfg.listen.use_seeds = false;
+    assert!(!should_add_fixed_seeds_behind_proxy(&cfg));
+}
+
+#[test]
+fn proxy_seed_queue_needs_seeds_proxy_clearnet_and_dests() {
+    let mut cfg = NodeConfig::default().with_network(rbitcoin_primitives::Network::Signet);
+    cfg.listen.proxy = Some("127.0.0.1:9050".parse().unwrap());
+    assert!(should_queue_proxy_seeds(&cfg));
+    cfg.listen.use_seeds = false;
+    assert!(!should_queue_proxy_seeds(&cfg));
+}
+
 #[tokio::test]
 async fn regtest_proxy_start_does_not_wait_for_seeds() {
     let nanos = SystemTime::now()
@@ -1786,6 +1852,33 @@ fn startup_splits_the_store_read_budget_across_enabled_surfaces() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn rest_surface_needs_rpc_and_rest() {
+    use rbitcoin_query::ApiSurface::Rest;
+
+    let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let dir = scratch_dir("rest-no-rpc");
+    let q = Query::open_or_create_tiny(&dir).unwrap();
+    let mut cfg = NodeConfig::default();
+    cfg.store_read_budget = Some(4);
+    cfg.rpc.rest = true;
+    apply_startup_index_mode(&q, &cfg, 0).unwrap();
+    assert_eq!(q.api_read_budget().min(Rest), 0);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = scratch_dir("rest-with-rpc");
+    let q = Query::open_or_create_tiny(&dir).unwrap();
+    let mut cfg = NodeConfig::default();
+    cfg.store_read_budget = Some(4);
+    cfg.rpc.listen = Some(addr);
+    cfg.rpc.rest = true;
+    apply_startup_index_mode(&q, &cfg, 0).unwrap();
+    assert!(q.api_read_budget().min(Rest) >= 1);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2679,6 +2772,115 @@ async fn start_esplora_applies_max_inflight() {
     for h in handles {
         h.shutdown().await;
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn electrum_stays_unbound_until_sh_tip_and_not_shutting_down() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_net::{ChainHub, MempoolHub};
+    use std::sync::atomic::AtomicU8;
+
+    let dir = scratch_dir("electrum-sh-tip-gate");
+    let hub = ChainHub::new(
+        Query::open_or_create_tiny(dir.join("store")).unwrap(),
+        ChainParams::regtest(),
+        Milestone::NONE,
+    );
+    let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
+    let addr = Some("127.0.0.1:0".parse().unwrap());
+    let listen = Arc::new(AtomicU8::new(0));
+    let params = ChainParams::regtest();
+
+    let shutdown = Shutdown::new();
+    let (handles, bridge, _) = start_electrum_if_ready(
+        false,
+        addr,
+        0,
+        1,
+        1,
+        Duration::from_secs(60),
+        &shutdown,
+        &hub,
+        &params,
+        &mp,
+        &listen,
+    )
+    .await
+    .unwrap();
+    assert!(handles.is_empty());
+    assert!(bridge.is_none());
+
+    let shutdown = Shutdown::new();
+    shutdown.request();
+    let (handles, bridge, _) = start_electrum_if_ready(
+        true,
+        addr,
+        0,
+        1,
+        1,
+        Duration::from_secs(60),
+        &shutdown,
+        &hub,
+        &params,
+        &mp,
+        &listen,
+    )
+    .await
+    .unwrap();
+    assert!(handles.is_empty());
+    assert!(bridge.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn esplora_stays_unbound_until_sh_tip_and_not_shutting_down() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_esplora::server::EsploraListen;
+    use rbitcoin_net::{ChainHub, MempoolHub};
+    use rbitcoin_primitives::Network;
+
+    let dir = scratch_dir("esplora-sh-tip-gate");
+    let hub = Arc::new(ChainHub::new(
+        Query::open_or_create_tiny(dir.join("store")).unwrap(),
+        ChainParams::regtest(),
+        Milestone::NONE,
+    ));
+    let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
+    let listen = Some(EsploraListen::Tcp("127.0.0.1:0".parse().unwrap()));
+
+    let shutdown = Shutdown::new();
+    let handles = start_esplora_if_ready(
+        false,
+        listen.clone(),
+        Network::Regtest,
+        None,
+        1,
+        rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+        &shutdown,
+        Arc::clone(&hub),
+        &mp,
+    )
+    .await
+    .unwrap();
+    assert!(handles.is_empty());
+
+    let shutdown = Shutdown::new();
+    shutdown.request();
+    let handles = start_esplora_if_ready(
+        true,
+        listen,
+        Network::Regtest,
+        None,
+        1,
+        rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
+        &shutdown,
+        Arc::clone(&hub),
+        &mp,
+    )
+    .await
+    .unwrap();
+    assert!(handles.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

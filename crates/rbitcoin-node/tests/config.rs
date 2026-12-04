@@ -1026,6 +1026,43 @@ fn v1_bind_is_its_own_listener_on_its_own_port() {
 }
 
 #[test]
+fn net_permission_bind_keeps_an_already_listening_address() {
+    let p2p: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+    let extra: std::net::SocketAddr = "127.0.0.1:18445".parse().unwrap();
+    let onion: std::net::SocketAddr = "127.0.0.1:18446".parse().unwrap();
+
+    let mut c = NodeConfig::default().with_network(Network::Regtest);
+    c.apply_kv("listen", "127.0.0.1:18444").unwrap();
+    c.apply_kv("net-permission-bind", "noban@127.0.0.1:18444")
+        .unwrap();
+    assert_eq!(c.listen.p2p, P2pListen::Socket(p2p));
+    assert!(c.listen.p2p_extra.is_empty());
+    assert_eq!(c.net_perms.whitebind.len(), 1);
+
+    let mut c = NodeConfig::default().with_network(Network::Regtest);
+    c.apply_kv("net-permission-bind", "v1,noban@127.0.0.1:18445")
+        .unwrap();
+    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    assert_eq!(c.listen.p2p_extra, [extra]);
+    c.apply_kv("net-permission-bind", "noban@127.0.0.1:18445")
+        .unwrap();
+    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    assert_eq!(c.listen.p2p_extra, [extra]);
+    assert_eq!(c.net_perms.whitebind.len(), 2);
+
+    let mut c = NodeConfig::default().with_network(Network::Regtest);
+    c.apply_kv("listen", "127.0.0.1:18446=onion").unwrap();
+    assert_eq!(c.listen.onion_bind, Some(onion));
+    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    c.apply_kv("net-permission-bind", "noban@127.0.0.1:18446")
+        .unwrap();
+    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    assert!(c.listen.p2p_extra.is_empty());
+    assert_eq!(c.listen.onion_bind, Some(onion));
+    assert_eq!(c.net_perms.whitebind.len(), 1);
+}
+
+#[test]
 fn v1_bind_needs_its_listener_and_inbound_slots() {
     let v1: std::net::SocketAddr = "127.0.0.1:18445".parse().unwrap();
     // `--listen=0` first: the v1 bind is the only listener.

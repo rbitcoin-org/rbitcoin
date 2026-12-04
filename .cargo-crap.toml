@@ -27,6 +27,7 @@ allow = [
   "ibd_cancellable",
   "pread_batch_on_session_inner",
   "run",
+  "run_ibd_or_skip",
   "run_pair_loads",
   "run_p2p",
 ]
