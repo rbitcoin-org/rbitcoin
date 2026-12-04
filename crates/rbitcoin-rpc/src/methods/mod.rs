@@ -1155,7 +1155,7 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
     ),
     (
         "getdeploymentinfo",
-        "getdeploymentinfo (blockhash)\nBuried deployments from ChainParams. No BIP9.",
+        "getdeploymentinfo (blockhash)\nBuried and BIP9 deployments from ChainParams, at any stored block.",
     ),
     (
         "getblocktemplate",

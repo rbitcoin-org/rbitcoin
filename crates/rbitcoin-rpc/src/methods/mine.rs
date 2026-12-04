@@ -6,9 +6,9 @@ use bitcoin::hashes::Hash;
 use bitcoin::key::PublicKey;
 use bitcoin::script::Builder;
 use bitcoin::{Address, Block, BlockHash, Network as BtcNetwork, ScriptBuf, Transaction, Txid};
+use rbitcoin_consensus::versionbits::ThresholdState;
 use rbitcoin_net::Selected;
 use rbitcoin_primitives::{Height, Network};
-use rbitcoin_query::ThresholdState;
 
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -986,7 +986,7 @@ struct GbtSketch {
     params: rbitcoin_consensus::ChainParams,
     pre_segwit: bool,
     legacy_scale: u64,
-    testdummy: Option<rbitcoin_query::DeploymentState>,
+    deployments: Vec<rbitcoin_query::DeploymentState>,
     mintime: u32,
     curtime: u32,
     bits: u32,
@@ -1008,9 +1008,9 @@ fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
     let params = gbt_params(ctx);
     let pre_segwit = next_h < params.segwit_height();
     let legacy_scale = if pre_segwit { 4 } else { 1 };
-    let testdummy = ctx
+    let deployments = ctx
         .query
-        .testdummy_state(&params, Height(tip_h))
+        .deployment_states(&params, Height(tip_h), &parse_hash32_display(&prev_hex)?)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
     let NextBlock {
         mintime,
@@ -1030,7 +1030,7 @@ fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
         params,
         pre_segwit,
         legacy_scale,
-        testdummy,
+        deployments,
         mintime,
         curtime,
         bits,
@@ -1055,7 +1055,7 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
         params,
         pre_segwit,
         legacy_scale,
-        testdummy,
+        deployments,
         mintime,
         curtime,
         bits,
@@ -1108,19 +1108,19 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
     let mut version = ctx
         .chain
         .as_ref()
-        .map(|c| c.gbt_block_version(testdummy))
-        .unwrap_or_else(|| rbitcoin_query::compute_block_version(testdummy));
-    if let Some(d) = testdummy {
+        .map(|c| c.gbt_block_version(&deployments))
+        .unwrap_or_else(|| rbitcoin_query::compute_block_version(&deployments));
+    for d in &deployments {
         match d.state {
             ThresholdState::Started => {
-                vbavailable.insert("testdummy".into(), json!(d.bit));
+                vbavailable.insert(d.id.name().into(), json!(d.bit));
             }
             ThresholdState::LockedIn => {
                 version |= 1 << d.bit;
-                vbavailable.insert("testdummy".into(), json!(d.bit));
+                vbavailable.insert(d.id.name().into(), json!(d.bit));
             }
-            ThresholdState::Active => rules.push("testdummy"),
-            ThresholdState::Defined => {}
+            ThresholdState::Active => rules.push(d.id.name()),
+            ThresholdState::Defined | ThresholdState::Failed => {}
         }
     }
     let mut template = json!({

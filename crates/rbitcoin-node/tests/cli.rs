@@ -129,6 +129,7 @@ fn operator_conf_and_argv() {
         "--alert-notify",
         "--startup-notify",
         "--test-activation-height",
+        "--version-bits-params",
         "--regtest-pow-bits",
         "--regtest-block-time",
         "--regtest-retarget-interval",

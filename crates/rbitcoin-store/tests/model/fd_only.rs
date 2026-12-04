@@ -160,7 +160,7 @@ fn fd_only_pair_sample_is_one_generation() {
                 slots_w.set(&ClassCWrite::for_test(), 2, 30).unwrap();
             })
             .unwrap();
-        let reader = loom::thread::spawn(move || match slots.get_pair_sample(1).unwrap() {
+        let reader = loom::thread::spawn(move || match slots.get_pair_sample([1, 2]).unwrap() {
             ([2, 3], 3) | ([0, 0], 1) | ([20, 0], 2) | ([20, 30], 3) => {}
             (pair, len) => panic!("sample {pair:?} at len {len}"),
         });

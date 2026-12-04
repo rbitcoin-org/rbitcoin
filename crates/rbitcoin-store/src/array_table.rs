@@ -862,19 +862,19 @@ impl ArrayTable {
         }))
     }
 
-    /// Slots `index` and `index + 1`, and `len`, from one even generation.
+    /// Two slots, and `len`, from one even generation.
     #[doc(hidden)]
-    pub fn get_pair_sample(&self, index: u64) -> Result<([u64; 2], u64), StoreError> {
+    pub fn get_pair_sample(&self, [i, j]: [u64; 2]) -> Result<([u64; 2], u64), StoreError> {
         if !self.in_ram {
             return self.fd_generation(|| {
-                let (a, len) = self.pread_sample(index)?;
-                let (b, _) = self.pread_sample(index + 1)?;
+                let (a, len) = self.pread_sample(i)?;
+                let (b, _) = self.pread_sample(j)?;
                 Ok(([a, b], len))
             });
         }
         Ok(seq_read(&self.seq, || {
-            let (a, len) = self.sample_ram(index, Ordering::Relaxed)?;
-            let (b, _) = self.sample_ram(index + 1, Ordering::Relaxed)?;
+            let (a, len) = self.sample_ram(i, Ordering::Relaxed)?;
+            let (b, _) = self.sample_ram(j, Ordering::Relaxed)?;
             Some(([a, b], len))
         }))
     }

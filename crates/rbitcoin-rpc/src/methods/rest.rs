@@ -73,7 +73,7 @@ pub fn route(
     query: &str,
 ) -> Result<RestReply, RestReply> {
     if param == "chaininfo" {
-        return json_only(fmt, getblockchaininfo(ctx));
+        return json_only(fmt, || getblockchaininfo(ctx));
     }
     if param == "deploymentinfo" || param.starts_with("deploymentinfo/") {
         let hash = param.strip_prefix("deploymentinfo/").unwrap_or("");
@@ -82,7 +82,7 @@ pub fn route(
         } else {
             RpcParams::positional(vec![json!(hash)])
         };
-        return json_only(fmt, getdeploymentinfo(ctx, &params));
+        return json_only(fmt, || getdeploymentinfo(ctx, &params));
     }
     if let Some(which) = param.strip_prefix("mempool/") {
         if fmt != RestFmt::Json {
@@ -719,15 +719,19 @@ fn tx_missing_reply(txid: &str, e: Value) -> RestReply {
     }
 }
 
+/// A JSON-only REST reply. Another format is refused before `v` runs.
 #[doc(hidden)]
-pub fn json_only(fmt: RestFmt, v: Result<Value, Value>) -> Result<RestReply, RestReply> {
+pub fn json_only(
+    fmt: RestFmt,
+    v: impl FnOnce() -> Result<Value, Value>,
+) -> Result<RestReply, RestReply> {
     if fmt != RestFmt::Json {
         return Err(err(
             axum::http::StatusCode::NOT_FOUND,
             "output format not found (available: json)",
         ));
     }
-    Ok(json_body(v?))
+    Ok(json_body(v()?))
 }
 
 #[doc(hidden)]

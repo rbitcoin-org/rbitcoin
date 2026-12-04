@@ -571,6 +571,9 @@ pub struct NodeConfig {
     pub uacomments: Vec<String>,
     /// `--test-activation-height=name@height` (regtest).
     pub test_activation_heights: Vec<(String, u32)>,
+    /// `--version-bits-params=deployment:start:end[:min_activation_height]`
+    /// (Core `-vbparams`).
+    pub version_bits_params: Vec<rbitcoin_consensus::versionbits::VersionBitsParams>,
     /// `--test=bip94` (Core `-test=bip94`): BIP94 on regtest.
     pub test_bip94: bool,
     /// `--regtest-pow-bits` compact bits fixed for every regtest block >= 1, or
@@ -714,6 +717,7 @@ impl Default for NodeConfig {
             asmap: None,
             uacomments: Vec::new(),
             test_activation_heights: Vec::new(),
+            version_bits_params: Vec::new(),
             test_bip94: false,
             regtest_pow_bits: None,
             regtest_block_time: None,
@@ -899,6 +903,11 @@ impl NodeConfig {
                 .map_err(|e| {
                     NodeError::Config(format!("test_activation_height {name}@{height}: {e}"))
                 })?;
+        }
+        for vb in &self.version_bits_params {
+            params
+                .apply_version_bits_params(vb)
+                .map_err(|e| NodeError::Config(e.into()))?;
         }
         if self.test_bip94 {
             params
@@ -1948,6 +1957,11 @@ impl NodeConfig {
                     .map_err(|e| NodeError::Config(format!("conf test_activation_height: {e}")))?;
                 self.test_activation_heights
                     .push((name.to_string(), height));
+            }
+            "version_bits_params" => {
+                let vb = rbitcoin_consensus::versionbits::VersionBitsParams::parse(val)
+                    .map_err(|e| NodeError::Config(format!("version_bits_params: {e}")))?;
+                self.version_bits_params.push(vb);
             }
             "test" => match val {
                 "bip94" => self.test_bip94 = true,

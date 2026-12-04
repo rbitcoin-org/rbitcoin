@@ -131,6 +131,7 @@ def parse_port(raw: str | None, flag: str) -> str:
 FORWARD_FLAGS = frozenset(
     {
         "testactivationheight",
+        "vbparams",
         "test",
         "persistmempool",
         "whitelist",
@@ -253,6 +254,7 @@ CORE_TO_NODE = {
     "minimumchainwork": "min-chain-work",
     "maxtipage": "max-tip-age",
     "testactivationheight": "test-activation-height",
+    "vbparams": "version-bits-params",
     "minrelaytxfee": "min-relay-tx-fee",
     "mempoolexpiry": "mempool-expiry",
     "startupnotify": "startup-notify",
@@ -571,6 +573,7 @@ def translate(
             "loglevel",
             "conf",
             "testactivationheight",
+            "vbparams",
             "whitelist",
             "minrelaytxfee",
             "limitclustercount",

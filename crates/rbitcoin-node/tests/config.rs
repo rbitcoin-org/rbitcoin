@@ -1278,3 +1278,65 @@ fn apply_kv_neighborhood_of_operator_knobs() {
     let clash = trust.validate().unwrap_err().to_string();
     assert!(clash.contains("trust-peer"), "{clash}");
 }
+
+/// Core `-vbparams=deployment:start:end[:min_activation_height]`: the last
+/// value per deployment wins, every network but mainnet, Core's errors.
+#[test]
+fn version_bits_params_set_a_deployment() {
+    use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
+    let mut cfg = NodeConfig::default();
+    cfg.network = Network::Regtest;
+    assert_eq!(
+        cfg.apply_kv("version-bits-params", "testdummy:-1:0")
+            .unwrap(),
+        ConfApply::Applied
+    );
+    let p = cfg.chain_params().unwrap();
+    let d = p.deployments.get(DeploymentId::TestDummy);
+    assert_eq!(
+        (d.start, d.timeout, d.min_activation_height),
+        (DeploymentStart::AlwaysActive, 0, 0)
+    );
+    cfg.apply_kv("version_bits_params", "testdummy:100:200:288")
+        .unwrap();
+    let p = cfg.chain_params().unwrap();
+    let d = p.deployments.get(DeploymentId::TestDummy);
+    assert_eq!(
+        (d.start, d.timeout, d.min_activation_height),
+        (DeploymentStart::Time(100), 200, 288)
+    );
+    cfg.network = Network::Testnet4;
+    cfg.apply_kv("version_bits_params", "testdummy:-2:0")
+        .unwrap();
+    let p = cfg.chain_params().unwrap();
+    assert_eq!(
+        p.deployments.get(DeploymentId::TestDummy).start,
+        DeploymentStart::NeverActive
+    );
+
+    const MALFORMED: &str =
+        "Version bits parameters malformed, expecting deployment:start:end[:min_activation_height]";
+    for (spec, want) in [
+        ("testdummy:1", MALFORMED),
+        ("testdummy:1:2:3:4", MALFORMED),
+        ("testdummy:x:2", "Invalid nStartTime (x)"),
+        ("testdummy:1:y", "Invalid nTimeout (y)"),
+        ("testdummy:1:2:z", "Invalid min_activation_height (z)"),
+        ("nope:1:2", "Invalid deployment (nope)"),
+    ] {
+        let err = NodeConfig::default()
+            .apply_kv("version_bits_params", spec)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(want), "{spec}: {err}");
+    }
+
+    let mut main = NodeConfig::default();
+    main.apply_kv("version_bits_params", "testdummy:0:1")
+        .unwrap();
+    let err = main.chain_params().unwrap_err().to_string();
+    assert!(
+        err.contains("--version-bits-params may not be used on mainnet"),
+        "{err}"
+    );
+}

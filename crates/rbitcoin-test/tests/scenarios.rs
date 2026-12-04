@@ -305,6 +305,7 @@ fn pin_operator_smokes(td: &TestDatadir) {
             "--sp-tweaks-dust=546",
             "--test-activation-height=csv@102",
             "--test-activation-height=dersig@50",
+            "--version-bits-params=testdummy:0:9223372036854775807:288",
             "--trusted",
             "--limit-cluster-count=10",
             "--min-chain-work=0x65",

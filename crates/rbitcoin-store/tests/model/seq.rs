@@ -67,6 +67,40 @@ fn header_pair_is_one_generation() {
     });
 }
 
+/// Two slots that are not neighbors against a reorg back to genesis, in RAM.
+/// The pair never mixes the old chain with the new one, which is what lets a
+/// height jump trust that its target shares a branch with the other slot.
+#[test]
+fn distant_slot_pair_is_one_chain() {
+    super::engine::check_at_most(2, || {
+        let dir = std::env::temp_dir().join("rbtc-seq-distant-pair");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let slots = std::sync::Arc::new(
+            rbitcoin_store::array_table::ArrayTable::create(
+                dir.join("slots.body"),
+                TableKind::ArrayLink,
+            )
+            .unwrap(),
+        );
+        for (index, value) in [(0, 1), (1, 2), (2, 3)] {
+            slots.set(&ClassCWrite::for_test(), index, value).unwrap();
+        }
+        let slots_w = std::sync::Arc::clone(&slots);
+        let writer = loom::thread::spawn(move || {
+            slots_w.truncate(&ClassCWrite::for_test(), 0).unwrap();
+            slots_w.set(&ClassCWrite::for_test(), 0, 10).unwrap();
+        });
+        let reader = loom::thread::spawn(move || match slots.get_pair_sample([0, 2]).unwrap() {
+            ([1, 3], 3) | ([0, 0], 0) | ([10, 0], 1) => {}
+            (pair, len) => panic!("sample {pair:?} at len {len}"),
+        });
+        writer.join().unwrap();
+        reader.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// Two slots and the length against a truncate and re-append, in RAM. Every
 /// answer is one state the writer passed through.
 #[test]
@@ -90,7 +124,7 @@ fn slot_pair_is_one_generation() {
             slots_w.truncate(&ClassCWrite::for_test(), 1).unwrap();
             slots_w.set(&ClassCWrite::for_test(), 1, 20).unwrap();
         });
-        let reader = loom::thread::spawn(move || match slots.get_pair_sample(1).unwrap() {
+        let reader = loom::thread::spawn(move || match slots.get_pair_sample([1, 2]).unwrap() {
             ([2, 3], 3) | ([0, 0], 1) | ([20, 0], 2) => {}
             (pair, len) => panic!("sample {pair:?} at len {len}"),
         });

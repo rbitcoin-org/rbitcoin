@@ -10565,9 +10565,15 @@ fn shipped_rpc_reads_cover_fallback_and_reject_arms() {
     let (status, body) = rest_text(&ctx, &format!("/rest/tx/{}.json", "44".repeat(32)), "");
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
     assert!(body.contains("not found"), "{body}");
-    let (status, body) = rest_text(&ctx, "/rest/deploymentinfo.hex", "");
+    let lookups = rbitcoin_query::header_lookup_count();
+    let (status, body) = rest_text(&ctx, &format!("/rest/deploymentinfo/{tip_hash}.hex"), "");
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{body}");
     assert!(body.contains("output format not found"), "{body}");
+    assert_eq!(
+        rbitcoin_query::header_lookup_count(),
+        lookups,
+        "a refused format reads no header"
+    );
     let (status, body) = rest_text(&ctx, "/rest/blockfilter/basic.json", "");
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("Invalid URI format"), "{body}");

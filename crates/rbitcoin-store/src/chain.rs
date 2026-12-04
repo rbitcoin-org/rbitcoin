@@ -74,15 +74,15 @@ impl ConfirmedTable {
         Ok(Fk::new(v))
     }
 
-    /// `confirmed[height]`, `confirmed[height + 1]`, and the tip, from one
-    /// sample.
+    /// `confirmed` at two heights, and the tip, from one sample: both slots
+    /// are from one best chain.
     pub fn get_pair_with_tip(
         &self,
-        height: Height,
+        [a, b]: [Height; 2],
     ) -> Result<([Option<Fk>; 2], Option<Height>), StoreError> {
-        let ([at, next], n) = self.arr.get_pair_sample(u64::from(height.0))?;
+        let ([at, other], n) = self.arr.get_pair_sample([u64::from(a.0), u64::from(b.0)])?;
         let tip = (n != 0).then(|| Height((n - 1) as u32));
-        Ok(([Fk::new(at), Fk::new(next)], tip))
+        Ok(([Fk::new(at), Fk::new(other)], tip))
     }
 
     /// Batch height → header_fk (0-based height indices). Missing/unset → `None`.

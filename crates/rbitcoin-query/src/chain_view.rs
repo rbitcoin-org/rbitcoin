@@ -405,9 +405,26 @@ impl Query {
         note_header_lookup();
         #[cfg(debug_assertions)]
         note_header_io_under_index_lock();
-        let ([at, next], tip) = self.store.confirmed.get_pair_with_tip(height)?;
+        let ([at, next], tip) = self
+            .store
+            .confirmed
+            .get_pair_with_tip([height, Height(height.0 + 1)])?;
         let next = next.map(|fk| self.store.get_header(fk)).transpose()?;
         Ok(SlotsAround { at, next, tip })
+    }
+
+    /// The best chain's headers at two heights, from one sample of
+    /// `confirmed`, so both are from one chain.
+    pub(crate) fn headers_at_heights(
+        &self,
+        heights: [Height; 2],
+    ) -> Result<[Option<HeaderRecord>; 2], QueryError> {
+        note_header_lookup();
+        let ([a, b], _) = self.store.confirmed.get_pair_with_tip(heights)?;
+        Ok([
+            a.map(|fk| self.store.get_header(fk)).transpose()?,
+            b.map(|fk| self.store.get_header(fk)).transpose()?,
+        ])
     }
 
     pub fn header_at_height(

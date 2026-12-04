@@ -13,4 +13,5 @@ mod script_pool;
 mod signet;
 mod silent_payments;
 mod tx_precompute;
+mod versionbits;
 mod wire;

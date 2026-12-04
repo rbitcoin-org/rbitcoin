@@ -175,7 +175,7 @@ to the operator's daemon.
 
 `rpc.unixSocket` passes `--rpc` for `{dataDir}/rpc.sock` without TCP. `extraArgs`
 remains for `--conf`, test knobs (`--smoke`, `--mock-time`, `--max-run-secs`,
-`--test-activation-height`, `--test`, `--regtest-pow-bits`,
+`--test-activation-height`, `--version-bits-params`, `--test`, `--regtest-pow-bits`,
 `--regtest-block-time`, `--regtest-retarget-interval`), and the two secrets that
 stay off the unit (`--tor-control-password`, `--sv2-tp-authority-sec`; use
 `tor.controlCookie` and `sv2.tp.authoritySecretFile`). `extraArgs` is appended
