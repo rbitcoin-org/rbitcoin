@@ -180,9 +180,9 @@ pub(crate) fn build_stamped(
         return Ok(None);
     }
     let height = tip.0 + 1;
-    let testdummy = chain
+    let deployments = chain
         .query
-        .testdummy_state(&chain.params, tip)
+        .deployment_states(&chain.params, tip)
         .map_err(|e| io::Error::other(format!("sv2: versionbits: {e}")))?;
     let header_timestamp = stamp.header_timestamp;
     let bits = bitcoin::CompactTarget::from_consensus(stamp.n_bits);
@@ -211,7 +211,7 @@ pub(crate) fn build_stamped(
     leaves.extend(selected.iter().map(|(_, s)| s.txid.to_byte_array()));
     let (coinbase_locktime, coinbase_sequence) = template_coinbase_timelock(&chain.params, height);
     Ok(Some(Template {
-        version: chain.gbt_block_version(testdummy) as u32,
+        version: chain.gbt_block_version(&deployments) as u32,
         coinbase_prefix: bip34_height_script(height),
         coinbase_sequence: coinbase_sequence.to_consensus_u32(),
         coinbase_locktime: coinbase_locktime.to_consensus_u32(),

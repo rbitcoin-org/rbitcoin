@@ -1,3 +1,4 @@
+use rbitcoin_consensus::versionbits::VERSIONBITS_TOP_BITS;
 use rbitcoin_net::versionbits_warn::*;
 use rbitcoin_primitives::{Height, Network};
 use rbitcoin_query::Query;
@@ -24,14 +25,6 @@ fn warning_text_matches_core() {
     );
 }
 
-#[test]
-fn top_bits_signal_detection() {
-    let v = (VERSIONBITS_TOP_BITS | (1 << 27)) as i32;
-    assert!(signals_unknown(&v, 27));
-    assert!(!signals_unknown(&v, 26));
-    assert!(!signals_unknown(&(VERSIONBITS_TOP_BITS as i32), 27));
-}
-
 /// Regtest-shaped chain of `n` headers; heights in `signal` set `mask`.
 fn put_chain(q: &Query, n: u32, signal: impl Fn(u32) -> bool, salt: u8, mask: u32) {
     use rbitcoin_primitives::Fk;
@@ -42,7 +35,7 @@ fn put_chain(q: &Query, n: u32, signal: impl Fn(u32) -> bool, salt: u8, mask: u3
         let mut merkle = [salt; 32];
         merkle[0..4].copy_from_slice(&h.to_le_bytes());
         let version = if h > 0 && signal(h) {
-            (VERSIONBITS_TOP_BITS | mask) as i32
+            VERSIONBITS_TOP_BITS | mask as i32
         } else {
             1
         };

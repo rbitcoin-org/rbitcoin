@@ -4646,23 +4646,27 @@ fn mine_versioned(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub, version: i32, 
 /// the same states as regtest's 144 and 108.
 #[test]
 fn template_versionbits_follow_regtest_testdummy() {
+    use rbitcoin_consensus::versionbits::{
+        Deployment, DeploymentId, DeploymentStart, NO_TIMEOUT,
+    };
     const TOP: i64 = 0x2000_0000;
     const DUMMY: i64 = 1 << 28;
     let mut params = rbitcoin_consensus::ChainParams::regtest();
+    let dummy = params.deployments.get_mut(DeploymentId::TestDummy);
     assert_eq!(
-        params.testdummy,
-        Some(rbitcoin_consensus::Bip9Deployment {
+        *dummy,
+        Deployment {
             bit: 28,
+            start: DeploymentStart::Time(0),
+            timeout: NO_TIMEOUT,
+            min_activation_height: 0,
             period: 144,
             threshold: 108,
-        }),
+        },
         "Core regtest DEPLOYMENT_TESTDUMMY"
     );
-    params.testdummy = Some(rbitcoin_consensus::Bip9Deployment {
-        bit: 28,
-        period: 4,
-        threshold: 3,
-    });
+    dummy.period = 4;
+    dummy.threshold = 3;
     let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
     let defined = bip9_template(&ctx);
     assert_eq!(defined["version"], TOP, "{defined}");
@@ -4709,6 +4713,74 @@ fn template_versionbits_follow_regtest_testdummy() {
     assert_eq!(reorged["version"], TOP | DUMMY, "{reorged}");
     assert_eq!(reorged["vbavailable"], json!({"testdummy": 28}));
     assert_eq!(reorged["rules"], json!(["csv", "!segwit", "taproot"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Core `GetStateFor` with a start time, a timeout and a minimum activation
+/// height, as the template reports it. Block `h` is one second after its
+/// parent, so the median time past of period end 3, 7, 11 and 15 is
+/// genesis + 2, + 4, + 6 and + 10.
+#[test]
+fn template_versionbits_follow_start_timeout_and_min_height() {
+    use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
+    const TOP: i64 = 0x2000_0000;
+    const DUMMY: i64 = 1 << 28;
+    const SIGNAL: i32 = (TOP | DUMMY) as i32;
+    const QUIET: i32 = TOP as i32;
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    let genesis_time = i64::from(rbitcoin_consensus::genesis_block(&params).header.time);
+    let dummy = params.deployments.get_mut(DeploymentId::TestDummy);
+    dummy.period = 4;
+    dummy.threshold = 3;
+    dummy.start = DeploymentStart::Time(genesis_time + 6);
+    dummy.timeout = genesis_time + 10;
+    dummy.min_activation_height = 24;
+    let (ctx, dir, hub) = ctx_regtest_hub_on(params, 300_000_000);
+
+    mine_versioned(&ctx, &hub, SIGNAL, 7);
+    let defined = bip9_template(&ctx);
+    assert_eq!(defined["version"], TOP, "before the start: {defined}");
+    assert_eq!(defined["vbavailable"], json!({}));
+
+    mine_versioned(&ctx, &hub, QUIET, 4);
+    let started = bip9_template(&ctx);
+    assert_eq!(started["version"], TOP | DUMMY, "{started}");
+    assert_eq!(started["vbavailable"], json!({"testdummy": 28}));
+
+    mine_versioned(&ctx, &hub, SIGNAL, 1);
+    let period_first = best_hash(&ctx);
+    mine_versioned(&ctx, &hub, SIGNAL, 1);
+    mine_versioned(&ctx, &hub, QUIET, 2);
+    let failed = bip9_template(&ctx);
+    assert_eq!(failed["height"], 16);
+    assert_eq!(failed["version"], TOP, "2 of 3 signals at the timeout: {failed}");
+    assert_eq!(failed["vbavailable"], json!({}));
+    hub.set_block_version(1337);
+    assert_eq!(bip9_template(&ctx)["version"], 1337, "FAILED sets no bit");
+    hub.set_block_version(0);
+
+    mine_versioned(&ctx, &hub, SIGNAL, 4);
+    assert_eq!(bip9_template(&ctx)["version"], TOP, "FAILED is final");
+
+    dispatch(&ctx, "invalidateblock", vec![period_first]).unwrap();
+    mine_versioned(&ctx, &hub, QUIET, 1);
+    mine_versioned(&ctx, &hub, SIGNAL, 3);
+    let locked = bip9_template(&ctx);
+    assert_eq!(locked["height"], 16);
+    assert_eq!(locked["version"], TOP | DUMMY, "the count wins at the timeout: {locked}");
+    assert_eq!(locked["vbavailable"], json!({"testdummy": 28}));
+
+    mine_versioned(&ctx, &hub, QUIET, 4);
+    let held = bip9_template(&ctx);
+    assert_eq!(held["height"], 20);
+    assert_eq!(held["version"], TOP | DUMMY, "LOCKED_IN below height 24: {held}");
+    assert_eq!(held["rules"], json!(["csv", "!segwit", "taproot"]));
+
+    mine_versioned(&ctx, &hub, QUIET, 4);
+    let active = bip9_template(&ctx);
+    assert_eq!(active["height"], 24);
+    assert_eq!(active["version"], TOP, "{active}");
+    assert_eq!(active["rules"], json!(["csv", "!segwit", "taproot", "testdummy"]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

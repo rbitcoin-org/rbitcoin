@@ -1,5 +1,6 @@
 use bitcoin::script::ScriptBuf;
 use rbitcoin_consensus::params::*;
+use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
 
 /// Core `SigNetParams` / Inquisition signet: soft forks at height 1 (not 0).
 #[test]
@@ -347,7 +348,10 @@ fn testnet4_matches_core_chainparams() {
     assert_eq!(p.taproot_height(), 1);
     assert!(p.bip34_hash.is_none());
     assert!(!p.bip30_skipped_for_bip34_ancestry(2, None));
-    assert!(p.testdummy.is_none());
+    assert_eq!(
+        p.deployments.get(DeploymentId::TestDummy).start,
+        DeploymentStart::NeverActive
+    );
     assert!(p.signet_challenge.is_none());
     assert!(p.allow_min_difficulty_blocks());
     assert!(!p.no_pow_retargeting());
@@ -420,7 +424,10 @@ fn testnet5_params_match_core() {
     assert_eq!(p.taproot_height(), 1);
     assert!(p.bip34_hash.is_none());
     assert!(!p.bip30_skipped_for_bip34_ancestry(2, None));
-    assert!(p.testdummy.is_none());
+    assert_eq!(
+        p.deployments.get(DeploymentId::TestDummy).start,
+        DeploymentStart::NeverActive
+    );
     assert!(p.signet_challenge.is_none());
     assert!(!p.allow_min_difficulty_blocks());
     assert!(!p.no_pow_retargeting());

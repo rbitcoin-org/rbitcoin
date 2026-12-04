@@ -6,14 +6,11 @@
 //! ≥threshold counted blocks signalling an unassigned bit with BIP9 top bits,
 //! the next tip reports `Unknown new rules activated (versionbit N)`.
 
+use rbitcoin_consensus::versionbits::signals;
 use rbitcoin_primitives::{Height, Network};
 use rbitcoin_query::Query;
 use std::sync::Mutex;
 
-#[doc(hidden)]
-pub const VERSIONBITS_TOP_BITS: u32 = 0x2000_0000;
-#[doc(hidden)]
-pub const VERSIONBITS_TOP_MASK: u32 = 0xe000_0000;
 #[doc(hidden)]
 /// BIP 323: only bits 0–4 can warn. Bits 5–28 are reserved and stay quiet.
 pub const VERSIONBITS_NUM_BITS: i32 = 5;
@@ -98,7 +95,7 @@ impl UnknownBitsScan {
             for h in (p * period).max(min_height).max(1)..(p + 1) * period {
                 if let Ok(Some((_, rec))) = query.header_at_height(Height(h)) {
                     for (bit, count) in counts.iter_mut().enumerate() {
-                        if signals_unknown(&rec.version, bit as i32) {
+                        if signals(rec.version, bit as u8) {
                             *count += 1;
                         }
                     }
@@ -137,12 +134,6 @@ impl UnknownBitsScan {
 #[doc(hidden)]
 pub fn period_boundary_height(periods: u32, period: u32) -> u32 {
     periods * period - 1
-}
-
-#[doc(hidden)]
-pub fn signals_unknown(version: &i32, bit: i32) -> bool {
-    let v = *version as u32;
-    (v & VERSIONBITS_TOP_MASK) == VERSIONBITS_TOP_BITS && ((v >> bit) & 1) != 0
 }
 
 /// Unknown-version-bit warnings. This is the list `-alertnotify` watches.
