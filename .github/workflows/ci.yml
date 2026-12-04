@@ -30,7 +30,7 @@ env:
 # fmt/clippy do not drift with GitHub Actions “stable”. The runner image's
 # rustup auto-installs that toolchain and its components on first cargo.
 #
-# `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
+# `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write ratchet, bool-op ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
 # test, windows, macos, and macos-test each have their own runner.
 # coverage waits for qc and test. pread-release, toolchains, and
 # nixos-module-eval wait for qc only. They read no suite artifact.
@@ -92,6 +92,10 @@ jobs:
         run: ./scripts/page-write-ratchet.test.sh
       - name: page-write ratchet
         run: ./scripts/page-write-ratchet.sh
+      - name: bool-op ratchet self-test
+        run: ./scripts/bool-op-ratchet.test.sh
+      - name: bool-op ratchet
+        run: ./scripts/bool-op-ratchet.sh --base HEAD^1
       - name: src test modules self-test
         run: ./scripts/src-test-modules.test.sh
       - name: src test modules

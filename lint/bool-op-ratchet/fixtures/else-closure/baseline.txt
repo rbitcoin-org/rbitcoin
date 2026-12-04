@@ -1,0 +1,1 @@
+# || after an if statement is the returned closure

@@ -302,7 +302,7 @@ cut folds those files in. Owner: [`docs/releases.md`](./docs/releases.md).
 
 Required **jobs** match [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)
 (`qc`, `test`, `windows`, `macos`, `coverage`, `pread-release`, `toolchains`).
-`qc` is fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write-ratchet, deny,
+`qc` is fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write-ratchet, bool-op-ratchet, deny,
 the script self-tests, then clippy, on one runner.
 
 `pread-release` runs the Linux libc backend for `rbitcoin-store` and

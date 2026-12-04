@@ -7970,6 +7970,45 @@ fn ibd_header_publish_tracks_look_ahead_height() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Fast publish is same-epoch with no invalid marks, or a reusable prefix
+/// after an invalid mark.
+#[test]
+fn ibd_header_publish_fast_path_is_epoch_or_reusable() {
+    let (dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let epoch0 = hub.ibd_header_epoch();
+    let look = BlockHash::from_byte_array([0x51; 32]);
+    assert_eq!(
+        hub.publish_ibd_header_tip(epoch0, vec![(look, 4)]),
+        Some(epoch0),
+        "same epoch and empty invalid is the fast path"
+    );
+    assert_eq!(hub.best_header_height(), 4);
+
+    let gen = hub.tip_hash().unwrap();
+    let t0 = hub.tip_header().unwrap().time;
+    let b1 = mine(gen, t0.saturating_add(1), 1);
+    hub.ensure_header(&b1.header).unwrap();
+    let side = mine_distinct(gen, t0.saturating_add(20), 1, &[b1.block_hash()]);
+    hub.ensure_header(&side.header).unwrap();
+    hub.note_invalid_block(side.block_hash());
+    let epoch1 = hub.ibd_header_epoch();
+    assert_ne!(epoch1, epoch0);
+    let walk = vec![(b1.block_hash(), 1)];
+    assert_eq!(
+        hub.publish_ibd_header_tip(epoch1, walk.clone()),
+        None,
+        "a new invalid mark is not the epoch-empty fast path"
+    );
+    hub.refresh_header_report();
+    assert_eq!(
+        hub.publish_ibd_header_tip(epoch1, walk),
+        Some(epoch1),
+        "a proved walk is the reusable fast path"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Reconsider of a losing fork parks the leaf, not an ancestor under it.
 #[test]
 fn reconsider_losing_fork_parks_only_the_leaf() {

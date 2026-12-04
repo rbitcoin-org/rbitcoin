@@ -33,10 +33,14 @@ SKIP_CRATES = {"rbitcoin-test", "rbitcoin-bench"}
 ITEM_RE = re.compile(r"\b(?:mod|fn|impl|struct|enum|trait|const|static|type)\b")
 
 
-def _blank(chars: list[str], start: int, end: int) -> None:
+def _blank(chars: list[str], start: int, end: int, mark: str | None = None) -> None:
     for j in range(start, end):
         if chars[j] != "\n":
             chars[j] = " "
+    # A literal still produces a value. The mark keeps `== "x" &&` visible
+    # after the quotes and the interior are gone. Comments pass no mark.
+    if mark and start < end and chars[start] == " ":
+        chars[start] = mark
 
 
 def _string_end(src: str, i: int) -> int | None:
@@ -116,8 +120,12 @@ def _char_end(src: str, i: int) -> int | None:
     return None
 
 
-def blank_non_code(src: str) -> str:
-    """Spaces out comments, strings, and char literals. Newlines stay."""
+def blank_non_code(src: str, literal_mark: str | None = None) -> str:
+    """Spaces out comments, strings, and char literals. Newlines stay.
+
+    `literal_mark` replaces the first character of each string or char
+    literal so a caller can still see that a value was there.
+    """
     chars = list(src)
     n = len(src)
     i = 0
@@ -148,12 +156,12 @@ def blank_non_code(src: str) -> str:
         if src[i] == "'":
             end = _char_end(src, i)
             if end is not None:
-                _blank(chars, i, end)
+                _blank(chars, i, end, literal_mark)
                 i = end
                 continue
         end = _string_end(src, i)
         if end is not None:
-            _blank(chars, i, end)
+            _blank(chars, i, end, literal_mark)
             i = end
             continue
         i += 1
@@ -171,8 +179,9 @@ def bare_on_line(code: str, prev: str) -> int:
     return n
 
 
-def file_count(path: str, line_fn=bare_on_line) -> int:
-    lines = blank_non_code(open(path, encoding="utf-8", errors="replace").read()).splitlines()
+def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None) -> int:
+    text = open(path, encoding="utf-8", errors="replace").read()
+    lines = blank_non_code(text, literal_mark).splitlines()
     depth = 0
     test_stack: list[int] = []
     pending = False

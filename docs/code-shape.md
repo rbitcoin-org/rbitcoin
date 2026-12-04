@@ -156,12 +156,28 @@ The calls that still bypass the door are the baseline. `page_guard`
 (image restore) is the protocol bypass on that list. A baseline edit belongs in the commit
 that adds or removes the call.
 
-**Goal:** no `[workspace.lints.clippy]` `= "allow"`. A lint that is wrong
-for one item is `#[allow(clippy::lint)]` on **that item**, with a one-line
-reason (Core-faithful opcode loop, wire layout, dispatch bag,
-`result_large_err` on a public error enum, …). Do not add a new workspace
-or crate-wide allow. Do not peel **R-10**, flatten an io_uring machine, or
-split `interpreter.rs` to silence a lint.
+**Goal:** no `[workspace.lints.clippy]` `= "allow"`, except the two below.
+A lint that is wrong for one item is `#[allow(clippy::lint)]` on **that
+item**, with a one-line reason (Core-faithful opcode loop, wire layout,
+dispatch bag, `result_large_err` on a public error enum, …). Do not add a
+new workspace or crate-wide allow. Do not peel **R-10**, flatten an
+io_uring machine, or split `interpreter.rs` to silence a lint.
+
+`collapsible_if` and `if_same_then_else` are workspace `allow`. Those
+lints only ask to join two `if`s into `&&` or `||`. cargo-mutants swaps
+those operators, and [`TESTING.md`](../TESTING.md) kills that miss by
+keeping the `if`s apart. Do not add a site allow for either lint.
+A net increase of `&&` or `||` in one production file fails
+`./scripts/bool-op-ratchet.sh`. Removing one and adding another in
+the same file does not. The count is per file, against the merge-base with `origin/master`
+(`--base REV` in CI, where the checkout's first parent is the base tip).
+A drop passes, so splitting an operator does not edit a baseline. The
+count skips closures (`||` with no value on the left), borrows (`&&`
+with no value on the left), lifetimes, `#[cfg(test)]` items, `tests/`,
+and comments. A string or character literal counts as one value, and
+operators inside it do not. It does not know which operators the suite can already tell
+apart. It stops a net increase from landing. Do not turn this into an
+ast-grep style ban ([`quality.md`](./quality.md)).
 
 Complexity still drops because the types got better, not because clippy
 denied a Core-faithful loop. That is a **site** allow on that function, not
@@ -171,11 +187,10 @@ Suite roots (`tests/suite.rs`) carry no `#![allow(...)]` either: the test
 tree is linted like `src/`. Suite visibility and test-hook gating:
 [`CONTRIBUTING.md`](../CONTRIBUTING.md) principle 11.
 
-The workspace allow list is empty. `cognitive_complexity` is workspace
-`warn` (nursery opt-in). A leftover Core-faithful loop or dense surface
-test is a **site** allow — do not peel **R-10**, flatten io_uring, or
-split `interpreter.rs` to silence it. Do not turn ast-grep into a second
-clippy ([`quality.md`](./quality.md) Won't-fix).
+`cognitive_complexity` is workspace `warn` (nursery opt-in). A leftover
+Core-faithful loop or dense surface test is a **site** allow — do not peel
+**R-10**, flatten io_uring, or split `interpreter.rs` to silence it. Do
+not turn ast-grep into a second clippy ([`quality.md`](./quality.md) Won't-fix).
 
 ---
 

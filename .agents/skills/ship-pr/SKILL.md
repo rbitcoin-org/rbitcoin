@@ -68,6 +68,7 @@ cargo deny check
 ./scripts/ast-grep.sh
 ./scripts/unwrap-ratchet.sh
 ./scripts/hex-ratchet.sh
+./scripts/bool-op-ratchet.sh
 ./scripts/src-test-modules.sh
 ./scripts/doc-attach.sh --base origin/master
 ./scripts/unused-pub.sh

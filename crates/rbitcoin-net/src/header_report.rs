@@ -119,8 +119,15 @@ impl ChainHub {
                 && !report.dirty
                 && (anchors.starts_with(&p.anchors) || p.anchors.starts_with(&anchors))
         });
-        let fast = (epoch == report.epoch && report.invalid.is_empty())
-            || reusable.is_some_and(|p| {
+        let epoch_clear = if epoch == report.epoch {
+            report.invalid.is_empty()
+        } else {
+            false
+        };
+        let fast = if epoch_clear {
+            true
+        } else {
+            reusable.is_some_and(|p| {
                 target.is_none_or(|h| match report.ibd_height {
                     Some(old) if Some(old) == p.anchors.last().map(|a| a.1) => {
                         h <= old || h <= p.safe_until
@@ -128,7 +135,8 @@ impl ChainHub {
                     Some(old) => h <= old,
                     None => false,
                 })
-            });
+            })
+        };
         let safe_until = if report.invalid.is_empty() {
             u32::MAX
         } else {

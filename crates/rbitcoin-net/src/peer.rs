@@ -2767,9 +2767,11 @@ pub async fn peer_session_with(
             let decode_queued = !decode_q.is_empty();
             let front_waiting = decode_queued && !hold_front;
             #[cfg(debug_assertions)]
-            if hold_front && decode_queued {
-                if let Some(s) = session.as_ref() {
-                    s.note_held_front_queued();
+            if hold_front {
+                if decode_queued {
+                    if let Some(s) = session.as_ref() {
+                        s.note_held_front_queued();
+                    }
                 }
             }
             let tail_pending = serve_tail_pending(follow);
@@ -3802,10 +3804,13 @@ pub fn queue_due_tx_invs(
     let Some(mp) = hub.mempool() else {
         return;
     };
-    if session.conn_type == crate::peers::PeerConnType::BlockRelay
-        || (!session.relay && mp.unbroadcast_count() == 0)
-    {
+    if session.conn_type == crate::peers::PeerConnType::BlockRelay {
         return;
+    }
+    if !session.relay {
+        if mp.unbroadcast_count() == 0 {
+            return;
+        }
     }
     // The buckets are global: whichever session ticks first releases the
     // slice this instant's tokens cover. Every session then reads its own
@@ -3836,9 +3841,11 @@ pub fn queue_due_tx_invs(
     for (i, (seq, txid, w)) in released.into_iter().enumerate() {
         // The cursor stays on a live row whose 30 s age has not elapsed.
         // A dead row was already skipped by `take_released_invs`.
-        if inbound_age_gate && !mp.tx_inv_due(&w) {
-            waiting = total - i;
-            break;
+        if inbound_age_gate {
+            if !mp.tx_inv_due(&w) {
+                waiting = total - i;
+                break;
+            }
         }
         // A tx accepted before this session's handshake is not leaked to it
         // (`p2p_tx_privacy`). A direct announce already ran this gate at
@@ -4199,9 +4206,11 @@ async fn apply_queued_decodes(
             }
         }
         note_block_request_window(follow, n_req, requested_since);
-        if misbehavior_disconnects(follow.ban_score, session) && first_err.is_none() {
-            rbitcoin_log::warn!("{}", misbehavior_disconnect_log(peer_s, follow.ban_score));
-            first_err = Some(threshold_disconnect(session));
+        if misbehavior_disconnects(follow.ban_score, session) {
+            if first_err.is_none() {
+                rbitcoin_log::warn!("{}", misbehavior_disconnect_log(peer_s, follow.ban_score));
+                first_err = Some(threshold_disconnect(session));
+            }
         }
     }
     match first_err {
@@ -6573,7 +6582,8 @@ fn add_pending_ancestors(
 
 /// The oldest pending ancestor of `hash` (whose parent is not pending),
 /// memoised in `root_of`. Bounded by `PENDING_WALK_LIMIT`.
-fn pending_root(
+#[doc(hidden)]
+pub fn pending_root(
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
     hash: BlockHash,
     root_of: &mut HashMap<BlockHash, BlockHash>,
@@ -6586,7 +6596,10 @@ fn pending_root(
         }
         path.push(h);
         let parent = pending[&h].prev_blockhash;
-        if !pending.contains_key(&parent) || path.len() >= PENDING_WALK_LIMIT {
+        if !pending.contains_key(&parent) {
+            break h;
+        }
+        if path.len() >= PENDING_WALK_LIMIT {
             break h;
         }
         h = parent;
@@ -6702,23 +6715,25 @@ fn classify_staged(
             0
         };
         let mut staged_evicts = Vec::new();
-        if connecting && pending.len().saturating_add(slots) > MAX_PENDING_HEADERS {
-            // Claimed proof of work includes the chain pow limit. Evictions
-            // stay staged until the store accepts the batch.
-            if !headers
-                .iter()
-                .take(n)
-                .all(|hdr| hub.header_claimed_pow_ok(hdr))
-            {
-                return apply;
-            }
-            let mut gone = Vec::new();
-            evict_pending_for_room(hub, pending, prev, headers, slots, &mut gone);
-            undo.removed(&gone);
+        if connecting {
             if pending.len().saturating_add(slots) > MAX_PENDING_HEADERS {
-                return apply;
+                // Claimed proof of work includes the chain pow limit. Evictions
+                // stay staged until the store accepts the batch.
+                if !headers
+                    .iter()
+                    .take(n)
+                    .all(|hdr| hub.header_claimed_pow_ok(hdr))
+                {
+                    return apply;
+                }
+                let mut gone = Vec::new();
+                evict_pending_for_room(hub, pending, prev, headers, slots, &mut gone);
+                undo.removed(&gone);
+                if pending.len().saturating_add(slots) > MAX_PENDING_HEADERS {
+                    return apply;
+                }
+                staged_evicts = gone.into_iter().map(|(hash, _)| hash).collect();
             }
-            staged_evicts = gone.into_iter().map(|(hash, _)| hash).collect();
         }
         for hdr in headers.iter().take(n) {
             let hash = hdr.block_hash();
@@ -8364,10 +8379,12 @@ pub async fn on_tx(
                     // A hub that is not `into_arc` has no detached handle.
                     // Flush here so the other inbound still sees the INV.
                     // An `into_arc` hub already flushed inside the admit task.
-                    if !mp.relay_enabled() && hub.shared_arc().is_none() {
-                        if let Some(s) = session {
-                            if let Some(ph) = s.peer_hub() {
-                                flush_tx_invs(hub, ph.as_ref());
+                    if !mp.relay_enabled() {
+                        if hub.shared_arc().is_none() {
+                            if let Some(s) = session {
+                                if let Some(ph) = s.peer_hub() {
+                                    flush_tx_invs(hub, ph.as_ref());
+                                }
                             }
                         }
                     }
@@ -9288,7 +9305,10 @@ fn memo_path_work(
     };
     for (hash, hdr) in path.into_iter().rev() {
         below = below.and_then(|(work, depth)| {
-            if depth + 1 >= PENDING_WALK_LIMIT || !hub.header_claimed_pow_ok(&hdr) {
+            if depth + 1 >= PENDING_WALK_LIMIT {
+                return None;
+            }
+            if !hub.header_claimed_pow_ok(&hdr) {
                 return None;
             }
             let work = crate::most_work::checked_add_work(work, hdr.work()).ok()?;
@@ -9590,7 +9610,8 @@ pub fn connecting_header_path(
 /// Hashes from `tip` down to our chain, oldest first, cut above the first
 /// hash in `given`. Callers put whole connecting paths in `given`, so every
 /// hash under a given one is given too and the cut drops only those.
-fn header_path_above(
+#[doc(hidden)]
+pub fn header_path_above(
     hub: &ChainHub,
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
     tip: BlockHash,
@@ -9599,7 +9620,10 @@ fn header_path_above(
     let mut path = Vec::new();
     let mut h = tip;
     for _ in 0..PENDING_WALK_LIMIT {
-        if hub.is_connected(&h) || given.contains(&h) {
+        if hub.is_connected(&h) {
+            break;
+        }
+        if given.contains(&h) {
             break;
         }
         path.push(h);

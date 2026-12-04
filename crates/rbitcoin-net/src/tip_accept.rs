@@ -267,7 +267,10 @@ fn take_lane_exemption() -> bool {
 /// exempt (the permit holder, or release builds).
 #[cfg(debug_assertions)]
 fn lane_send_guard(exempt: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
-    if exempt || !LANE_GATE_ON.load(Ordering::Acquire) {
+    if exempt {
+        return None;
+    }
+    if !LANE_GATE_ON.load(Ordering::Acquire) {
         return None;
     }
     let mut g = LANE_EXCLUSIVE_MU.lock().unwrap_or_else(|p| p.into_inner());
@@ -293,7 +296,10 @@ enum LaneGate {
 
 #[cfg(debug_assertions)]
 fn lane_poll_gate(exempt: bool) -> LaneGate {
-    if exempt || !LANE_GATE_ON.load(Ordering::Acquire) {
+    if exempt {
+        return LaneGate::Clear(None);
+    }
+    if !LANE_GATE_ON.load(Ordering::Acquire) {
         return LaneGate::Clear(None);
     }
     // `try_lock`: `hold_lane_mutex_for_tests` keeps this mutex. `lock` here

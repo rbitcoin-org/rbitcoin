@@ -6286,3 +6286,112 @@ async fn below_floor_stored_root_clears_no_base_in_pending_walk() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn dummy_hdr(prev: bitcoin::BlockHash, n: u32) -> bitcoin::block::Header {
+    use bitcoin::block::Version;
+    use bitcoin::{CompactTarget, TxMerkleNode};
+    let mut merkle = [0u8; 32];
+    merkle[..4].copy_from_slice(&n.to_le_bytes());
+    bitcoin::block::Header {
+        version: Version::from_consensus(4),
+        prev_blockhash: prev,
+        merkle_root: TxMerkleNode::from_byte_array(merkle),
+        time: n,
+        bits: CompactTarget::from_consensus(0x207f_ffff),
+        nonce: n,
+    }
+}
+
+#[test]
+fn pending_root_stops_at_a_missing_parent_or_the_walk_limit() {
+    use rbitcoin_net::peer::{pending_root, PENDING_WALK_LIMIT};
+    use std::collections::HashMap;
+    let mut pending = HashMap::new();
+    let oldest = dummy_hdr(BlockHash::from_byte_array([0x11; 32]), 1);
+    let oldest_hash = oldest.block_hash();
+    let child = dummy_hdr(oldest_hash, 2);
+    let child_hash = child.block_hash();
+    pending.insert(oldest_hash, oldest);
+    pending.insert(child_hash, child);
+    let mut root_of = HashMap::new();
+    assert_eq!(
+        pending_root(&pending, child_hash, &mut root_of),
+        oldest_hash,
+        "the walk stops on a parent that is not pending"
+    );
+
+    let mut long = HashMap::new();
+    let mut prev = BlockHash::all_zeros();
+    let mut hashes = Vec::with_capacity(PENDING_WALK_LIMIT + 1);
+    for i in 0..=PENDING_WALK_LIMIT as u32 {
+        let hdr = dummy_hdr(prev, i.saturating_add(10));
+        let hash = hdr.block_hash();
+        long.insert(hash, hdr);
+        hashes.push(hash);
+        prev = hash;
+    }
+    let tip = *hashes.last().unwrap();
+    let mut root_of = HashMap::new();
+    let root = pending_root(&long, tip, &mut root_of);
+    assert_eq!(
+        root,
+        hashes[1],
+        "a chain longer than the walk limit cuts before the true root"
+    );
+}
+
+#[test]
+fn header_path_above_cuts_at_connected_or_given() {
+    use rbitcoin_net::peer::header_path_above;
+    use std::collections::{HashMap, HashSet};
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-path-above");
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_hash().unwrap();
+    let pending = HashMap::new();
+    assert!(
+        header_path_above(&hub, &pending, gen, &HashSet::new()).is_empty(),
+        "a connected tip is not above our chain"
+    );
+    let unknown = BlockHash::from_byte_array([0xab; 32]);
+    let mut given = HashSet::new();
+    given.insert(unknown);
+    assert!(
+        header_path_above(&hub, &pending, unknown, &given).is_empty(),
+        "a hash already given is cut"
+    );
+    let hdr = dummy_hdr(gen, 7);
+    let hash = hdr.block_hash();
+    let mut pending = HashMap::new();
+    pending.insert(hash, hdr);
+    assert_eq!(
+        header_path_above(&hub, &pending, hash, &HashSet::new()),
+        vec![hash],
+        "an unconnected child of genesis is the path"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn work_of_header_path_drops_a_header_that_misses_claimed_pow() {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-work-pow");
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_header().unwrap();
+    let mut bad = dummy_hdr(gen.block_hash(), 9);
+    let start = bad.nonce;
+    loop {
+        if bad.validate_pow(bad.target()).is_err() {
+            break;
+        }
+        bad.nonce = bad.nonce.wrapping_add(1);
+        assert_ne!(bad.nonce, start, "regtest target rejected no nonce");
+    }
+    let hash = bad.block_hash();
+    let mut pending = std::collections::HashMap::new();
+    pending.insert(hash, bad);
+    let mut memo = rbitcoin_net::peer::PathWorkMemo::default();
+    assert!(
+        memo.work_of_header_path(&hub, &pending, hash).is_none(),
+        "a header that misses claimed proof of work has no path work"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

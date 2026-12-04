@@ -960,7 +960,10 @@ impl AddrMan {
         }
         let self_seen = self.last_seen_of(&addr);
         let normalized = other.seen_replaced.get(&addr).copied() == Some(self_seen);
-        if normalized || other_seen > self_seen {
+        if normalized {
+            self.seen.insert(addr, other_seen);
+            self.seen_replaced.remove(&addr);
+        } else if other_seen > self_seen {
             self.seen.insert(addr, other_seen);
             self.seen_replaced.remove(&addr);
         }
@@ -1287,13 +1290,17 @@ impl AddrMan {
     /// [`Self::take_dial_candidates`], and whether the pick is the paced
     /// redial of a recently attempted row. The caller gets the decision, not
     /// a second reading of the clock.
-    fn pick_dial_candidates(
+    #[doc(hidden)]
+    pub fn pick_dial_candidates(
         &self,
         max: usize,
         exclude: &HashSet<SocketAddr>,
         occupied: &[SocketAddr],
     ) -> (Vec<SocketAddr>, bool) {
-        if max == 0 || self.order.is_empty() {
+        if max == 0 {
+            return (Vec::new(), false);
+        }
+        if self.order.is_empty() {
             return (Vec::new(), false);
         }
         let mut ranked: Vec<(u8, bool, bool, SocketAddr)> = self
@@ -1371,7 +1378,10 @@ impl AddrMan {
         offset: usize,
         occupied: &[SocketAddr],
     ) -> Vec<SocketAddr> {
-        if self.order.is_empty() || max == 0 {
+        if self.order.is_empty() {
+            return Vec::new();
+        }
+        if max == 0 {
             return Vec::new();
         }
         let exclude: HashSet<SocketAddr> = occupied.iter().copied().collect();
@@ -1495,9 +1505,11 @@ impl AddrMan {
                 am.seen.insert(addr, last_seen);
             }
         }
-        if !saw_magic && am.is_empty() {
-            // Empty or comment-only without magic — treat as empty book.
-            return Ok(Self::new());
+        if !saw_magic {
+            if am.is_empty() {
+                // Empty or comment-only without magic — treat as empty book.
+                return Ok(Self::new());
+            }
         }
         am.trim_to_cap(MAX_ADDR_MAN);
         am.sort_order_ipv4_first();
