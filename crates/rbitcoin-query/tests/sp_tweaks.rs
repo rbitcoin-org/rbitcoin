@@ -156,6 +156,56 @@ fn connect_one(
     (fk, header.hash)
 }
 
+/// The first height is always planned, even when it already spends the
+/// eligible budget. A later height that would exceed the budget is cut.
+#[test]
+fn thin_tweak_range_keeps_the_first_height_over_the_eligible_cap() {
+    let (dir, q) = tmp_q();
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    let tweak = [0x02; 33];
+    let mut script = rbitcoin_primitives::P2TR_PREFIX.to_vec();
+    script.extend_from_slice(&[0x11; 32]);
+    let p2tr = |marker: u8| TxApply {
+        tx: TxRecord {
+            txid: [marker; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![marker], vec![])],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, script.clone())],
+    };
+    let h0 = header(0, Fk::NULL, None);
+    let fk0 = q
+        .connect_block(Height(0), &h0, &[p2tr(1), p2tr(2)])
+        .unwrap();
+    q.put_sp_tweaks_block(Height(0), fk0, &[Some(tweak), Some(tweak)])
+        .unwrap();
+    let h1 = header(1, fk0, Some(h0.hash));
+    let fk1 = q.connect_block(Height(1), &h1, &[p2tr(3)]).unwrap();
+    q.put_sp_tweaks_block(Height(1), fk1, &[Some(tweak)])
+        .unwrap();
+    let limited = q
+        .load_thin_tweaks_range(
+            Height(0),
+            ThinTweakRangeLimits {
+                max_heights: 10,
+                max_eligible: 1,
+                ..ThinTweakRangeLimits::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(limited.len(), 1, "the first height is kept over the cap");
+    assert_eq!(limited[0].0, Height(0));
+    assert_eq!(limited[0].1.len(), 2);
+    let both = q
+        .load_thin_tweaks_range(Height(0), ThinTweakRangeLimits::default())
+        .unwrap();
+    assert_eq!(both.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Prune and tweaks together only when the index starts before its origin,
 /// or already covers every dropped height. A sealed row still serves.
 #[test]

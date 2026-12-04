@@ -584,9 +584,14 @@ impl Query {
                 return self.stale_or_missing(height);
             };
             rows.push((rec.hash, height));
-            if full && logged_at.elapsed().as_millis() >= Self::HEIGHT_INDEX_STATUS_MS {
-                rbitcoin_log::info!("query: height index {}/{total} height={height}", rows.len());
-                logged_at = std::time::Instant::now();
+            if full {
+                if logged_at.elapsed().as_millis() >= Self::HEIGHT_INDEX_STATUS_MS {
+                    rbitcoin_log::info!(
+                        "query: height index {}/{total} height={height}",
+                        rows.len()
+                    );
+                    logged_at = std::time::Instant::now();
+                }
             }
         }
         if self.extend_height_index(&rows, tip.0, prev, full) {

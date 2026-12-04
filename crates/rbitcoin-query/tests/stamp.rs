@@ -372,3 +372,69 @@ fn fill_missing_parent_ranges_fills_a_body_hole() {
     assert!(got.body.is_some(), "body hole must be filled from loc");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn put_one_pin(q: &rbitcoin_query::Query, id: u64) -> u64 {
+    let p = pin(id);
+    let fks = q
+        .store
+        .txs
+        .put_full_batch_indexed(
+            &[(
+                p.tx().clone(),
+                vec![rbitcoin_store::InputRecord::coinbase(
+                    u32::MAX,
+                    vec![id as u8],
+                    vec![],
+                )],
+                (0..p.n_out() as u32)
+                    .filter_map(|v| p.out_record(v))
+                    .collect(),
+            )],
+            true,
+        )
+        .unwrap();
+    fks[0].get().unwrap()
+}
+
+/// Spent-only and n_out-only holes still loc-fill. Deleting either arm leaves
+/// that field unset.
+#[test]
+fn fill_missing_parent_ranges_fills_spent_or_n_out_holes() {
+    let (dir, q) = tmp_store();
+    let spent_id = put_one_pin(&q, 2);
+    let n_out_id = put_one_pin(&q, 3);
+    let mut idents = U64Map::default();
+    let mut spent_only = rbitcoin_query::ParentIdent::new(pin(2).tx().txid);
+    spent_only.body = q
+        .store
+        .txs
+        .body_range(Fk(spent_id))
+        .ok()
+        .map(|r| (r.0, r.1));
+    spent_only.n_out = Some(1);
+    idents.insert(spent_id, spent_only);
+    let mut n_out_only = rbitcoin_query::ParentIdent::new(pin(3).tx().txid);
+    n_out_only.body = q
+        .store
+        .txs
+        .body_range(Fk(n_out_id))
+        .ok()
+        .map(|r| (r.0, r.1));
+    n_out_only.spent = q
+        .store
+        .txs
+        .spent_range(Fk(n_out_id))
+        .ok()
+        .map(|r| (r.0, r.1));
+    idents.insert(n_out_id, n_out_only);
+    fill_missing_parent_ranges(q.store(), &InFlight::new(), &mut idents).unwrap();
+    assert!(
+        idents.get(&spent_id).expect("spent").spent.is_some(),
+        "spent hole must be filled from loc"
+    );
+    assert!(
+        idents.get(&n_out_id).expect("n_out").n_out.is_some(),
+        "n_out hole must be filled from loc"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

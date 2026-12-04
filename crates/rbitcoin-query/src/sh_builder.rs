@@ -168,19 +168,24 @@ impl ShRunBuilder {
         let head_empty = store.scripthash.head_is_empty();
         let n_shards = store.scripthash.head_shard_count();
         let unsealed = store.scripthash.unsealed_main_shards();
-        if unsealed.is_empty() && (!head_empty || n_existing > 0) {
-            info!(
-                "node: scripthash unsorted-shards skip (all {n_shards} shards sealed, entry_count={n_existing})"
-            );
-            self.discard_residual_runs();
-            rbitcoin_store::clear_unsorted_shard_dir(&rbitcoin_store::unsorted_shard_dir(
-                store.path(),
-            ));
-            return Ok(0);
+        if unsealed.is_empty() {
+            let skip = if !head_empty { true } else { n_existing > 0 };
+            if skip {
+                info!(
+                    "node: scripthash unsorted-shards skip (all {n_shards} shards sealed, entry_count={n_existing})"
+                );
+                self.discard_residual_runs();
+                rbitcoin_store::clear_unsorted_shard_dir(&rbitcoin_store::unsorted_shard_dir(
+                    store.path(),
+                ));
+                return Ok(0);
+            }
         }
 
-        if head_empty && n_existing == 0 {
-            self.wipe_catalog_and_seal()?;
+        if head_empty {
+            if n_existing == 0 {
+                self.wipe_catalog_and_seal()?;
+            }
         }
 
         let collect_workers = rbitcoin_store::unsorted_collect_workers();

@@ -3885,3 +3885,104 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
         "missing header_txs must fail closed and retain spend_annotate_pending"
     );
 }
+
+/// A null spending fk or a null create fk is skipped. Either loc or packed
+/// length off planned is corrupt.
+#[test]
+fn fill_planned_layout_skips_null_fks_and_refuses_length_mismatch() {
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::confirm_run::{fill_planned_create_layout_after_commit, Prepared};
+    use rbitcoin_query::BatchParents;
+    use rbitcoin_store::OutputRecord;
+
+    let (path, q) = tiny_query();
+    let parent_pin = rbitcoin_query::CreatePinInner::records(
+        rec_tx(0x32, 1),
+        vec![OutputRecord::unspent(1, vec![0x51])],
+    );
+    let child_pin = rbitcoin_query::CreatePinInner::records(
+        rec_tx(0x33, 1),
+        vec![OutputRecord::unspent(1, vec![0x51])],
+    );
+    let (fks, loc) = q
+        .store()
+        .put_tx_full_batch_from_pins(
+            &[
+                (
+                    std::sync::Arc::clone(&parent_pin),
+                    vec![rbitcoin_store::InputRecord::coinbase(
+                        u32::MAX,
+                        vec![0x01],
+                        vec![],
+                    )],
+                ),
+                (
+                    std::sync::Arc::clone(&child_pin),
+                    vec![rbitcoin_store::InputRecord::coinbase(
+                        u32::MAX,
+                        vec![0x02],
+                        vec![],
+                    )],
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+    let packed = [std::sync::Arc::clone(&parent_pin), child_pin];
+    let loc_ok = loc.clone();
+    let prep = |spends| Prepared {
+        height: Height(1),
+        header_fk: Fk(1),
+        tx_fks: fks.clone(),
+        jobs: vec![],
+        spends,
+        fees: 0,
+        check_scripts: false,
+        time: 1,
+        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+        hash: [7u8; 32],
+        txids: Vec::new(),
+        prev_mtp: 0,
+    };
+
+    let null_sfk = [prep(vec![([0x32u8; 32], 0, Fk::NULL, fks[0], 0)])];
+    let mut bp = BatchParents::new();
+    fill_planned_create_layout_after_commit(&q, &mut bp, &fks, &loc_ok, &packed, &null_sfk)
+        .expect("null spending fk is skipped");
+    assert!(!bp.has_abs_layout(fks[0]));
+
+    let null_cfk = [prep(vec![([0x32u8; 32], 0, fks[1], Fk::NULL, 0)])];
+    let mut bp = BatchParents::new();
+    fill_planned_create_layout_after_commit(&q, &mut bp, &fks, &loc_ok, &packed, &null_cfk)
+        .expect("null create fk is skipped");
+    assert!(!bp.has_abs_layout(fks[0]));
+
+    let real = [prep(vec![([0x32u8; 32], 0, fks[1], fks[0], 0)])];
+    let err = fill_planned_create_layout_after_commit(
+        &q,
+        &mut BatchParents::new(),
+        &fks,
+        &loc_ok[..1],
+        &packed,
+        &real,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("invariant: append loc length"),
+        "{err}"
+    );
+    let err = fill_planned_create_layout_after_commit(
+        &q,
+        &mut BatchParents::new(),
+        &fks,
+        &loc_ok,
+        &packed[..1],
+        &real,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("invariant: append loc length"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}

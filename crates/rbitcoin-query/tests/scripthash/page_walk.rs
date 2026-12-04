@@ -123,6 +123,61 @@ fn height_asc_page_stops_when_the_first_row_fills_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Cap 0 never skips the join. A cap below the create count does. Deleting
+/// either `if` would skip an uncapped script or fill a capped one.
+#[test]
+fn page_without_full_slot_follows_the_create_cap() {
+    let (dir, q, _, _) = chain(3);
+    q.apply_sh_pending().unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let mut filter = HistoryFilter::open();
+    filter.limit = Some(1);
+    q.set_max_sh_creates(0);
+    assert!(
+        !q.page_without_full_slot(&sh(), &filter, &None, &view)
+            .unwrap(),
+        "cap 0 uses the full join"
+    );
+    q.set_max_sh_creates(1);
+    assert!(
+        q.page_without_full_slot(&sh(), &filter, &None, &view)
+            .unwrap(),
+        "three creates over cap 1 skip the join"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cursor on another scripthash still bounds this page to older rows.
+/// The same-height create of this script is dropped only when `after_height`
+/// is filled. Deleting the inner `if` would keep it.
+#[test]
+fn newest_page_keeps_older_rows_when_the_cursor_is_absent() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-after-absent-and");
+    q.set_spend_index(true);
+    let (h0, ta0) = coinbase(0, Fk::NULL, None);
+    let prev = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    let (h1, _) = coinbase(1, prev, Some(h0.hash));
+    let mut cursor = coinbase(1, prev, Some(h0.hash)).1;
+    cursor.tx.txid = [0x01; 32];
+    cursor.outputs[0] = OutputRecord::unspent(50_0000_0000, vec![0x52]);
+    let mut sibling = coinbase(1, prev, Some(h0.hash)).1;
+    sibling.tx.txid = [0xff; 32];
+    q.connect_block(Height(1), &h1, &[cursor, sibling]).unwrap();
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let mut filter = HistoryFilter::esplora_chain_page(Some([0x01; 32]));
+    filter.after_absent_keeps_older = true;
+    let got = q
+        .scripthash_history_filtered_in(&sh(), &filter, &view)
+        .unwrap();
+    assert!(got.cursor_missing);
+    assert_eq!(
+        got.rows.iter().map(|r| r.height).collect::<Vec<_>>(),
+        vec![0],
+        "strict after_height must drop the same-height create"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window of [`MAX_HISTORY_WINDOW`] blocks is served. One more is refused.
 /// The wide-window journey sits past that bound.
 #[test]

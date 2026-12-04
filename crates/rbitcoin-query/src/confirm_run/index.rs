@@ -120,8 +120,10 @@ pub fn prepare_index_jobs(batch: &LoadedBatch) -> Result<IndexJobs, ConfirmError
     let mut slots = Vec::new();
     for (prep, block) in batch.prepared.iter().zip(batch.wire_blocks.iter()) {
         let want_tweaks = want.tweak_origin.is_some_and(|o| prep.height.0 >= o);
-        if !want.filters && !want_tweaks {
-            continue;
+        if !want.filters {
+            if !want_tweaks {
+                continue;
+            }
         }
         if prep.txids.len() != block.txdata.len() {
             return Err(corrupt("invariant: live index txids"));
@@ -132,7 +134,11 @@ pub fn prepare_index_jobs(batch: &LoadedBatch) -> Result<IndexJobs, ConfirmError
             .iter()
             .map(|tx| {
                 let cell = OnceLock::new();
-                if !want_tweaks || tx.is_coinbase() || !tx_has_taproot_out(tx) {
+                if !want_tweaks {
+                    let _ = cell.set(None);
+                } else if tx.is_coinbase() {
+                    let _ = cell.set(None);
+                } else if !tx_has_taproot_out(tx) {
                     let _ = cell.set(None);
                 }
                 cell

@@ -83,7 +83,12 @@ pub fn thin_join_txids_and_loc(
         let span_fks: Vec<Fk> = (first_id..=last_id).map(Fk).collect();
         let all_loc = store.tx_create_loc_range_batch(&span_fks)?;
         let n = (last_id - first_id + 1) as usize;
-        if all_txids.len() != n || all_loc.len() != n {
+        if all_txids.len() != n {
+            return Err(StoreError::Corrupt(
+                "invariant: thin tweak dense join length mismatch",
+            ));
+        }
+        if all_loc.len() != n {
             return Err(StoreError::Corrupt(
                 "invariant: thin tweak dense join length mismatch",
             ));
@@ -151,11 +156,12 @@ pub fn thin_tweak_height_plans(
     let mut elig_total = 0usize;
     for (i, elig) in eligs.into_iter().enumerate() {
         let add = elig.len();
-        if !plans.is_empty()
-            && limits.max_eligible != usize::MAX
-            && elig_total.saturating_add(add) > limits.max_eligible
-        {
-            break;
+        if !plans.is_empty() {
+            if limits.max_eligible != usize::MAX {
+                if elig_total.saturating_add(add) > limits.max_eligible {
+                    break;
+                }
+            }
         }
         elig_total = elig_total.saturating_add(add);
         plans.push(HeightPlan {

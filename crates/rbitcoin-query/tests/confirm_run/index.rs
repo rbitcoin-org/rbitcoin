@@ -525,6 +525,160 @@ fn index_jobs_are_filters_then_tweak_ranges() {
     assert_eq!(&rows.filters[0].1, &expect_filter);
 }
 
+fn one_block_batch(
+    height: u32,
+    n_taproot: usize,
+    ser: &[u8],
+    p2wpkh: &bitcoin::ScriptBuf,
+    p2tr: &bitcoin::ScriptBuf,
+    want: IndexWant,
+) -> LoadedBatch {
+    let (block, prep) = index_block(height, n_taproot, ser, p2wpkh, p2tr);
+    LoadedBatch {
+        epoch: 0,
+        prepared: vec![prep],
+        wire_blocks: vec![Arc::new(block)],
+        batch_parents: rbitcoin_query::BatchParents::new(),
+        script_preverified: rbitcoin_query::confirm_run::ScriptPreverified::new(),
+        archive_plan: None,
+        index_want: want,
+        stats: Arc::new(rbitcoin_query::ConfirmStats::default()),
+        trust_peer: false,
+        trust_warns: Vec::new(),
+        wire_bytes: 0,
+        holds: Vec::new(),
+    }
+}
+
+/// A height below the tweak origin is skipped when filters are off. Filters
+/// still assemble that block. Deleting either `if` would skip a filter job or
+/// emit a tweak job below the origin.
+#[test]
+fn index_jobs_skip_only_when_filters_and_tweaks_are_off() {
+    let (ser, p2wpkh, p2tr) = keys();
+    let below = one_block_batch(
+        5,
+        1,
+        &ser,
+        &p2wpkh,
+        &p2tr,
+        IndexWant {
+            filters: false,
+            tweak_origin: Some(10),
+        },
+    );
+    let skipped = prepare_index_jobs(&below).expect("prepare");
+    assert!(skipped.jobs.is_empty());
+    assert!(skipped.slots.is_empty());
+
+    let filters_only = one_block_batch(
+        5,
+        1,
+        &ser,
+        &p2wpkh,
+        &p2tr,
+        IndexWant {
+            filters: true,
+            tweak_origin: Some(10),
+        },
+    );
+    let jobs = prepare_index_jobs(&filters_only).expect("prepare");
+    assert_eq!(jobs.jobs.len(), 1);
+    assert!(matches!(jobs.jobs[0], IndexJob::Filter(_)));
+    assert_eq!(jobs.slots.len(), 1);
+    assert!(!jobs.slots[0].want_tweaks);
+}
+
+/// Coinbase, no-Taproot, and tweak-off each seed `None`. Deleting any arm
+/// leaves that cell unset.
+#[test]
+fn tweak_cells_seed_none_on_each_skip() {
+    let (ser, p2wpkh, p2tr) = keys();
+    let filters_only = one_block_batch(
+        10,
+        1,
+        &ser,
+        &p2wpkh,
+        &p2tr,
+        IndexWant {
+            filters: true,
+            tweak_origin: None,
+        },
+    );
+    let jobs = prepare_index_jobs(&filters_only).expect("prepare");
+    let IndexJob::Filter(work) = &jobs.jobs[0] else {
+        panic!("filters-only is a filter job");
+    };
+    for cell in work.tweaks.iter() {
+        assert_eq!(cell.get(), Some(&None), "tweak-off seeds every cell");
+    }
+
+    let cb_tr = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: bitcoin::ScriptBuf::from_bytes(vec![0x01, 10]),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000),
+            script_pubkey: p2tr.clone(),
+        }],
+    };
+    let spend = taproot_spend(cb_tr.compute_txid(), 0, &p2wpkh, &ser);
+    let txids = vec![
+        cb_tr.compute_txid().to_byte_array(),
+        spend.compute_txid().to_byte_array(),
+    ];
+    let prep = Prepared {
+        height: Height(10),
+        header_fk: Fk(7),
+        tx_fks: vec![Fk(1), Fk(2)],
+        jobs: Vec::new(),
+        spends: vec![(cb_tr.compute_txid().to_byte_array(), 0, Fk(2), Fk::NULL, 0)],
+        fees: 0,
+        check_scripts: false,
+        time: 1,
+        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+        hash: [10; 32],
+        txids,
+        prev_mtp: 0,
+    };
+    let batch = LoadedBatch {
+        epoch: 0,
+        prepared: vec![prep],
+        wire_blocks: vec![Arc::new(bare_block(vec![cb_tr, spend]))],
+        batch_parents: rbitcoin_query::BatchParents::new(),
+        script_preverified: rbitcoin_query::confirm_run::ScriptPreverified::new(),
+        archive_plan: None,
+        index_want: IndexWant {
+            filters: true,
+            tweak_origin: Some(0),
+        },
+        stats: Arc::new(rbitcoin_query::ConfirmStats::default()),
+        trust_peer: false,
+        trust_warns: Vec::new(),
+        wire_bytes: 0,
+        holds: Vec::new(),
+    };
+    let jobs = prepare_index_jobs(&batch).expect("prepare");
+    let IndexJob::Filter(work) = &jobs.jobs[0] else {
+        panic!("first job is a filter");
+    };
+    assert_eq!(
+        work.tweaks[0].get(),
+        Some(&None),
+        "a Taproot coinbase is not a tweak"
+    );
+    assert_eq!(
+        work.tweaks[1].get(),
+        Some(&None),
+        "a spend with no Taproot output is not a tweak"
+    );
+}
+
 /// The filter job takes the block's txids from the batch and borrows the
 /// cached prevouts: it hashes no transaction and copies no prevout script.
 /// A batch whose txids do not cover its block is corrupt.

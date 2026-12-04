@@ -340,9 +340,11 @@ pub fn write_phase(
     let result = write_phase_inner(query, params, milestone, batch);
     // Script warns stay quiet until this batch connects. A failed write logs
     // only its own hard reason.
-    if result.is_ok() && !batch.trust_script_warns.is_empty() {
-        for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
-            let _ = rbitcoin_consensus::soften_at(Some(h), err);
+    if result.is_ok() {
+        if !batch.trust_script_warns.is_empty() {
+            for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
+                let _ = rbitcoin_consensus::soften_at(Some(h), err);
+            }
         }
     }
     scope.finish(&ids, result.as_ref().err(), true);
@@ -1008,7 +1010,10 @@ pub fn fill_planned_create_layout_after_commit(
     let mut need: U64Map<Vec<u32>> = U64Map::default();
     for p in prepared {
         for &(_txid, vout, sfk, cfk, _vin) in &p.spends {
-            if sfk.is_null() || cfk.is_null() {
+            if sfk.is_null() {
+                continue;
+            }
+            if cfk.is_null() {
                 continue;
             }
             if batch_parents.get_spender_abs(cfk, vout).is_some() {
@@ -1023,7 +1028,12 @@ pub fn fill_planned_create_layout_after_commit(
         return Ok(());
     }
     if !planned_fks.is_empty() {
-        if loc.len() != planned_fks.len() || packed.len() != planned_fks.len() {
+        if loc.len() != planned_fks.len() {
+            return Err(ConfirmError::Store(StoreError::Corrupt(
+                "invariant: append loc length",
+            )));
+        }
+        if packed.len() != planned_fks.len() {
             return Err(ConfirmError::Store(StoreError::Corrupt(
                 "invariant: append loc length",
             )));

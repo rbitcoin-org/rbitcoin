@@ -108,6 +108,28 @@ fn basic_filter_matches_rust_bitcoin_without_a_copy_per_element() {
     );
 }
 
+/// Off does not open the table. On does. Deleting either `if` opens on disable
+/// or skips the first enable.
+#[test]
+fn set_block_filter_index_opens_only_when_enabled_and_empty() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("filter-enable-and");
+    let cold = q.store().cold_files_dir().to_path_buf();
+    let idx = rbitcoin_store::BlockFilterTable::idx_dir(&cold);
+    let body = rbitcoin_store::BlockFilterTable::body_dir(&cold);
+    q.set_block_filter_index(false).unwrap();
+    assert!(!idx.exists(), "disable must not create the filter index");
+    assert!(!body.exists(), "disable must not create the filter body");
+    assert!(!q.block_filter_enabled());
+    assert!(q.filter_index_next().is_none());
+    q.set_block_filter_index(true).unwrap();
+    assert!(idx.exists(), "enable must create the filter index");
+    assert!(body.exists(), "enable must create the filter body");
+    assert!(q.block_filter_enabled());
+    assert_eq!(q.filter_index_next(), Some(0));
+    q.set_block_filter_index(true).unwrap();
+    assert_eq!(q.filter_index_next(), Some(0));
+}
+
 #[test]
 fn torn_filter_body_is_written_back() {
     let _gate = rbitcoin_consensus::script_pool::steal_test_gate();

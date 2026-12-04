@@ -134,6 +134,87 @@ fn published_tip_is_in_the_height_index() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An empty index only absorbs a single height-0 row. Two rows, or height 1,
+/// wait for catch-up.
+#[test]
+fn genesis_publish_indexes_only_a_single_height_zero_row() {
+    let (dir, q) = temp_query("pub-genesis-and");
+    q.store()
+        .confirmed
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 1)
+        .unwrap();
+    q.publish_confirmed_rows(&[([0x11; 32], 0), ([0x22; 32], 0)]);
+    q.read_height_index(|index| {
+        assert!(index.tip.is_none());
+        assert!(index.map.is_empty());
+    });
+    q.publish_confirmed_rows(&[([0x33; 32], 1)]);
+    q.read_height_index(|index| {
+        assert!(index.tip.is_none());
+        assert!(!index.map.contains_key(&[0x33; 32]));
+    });
+    q.publish_confirmed_tip(0, [0xab; 32]);
+    assert_eq!(q.height_of_hash(&[0xab; 32]).unwrap(), Some(Height(0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Compact copies the tail only when the dropped prefix is at least as long.
+/// A short prefix stays in place.
+#[test]
+fn milestone_path_compact_skips_a_short_prefix() {
+    let mut p = rbitcoin_query::MilestonePath::default();
+    p.compact();
+    assert_eq!(p.live_start(), 0);
+    p.note(0, [1; 32]);
+    p.note(1, [2; 32]);
+    p.note(2, [3; 32]);
+    p.drop_through(0);
+    let start = p.live_start();
+    assert!(start > 0);
+    assert!(start < p.logical_len());
+    p.compact();
+    assert_eq!(p.live_start(), start, "a short prefix is not copied");
+    assert_eq!(p.hash_at(1), Some([2; 32]));
+    assert_eq!(p.hash_at(2), Some([3; 32]));
+}
+
+/// Empty wants do not read a missing height. An unretained height does not
+/// open the keep file.
+#[test]
+fn read_spill_rows_skips_empty_or_unretained() {
+    let (dir, q) = temp_query("spill-or");
+    assert!(
+        q.read_spill_rows(0, &[]).unwrap().is_empty(),
+        "empty wants must not require a block at that height"
+    );
+    let (h0, ta) = coinbase_block(0, Fk::NULL, None);
+    let _ = q.connect_block(Height(0), &h0, &[ta]).unwrap();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    q.set_prune_seqsigwit(true).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(
+        q.read_spill_rows(0, &[(fk, 1)]).unwrap().is_empty(),
+        "a pruned unpinned height is not read"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Prune off, or an empty fk list, does not stage RAM. Deleting either
+/// return would look up a missing block or write a keep file.
+#[cfg(debug_assertions)]
+#[test]
+fn note_seqsigwit_ram_at_skips_when_prune_off_or_empty() {
+    let (dir, q) = temp_query("ssw-ram-or");
+    q.note_seqsigwit_ram_at(Height(0), [0; 32], &[Fk(1)])
+        .unwrap();
+    assert_eq!(q.seqsigwit_ram_window_stats().0, 0);
+    q.set_prune_seqsigwit(true).unwrap();
+    q.note_seqsigwit_ram_at(Height(0), [0; 32], &[]).unwrap();
+    assert_eq!(q.seqsigwit_ram_window_stats().0, 0);
+    assert!(!q.store().path().join("seqsigwit.keep/0.ssw").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn extend_refuses_a_height_the_store_already_left() {
     let (dir, q) = temp_query("idx-left-height");

@@ -1005,7 +1005,13 @@ impl Query {
             return Ok(true);
         }
         let cap = self.max_sh_creates();
-        Ok(cap > 0 && self.scripthash_create_count(scripthash)? > cap)
+        let mut over = false;
+        if cap > 0 {
+            if self.scripthash_create_count(scripthash)? > cap {
+                over = true;
+            }
+        }
+        Ok(over)
     }
 
     #[doc(hidden)]
@@ -1068,7 +1074,10 @@ impl Query {
         let mut fks = Vec::new();
         let mut seen = HashSet::new();
         for rec in recs.iter() {
-            if rec.spender_fks.is_empty() || !rec.spenders.is_empty() {
+            if rec.spender_fks.is_empty() {
+                continue;
+            }
+            if !rec.spenders.is_empty() {
                 continue;
             }
             for fk in &rec.spender_fks {
@@ -1082,7 +1091,12 @@ impl Query {
         }
         let txids = self.store.txids_get_many(&fks)?;
         let heights = self.store.tx_height_get_batch(&fks)?;
-        if txids.len() != fks.len() || heights.len() != fks.len() {
+        if txids.len() != fks.len() {
+            return Err(StoreError::Corrupt(
+                "invariant: SH spender identity/height batch length",
+            ));
+        }
+        if heights.len() != fks.len() {
             return Err(StoreError::Corrupt(
                 "invariant: SH spender identity/height batch length",
             ));
@@ -1097,7 +1111,10 @@ impl Query {
             id_by_fk.insert(*fk, (txid, heights[i].unwrap_or(0)));
         }
         for rec in recs.iter_mut() {
-            if rec.spender_fks.is_empty() || !rec.spenders.is_empty() {
+            if rec.spender_fks.is_empty() {
+                continue;
+            }
+            if !rec.spenders.is_empty() {
                 continue;
             }
             let mut spenders = Vec::with_capacity(rec.spender_fks.len());
@@ -1226,19 +1243,21 @@ impl Query {
             } else {
                 !run.accepts_all(&slots)
             };
-            if group_closed && !pending.is_empty() {
-                let t_s = std::time::Instant::now();
-                out.extend(self.join_known_offs(&pending, &pending_offs, need, view)?);
-                spends_us = spends_us.saturating_add(t_s.elapsed().as_micros());
-                pending.clear();
-                pending_offs.clear();
-                run.clear();
-                if stop_at.is_none() && Self::history_page_full(&out, filter) {
-                    let keep = self.history_tail_keep(&out, filter, &fks[i..])?;
-                    stop_at = Some(i.saturating_add(keep));
-                }
-                if stop_at.is_some_and(|end| i >= end) {
-                    break;
+            if group_closed {
+                if !pending.is_empty() {
+                    let t_s = std::time::Instant::now();
+                    out.extend(self.join_known_offs(&pending, &pending_offs, need, view)?);
+                    spends_us = spends_us.saturating_add(t_s.elapsed().as_micros());
+                    pending.clear();
+                    pending_offs.clear();
+                    run.clear();
+                    if stop_at.is_none() && Self::history_page_full(&out, filter) {
+                        let keep = self.history_tail_keep(&out, filter, &fks[i..])?;
+                        stop_at = Some(i.saturating_add(keep));
+                    }
+                    if stop_at.is_some_and(|end| i >= end) {
+                        break;
+                    }
                 }
             }
             run.push_all(&slots);
@@ -1349,21 +1368,28 @@ impl Query {
             spender_fks.extend_from_slice(fks);
         }
         let mut id_by_fk = HashMap::new();
-        if need.spender_identity && !spender_fks.is_empty() {
-            let txids = self.store.txids_get_many(&spender_fks)?;
-            let heights = self.store.tx_height_get_batch(&spender_fks)?;
-            if txids.len() != spender_fks.len() || heights.len() != spender_fks.len() {
-                return Err(StoreError::Corrupt(
-                    "invariant: SH spender identity/height batch length",
-                ));
-            }
-            for (i, fk) in spender_fks.iter().enumerate() {
-                let Some(txid) = txids[i] else {
+        if need.spender_identity {
+            if !spender_fks.is_empty() {
+                let txids = self.store.txids_get_many(&spender_fks)?;
+                let heights = self.store.tx_height_get_batch(&spender_fks)?;
+                if txids.len() != spender_fks.len() {
                     return Err(StoreError::Corrupt(
-                        "invariant: SH spender missing txid.body",
+                        "invariant: SH spender identity/height batch length",
                     ));
-                };
-                id_by_fk.insert(*fk, (txid, heights[i].unwrap_or(0)));
+                }
+                if heights.len() != spender_fks.len() {
+                    return Err(StoreError::Corrupt(
+                        "invariant: SH spender identity/height batch length",
+                    ));
+                }
+                for (i, fk) in spender_fks.iter().enumerate() {
+                    let Some(txid) = txids[i] else {
+                        return Err(StoreError::Corrupt(
+                            "invariant: SH spender missing txid.body",
+                        ));
+                    };
+                    id_by_fk.insert(*fk, (txid, heights[i].unwrap_or(0)));
+                }
             }
         }
         let mut out = Vec::with_capacity(creates.len());
@@ -1627,7 +1653,6 @@ impl Query {
                 rev.push((h, *fk));
                 // A strict cursor does not count its own height. An open
                 // window does. The two checks stay separate statements.
-                #[allow(clippy::collapsible_if)]
                 if strict {
                     if h >= high {
                         continue;
@@ -1927,8 +1952,10 @@ impl Query {
             });
         }
         let mut applied = filter.clone();
-        if applied.after_absent_keeps_older && scan.strict {
-            applied.after_height = Some(i64::from(scan.high));
+        if applied.after_absent_keeps_older {
+            if scan.strict {
+                applied.after_height = Some(i64::from(scan.high));
+            }
         }
         let filtered = apply_history_filter(&items, &applied);
         let rows = filtered

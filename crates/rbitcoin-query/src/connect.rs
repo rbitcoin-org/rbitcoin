@@ -272,8 +272,10 @@ impl Query {
         let expected = self.read_height_index(|index| index.tip);
         let start = match expected {
             None => {
-                if rows.len() == 1 && height == 0 {
-                    let _ = self.extend_height_index(rows, 0, None, false);
+                if rows.len() == 1 {
+                    if height == 0 {
+                        let _ = self.extend_height_index(rows, 0, None, false);
+                    }
                 }
                 return;
             }

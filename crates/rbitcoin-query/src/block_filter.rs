@@ -337,10 +337,12 @@ impl Query {
     /// tip, or whose `header_fk` is not `confirmed[h]` (a crash between a
     /// disconnect and its filter truncate, or a torn slot).
     pub fn set_block_filter_index(&self, enabled: bool) -> Result<(), QueryError> {
-        if enabled && self.block_filters.get().is_none() {
-            let table = BlockFilterTable::open_or_create(self.store.cold_files_dir())?;
-            self.trim_block_filters_to_best_chain(&table)?;
-            let _ = self.block_filters.set(table);
+        if enabled {
+            if self.block_filters.get().is_none() {
+                let table = BlockFilterTable::open_or_create(self.store.cold_files_dir())?;
+                self.trim_block_filters_to_best_chain(&table)?;
+                let _ = self.block_filters.set(table);
+            }
         }
         self.block_filter_enabled.store(enabled, Ordering::SeqCst);
         Ok(())

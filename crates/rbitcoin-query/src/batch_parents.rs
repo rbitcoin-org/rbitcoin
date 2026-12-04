@@ -933,8 +933,10 @@ impl BatchParents {
         }
         let sparse = sparse_spender_rels(dense_rels, &need_for_sparse);
         e.publish_layout(|cur| {
-            if cur.body_range == Some(body_range) && cur.already_covers(Some(body_range), &sparse) {
-                return None;
+            if cur.body_range == Some(body_range) {
+                if cur.already_covers(Some(body_range), &sparse) {
+                    return None;
+                }
             }
             Some(cur.compose_write(body_range, &sparse))
         });
@@ -983,10 +985,10 @@ impl BatchParents {
             self.invalidate_sticky(id);
         }
         e.publish_layout(|cur| {
-            if cur.body_range == Some(body_range)
-                && cur.already_covers(Some(body_range), &sparse_rels)
-            {
-                return None;
+            if cur.body_range == Some(body_range) {
+                if cur.already_covers(Some(body_range), &sparse_rels) {
+                    return None;
+                }
             }
             Some(cur.compose_write(body_range, &sparse_rels))
         });

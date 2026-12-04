@@ -906,8 +906,14 @@ impl MilestonePath {
         self.live == 0
     }
 
-    fn logical_len(&self) -> usize {
+    #[doc(hidden)]
+    pub fn logical_len(&self) -> usize {
         self.slots.len().saturating_sub(self.start)
+    }
+
+    #[doc(hidden)]
+    pub fn live_start(&self) -> usize {
+        self.start
     }
 
     fn slot(&self, height: u32) -> Option<&Option<[u8; 32]>> {
@@ -926,11 +932,13 @@ impl MilestonePath {
         Some(self.start + idx)
     }
 
-    fn hash_at(&self, height: u32) -> Option<[u8; 32]> {
+    #[doc(hidden)]
+    pub fn hash_at(&self, height: u32) -> Option<[u8; 32]> {
         self.slot(height).copied().flatten()
     }
 
-    fn note(&mut self, height: u32, hash: [u8; 32]) {
+    #[doc(hidden)]
+    pub fn note(&mut self, height: u32, hash: [u8; 32]) {
         if self.live == 0 {
             self.wipe();
             self.base = height;
@@ -1002,7 +1010,8 @@ impl MilestonePath {
     ///
     /// The dropped prefix stays in place until it is at least as long as the
     /// live tail.
-    fn drop_through(&mut self, height: u32) {
+    #[doc(hidden)]
+    pub fn drop_through(&mut self, height: u32) {
         if self.live == 0 || height < self.base {
             return;
         }
@@ -1031,9 +1040,13 @@ impl MilestonePath {
     }
 
     /// Copy the live tail once the dropped prefix is the larger part.
-    fn compact(&mut self) {
+    #[doc(hidden)]
+    pub fn compact(&mut self) {
         let live_len = self.logical_len();
-        if self.start == 0 || self.start < live_len {
+        if self.start == 0 {
+            return;
+        }
+        if self.start < live_len {
             return;
         }
         let tail = self.slots.split_off(self.start);
@@ -2687,13 +2700,17 @@ impl Query {
     }
 
     /// Wanted txs in one retained file. One open, coalesced body spans.
-    fn read_spill_rows(
+    #[doc(hidden)]
+    pub fn read_spill_rows(
         &self,
         height: u32,
         wants: &[(Fk, u32)],
     ) -> Result<std::collections::HashMap<Fk, Vec<InputRecord>>, QueryError> {
         let mut out = std::collections::HashMap::new();
-        if wants.is_empty() || !self.retained_for_height(height)? {
+        if wants.is_empty() {
+            return Ok(out);
+        }
+        if !self.retained_for_height(height)? {
             return Ok(out);
         }
         note_seqsigwit_spill_read_hook(self);
@@ -2833,13 +2850,17 @@ impl Query {
         self.note_seqsigwit_ram_at(height, hash, tx_fks)
     }
 
-    pub(crate) fn note_seqsigwit_ram_at(
+    #[doc(hidden)]
+    pub fn note_seqsigwit_ram_at(
         &self,
         height: Height,
         block_hash: [u8; 32],
         tx_fks: &[Fk],
     ) -> Result<(), QueryError> {
-        if !self.prune_seqsigwit() || tx_fks.is_empty() {
+        if !self.prune_seqsigwit() {
+            return Ok(());
+        }
+        if tx_fks.is_empty() {
             return Ok(());
         }
         let threshold = self.seqsigwit_ram_threshold_bytes();
@@ -2905,21 +2926,31 @@ impl Query {
             }
         }
         g.by_height.insert(height.0, at_height);
-        while g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize || g.bytes > threshold {
-            let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
-                break;
-            };
-            let old_fks = old_fks.clone();
-            g.by_height.remove(&old_h);
-            for fk in old_fks {
-                if let Some(id) = fk.get() {
-                    if let Some(old) = g.by_fk.remove(&id) {
-                        g.bytes = g.bytes.saturating_sub(
-                            old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
-                        );
-                        g.evictions = g.evictions.saturating_add(1);
+        loop {
+            let mut evict = false;
+            if g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize {
+                evict = true;
+            } else if g.bytes > threshold {
+                evict = true;
+            }
+            if evict {
+                let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
+                    break;
+                };
+                let old_fks = old_fks.clone();
+                g.by_height.remove(&old_h);
+                for fk in old_fks {
+                    if let Some(id) = fk.get() {
+                        if let Some(old) = g.by_fk.remove(&id) {
+                            g.bytes = g.bytes.saturating_sub(
+                                old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
+                            );
+                            g.evictions = g.evictions.saturating_add(1);
+                        }
                     }
                 }
+            } else {
+                break;
             }
         }
         Ok(())

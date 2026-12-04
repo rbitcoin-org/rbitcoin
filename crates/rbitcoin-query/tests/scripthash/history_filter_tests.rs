@@ -281,3 +281,15 @@ fn fill_spender_identity_skips_already_filled() {
     assert_eq!(recs[0].spenders.len(), 1);
     assert_eq!(recs[0].spenders[0].height, 20);
 }
+
+/// Empty spender fks are skipped. A missing fk would fail the store lookup
+/// if the empty check were deleted and spenders were also empty.
+#[test]
+fn fill_spender_identity_skips_empty_spender_fks() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-spender-empty");
+    let mut recs = [joined_out(1, 10, 1, vec![])];
+    recs[0].spent = true;
+    q.fill_spender_identity(&mut recs).unwrap();
+    assert!(recs[0].spenders.is_empty());
+    assert!(recs[0].spender_fks.is_empty());
+}

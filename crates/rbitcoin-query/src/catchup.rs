@@ -328,8 +328,10 @@ impl Query {
                 // Legacy head without include_hwm: SEAL is the inclusion floor.
                 self.sh_run.refresh_seal();
                 let seal = self.sh_run.sealed_max_create_fk();
-                if self.store.scripthash.include_hwm() == 0 && seal > 0 {
-                    self.store.scripthash.note_include_hwm(seal)?;
+                if self.store.scripthash.include_hwm() == 0 {
+                    if seal > 0 {
+                        self.store.scripthash.note_include_hwm(seal)?;
+                    }
                 }
                 self.sync_sh_seal_from_include_hwm()?;
                 if self.sh_covers_tip() {
@@ -395,10 +397,14 @@ impl Query {
         let n = self
             .sh_run
             .finalize_and_unsorted_materialize_cancellable(&self.store, cancel)?;
-        if n == 0 && !self.store.scripthash.has_durable_index() && tip_max > 0 {
-            return Err(StoreError::Corrupt(
-                "scripthash unsorted-shards materialize finished empty while Class A creates remain",
-            ));
+        if n == 0 {
+            if !self.store.scripthash.has_durable_index() {
+                if tip_max > 0 {
+                    return Err(StoreError::Corrupt(
+                        "scripthash unsorted-shards materialize finished empty while Class A creates remain",
+                    ));
+                }
+            }
         }
         if tip_max > 0 {
             let mut n = n;

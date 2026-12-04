@@ -1108,7 +1108,10 @@ pub fn stamp_txstat_rows(
     if plan.packed.is_empty() {
         return Ok(Vec::new());
     }
-    if plan.tx_fees.len() != plan.packed.len() || plan.tx_sizes.len() != plan.packed.len() {
+    if plan.tx_fees.len() != plan.packed.len() {
+        return Err(StoreError::Corrupt("invariant: txstat fee length"));
+    }
+    if plan.tx_sizes.len() != plan.packed.len() {
         return Err(StoreError::Corrupt("invariant: txstat fee length"));
     }
     stamp_txstat_from_fees(&plan.tx_fees, &plan.tx_sizes)

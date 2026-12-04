@@ -955,3 +955,33 @@ fn get_parent_outs_needed_uses_checked_coverage() {
         .expect("live without checked");
     assert!(!covered, "empty checked is not coverage");
 }
+
+/// Same range and rels is a no-op. A new range still writes when rels already
+/// cover: `already_covers` is not enough without the range match.
+#[test]
+fn set_layout_rewrites_when_the_range_moves() {
+    let mut bp = BatchParents::new();
+    bp.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(10))],
+        vec![0],
+        Some(false),
+        None,
+        Vec::new(),
+    );
+    bp.set_layout(Fk(1), (100, 40), &[5]);
+    bp.set_spent_range_only(Fk(1), (200, 8));
+    assert_eq!(bp.get_body_range(Fk(1)), Some((100, 40)));
+    assert_eq!(bp.get_spender_abs(Fk(1), 0), Some(200));
+    bp.set_layout(Fk(1), (100, 40), &[5]);
+    assert_eq!(bp.get_body_range(Fk(1)), Some((100, 40)));
+    bp.set_layout(Fk(1), (300, 40), &[5]);
+    assert_eq!(bp.get_body_range(Fk(1)), Some((300, 40)));
+    assert_eq!(bp.get_spender_abs(Fk(1), 0), Some(200));
+
+    bp.set_layout_sparse(Fk(1), (300, 40), vec![(0, 0)], &[]);
+    assert_eq!(bp.get_body_range(Fk(1)), Some((300, 40)));
+    bp.set_layout_sparse(Fk(1), (400, 40), vec![(0, 0)], &[]);
+    assert_eq!(bp.get_body_range(Fk(1)), Some((400, 40)));
+}
