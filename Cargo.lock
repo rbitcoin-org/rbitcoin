@@ -1119,6 +1119,7 @@ dependencies = [
  "loom",
  "rbitcoin-log",
  "rbitcoin-primitives",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

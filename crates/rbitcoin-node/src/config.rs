@@ -18,6 +18,15 @@ use std::time::Duration;
 /// Default max concurrent inbound P2P sessions (same as net `DEFAULT_MAX_INBOUND`).
 pub const DEFAULT_MAX_INBOUND: u32 = rbitcoin_net::DEFAULT_MAX_INBOUND as u32;
 
+/// `{datadir}/onion/`: Tor onion service keys.
+pub const ONION_DIR: &str = "onion";
+/// `{datadir}/i2p/`: I2P destination keys.
+pub const I2P_DIR: &str = "i2p";
+/// `{datadir}/peers`: the address book.
+pub const PEERS_FILE: &str = "peers";
+/// `{datadir}/mempool/`: the durable mempool and its `unbroadcast` list.
+pub const MEMPOOL_DIR: &str = "mempool";
+
 /// P2P bind: omitted flag (loopback default), `--listen=0` / `--no-listen`, or an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum P2pListen {
@@ -557,6 +566,9 @@ pub struct NodeConfig {
     pub milestone_height: u32,
     /// Set when conf or CLI applied `milestone` (including 0).
     pub milestone_explicit: bool,
+    /// `--assumehot BLOCKHASH` (internal byte order): adopt the `store/`
+    /// copied into this datadir, trusting the chain through that block.
+    pub assumehot: Option<[u8; 32]>,
     /// When true, ask systemd (if available) to block automatic suspend/idle.
     pub inhibit_suspend: bool,
     /// Optional conf file path that was loaded (for diagnostics).
@@ -707,6 +719,7 @@ impl Default for NodeConfig {
             sv2_tp_constraints_cooldown: rbitcoin_sv2::CONSTRAINTS_COOLDOWN,
             milestone_height: 0,
             milestone_explicit: false,
+            assumehot: None,
             inhibit_suspend: false,
             conf_path: None,
             conf_log_level: None,
@@ -802,7 +815,7 @@ impl NodeConfig {
 
     /// Durable mempool directory (`{datadir}/mempool/`).
     pub fn mempool_path(&self) -> PathBuf {
-        self.datadir.path().join("mempool")
+        self.datadir.path().join(MEMPOOL_DIR)
     }
 
     pub fn milestone(&self) -> Milestone {
@@ -2085,6 +2098,12 @@ impl NodeConfig {
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf milestone: {e}")))?;
                 self.milestone_explicit = true;
+            }
+            "assumehot" => {
+                let hash: bitcoin::BlockHash = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf assumehot: {e}")))?;
+                self.assumehot = Some(bitcoin::hashes::Hash::to_byte_array(hash));
             }
             "max_outbound" => {
                 let n: u32 = val

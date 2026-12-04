@@ -48,7 +48,7 @@ const CORRUPT_IMAGE: &str = "leftover class A page image does not decode";
 const CORRUPT_PLAN: &str = "class A restore plan does not decode";
 
 /// Sync-array order of the imaging build. Slot and seal indexes use it.
-const STEMS: [&str; STEM_N] = [
+pub(crate) const STEMS: [&str; STEM_N] = [
     "txout.body",
     "seqsigwit.body",
     "spent.body",
@@ -283,7 +283,10 @@ fn load_plan(path: &Path) -> Result<Option<Vec<PlannedWrite>>, StoreError> {
 fn persist_plan(hot: &Path, plan: &[PlannedWrite]) -> Result<(), StoreError> {
     let tmp = hot.join(PLAN_TMP);
     let dst = hot.join(PLAN_NAME);
-    let mut file = File::create(&tmp).map_err(|e| StoreError::io(&tmp, e))?;
+    // A leftover temp file, or a link a copied store brought, is unlinked
+    // and never opened.
+    remove_if_present(&tmp)?;
+    let mut file = File::create_new(&tmp).map_err(|e| StoreError::io(&tmp, e))?;
     file.write_all(&encode_plan(plan))
         .and_then(|()| file.durable_sync_data())
         .map_err(|e| StoreError::io(&tmp, e))?;

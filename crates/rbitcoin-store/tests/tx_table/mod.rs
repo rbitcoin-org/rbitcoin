@@ -4553,6 +4553,7 @@ fn open_cut_past_a_roll_rebuilds_the_in_flight_segment() {
         Some(rbitcoin_store::tx_table::OpenedFromStore {
             committed: 204,
             schema: rbitcoin_primitives::SCHEMA_VERSION,
+            adopting: false,
         }),
     )
     .expect("open with a cut just past the roll");
