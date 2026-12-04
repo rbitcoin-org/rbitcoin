@@ -1329,10 +1329,41 @@ impl Query {
     /// Restore SH watermark from durable `include_hwm` and re-queue heights the
     /// RAM write-behind lost on restart.
     pub fn recover_sh_writebehind(&self) -> Result<(), QueryError> {
-        if self.sh_degraded() {
+        if self.sh_degraded() || self.sh_degraded_marker_present() {
             return Ok(());
         }
+        let _appender = self.sh.appender.lock().unwrap();
+        if self.store.scripthash.has_durable_index() {
+            self.clamp_sh_watermark_at_open();
+            if self.sh_degraded() {
+                return Ok(());
+            }
+        }
         self.requeue_sh_writebehind()
+    }
+
+    fn clamp_sh_watermark_at_open(&self) {
+        let cap = self.store.fence_max_connected_fk();
+        let count = self.store.txs.count();
+        let watermarks = self
+            .sh_run
+            .try_seal_watermark()
+            .and_then(|seal| Ok((self.store.scripthash.try_include_hwm()?, seal)));
+        match watermarks {
+            Ok((hwm, seal)) => {
+                // Only clamp stale watermarks that still lie within the archive;
+                // a watermark past `txs.count()` is left for
+                // `discard_unproven_scripthash_head` to wipe and recollect.
+                let max_wm = hwm.max(seal);
+                if max_wm > cap && max_wm <= count {
+                    self.clamp_sh_inclusion_watermark_at("open");
+                }
+            }
+            Err(e) => {
+                let _ = self.store.scripthash.hold_dirty();
+                self.mark_sh_degraded(&format!("open clamp hwm: {e}"));
+            }
+        }
     }
 
     /// [`Self::recover_sh_writebehind`] while the index may still be
@@ -1631,11 +1662,7 @@ impl Query {
         // SH is optional: a fault here degrades the index, it never fails the
         // disconnect. While degraded the unlink is skipped; the rebuild reads
         // Class A and readers filter creates that are no longer confirmed.
-        let sh_window = if self.sh_index_enabled() && !self.sh_degraded() {
-            Some(self.unlink_sh_creates_of(height, &tx_fks)?)
-        } else {
-            None
-        };
+        let sh_window = self.prepare_sh_for_disconnect(height, &tx_fks)?;
 
         let write = rbitcoin_store::ClassCWrite::new();
         let shrunk = self.shrink_tip_for_disconnect(&write, height);
@@ -1662,11 +1689,7 @@ impl Query {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.sealed_tip.shrunk_to(self.tip_height());
-        if !self.sh_degraded() {
-            if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
-                self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));
-            }
-        }
+        self.settle_sh_after_disconnect_shrink(height, sh_window.is_some());
         self.store.clamp_spend_durable()?;
         log_disconnect_tip(height.0, &hash, tx_fks.len());
 
@@ -1708,6 +1731,62 @@ impl Query {
             );
         }
         Ok(())
+    }
+
+    fn prepare_sh_for_disconnect(
+        &self,
+        height: Height,
+        tx_fks: &[Fk],
+    ) -> Result<Option<crate::sh_degraded::ShFreeze<'_>>, QueryError> {
+        if self.sh_index_enabled() && !self.sh_degraded() {
+            return Ok(Some(self.unlink_sh_creates_of(height, tx_fks)?));
+        }
+        // Persist the degraded marker before the tip shrink so a crash after
+        // the shrink still forces a rebuild when `--sh-index` is turned back
+        // on, while chain-only restarts with `--sh-index` off leave SH files
+        // untouched on disk. SH stays optional and never fails chain
+        // disconnect: if writing the marker fails, fall back to holding
+        // `scripthash.dirty` and retry marker persistence on any later
+        // disconnect.
+        if !self.sh_index_enabled()
+            && !self.sh_degraded_marker_present()
+            && self.store.scripthash.has_durable_index()
+        {
+            self.mark_sh_degraded(&format!(
+                "disconnect h={} while --sh-index disabled",
+                height.0
+            ));
+            if !self.sh_degraded_marker_present() {
+                let _ = self.store.scripthash.hold_dirty();
+            }
+        }
+        Ok(None)
+    }
+
+    fn settle_sh_after_disconnect_shrink(&self, height: Height, sh_active: bool) {
+        if !self.sh_degraded() {
+            if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
+                self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));
+            }
+        }
+        if sh_active && !self.sh_degraded() {
+            self.clamp_sh_inclusion_watermark_at(&format!("disconnect h={}", height.0));
+        }
+    }
+
+    fn clamp_sh_inclusion_watermark_at(&self, context: &str) {
+        let cap = self.store.fence_max_connected_fk();
+        self.sh.applied_max_fk.fetch_min(cap, Ordering::AcqRel);
+        // Clamp SEAL before include_hwm so a crash with cap == 0 cannot fall
+        // back to a stale higher SEAL via durable_sh_inclusion_floor.
+        if let Err(e) = self
+            .sh_run
+            .clamp_seal_watermark(cap)
+            .and_then(|()| self.store.scripthash.clamp_include_hwm(cap))
+        {
+            let _ = self.store.scripthash.hold_dirty();
+            self.mark_sh_degraded(&format!("{context} clamp hwm: {e}"));
+        }
     }
 
     fn forget_reconnected<'a>(&self, hashes: impl Iterator<Item = &'a [u8; 32]>) {

@@ -5956,3 +5956,65 @@ fn materialize_zero_workers_still_packs() {
         1
     );
 }
+
+#[test]
+fn put_create_batch_append_inserts_missing_lower_fk_below_tail() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+
+    // Inline (1 fk) with a higher tail: inserting a missing lower fk promotes
+    // to a sorted slab without dropping the lower fk.
+    let sh_inline = script_hash(&[0xd1]);
+    assert_eq!(put_create_batch(&t, [rec(sh_inline, 10, 0)]), 1);
+    assert_eq!(put_create_batch(&t, [rec(sh_inline, 4, 0)]), 1);
+    assert_eq!(create_fks(&t, &sh_inline), vec![4, 10]);
+    assert_eq!(put_create_batch(&t, [rec(sh_inline, 4, 0)]), 0);
+
+    // Slab with an unlinked hole below a higher tail: re-inserting the missing
+    // lower fk merges in sorted order and keeps already-present fks idempotent.
+    let sh_slab = script_hash(&[0xd2]);
+    assert_eq!(
+        put_create_batch(
+            &t,
+            [rec(sh_slab, 2, 0), rec(sh_slab, 5, 0), rec(sh_slab, 9, 0)]
+        ),
+        3
+    );
+    assert!(t.unlink_create(&sh_slab, Fk(5), 0).unwrap());
+    assert_eq!(create_fks(&t, &sh_slab), vec![2, 9]);
+    assert_eq!(
+        put_create_batch(
+            &t,
+            [rec(sh_slab, 2, 0), rec(sh_slab, 5, 0), rec(sh_slab, 12, 0)]
+        ),
+        2
+    );
+    assert_eq!(create_fks(&t, &sh_slab), vec![2, 5, 9, 12]);
+    assert_eq!(put_create_batch(&t, [rec(sh_slab, 5, 0)]), 0);
+
+    // Extent (>= 257 fks) with an unlinked lower fk below the tail: re-insert
+    // rewrites the extent cleanly and keeps entry_count consistent across reopen.
+    let sh_ext = script_hash(&[0xd3]);
+    let initial: Vec<_> = (1..=265u64).map(|i| rec(sh_ext, i, 0)).collect();
+    assert_eq!(put_create_batch(&t, initial), 265);
+    assert!(matches!(
+        t.head_value(&sh_ext).unwrap().unwrap(),
+        ShHeadValue::Extent { .. }
+    ));
+    assert!(t.unlink_create(&sh_ext, Fk(50), 0).unwrap());
+    assert_eq!(t.entries(&sh_ext).unwrap().len(), 264);
+    assert_eq!(put_create_batch(&t, [rec(sh_ext, 50, 0)]), 1);
+    let got = create_fks(&t, &sh_ext);
+    assert_eq!(got.len(), 265);
+    assert_eq!(got, (1..=265u64).collect::<Vec<_>>());
+    let expected_live = t.entry_count();
+    t.flush().unwrap();
+    drop(t);
+
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(create_fks(&t, &sh_inline), vec![4, 10]);
+    assert_eq!(create_fks(&t, &sh_slab), vec![2, 5, 9, 12]);
+    assert_eq!(create_fks(&t, &sh_ext), (1..=265u64).collect::<Vec<_>>());
+    assert_eq!(t.entry_count(), expected_live);
+    let _ = std::fs::remove_dir_all(&dir);
+}
