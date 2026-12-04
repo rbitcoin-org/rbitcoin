@@ -423,7 +423,7 @@ A proposal needs no rules. One without string `data` is `-3`. A mode other than 
 
 The template has Core's `rules` (`csv`, `!segwit` and `taproot` once segwit is active, `!signet`, `!consensuscleanup` on testnet5, `testdummy` once active), `vbavailable`, `vbrequired` `0`, `coinbaseaux` `{}`, and `signet_challenge` on signet. Before segwit it has the legacy sigop and size limits and no `weightlimit`. `default_witness_commitment` is always present, as in Core 32.
 
-`warnings` is the same string array as `getblockchaininfo` ([`COMPAT.md`](../COMPAT.md)). Proposal validates without connecting and returns Core reject needles (`bad-cb-missing`, `bad-cb-amount`, `bad-txns-premature-spend-of-coinbase`, `bad-txns-nonfinal` for BIP113 and BIP68, `bad-version`, `bad-diffbits`, `time-too-old`, …). `version` is `--block-version` when set, else Core `ComputeBlockVersion`: regtest follows the `testdummy` deployment (bit 28, 144-block periods, 108 signals to lock in, state cached per period-end hash), and other networks are `VERSIONBITS_TOP_BITS`.
+`warnings` is the same string array as `getblockchaininfo` ([`COMPAT.md`](../COMPAT.md)). Proposal validates without connecting and returns Core reject needles (`bad-cb-missing`, `bad-cb-amount`, `bad-txns-premature-spend-of-coinbase`, `bad-txns-nonfinal` for BIP113 and BIP68, `bad-version`, `bad-diffbits`, `time-too-old`, …). `version` is `--block-version` when set, else Core `ComputeBlockVersion`: `VERSIONBITS_TOP_BITS` plus the bit of every deployment that is `STARTED` or `LOCKED_IN`, with Core's start time, timeout and `min_activation_height` (state cached per period-end hash). Regtest has `testdummy` (bit 28, start 0, no timeout, 144-block periods, 108 signals to lock in). Other networks have it never active.
 
 A locked-in `testdummy` sets bit 28 on an overridden version too. `longpollid` is Core's 64-hex tip followed by the mempool update counter, and waits until either changes. One whose first 64 characters are not a hash is `-8`.
 
@@ -575,7 +575,7 @@ A tip at or above an invalidated block or a kept connect failure is `invalid`, a
 
 All networks. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block).
 
-No BIP9 / testdummy.
+A BIP9 deployment that can activate gets Core's `bip9` row: `status` and `status_next`, `since`, and, while it is started or locked in, `statistics` and the `signalling` string. A never-active deployment has no row, as in Core, so only regtest lists `testdummy`. `blockhash` may name a stored block off the active chain, and its row is that block's own chain's state. A block more than 10,000 blocks above its fork point is `side header walk exceeded`, where Core answers.
 
 ### `submitheader`
 
@@ -601,7 +601,7 @@ When a block of the next fork fails connect, `invalidateblock` marks it invalid,
 | Method / area | Why |
 |---------------|-----|
 | Wallet RPC | No keystore |
-| Stratum / pool | `getblocktemplate` / `getmininginfo` / `prioritisetransaction` are a cluster-chunk **selector** ([`COMPAT.md`](../COMPAT.md)). No stratum, no wallet keys. `getdeploymentinfo` does not list `testdummy` |
+| Stratum / pool | `getblocktemplate` / `getmininginfo` / `prioritisetransaction` are a cluster-chunk **selector** ([`COMPAT.md`](../COMPAT.md)). No stratum, no wallet keys. |
 | Core `generate*` as a mining product | **Regtest harness only.** `submitblock` is the same receive path as P2P |
 | `combinerawtransaction` / `createrawtransaction` / `signrawtransactionwithkey` / `createmultisig` / `deriveaddresses` | Not implemented (harness proxy only) |
 | Decode Core dialect | Node `decodescript` `segwit.desc` infers no miniscript beyond `multi` (Core prints `wsh(<miniscript>)` where rbitcoin prints `addr(...)`); `validateaddress` omits `error_locations`. Official scripts stay `rpc-dialect`. |
