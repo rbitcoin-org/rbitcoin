@@ -30,13 +30,18 @@ pub fn allow_local_miner(ctx: &RpcContext) -> bool {
     if ctx.network == Network::Regtest {
         return true;
     }
-    ctx.network == Network::Signet
-        && ctx.chain.as_ref().is_some_and(|c| {
+    let mut op_true_signet = false;
+    if ctx.network == Network::Signet {
+        if ctx.chain.as_ref().is_some_and(|c| {
             c.params
                 .signet_challenge
                 .as_ref()
                 .is_some_and(|s| s.as_bytes() == [rbitcoin_primitives::OP_TRUE])
-        })
+        }) {
+            op_true_signet = true;
+        }
+    }
+    op_true_signet
 }
 
 pub fn require_regtest_miner<'a>(
@@ -1410,7 +1415,9 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
     if tip == 0 {
         return Ok(0.0);
     }
-    let end = if height < 0 || (height as u32) > tip {
+    let end = if height < 0 {
+        tip
+    } else if (height as u32) > tip {
         tip
     } else {
         height as u32
@@ -1448,7 +1455,10 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
         min_time = min_time.min(t);
         max_time = max_time.max(t);
     }
-    if min_time == u32::MAX || min_time == max_time {
+    if min_time == u32::MAX {
+        return Ok(0.0);
+    }
+    if min_time == max_time {
         return Ok(0.0);
     }
     let work = work_to_f64(work_through(ctx, end)) - work_to_f64(work_through(ctx, start));
@@ -1579,12 +1589,17 @@ pub fn finish_submit(
         Err(e) if e.is_local_fault() => SubmitBlockOutcome::Error(e.to_string()),
         Err(e) => {
             let reason = submit_reject_reason(&e);
-            if submit_reason_sticks(hub, block, &reason)
-                && !(hub.query.trust_peer()
-                    && rbitcoin_net::chain::accept_err_is_warn_and_apply(&e))
-            {
-                hub.note_invalid_block(hash);
-                let _ = hub.ensure_header(&block.header);
+            if submit_reason_sticks(hub, block, &reason) {
+                let mut apply = true;
+                if hub.query.trust_peer() {
+                    if rbitcoin_net::chain::accept_err_is_warn_and_apply(&e) {
+                        apply = false;
+                    }
+                }
+                if apply {
+                    hub.note_invalid_block(hash);
+                    let _ = hub.ensure_header(&block.header);
+                }
             }
             SubmitBlockOutcome::Rejected(reason)
         }
@@ -1711,13 +1726,21 @@ pub fn confirmed_parents_of(
 /// time stay retryable. A warn-and-apply fault stays retryable while
 /// `--trust-peer` is on. `bad-diffbits` sticks.
 fn submit_reason_sticks(hub: &rbitcoin_net::ChainHub, block: &Block, reason: &str) -> bool {
-    !submit_reason_is_mutated(block, reason)
+    let prefix = !submit_reason_is_mutated(block, reason)
         && reason != "high-hash"
         && reason != "prev-blk-not-found"
         && reason != "bad-prevblk"
         && reason != "time-too-new"
-        && reason != "time-too-old"
-        && !(hub.query.trust_peer() && rbitcoin_consensus::reason_is_warn_and_apply(reason))
+        && reason != "time-too-old";
+    if prefix {
+        if hub.query.trust_peer() {
+            if rbitcoin_consensus::reason_is_warn_and_apply(reason) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Witness and merkle bytes are not the block hash. Caching them drops the
@@ -1842,8 +1865,10 @@ fn tx_reject_on_tip(
             }
             // Same-block coinbase is immature. Core reports that before
             // `bad-txns-in-belowout`.
-            if op.txid == txids[0] && created.contains_key(&op) {
-                return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
+            if op.txid == txids[0] {
+                if created.contains_key(&op) {
+                    return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
+                }
             }
             let txout = if let Some(o) = created.get(&op) {
                 o.clone()
@@ -1901,10 +1926,22 @@ pub fn submit_reject_reason(e: &rbitcoin_net::NetError) -> String {
     let s = e.to_string();
     let s = s.strip_prefix("consensus: ").unwrap_or(s.as_str());
     let s = s.strip_prefix("protocol: ").unwrap_or(s);
-    if s.contains("unknown parent") || s.contains("BadPrev") || s.contains("unexpected previous") {
+    if s.contains("unknown parent") {
         return "prev-blk-not-found".into();
     }
-    if s.contains("pow invalid") || s.contains("InvalidPow") || s.contains("high-hash") {
+    if s.contains("BadPrev") {
+        return "prev-blk-not-found".into();
+    }
+    if s.contains("unexpected previous") {
+        return "prev-blk-not-found".into();
+    }
+    if s.contains("pow invalid") {
+        return "high-hash".into();
+    }
+    if s.contains("InvalidPow") {
+        return "high-hash".into();
+    }
+    if s.contains("high-hash") {
         return "high-hash".into();
     }
     for needle in [

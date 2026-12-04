@@ -81,6 +81,14 @@ fn pwrite_batch_fail_unfilled_is_not_success() {
         finish_pwrite_wave(&mut ops),
         "a completed nonempty write of zero bytes is not errno"
     );
+    let mut empty = [WriteOp {
+        fd: dummy_handle(),
+        offset: 0,
+        buf: &[],
+        result: i32::MIN,
+    }];
+    assert!(!finish_pwrite_wave(&mut empty));
+    assert_eq!(empty[0].result, i32::MIN);
 }
 
 /// Dense surface: empty ops, empty bufs, multi-worker fallback,

@@ -145,7 +145,14 @@ impl SegmentedTxHead {
         for d in descs {
             let path = segment_head_path(&dir, d.file_id);
             let sealed = d.flags & FLAG_SEALED != 0;
-            let tagged = sealed || d.flags & FLAG_TAGGED != 0;
+            #[allow(clippy::needless_bool)]
+            let tagged = if sealed {
+                true
+            } else if d.flags & FLAG_TAGGED != 0 {
+                true
+            } else {
+                false
+            };
             let mlt_present = d.flags & FLAG_MLT != 0;
             let (head, pack) = if sealed {
                 if !TxHeadMphf::exists(&path) {
@@ -551,7 +558,10 @@ impl SegmentedTxHead {
                     return Err(StoreError::Corrupt("tx.head insert fk before segment"));
                 }
                 let rel = fk.0 - first_fk + 1;
-                if rel == 0 || rel > u32::MAX as u64 {
+                if rel == 0 {
+                    return Err(StoreError::Corrupt("tx.head relative fk overflow"));
+                }
+                if rel > u32::MAX as u64 {
                     return Err(StoreError::Corrupt("tx.head relative fk overflow"));
                 }
                 max_rel = max_rel.max(rel);
@@ -951,10 +961,12 @@ impl SegmentedTxHead {
             let mut new_list = (**guard).clone();
 
             if let Some(last) = new_list.last() {
-                if !last.sealed && last.count.load(Ordering::Relaxed) == 0 {
-                    let fid = last.file_id;
-                    new_list.pop();
-                    let _ = std::fs::remove_file(segment_head_path(&self.dir, fid));
+                if !last.sealed {
+                    if last.count.load(Ordering::Relaxed) == 0 {
+                        let fid = last.file_id;
+                        new_list.pop();
+                        let _ = std::fs::remove_file(segment_head_path(&self.dir, fid));
+                    }
                 }
             }
             new_list.push(seg);

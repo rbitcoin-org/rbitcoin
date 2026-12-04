@@ -4096,9 +4096,12 @@ impl<'a> ScriptHashBulkSession<'a> {
         let mut payload = [0u8; 2048];
         let packed_len = match encode_slab_payload_into(&mut payload, fks) {
             Ok(len) => len,
-            Err(StoreError::Corrupt(msg))
-                if msg == "uleb128 dest short" || msg == "scripthash slab dest short" =>
-            {
+            #[allow(clippy::match_same_arms)]
+            Err(StoreError::Corrupt("uleb128 dest short")) => {
+                let last = self.bulk_write_page_chain(fks)?;
+                return Ok(ShHeadValue::extent(last));
+            }
+            Err(StoreError::Corrupt("scripthash slab dest short")) => {
                 let last = self.bulk_write_page_chain(fks)?;
                 return Ok(ShHeadValue::extent(last));
             }

@@ -183,19 +183,25 @@ impl PoolEngine {
             return false;
         }
         let deadline = std::time::Instant::now() + timeout;
-        while q.is_empty() && self.cq.inflight.load(Ordering::Acquire) != 0 {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (qq, wr) = self
-                .cq
-                .cqe_cv
-                .wait_timeout(q, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            q = qq;
-            if wr.timed_out() && q.is_empty() {
-                return false;
+        while q.is_empty() {
+            if self.cq.inflight.load(Ordering::Acquire) != 0 {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (qq, wr) = self
+                    .cq
+                    .cqe_cv
+                    .wait_timeout(q, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                q = qq;
+                if wr.timed_out() {
+                    if q.is_empty() {
+                        return false;
+                    }
+                }
+            } else {
+                break;
             }
         }
         !q.is_empty()

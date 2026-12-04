@@ -927,8 +927,10 @@ impl Store {
             }
             let end = cur.saturating_add(CHUNK - 1).min(last);
             for (fk, txid) in (cur..=end).zip(self.txs.body_txid_range(cur, end)?) {
-                if sorted.binary_search(&txid).is_ok() && fence.height_of(Fk(fk)).is_some() {
-                    out.push((txid, Fk(fk)));
+                if sorted.binary_search(&txid).is_ok() {
+                    if fence.height_of(Fk(fk)).is_some() {
+                        out.push((txid, Fk(fk)));
+                    }
                 }
             }
             cur = end + 1;
@@ -986,7 +988,10 @@ impl Store {
                 "height fence: header_txs range missing",
             ));
         };
-        if n == 0 || first.is_null() {
+        if n == 0 {
+            return Err(StoreError::Corrupt("height fence: header_txs range empty"));
+        }
+        if first.is_null() {
             return Err(StoreError::Corrupt("height fence: header_txs range empty"));
         }
         let time = self.headers.get(header_fk).ok().map(|r| r.timestamp);

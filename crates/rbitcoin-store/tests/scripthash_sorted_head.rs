@@ -55,6 +55,21 @@ fn sorted_head_open_reads_the_count() {
 }
 
 #[test]
+fn sorted_head_locate_empty_count_or_empty_idx_is_none() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shsort-locate").unwrap();
+    let path = dir.path.join("head");
+    let recs = recs(3);
+    let mut h = SortedHead::write(&path, &recs).unwrap();
+    let key = key_of(1);
+    assert!(h.locate_rec(&key).unwrap().is_some());
+    h.count = 0;
+    assert!(h.locate_rec(&key).unwrap().is_none());
+    let mut h = SortedHead::write(&path, &recs).unwrap();
+    h.idx.clear();
+    assert!(h.locate_rec(&key).unwrap().is_none());
+}
+
+#[test]
 fn sorted_head_hit_miss_update() {
     let path = tmp();
     let n = 10_000u32;

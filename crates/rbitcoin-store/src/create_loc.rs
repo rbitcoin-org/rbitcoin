@@ -490,7 +490,9 @@ impl CreateLoc {
         }
         let mut shorts = Vec::new();
         for (i, op) in ops.iter().enumerate() {
-            if op.result < 0 || (op.result as usize) != windows[i].buf.len() {
+            if op.result < 0 {
+                shorts.push(i);
+            } else if (op.result as usize) != windows[i].buf.len() {
                 shorts.push(i);
             }
         }

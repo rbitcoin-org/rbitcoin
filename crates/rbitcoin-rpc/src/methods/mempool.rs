@@ -115,13 +115,15 @@ pub fn submit_fees_json(
             };
             inc.push(hash_hex_display(&wt.to_byte_array()));
         }
-        if inc.len() == ids.len() && vsize_sum > 0 {
-            return accept_fees_parts(
-                base_fee,
-                eff.clamp(0, i128::from(u64::MAX)) as u64,
-                vsize_sum.saturating_mul(4),
-                &inc,
-            );
+        if inc.len() == ids.len() {
+            if vsize_sum > 0 {
+                return accept_fees_parts(
+                    base_fee,
+                    eff.clamp(0, i128::from(u64::MAX)) as u64,
+                    vsize_sum.saturating_mul(4),
+                    &inc,
+                );
+            }
         }
     }
     let modified = rbitcoin_consensus::policy::modified_fee_sat(base_fee, mp.fee_delta(txid));

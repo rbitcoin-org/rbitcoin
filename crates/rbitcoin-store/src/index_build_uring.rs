@@ -156,14 +156,18 @@ pub fn run_on_session(
     jobs: &mut [ReadJob<'_>],
 ) -> Result<(), StoreError> {
     let out = run_on_session_inner(session, jobs);
-    if out.is_err() && session.in_flight() != 0 {
-        if let Err(drain_err) = session.drain_all() {
-            if session.in_flight() != 0 {
-                // `jobs` still own the buffers these SQEs point at. Returning
-                // now would free them under the kernel, so fail closed.
-                uring_session::abort_uring_unusable("index build drain failed with in-flight SQEs");
+    if out.is_err() {
+        if session.in_flight() != 0 {
+            if let Err(drain_err) = session.drain_all() {
+                if session.in_flight() != 0 {
+                    // `jobs` still own the buffers these SQEs point at. Returning
+                    // now would free them under the kernel, so fail closed.
+                    uring_session::abort_uring_unusable(
+                        "index build drain failed with in-flight SQEs",
+                    );
+                }
+                return Err(drain_err);
             }
-            return Err(drain_err);
         }
     }
     out
@@ -194,47 +198,69 @@ fn run_on_session_inner(
     let epoch = session.epoch();
     let mut next = 0usize;
     let mut inflight = 0usize;
-    while next < jobs.len() || inflight > 0 {
-        while next < jobs.len() && session.free_sq() > 0 {
-            let i = next;
-            next += 1;
-            if jobs[i].buf.is_empty() {
+    loop {
+        let mut step = false;
+        if next < jobs.len() {
+            step = true;
+        } else if inflight > 0 {
+            step = true;
+        }
+        if step {
+            while next < jobs.len() && session.free_sq() > 0 {
+                let i = next;
+                next += 1;
+                if jobs[i].buf.is_empty() {
+                    continue;
+                }
+                let ud = uring_session::pack_ud(uring_session::KIND_INDEX_BUILD, epoch, i as u32);
+                let job = &mut jobs[i];
+                // SAFETY: `job.buf` lives through `run_on_session`, which drains
+                // every leftover SQE before returning an error.
+                unsafe { session.push_pread(job.fd, job.off, &mut job.buf, ud) }?;
+                inflight += 1;
+                #[cfg(debug_assertions)]
+                if TEST_ERROR_AFTER_PUSH.with(|c| c.get()) {
+                    return Err(StoreError::Corrupt("test: index build error after push"));
+                }
+            }
+            if inflight == 0 {
+                break;
+            }
+            session.sync_submission();
+            let _ = session.submit();
+            let cqes = session.harvest_ready()?;
+            if cqes.is_empty() {
+                session.submit_and_wait_one()?;
                 continue;
             }
-            let ud = uring_session::pack_ud(uring_session::KIND_INDEX_BUILD, epoch, i as u32);
-            let job = &mut jobs[i];
-            // SAFETY: `job.buf` lives through `run_on_session`, which drains
-            // every leftover SQE before returning an error.
-            unsafe { session.push_pread(job.fd, job.off, &mut job.buf, ud) }?;
-            inflight += 1;
-            #[cfg(debug_assertions)]
-            if TEST_ERROR_AFTER_PUSH.with(|c| c.get()) {
-                return Err(StoreError::Corrupt("test: index build error after push"));
+            for (ud, res) in cqes {
+                let (kind, ep, slot) = uring_session::unpack_ud(ud);
+                let i = slot as usize;
+                if kind != uring_session::KIND_INDEX_BUILD {
+                    return Err(StoreError::Corrupt(
+                        "invariant: io_uring index build unexpected cqe",
+                    ));
+                }
+                if ep != epoch {
+                    return Err(StoreError::Corrupt(
+                        "invariant: io_uring index build unexpected cqe",
+                    ));
+                }
+                if i >= jobs.len() {
+                    return Err(StoreError::Corrupt(
+                        "invariant: io_uring index build unexpected cqe",
+                    ));
+                }
+                inflight -= 1;
+                let job = &mut jobs[i];
+                if res < 0 {
+                    libc_complete(job, res.max(0) as usize)?;
+                } else if res as usize != job.buf.len() {
+                    libc_complete(job, res.max(0) as usize)?;
+                }
             }
-        }
-        if inflight == 0 {
+        } else {
             break;
-        }
-        session.sync_submission();
-        let _ = session.submit();
-        let cqes = session.harvest_ready()?;
-        if cqes.is_empty() {
-            session.submit_and_wait_one()?;
-            continue;
-        }
-        for (ud, res) in cqes {
-            let (kind, ep, slot) = uring_session::unpack_ud(ud);
-            let i = slot as usize;
-            if kind != uring_session::KIND_INDEX_BUILD || ep != epoch || i >= jobs.len() {
-                return Err(StoreError::Corrupt(
-                    "invariant: io_uring index build unexpected cqe",
-                ));
-            }
-            inflight -= 1;
-            let job = &mut jobs[i];
-            if res < 0 || res as usize != job.buf.len() {
-                libc_complete(job, res.max(0) as usize)?;
-            }
         }
     }
     Ok(())
@@ -527,7 +553,12 @@ pub fn decode_block(
             rec.txid.copy_from_slice(&ids[ti * 32..ti * 32 + 32]);
         }
         rec.input_count = edges[ti].len() as u32;
-        let need_seqsigwit = h.tweaks && outs.iter().any(|o| crate::scripthash::is_p2tr(&o.script));
+        let mut need_seqsigwit = false;
+        if h.tweaks {
+            if outs.iter().any(|o| crate::scripthash::is_p2tr(&o.script)) {
+                need_seqsigwit = true;
+            }
+        }
         txs.push(LoadedTweakTx {
             fk: Fk(h.first.0 + ti as u64),
             rec,

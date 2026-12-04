@@ -96,7 +96,13 @@ impl Input {
 
     #[cfg(debug_assertions)]
     pub fn pending_sync(&self) -> bool {
-        self.loc.pending_sync() || self.off.pending_sync() || self.body.pending_sync()
+        if self.loc.pending_sync() {
+            return true;
+        }
+        if self.off.pending_sync() {
+            return true;
+        }
+        self.body.pending_sync()
     }
 
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
@@ -137,9 +143,8 @@ impl Input {
         };
         let n_win = count / LOC_WINDOW;
         let body_len = body.logical_len();
-        if body_len < FILE_HEADER_LEN as u64
-            || !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN)
-        {
+        // `TableFile::open` already lifts a logical length below the header.
+        if !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
             return Err(StoreError::Corrupt("invariant: input.body size"));
         }
         let mut checkpoints = vec![0u64; n_win as usize];

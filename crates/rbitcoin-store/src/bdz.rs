@@ -745,35 +745,43 @@ pub fn stream_g_pages(
     let epoch = session.epoch();
     let run = (|| -> Result<(), StoreError> {
         loop {
-            while next_page < n_pages
-                && !free_slots.is_empty()
-                && session.free_sq() > 0
-                && in_flight < pool_n
-            {
-                let Some(slot) = free_slots.pop() else {
+            while next_page < n_pages {
+                if !free_slots.is_empty() {
+                    if session.free_sq() > 0 {
+                        if in_flight < pool_n {
+                            let Some(slot) = free_slots.pop() else {
+                                break;
+                            };
+                            let pi = next_page;
+                            next_page += 1;
+                            let page = page_ids[pi];
+                            let need = g_page_need(n_bytes, page);
+                            if need == 0 {
+                                free_slots.push(slot);
+                                continue;
+                            }
+                            let off = g_off + u64::from(page) * G_PAGE_BYTES as u64;
+                            // A short read re-reads the whole page (`load_g_page`), so
+                            // the kept bytes under `need` are never handed to `fill`.
+                            let buf = &mut bufs[slot][..need];
+                            let ud = crate::uring_session::pack_ud(
+                                crate::uring_session::KIND_MPHF_G,
+                                epoch,
+                                slot as u32,
+                            );
+                            // SAFETY: `bufs[slot]` lives until this g-page wave drains.
+                            unsafe { session.push_pread(fd, off, buf, ud) }?;
+                            slot_page[slot] = Some(pi);
+                            in_flight += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
                     break;
-                };
-                let pi = next_page;
-                next_page += 1;
-                let page = page_ids[pi];
-                let need = g_page_need(n_bytes, page);
-                if need == 0 {
-                    free_slots.push(slot);
-                    continue;
                 }
-                let off = g_off + u64::from(page) * G_PAGE_BYTES as u64;
-                // A short read re-reads the whole page (`load_g_page`), so
-                // the kept bytes under `need` are never handed to `fill`.
-                let buf = &mut bufs[slot][..need];
-                let ud = crate::uring_session::pack_ud(
-                    crate::uring_session::KIND_MPHF_G,
-                    epoch,
-                    slot as u32,
-                );
-                // SAFETY: `bufs[slot]` lives until this g-page wave drains.
-                unsafe { session.push_pread(fd, off, buf, ud) }?;
-                slot_page[slot] = Some(pi);
-                in_flight += 1;
             }
             session.sync_submission();
             let _ = session.submit();

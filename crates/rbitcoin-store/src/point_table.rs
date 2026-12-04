@@ -83,8 +83,10 @@ pub fn put_spend_on_create_at(
             return Err(StoreError::Corrupt("invariant: spender multi-list cycle"));
         }
         let (spend_tx, spend_vin, next) = spenders.get(fk)?;
-        if spend_tx == spending_tx_fk && spend_vin == spending_vin {
-            return Ok(());
+        if spend_tx == spending_tx_fk {
+            if spend_vin == spending_vin {
+                return Ok(());
+            }
         }
         cur = if next.is_null() { None } else { Some(next) };
     }

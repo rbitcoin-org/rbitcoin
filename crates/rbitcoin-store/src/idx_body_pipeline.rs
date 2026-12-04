@@ -360,12 +360,12 @@ impl SpendSlotRun {
             self.offs.push(off);
             return;
         };
-        if self.offs.last().is_some_and(|&last| off >= last)
-            && group.extends(off, slot, SPEND_SLOT_HOLE)
-        {
-            self.group.as_mut().expect("open group").absorb(off, slot);
-            self.offs.push(off);
-            return;
+        if self.offs.last().is_some_and(|&last| off >= last) {
+            if group.extends(off, slot, SPEND_SLOT_HOLE) {
+                self.group.as_mut().expect("open group").absorb(off, slot);
+                self.offs.push(off);
+                return;
+            }
         }
         self.offs.push(off);
         if let Some(group) = single_sorted_group(&self.offs) {
@@ -647,13 +647,18 @@ pub fn run_idx_body_pipeline_backend(
             BodyMode::Outs => outs_first_wave_len(off, full_len, &j.need_vouts),
             BodyMode::Full => full_len,
         };
-        if want == 0 || off.saturating_add(want) > body_pub {
+        if want == 0 {
+            continue;
+        }
+        if off.saturating_add(want) > body_pub {
             continue;
         }
         if mode == BodyMode::Outs {
             let room = BODY_OS_PAGE - (off % BODY_OS_PAGE);
-            if want == full_len && full_len > room {
-                guess_full_n = guess_full_n.saturating_add(1);
+            if want == full_len {
+                if full_len > room {
+                    guess_full_n = guess_full_n.saturating_add(1);
+                }
             }
         }
         j.body.resize(want as usize, 0);

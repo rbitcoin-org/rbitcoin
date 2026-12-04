@@ -80,6 +80,10 @@ fn filter_at_height_reads_only_its_record_and_survives_reopen() {
         (3..=9).map(slot).collect::<Vec<_>>()
     );
     assert!(t.slots(Height(3), Height(10)).unwrap().is_none());
+    assert!(
+        t.slots(Height(9), Height(3)).unwrap().is_none(),
+        "start after end is empty"
+    );
     let run = t.filters(Height(6), Height(8)).unwrap().unwrap();
     assert_eq!(
         run[1],

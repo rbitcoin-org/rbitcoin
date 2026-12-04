@@ -522,7 +522,10 @@ impl Store {
         tx_count: u64,
         merkle_root: &[u8; 32],
     ) -> Result<(), TipFault> {
-        if count == 0 || first.is_null() {
+        if count == 0 {
+            return Err(TipFault::Bad("header_txs empty association"));
+        }
+        if first.is_null() {
             return Err(TipFault::Bad("header_txs empty association"));
         }
         let last = first.0.saturating_add(u64::from(count)).saturating_sub(1);
@@ -604,7 +607,14 @@ impl Store {
                 }
             }
             if i == 0 {
-                let coinbase = edges.len() == 1 && edges[0].parent.is_null() && edges[0].vout == 0;
+                let mut coinbase = false;
+                if edges.len() == 1 {
+                    if edges[0].parent.is_null() {
+                        if edges[0].vout == 0 {
+                            coinbase = true;
+                        }
+                    }
+                }
                 if !coinbase {
                     return Err(TipFault::Bad("coinbase input edge"));
                 }

@@ -190,6 +190,29 @@ fn idx_body_page_group_and_run_cells() {
     assert!(run.sorted_append(&[10, 20]));
 }
 
+#[test]
+fn spend_slot_run_push_joins_only_a_sorted_extending_slot() {
+    let page = BODY_OS_PAGE;
+    let mut join = SpendSlotRun::new();
+    join.push(page);
+    join.push(page + 100);
+    assert!(!join.spilled);
+    assert_eq!(join.offs, vec![page, page + 100]);
+    assert_eq!(join.group.unwrap().min_off, page);
+
+    let mut unsorted = SpendSlotRun::new();
+    unsorted.push(page + 100);
+    unsorted.push(page + 10);
+    assert!(!unsorted.spilled);
+    assert_eq!(unsorted.offs, vec![page + 100, page + 10]);
+    assert_eq!(unsorted.group.unwrap().min_off, page + 10);
+
+    let mut far = SpendSlotRun::new();
+    far.push(0);
+    far.push(2 * BODY_OS_PAGE);
+    assert!(far.spilled);
+}
+
 fn stamp_txout(t: &TxTable, jobs: &mut [IdxBodyJob]) {
     let fks: Vec<Fk> = jobs.iter().map(|j| Fk(j.id)).collect();
     let pairs = t.create_loc_range_batch(&fks).unwrap();

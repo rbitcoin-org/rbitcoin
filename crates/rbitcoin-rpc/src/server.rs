@@ -475,11 +475,13 @@ pub async fn run_rpc(
     };
     #[cfg(not(unix))]
     let socket_path_out = {
-        if config.socket_path.is_some() && config.listen.is_none() {
-            return Err(
-                "rpc unix socket needs AF_UNIX; this Windows build has no tokio UnixListener — use --rpc-listen"
-                    .into(),
-            );
+        if config.socket_path.is_some() {
+            if config.listen.is_none() {
+                return Err(
+                    "rpc unix socket needs AF_UNIX; this Windows build has no tokio UnixListener — use --rpc-listen"
+                        .into(),
+                );
+            }
         }
         if config.socket_path.is_some() {
             info!("rpc: unix socket skipped (no AF_UNIX listener in this build)");
@@ -755,7 +757,10 @@ async fn satisfy_one_http_wait(
             + std::time::Duration::from_millis(crate::methods::RPC_WAIT_TIMEOUT_MS);
         let mut wake = crate::methods::RpcWake::arm(&ctx);
         loop {
-            if ctx.stop.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
+            if ctx.stop.load(Ordering::SeqCst) {
+                return HttpWaitPrep::gbt();
+            }
+            if tokio::time::Instant::now() >= deadline {
                 return HttpWaitPrep::gbt();
             }
             let prev = sample_template_prev(&ctx).await;
@@ -819,7 +824,10 @@ async fn satisfy_one_http_wait(
     let ctx = Arc::clone(ctx);
     let mut wake = crate::methods::RpcWake::arm(&ctx);
     loop {
-        if ctx.stop.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
+        if ctx.stop.load(Ordering::SeqCst) {
+            return HttpWaitPrep::tip(&ctx).await;
+        }
+        if tokio::time::Instant::now() >= deadline {
             return HttpWaitPrep::tip(&ctx).await;
         }
         let ready = {

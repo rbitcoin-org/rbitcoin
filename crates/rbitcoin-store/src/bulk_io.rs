@@ -86,11 +86,13 @@ pub fn io_uring_enabled() -> bool {
             }
             let ok = probe.is_ok();
             URING_MODE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-            if !ok && !URING_FAIL_LOGGED.swap(true, Ordering::Relaxed) {
-                rbitcoin_log::warn!(
-                    "store: completion session unavailable — bulk reads use pread fallback \
-                     (set RBITCOIN_IO=pread to silence)"
-                );
+            if !ok {
+                if !URING_FAIL_LOGGED.swap(true, Ordering::Relaxed) {
+                    rbitcoin_log::warn!(
+                        "store: completion session unavailable — bulk reads use pread fallback \
+                         (set RBITCOIN_IO=pread to silence)"
+                    );
+                }
             }
             ok
         }
@@ -384,27 +386,31 @@ pub fn pread_batch_on_session_inner(
     let mut completed = 0usize;
 
     while completed < total_nonempty {
-        while next < n && session.free_sq() > 0 {
-            if ops[next].buf.is_empty() {
-                next += 1;
-                continue;
-            }
-            let fd = ops[next].fd;
-            let offset = ops[next].offset;
-            let ud = crate::uring_session::pack_ud(
-                crate::uring_session::KIND_BULK_PREAD,
-                epoch,
-                next as u32,
-            );
-            // SAFETY: caller owns each `buf` until `pread_batch` returns.
-            if unsafe { session.push_pread(fd, offset, ops[next].buf, ud) }.is_err() {
-                if session.in_flight() == 0 {
-                    let _ = session.drain_all();
-                    return false;
+        while next < n {
+            if session.free_sq() > 0 {
+                if ops[next].buf.is_empty() {
+                    next += 1;
+                    continue;
                 }
+                let fd = ops[next].fd;
+                let offset = ops[next].offset;
+                let ud = crate::uring_session::pack_ud(
+                    crate::uring_session::KIND_BULK_PREAD,
+                    epoch,
+                    next as u32,
+                );
+                // SAFETY: caller owns each `buf` until `pread_batch` returns.
+                if unsafe { session.push_pread(fd, offset, ops[next].buf, ud) }.is_err() {
+                    if session.in_flight() == 0 {
+                        let _ = session.drain_all();
+                        return false;
+                    }
+                    break;
+                }
+                next += 1;
+            } else {
                 break;
             }
-            next += 1;
         }
         session.sync_submission();
 
@@ -434,7 +440,12 @@ pub fn pread_batch_on_session_inner(
 
         for (ud, res) in cqes {
             let (kind, ep, slot) = crate::uring_session::unpack_ud(ud);
-            if kind != crate::uring_session::KIND_BULK_PREAD || ep != epoch {
+            if kind != crate::uring_session::KIND_BULK_PREAD {
+                session.poison();
+                let _ = session.drain_all();
+                return false;
+            }
+            if ep != epoch {
                 session.poison();
                 let _ = session.drain_all();
                 return false;
@@ -448,8 +459,10 @@ pub fn pread_batch_on_session_inner(
     }
 
     for op in ops.iter_mut() {
-        if !op.buf.is_empty() && op.result == i32::MIN {
-            op.result = -5; // EIO
+        if !op.buf.is_empty() {
+            if op.result == i32::MIN {
+                op.result = -5; // EIO
+            }
         }
     }
     session.drain_all().is_ok()
@@ -489,27 +502,31 @@ pub fn pwrite_batch_on_session(
     let mut completed = 0usize;
 
     while completed < total_nonempty {
-        while next < n && session.free_sq() > 0 {
-            if ops[next].buf.is_empty() {
-                next += 1;
-                continue;
-            }
-            let fd = ops[next].fd;
-            let offset = ops[next].offset;
-            let ud = crate::uring_session::pack_ud(
-                crate::uring_session::KIND_BULK_PWRITE,
-                epoch,
-                next as u32,
-            );
-            // SAFETY: caller owns each `buf` until `pwrite_batch` returns.
-            if unsafe { session.push_pwrite(fd, offset, ops[next].buf, ud) }.is_err() {
-                if session.in_flight() == 0 {
-                    let _ = session.drain_all();
-                    return false;
+        while next < n {
+            if session.free_sq() > 0 {
+                if ops[next].buf.is_empty() {
+                    next += 1;
+                    continue;
                 }
+                let fd = ops[next].fd;
+                let offset = ops[next].offset;
+                let ud = crate::uring_session::pack_ud(
+                    crate::uring_session::KIND_BULK_PWRITE,
+                    epoch,
+                    next as u32,
+                );
+                // SAFETY: caller owns each `buf` until `pwrite_batch` returns.
+                if unsafe { session.push_pwrite(fd, offset, ops[next].buf, ud) }.is_err() {
+                    if session.in_flight() == 0 {
+                        let _ = session.drain_all();
+                        return false;
+                    }
+                    break;
+                }
+                next += 1;
+            } else {
                 break;
             }
-            next += 1;
         }
         session.sync_submission();
 
@@ -539,7 +556,12 @@ pub fn pwrite_batch_on_session(
 
         for (ud, res) in cqes {
             let (kind, ep, slot) = crate::uring_session::unpack_ud(ud);
-            if kind != crate::uring_session::KIND_BULK_PWRITE || ep != epoch {
+            if kind != crate::uring_session::KIND_BULK_PWRITE {
+                session.poison();
+                let _ = session.drain_all();
+                return false;
+            }
+            if ep != epoch {
                 session.poison();
                 let _ = session.drain_all();
                 return false;
@@ -595,15 +617,19 @@ pub fn sync_data_batch_on_session(
     let mut next = 0usize;
     let mut completed = 0usize;
     while completed < n {
-        while next < n && session.free_sq() > 0 {
-            let ud = pack_ud(KIND_BULK_FSYNC, epoch, next as u32);
-            if session.push_sync_data(handles[next], ud).is_err() {
-                if session.in_flight() == 0 {
-                    return sync_batch_abandoned(session, res, next);
+        while next < n {
+            if session.free_sq() > 0 {
+                let ud = pack_ud(KIND_BULK_FSYNC, epoch, next as u32);
+                if session.push_sync_data(handles[next], ud).is_err() {
+                    if session.in_flight() == 0 {
+                        return sync_batch_abandoned(session, res, next);
+                    }
+                    break;
                 }
+                next += 1;
+            } else {
                 break;
             }
-            next += 1;
         }
         session.sync_submission();
         let cqes = match session.harvest_ready() {
@@ -668,9 +694,11 @@ pub fn abandoned_sync_results(mut res: Vec<i32>, submitted: usize) -> Vec<i32> {
 pub fn finish_pwrite_wave(ops: &mut [WriteOp<'_>]) -> bool {
     let mut any_fail = false;
     for op in ops.iter_mut() {
-        if !op.buf.is_empty() && op.result == i32::MIN {
-            op.result = -5;
-            any_fail = true;
+        if !op.buf.is_empty() {
+            if op.result == i32::MIN {
+                op.result = -5;
+                any_fail = true;
+            }
         }
         if op.result < 0 {
             any_fail = true;
@@ -686,7 +714,15 @@ pub fn pread_batch_fallback(ops: &mut [ReadOp<'_>]) {
     }
     let n = ops.len();
     let workers = bulk_io_workers();
-    if n == 1 || workers <= 1 || n < 8 {
+    let mut serial = false;
+    if n == 1 {
+        serial = true;
+    } else if workers <= 1 {
+        serial = true;
+    } else if n < 8 {
+        serial = true;
+    }
+    if serial {
         for op in ops.iter_mut() {
             pread_one(op);
         }

@@ -993,33 +993,43 @@ pub fn merge_sorted_unique_fks(dst: &mut Vec<u64>, src: Vec<u64>) {
     let mut out = Vec::with_capacity(dst.len().saturating_add(src.len()));
     let mut i = 0usize;
     let mut j = 0usize;
-    while i < dst.len() || j < src.len() {
-        let take = match (dst.get(i), src.get(j)) {
-            (Some(&a), Some(&b)) if a < b => {
-                i += 1;
-                a
+    loop {
+        let mut more = false;
+        if i < dst.len() {
+            more = true;
+        } else if j < src.len() {
+            more = true;
+        }
+        if more {
+            let take = match (dst.get(i), src.get(j)) {
+                (Some(&a), Some(&b)) if a < b => {
+                    i += 1;
+                    a
+                }
+                (Some(&a), Some(&b)) if a > b => {
+                    j += 1;
+                    b
+                }
+                (Some(&a), Some(_)) => {
+                    i += 1;
+                    j += 1;
+                    a
+                }
+                (Some(&a), None) => {
+                    i += 1;
+                    a
+                }
+                (None, Some(&b)) => {
+                    j += 1;
+                    b
+                }
+                (None, None) => break,
+            };
+            if out.last().copied() != Some(take) {
+                out.push(take);
             }
-            (Some(&a), Some(&b)) if a > b => {
-                j += 1;
-                b
-            }
-            (Some(&a), Some(_)) => {
-                i += 1;
-                j += 1;
-                a
-            }
-            (Some(&a), None) => {
-                i += 1;
-                a
-            }
-            (None, Some(&b)) => {
-                j += 1;
-                b
-            }
-            (None, None) => break,
-        };
-        if out.last().copied() != Some(take) {
-            out.push(take);
+        } else {
+            break;
         }
     }
     *dst = out;
@@ -1541,10 +1551,10 @@ pub fn collect_unsorted_covering_txs(
     let last = txs.settled_count();
     // `DONE.keys` names creates through `last`; they reach the device first.
     txs.sync_class_a_named(last)?;
-    if leftover_legacy_unsorted(dir)
-        && read_phase_done(dir, KEYS_DONE_NAME, KEYS_DONE_MAGIC, n_shards).is_none()
-    {
-        clear_unsorted_shard_dir(dir);
+    if leftover_legacy_unsorted(dir) {
+        if read_phase_done(dir, KEYS_DONE_NAME, KEYS_DONE_MAGIC, n_shards).is_none() {
+            clear_unsorted_shard_dir(dir);
+        }
     }
     let done = read_phase_done(dir, KEYS_DONE_NAME, KEYS_DONE_MAGIC, n_shards);
     let keys_present = any_unsorted_keys(dir, n_shards);
@@ -2236,7 +2246,15 @@ pub fn materialize_sh_unsorted_from_class_a(
     };
 
     let unsealed = table.unsealed_main_shards();
-    if unsealed.is_empty() && (!table.head_is_empty() || table.entry_count() > 0) {
+    let mut skip_rebuild = false;
+    if unsealed.is_empty() {
+        if !table.head_is_empty() {
+            skip_rebuild = true;
+        } else if table.entry_count() > 0 {
+            skip_rebuild = true;
+        }
+    }
+    if skip_rebuild {
         clear_unsorted_shard_dir(&dir);
         ColdProgress::clear(store.path());
         return Ok(ShShardMaterialize {
@@ -2253,8 +2271,10 @@ pub fn materialize_sh_unsorted_from_class_a(
 
     // Pass-1 sets `live_count` and leaves MPHF on disk without loading it, so
     // `head_is_empty` is true. Reinit would drop write-behind body rows.
-    if table.head_is_empty() && table.entry_count() == 0 {
-        table.reinit_empty_for_cold_materialize()?;
+    if table.head_is_empty() {
+        if table.entry_count() == 0 {
+            table.reinit_empty_for_cold_materialize()?;
+        }
     }
 
     let any_sealed = unsealed.len() < n_shards;

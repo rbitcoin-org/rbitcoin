@@ -97,17 +97,25 @@ pub fn run_preads(
     let mut n_done = 0usize;
 
     loop {
-        while inflight < 128 && session.free_sq() > 0 && next < n {
-            let i = next;
-            next += 1;
-            if jobs[i].buf.is_empty() {
-                n_done += 1;
-                continue;
+        while inflight < 128 {
+            if session.free_sq() > 0 {
+                if next < n {
+                    let i = next;
+                    next += 1;
+                    if jobs[i].buf.is_empty() {
+                        n_done += 1;
+                        continue;
+                    }
+                    let ud = uring_session::pack_ud(kind, epoch, i as u32);
+                    // SAFETY: `jobs[i].buf` lives until this pread wave drains.
+                    unsafe { session.push_pread(fd, jobs[i].off, &mut jobs[i].buf, ud) }?;
+                    inflight += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
             }
-            let ud = uring_session::pack_ud(kind, epoch, i as u32);
-            // SAFETY: `jobs[i].buf` lives until this pread wave drains.
-            unsafe { session.push_pread(fd, jobs[i].off, &mut jobs[i].buf, ud) }?;
-            inflight += 1;
         }
         if n_done >= n {
             break;
@@ -124,7 +132,10 @@ pub fn run_preads(
         }
         for (ud, res) in cqes {
             let (k, ep, slot) = uring_session::unpack_ud(ud);
-            if k != kind || ep != epoch {
+            if k != kind {
+                return Err(StoreError::Corrupt("sp_tweaks load leftover CQE"));
+            }
+            if ep != epoch {
                 return Err(StoreError::Corrupt("sp_tweaks load leftover CQE"));
             }
             let i = slot as usize;

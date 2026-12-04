@@ -346,7 +346,10 @@ impl BlockFilterTable {
     /// Idx rows for `start..=end` grouped by segment (one pread each).
     #[doc(hidden)]
     pub fn rows(inner: &Inner, start: Height, end: Height) -> Result<Option<SegRows>, StoreError> {
-        if start > end || inner.locate(end).is_none() {
+        if start > end {
+            return Ok(None);
+        }
+        if inner.locate(end).is_none() {
             return Ok(None);
         }
         let Some((mut si, mut local)) = inner.locate(start) else {

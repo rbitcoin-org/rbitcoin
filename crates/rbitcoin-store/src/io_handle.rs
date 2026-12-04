@@ -841,13 +841,19 @@ pub fn win_xfer(handle: isize, offset: u64, ptr: *mut u8, len: usize, write: boo
                 if unsafe { GetOverlappedResult(h, ovp, &mut got, 1) } == 0 {
                     // SAFETY: reads the Win32 last-error for this thread.
                     let err = unsafe { GetLastError() };
-                    if !write && err == ERROR_HANDLE_EOF {
-                        return 0;
+                    if !write {
+                        if err == ERROR_HANDLE_EOF {
+                            return 0;
+                        }
                     }
                     return -(err as i32);
                 }
-            } else if !write && err == ERROR_HANDLE_EOF {
-                return 0;
+            } else if !write {
+                if err == ERROR_HANDLE_EOF {
+                    return 0;
+                } else {
+                    return -(err as i32);
+                }
             } else {
                 return -(err as i32);
             }

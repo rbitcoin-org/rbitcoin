@@ -138,6 +138,8 @@ fn sh_mphf_write_keys_zero_val_then_rewrite_slots() {
     let s2 = h.slot_for_key16(&k2).unwrap();
     let a = pack8(&ShHeadValue::inline_one(Fk(11))).unwrap();
     let b = pack8(&ShHeadValue::inline_one(Fk(22))).unwrap();
+    h.rewrite_val_slots(&[]).unwrap();
+    assert!(h.get(&k1).unwrap().unwrap().is_empty());
     h.rewrite_val_slots(&[(s1, a), (s2, b)]).unwrap();
     assert_eq!(
         h.get(&k1).unwrap().unwrap(),

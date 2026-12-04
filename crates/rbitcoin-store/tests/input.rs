@@ -392,6 +392,22 @@ fn write_hwm(path: &std::path::Path, logical: u64) {
 }
 
 #[test]
+fn open_rejects_ragged_input_body() {
+    let dir = TempDir::labeled("input-body-size").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    drop(t);
+    let body = dir.path().join("input.body");
+    write_hwm(&body, FILE_HEADER_LEN as u64 + 1);
+    assert!(
+        matches!(
+            Input::open(dir.path()),
+            Err(StoreError::Corrupt("invariant: input.body size"))
+        ),
+        "payload length that is not a multiple of REC_LEN"
+    );
+}
+
+#[test]
 fn append_rejects_n_in_past_u16() {
     let dir = TempDir::labeled("input-wide").unwrap();
     let t = Input::create(dir.path()).unwrap();

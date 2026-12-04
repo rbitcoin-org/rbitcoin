@@ -11345,3 +11345,105 @@ fn rpc_surface_neighborhood_units() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fill_mtp_below_needs_room_and_a_parent() {
+    let (ctx, dir, _) = ctx_from_empty_102();
+    let mut full = vec![1u32; 11];
+    fill_mtp_below(&ctx, &mut full, 102).unwrap();
+    assert_eq!(full, vec![1u32; 11]);
+    let mut genesis = Vec::new();
+    fill_mtp_below(&ctx, &mut genesis, 0).unwrap();
+    assert!(genesis.is_empty());
+    let mut walk = Vec::new();
+    fill_mtp_below(&ctx, &mut walk, 4).unwrap();
+    assert_eq!(walk.len(), 4);
+    let genesis_hash = dispatch(&ctx, "getblockhash", vec![json!(0)]).unwrap();
+    let genesis_hdr = dispatch(&ctx, "getblockheader", vec![genesis_hash, json!(true)]).unwrap();
+    assert_eq!(genesis_hdr["mediantime"], genesis_hdr["time"]);
+    let h4 = dispatch(&ctx, "getblockhash", vec![json!(4)]).unwrap();
+    let hdr4 = dispatch(&ctx, "getblockheader", vec![h4, json!(true)]).unwrap();
+    assert_ne!(hdr4["mediantime"], hdr4["time"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gettxout_mempool_only_when_unconfirmed() {
+    let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let (hex, spend) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 1_000);
+    dispatch(&ctx, "sendrawtransaction", vec![json!(hex)]).unwrap();
+    let tid = hash_hex_display(&spend.compute_txid().to_byte_array());
+    let with_mp = dispatch(
+        &ctx,
+        "gettxout",
+        vec![json!(tid.clone()), json!(0), json!(true)],
+    )
+    .unwrap();
+    assert_eq!(with_mp["confirmations"], 0);
+    let without = dispatch(&ctx, "gettxout", vec![json!(tid), json!(0), json!(false)]).unwrap();
+    assert!(without.is_null());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn submit_reject_reason_maps_each_parent_and_pow_needle() {
+    use rbitcoin_net::NetError;
+    assert_eq!(
+        submit_reject_reason(&NetError::Protocol("unknown parent")),
+        "prev-blk-not-found"
+    );
+    assert_eq!(
+        submit_reject_reason(&NetError::Consensus("BadPrev".into())),
+        "prev-blk-not-found"
+    );
+    assert_eq!(
+        submit_reject_reason(&NetError::Consensus("unexpected previous".into())),
+        "prev-blk-not-found"
+    );
+    assert_eq!(
+        submit_reject_reason(&NetError::Consensus("pow invalid".into())),
+        "high-hash"
+    );
+    assert_eq!(
+        submit_reject_reason(&NetError::Consensus("InvalidPow".into())),
+        "high-hash"
+    );
+    assert_eq!(
+        submit_reject_reason(&NetError::Consensus("high-hash".into())),
+        "high-hash"
+    );
+}
+
+#[test]
+fn network_hash_ps_clamps_height_to_tip() {
+    let (ctx, dir, _hub) = ctx_regtest_hub();
+    dispatch(&ctx, "setmocktime", vec![json!(1_700_000_000)]).unwrap();
+    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    dispatch(&ctx, "setmocktime", vec![json!(1_700_000_100)]).unwrap();
+    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let tip = i64::from(ctx.query.tip_height().unwrap().0);
+    let at_tip = network_hash_ps(&ctx, 120, tip).unwrap();
+    assert_ne!(at_tip, 0.0);
+    assert_eq!(network_hash_ps(&ctx, 120, -1).unwrap(), at_tip);
+    // Low 32 bits of this height are 0, so dropping `height < 0` yields end 0.
+    assert_eq!(network_hash_ps(&ctx, 120, -4_294_967_296).unwrap(), at_tip);
+    let one = network_hash_ps(&ctx, 1, tip).unwrap();
+    assert_ne!(one, 0.0);
+    assert_eq!(network_hash_ps(&ctx, 1, tip + 1).unwrap(), one);
+    let empty = ctx_empty();
+    assert_eq!(network_hash_ps(&empty.0, 120, -1).unwrap(), 0.0);
+    let _ = std::fs::remove_dir_all(&empty.1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn allow_local_miner_signet_needs_op_true_challenge() {
+    let challenge = ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]);
+    let params = rbitcoin_consensus::ChainParams::custom_signet(challenge, 60).unwrap();
+    let (mut ctx, dir, _hub) = ctx_regtest_hub_on(params, 300_000_000);
+    ctx.network = Network::Testnet5;
+    assert!(!allow_local_miner(&ctx));
+    ctx.network = Network::Signet;
+    assert!(allow_local_miner(&ctx));
+    let _ = std::fs::remove_dir_all(&dir);
+}

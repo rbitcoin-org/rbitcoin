@@ -3902,6 +3902,34 @@ async fn http_wait_is_an_active_command_while_it_waits() {
     assert!(ctx.active.lock().unwrap().is_empty(), "the wait left");
 }
 
+#[tokio::test]
+async fn http_wait_stop_flag_returns_before_the_deadline() {
+    let (ctx, _dir) = http_wait_ctx();
+    ctx.stop.store(true, Ordering::SeqCst);
+    let wait = serde_json::json!({ "method": "waitfornewblock", "params": [60_000] });
+    let t0 = Instant::now();
+    assert_eq!(satisfy_http_wait(&ctx, &wait).await, vec![true]);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(1),
+        "stop must end waitfornewblock before the 60s timeout"
+    );
+    let current = format!(
+        "{}0",
+        rbitcoin_rpc::methods::tip_hash_height(&ctx).unwrap().0
+    );
+    let gbt = serde_json::json!({
+        "method": "getblocktemplate",
+        "params": [{ "rules": ["segwit"], "longpollid": current }],
+        "id": 1
+    });
+    let t1 = Instant::now();
+    assert_eq!(satisfy_http_wait(&ctx, &gbt).await, vec![true]);
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(1),
+        "stop must end getblocktemplate longpoll before its deadline"
+    );
+}
+
 /// `mining_getblocktemplate_longpoll.py` sees the request line while the
 /// longpoll waits, and only once.
 #[tokio::test]

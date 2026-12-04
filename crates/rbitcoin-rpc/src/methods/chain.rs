@@ -342,7 +342,10 @@ pub fn target_hex(bits: u32) -> String {
 /// Core `UniValue` `setprecision(16)` defaultfloat. Keeps the 16th significant
 /// digit (`132757073449487.52` prints `132757073449487.5`).
 pub fn format_core_double(v: f64) -> String {
-    if !v.is_finite() || v == 0.0 {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    if v == 0.0 {
         return "0".to_string();
     }
     let neg = v.is_sign_negative();
@@ -523,13 +526,17 @@ pub(crate) fn median_time_past_header(
     let mut times = Vec::with_capacity(11);
     times.push(rec.timestamp);
     let mut fk = rec.prev_fk;
-    while times.len() < 11 && !fk.is_null() {
-        let parent = ctx
-            .query
-            .get_header(fk)
-            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-        times.push(parent.timestamp);
-        fk = parent.prev_fk;
+    while times.len() < 11 {
+        if !fk.is_null() {
+            let parent = ctx
+                .query
+                .get_header(fk)
+                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+            times.push(parent.timestamp);
+            fk = parent.prev_fk;
+        } else {
+            break;
+        }
     }
     Ok(median_time_past_times(
         MedianWindow::new(&times).map_err(|e| rpc_error(ERR_MISC, e))?,
@@ -748,16 +755,20 @@ pub fn fill_mtp_below(
     parent_height: u32,
 ) -> Result<(), Value> {
     let mut h = parent_height;
-    while times.len() < 11 && h > 0 {
-        h -= 1;
-        let Some((_, rec)) = ctx
-            .query
-            .header_at_height(Height(h))
-            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        else {
+    while times.len() < 11 {
+        if h > 0 {
+            h -= 1;
+            let Some((_, rec)) = ctx
+                .query
+                .header_at_height(Height(h))
+                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+            else {
+                break;
+            };
+            times.push(rec.timestamp);
+        } else {
             break;
-        };
-        times.push(rec.timestamp);
+        }
     }
     Ok(())
 }
@@ -778,13 +789,17 @@ pub fn median_time_from_wire(
         {
             times.push(rec.timestamp);
             let mut fk = rec.prev_fk;
-            while times.len() < 11 && !fk.is_null() {
-                let parent = ctx
-                    .query
-                    .get_header(fk)
-                    .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
-                times.push(parent.timestamp);
-                fk = parent.prev_fk;
+            while times.len() < 11 {
+                if !fk.is_null() {
+                    let parent = ctx
+                        .query
+                        .get_header(fk)
+                        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+                    times.push(parent.timestamp);
+                    fk = parent.prev_fk;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -1725,13 +1740,14 @@ pub(crate) fn lookup_utxos_pinned(
         };
         let coins = read_utxos_at_view(ctx, &view.chain, outpoints, include_mempool)
             .map_err(UtxoLookupError::Rpc)?;
-        if view.still_current(&ctx.query).map_err(misc)?
-            && rbitcoin_net::require_settled(ctx.mempool.as_deref(), settle0).is_ok()
-        {
-            return Ok(PinnedUtxoBatch {
-                view: view.chain,
-                coins,
-            });
+        let current = view.still_current(&ctx.query).map_err(misc)?;
+        if current {
+            if rbitcoin_net::require_settled(ctx.mempool.as_deref(), settle0).is_ok() {
+                return Ok(PinnedUtxoBatch {
+                    view: view.chain,
+                    coins,
+                });
+            }
         }
         last_error = "chain view moved";
     }

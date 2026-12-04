@@ -144,7 +144,13 @@ impl MphfHead {
         }
         let len = u64::from(n).saturating_mul(8);
         let path = val_path(&self.base);
-        if words.is_empty() || len == 0 {
+        if words.is_empty() {
+            self.val_file
+                .durable_sync_data()
+                .map_err(|e| StoreError::io(&path, e))?;
+            return Ok(());
+        }
+        if len == 0 {
             self.val_file
                 .durable_sync_data()
                 .map_err(|e| StoreError::io(&path, e))?;

@@ -222,7 +222,10 @@ impl SortedHead {
         &self,
         key: &ShHeadKey,
     ) -> Result<Option<(u64, [u8; SH_HEAD_SLOT_SIZE])>, StoreError> {
-        if self.count == 0 || self.idx.is_empty() {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        if self.idx.is_empty() {
             return Ok(None);
         }
         let i = match self.idx.binary_search_by(|probe| probe.0.cmp(key)) {

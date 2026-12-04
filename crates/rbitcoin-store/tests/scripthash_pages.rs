@@ -487,4 +487,8 @@ fn split_last_chunk_keeps_an_exact_extent_page() {
     let (start, end) = *chunks.last().unwrap();
     assert!(end - start < 4100);
     assert!(end - start <= SH_PAGE_EXTENT_STREAM_MAX);
+    let small = vec![Fk(1), Fk(2)];
+    let mut one = vec![(0, small.len())];
+    split_last_chunk_for_extent(&small, &mut one);
+    assert_eq!(one, vec![(0, 2)]);
 }

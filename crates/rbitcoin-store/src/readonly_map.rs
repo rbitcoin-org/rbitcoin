@@ -144,7 +144,10 @@ pub fn map_readonly(file: &File, len: usize) -> std::io::Result<*mut u8> {
 #[cfg(unix)]
 #[doc(hidden)]
 pub fn unmap(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() {
+        return;
+    }
+    if len == 0 {
         return;
     }
     // SAFETY: `ptr`/`len` came from `map_readonly` for this mapping.
