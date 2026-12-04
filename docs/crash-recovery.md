@@ -377,8 +377,10 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
 - **Kill-safe without chain walks:** `scripthash.include_hwm` (and SEAL) advance
   only after the SH tables sync. Open re-queues every height above the highest
   one whose creates are all ≤ that floor. Replay is idempotent: per scripthash,
-  append skips each `fk ≤` the last fk its head or last page already holds.
-  Hot path only appends + maintains heads in RAM.
+  forward appends (`min_fk ≥` tail) check only the head or last page and skip
+  each `fk ≤` that tail, while a reconnected create below the stored tail skips
+  FKs already present and copy-on-write rewrites the sorted list only when a
+  lower FK is missing. Hot path only appends + maintains heads in RAM.
 - Creates for unstrong / above-tip txs are **invisible** via `is_confirmed_strong`.
 - Append: one batch packs every key before it writes a slab. Packing does
   not mark. The commit marks, then writes. A batch that reuses a free
@@ -404,6 +406,27 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
   A non-suffix unlink writes the replacement, syncs those bytes and the new
   heads once for the whole disconnect, then frees the old pages.
   A full-list unlink does not sync the empty head until the tip shrink is durable.
+  Once the tip shrink is durable, disconnect clamps `SEAL` (synced with its
+  parent directory), `scripthash.include_hwm`, and the in-memory
+  `applied_max_fk` down to the surviving confirmed chain's max `create_fk`
+  (`SEAL` first, so a crash at zero cannot fall back to a higher `SEAL`).
+  Watermark reads on the clamp path are fallible: a read or write error holds
+  `scripthash.dirty` and marks the index degraded rather than failing the
+  disconnect. `recover_sh_writebehind` applies the same clamp at open whenever
+  a durable head's watermark sits in `(fence_max_connected_fk, txs.count()]`,
+  closing any crash window before or between the clamp writes while still
+  leaving watermarks past `txs.count()` for `discard_unproven_scripthash_head`
+  to wipe (which checks `max(include_hwm, SEAL, collected) > txs.count()`).
+  Disconnecting with `--sh-index` off while a durable head exists on disk
+  persists `scripthash.degraded` before the tip shrink so chain-only restarts
+  keep SH files untouched while re-enabling `--sh-index` wipes and rebuilds
+  from Class A instead of trusting stale postings or watermarks. Reconnecting an
+  archived block with lower create fks therefore remains above the durable
+  floor until write-behind applies and syncs it, `put_create_batch_append`
+  copy-on-write merges a missing lower create fk below a higher stored tail
+  (such as a materialized orphan), `sh_covers_tip` compares that floor against
+  the confirmed chain's max `create_fk`, and tip-ready finalization derives
+  `sh_indexed_through` from that floor under `sh.appender`.
 - A scripthash fault does not stop the chain and does not need a reindex. A `Corrupt` or I/O error from a
   disconnect's unlink batch, from a write-behind append, or from a history, listunspent or count read of a
   torn key marks the index **degraded** (a write-behind error that is not the SH tables', such as the Class C

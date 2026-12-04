@@ -349,7 +349,9 @@ impl Query {
                 .reason
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(reason.to_owned());
-            let path = self.sh_degraded_marker();
+        }
+        let path = self.sh_degraded_marker();
+        if first || !path.exists() {
             if let Err(e) = rbitcoin_store::file::write_synced_tmp_rename(&path, reason.as_bytes())
             {
                 rbitcoin_log::error!(
@@ -628,7 +630,7 @@ impl Query {
             let _commit = self.lock_tip_commit()?;
             let appender = self.sh.appender.lock().unwrap();
             self.sh_run.refresh_seal();
-            self.sync_sh_seal_from_include_hwm()?;
+            self.sync_sh_seal_from_include_hwm_locked()?;
             self.sync_sh_publish()?;
             // Re-arm while still degraded: readers are admitted only once
             // the heights after the collect are in the RAM head, and the
