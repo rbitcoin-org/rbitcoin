@@ -27,6 +27,13 @@ pub(crate) const GUARD_DIR: &str = "guard";
 
 /// Forward images for `confirmed[]`, `header_txs_*`, and `strong_tx`.
 pub const CLASS_C_MARK: &str = "guard/class_c";
+/// The files a [`CLASS_C_MARK`] names: the Class C tables.
+pub(crate) const CLASS_C_FILES: [&str; 4] = [
+    "confirmed.body",
+    "header_txs_first.body",
+    "header_txs_count.body",
+    "strong_tx.body",
+];
 /// Empty flag: the first `header.body` append may not be in `header.head`.
 pub const HEADER_BODY_MARK: &str = "guard/header.body";
 /// Forward images for one `header.head` generation.

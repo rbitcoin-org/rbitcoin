@@ -196,6 +196,9 @@ The start refuses:
   table's;
 - a symlinked `store/`, or `meta`, a table, `spent.body`, or `store.secret`
   that is a symlink or has more than one hard link;
+- a `guard/class_c` that names a file other than the four Class C tables
+  (`confirmed.body`, `header_txs_first.body`, `header_txs_count.body`,
+  `strong_tx.body`), or a `store/assumehot` that is not a regular file;
 - a copy taken mid-adoption: `store.secret.old`, `store.secret.next`,
   `assumehot.ahead`, `assumehot.seal`, or an `assumehot` marker this
   datadir did not start;
@@ -218,8 +221,8 @@ listener shows the running stage.
 
 | Step | What it does |
 |------|--------------|
-| Reset | Deletes everything in `store/` except the 17 Class A and Class C tables it checks, `spent.body` (cut to its header), `store.secret` and the adoption's own files (`assumehot`, `assumehot.ahead`, `store.secret.old`, `store.secret.next`). `tip_seal` moves to `assumehot.seal`, so a restart that names another block is held to the same seal; the finish removes it. `guard/` goes too: its `class_c` images were restored before the reset, and its other marks guard files the reset rebuilds. The heads, spends, strong bits, and txstat are reset or rebuilt; filters and tweaks are removed; the scripthash index is rebuilt under `--sh-index`. |
-| Re-key (`assumehot rekey`) | Moves `store.secret` aside to `store.secret.old`, writes a new key to `store.secret.next`, then XORs every script and witness region of `txout.body` and `seqsigwit.body` with the old key and then the new one. |
+| Reset | Moves the copied `store.secret` aside to `store.secret.old` first, so a start stopped in the reset leaves a store no release opens without the flag. Then deletes everything in `store/` except the 17 Class A and Class C tables it checks, `spent.body` (cut to its header), and the adoption's own files (`assumehot`, `assumehot.ahead`, `store.secret.old`, `store.secret.next`). `tip_seal` moves to `assumehot.seal`, so a restart that names another block is held to the same seal; the finish removes it. `guard/` goes too: its `class_c` images were restored before the reset, and its other marks guard files the reset rebuilds. The heads, spends, strong bits, and txstat are reset or rebuilt; filters and tweaks are removed; the scripthash index is rebuilt under `--sh-index`. |
+| Re-key (`assumehot rekey`) | Writes a new key to `store.secret.next`, then XORs every script and witness region of `txout.body` and `seqsigwit.body` with the old key and then the new one. |
 | Walk (`assumehot walk`) | Reads from genesis to `BLOCKHASH`. Checks each header hash, proof of work, and difficulty, and each block's txids, merkle root, and witness commitment. Each input must spend an output created earlier on that chain. Every other stored header gets the same header checks on its own parent, and is refused if it fails. Its body gets the same body and input checks on its own chain; a body that fails is dropped, as a running node drops one that fails its merkle check, and IBD fetches that block again if it needs it. |
 | Cut | Moves the tip down to `BLOCKHASH` if the copy ran further. The blocks above it stay as a checked side branch. |
 | Replay | Writes the spends for heights 1 through `BLOCKHASH`. |
@@ -239,8 +242,9 @@ key moves to `store.secret.old`; the re-key writes the new one to
 older release refuses the store too. Do not wipe such a store: restart
 with the flag. The finish renames `store.secret.next` to `store.secret`
 and then removes the marker. A crash between the two leaves a finished
-store; the next start with the flag removes the marker. The node never serves a copy the walk
-has not finished.
+store that this release still opens only with the flag; the next start
+with it runs the replay again and removes the marker. The node never serves
+a copy the walk has not finished.
 
 A source may hold transactions no stored header names: a running node
 keeps them when it drops a body that failed its checks. The adoption keeps

@@ -161,11 +161,8 @@ pub struct Marker {
 
 impl Marker {
     pub fn load(store_dir: &Path) -> Result<Option<Self>, StoreError> {
-        let path = store_dir.join(MARKER_NAME);
-        let raw = match std::fs::read(&path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(StoreError::io(&path, e)),
+        let Some(raw) = read_own_file(&store_dir.join(MARKER_NAME), MARKER_LEN)? else {
+            return Ok(None);
         };
         if raw.len() != MARKER_LEN || raw[0..8] != *MARKER_MAGIC {
             return Err(StoreError::Corrupt("store/assumehot does not parse"));
@@ -203,6 +200,24 @@ impl Marker {
 
 fn refuse(why: impl std::fmt::Display) -> StoreError {
     StoreError::Layout(format!("assumehot: {why}"))
+}
+
+/// One of adoption's own small files, or `None` when it is absent. A copy
+/// can put anything at the name, and opening a FIFO for reading blocks, so
+/// anything but a regular file is refused before the open. The read stops
+/// one byte past `len`, enough to see a file of the wrong length.
+fn read_own_file(path: &Path, len: usize) -> Result<Option<Vec<u8>>, StoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(refuse(format!("{} is not a regular file", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StoreError::io(path, e)),
+    }
+    let file = std::fs::File::open(path).map_err(|e| StoreError::io(path, e))?;
+    let mut raw = Vec::with_capacity(len + 1);
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, len as u64 + 1), &mut raw)
+        .map_err(|e| StoreError::io(path, e))?;
+    Ok(Some(raw))
 }
 
 /// Refuse a copied store adoption cannot fit: another schema, a cold split,
@@ -297,28 +312,25 @@ pub fn refuse_unadoptable(store_dir: &Path) -> Result<(), StoreError> {
 /// the other marks, whose files it rebuilds.
 fn restore_torn_pages(store_dir: &Path) -> Result<(), StoreError> {
     // Restore removes the mark, and writes or creates each file it names.
+    // The Class C writer names only its own tables, so a copy whose mark
+    // names any other file (an adoption file, a Class A stem, a path into a
+    // linked directory) was not left by it.
     refuse_linked_dir(&store_dir.join(crate::page_guard::GUARD_DIR))?;
     let class_c = store_dir.join(crate::page_guard::CLASS_C_MARK);
     for name in crate::page_guard::marked_files(&class_c)? {
-        refuse_escaping_name(store_dir, &name)?;
+        if !crate::page_guard::CLASS_C_FILES.contains(&name.as_str()) {
+            return Err(refuse(format!(
+                "{} names {name}, which is not a Class C table",
+                class_c.display()
+            )));
+        }
+        refuse_shared_if_present(&store_dir.join(&name))?;
     }
     crate::page_guard::restore_store_group(store_dir, crate::page_guard::CLASS_C_MARK)?;
     for name in crate::class_a_legacy::STEMS {
         refuse_shared_if_present(&store_dir.join(name))?;
     }
     crate::class_a_legacy::replay_and_drop(store_dir, store_dir)
-}
-
-/// A mark names one or two plain parts under `store/`. A symlinked parent
-/// would carry the restore's write, or the file it creates, out of the copy.
-fn refuse_escaping_name(store_dir: &Path, name: &str) -> Result<(), StoreError> {
-    let path = store_dir.join(name);
-    let mut parent = path.parent();
-    while let Some(dir) = parent.filter(|dir| *dir != store_dir) {
-        refuse_linked_dir(dir)?;
-        parent = dir.parent();
-    }
-    refuse_shared_if_present(&path)
 }
 
 fn refuse_linked_dir(dir: &Path) -> Result<(), StoreError> {
@@ -606,11 +618,8 @@ pub struct Done {
 
 /// The adoption that finished in this `store/`, if one did.
 pub fn done(store_dir: &Path) -> Result<Option<Done>, StoreError> {
-    let path = store_dir.join(DONE_NAME);
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(StoreError::io(&path, e)),
+    let Some(raw) = read_own_file(&store_dir.join(DONE_NAME), DONE_LEN)? else {
+        return Ok(None);
     };
     if raw.len() != DONE_LEN || raw[0..8] != *DONE_MAGIC {
         return Err(StoreError::Corrupt("store/assumehot.done does not parse"));
@@ -622,16 +631,15 @@ pub fn done(store_dir: &Path) -> Result<Option<Done>, StoreError> {
     Ok(Some(Done { hash, nonce }))
 }
 
-/// An open that is not the adoption, of a store mid-adoption: there is no
-/// `store.secret` yet, and the store must not be wiped for it.
+/// An open that is not the adoption, of a store mid-adoption. Until
+/// [`finish`] there is no `store.secret`; past its rename there is, but the
+/// marker still names the step a restart finishes. Either way the store must
+/// not be wiped or written for it.
 pub(crate) fn refuse_unflagged_open(store_dir: &Path) -> Result<(), StoreError> {
-    if secret_path(store_dir).exists() {
-        return Ok(());
-    }
     match Marker::load(store_dir)? {
         Some(m) => Err(refuse(format!(
-            "{} is adopting {} (step {}), so it has no store.secret yet. Do not wipe it: \
-             restart the node with --assumehot {}",
+            "{} is adopting {} (step {}). Do not wipe it: restart the node with \
+             --assumehot {}",
             store_dir.display(),
             rbitcoin_primitives::display_hash_hex(m.hash),
             m.step.as_str(),

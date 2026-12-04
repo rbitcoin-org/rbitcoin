@@ -590,6 +590,16 @@ fn a_store_mid_adoption_opens_only_for_the_adoption() {
         store_files(&dst) == before,
         "the refused open wrote the store"
     );
+    // A table opened alone checks before it writes too.
+    let why = match rbitcoin_store::tx_table::TxTable::open_tiny(&dst.join("store")) {
+        Ok(_) => panic!("a table opened alone opened the store"),
+        Err(e) => e.to_string(),
+    };
+    assert!(why.contains("--assumehot"), "{why}");
+    assert!(
+        store_files(&dst) == before,
+        "the refused table open wrote the store"
+    );
     patch(&dst, "header.body", at, &original);
 
     // The marker moved to the walk before the re-key's files went.
@@ -612,6 +622,89 @@ fn a_store_mid_adoption_opens_only_for_the_adoption() {
     }
     assert_serves_source_through(&handle.query, TIP);
     handle.shutdown().unwrap();
+}
+
+/// `finish` renamed `store.secret.next` to `store.secret` and stopped
+/// before the marker, still at the replay, went. Only the adoption opens
+/// that store, and its restart finishes without a second re-key.
+#[test]
+fn a_stop_in_the_finish_finishes_on_restart() {
+    let dst = copy_datadir("assumehot-finish-stop");
+    let fk = source().header_fk[49];
+    let at = header_at(fk, NONCE_AT);
+    let original = std::fs::read(dst.join("store/header.body")).unwrap()
+        [at as usize..at as usize + 4]
+        .to_vec();
+    patch(&dst, "header.body", at, &[0xff; 4]);
+    refusal(&dst, hash_at(TIP));
+    patch(&dst, "header.body", at, &original);
+    let store_dir = dst.join("store");
+    let mut marker = rbitcoin_store::assumehot::Marker::load(&store_dir)
+        .unwrap()
+        .expect("the walk left the marker");
+    marker.step = rbitcoin_store::assumehot::Step::Replay;
+    marker.height = Some(TIP);
+    marker.store(&store_dir).unwrap();
+    std::fs::rename(
+        store_dir.join("store.secret.next"),
+        store_dir.join("store.secret"),
+    )
+    .unwrap();
+    let next = secret(&dst);
+
+    std::fs::remove_dir_all(store_dir.join("tx.head")).unwrap();
+    let before = store_files(&dst);
+    let why = match Query::open_or_create_tiny(&store_dir) {
+        Ok(_) => panic!("an open that is not the adoption opened the store"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        why.contains(&format!("--assumehot {}", display(hash_at(TIP)))),
+        "{why}"
+    );
+    assert!(
+        store_files(&dst) == before,
+        "the refused open wrote the store"
+    );
+
+    let handle = run_node(adopting(&dst, hash_at(TIP))).expect("finish the replay");
+    assert_eq!(secret(&dst), next, "no second re-key");
+    for gone in ["assumehot", "store.secret.next", "assumehot.seal"] {
+        assert!(!store_dir.join(gone).exists(), "{gone}");
+    }
+    assert_serves_source_through(&handle.query, TIP);
+    handle.shutdown().unwrap();
+}
+
+/// Opening a FIFO for reading blocks until a writer comes. A copy can put
+/// one at the marker's name, and every start reads the marker.
+#[cfg(unix)]
+#[test]
+fn refuses_a_marker_that_is_not_a_file() {
+    let dst = copy_datadir("assumehot-fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(dst.join("store/assumehot"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = plain(&dst);
+    std::thread::spawn(move || {
+        let _ = tx.send(
+            run_node(cfg)
+                .map(|h| h.shutdown())
+                .err()
+                .map(|e| e.to_string()),
+        );
+    });
+    let why = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the start blocked on the marker")
+        .expect("the start did not refuse");
+    assert!(
+        why.contains("assumehot") && why.contains("not a regular file"),
+        "{why}"
+    );
 }
 
 /// Files only an adoption writes, arriving with the copy, would steer the
@@ -672,6 +765,34 @@ fn refuses_a_store_that_shares_files_with_another() {
     assert_untouched(&linked);
 }
 
+/// The Class C writer marks only its own four tables. A copied mark that
+/// names another file would have the restore create it, past the check that
+/// refuses adoption files arriving with the copy.
+#[test]
+fn refuses_a_class_c_mark_naming_another_file() {
+    for name in ["store.secret.old", "assumehot.ahead", "txout.body"] {
+        let dst = copy_datadir("assumehot-guard-name");
+        rbitcoin_store::page_guard::arm_store_group(
+            &dst.join("store"),
+            rbitcoin_store::page_guard::CLASS_C_MARK,
+            &[(name, 0, &[0x5a; 4096])],
+        )
+        .unwrap();
+        let before = std::fs::read(dst.join("store").join(name)).ok();
+        let why = refusal(&dst, hash_at(TIP));
+        assert!(
+            why.contains(name) && why.contains("Class C"),
+            "{name}: {why}"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("store").join(name)).ok(),
+            before,
+            "{name}"
+        );
+        assert_untouched(&dst);
+    }
+}
+
 /// Symlinks in the copy would carry the restore's writes out of it.
 #[cfg(unix)]
 #[test]
@@ -688,7 +809,7 @@ fn refuses_a_store_that_links_out_of_itself() {
     )
     .unwrap();
     let why = refusal(&linked, hash_at(TIP));
-    assert!(why.contains("sub") && why.contains("symlink"), "{why}");
+    assert!(why.contains("sub/escape"), "{why}");
     assert!(!outside.join("escape").exists());
     assert_untouched(&linked);
 

@@ -1797,6 +1797,10 @@ impl TxTable {
         opts: HeadOpenOpts,
         store: Option<OpenedFromStore>,
     ) -> Result<Self, StoreError> {
+        if store.is_none() {
+            // Before any write: `Store::open_layout` checks before its own.
+            crate::assumehot::refuse_unflagged_open(dir)?;
+        }
         crate::class_a_legacy::replay_and_drop(dir, seqsigwit_dir)?;
         crate::store::rename_legacy_inwit_files(dir)?;
         crate::store::rename_legacy_input_files(dir)?;
@@ -1988,12 +1992,8 @@ impl TxTable {
         };
         let secret = match store {
             Some(s) if s.adopting => crate::assumehot::adopting_secret(dir)?,
-            // `Store::open_layout` refused a store mid-adoption before writing.
-            Some(_) => crate::store_secret::StoreSecret::load_existing(dir)?,
-            None => {
-                crate::assumehot::refuse_unflagged_open(dir)?;
-                crate::store_secret::StoreSecret::load_existing(dir)?
-            }
+            // A store mid-adoption was refused before the first write.
+            Some(_) | None => crate::store_secret::StoreSecret::load_existing(dir)?,
         };
         let spend_pages = open_spend_delta(dir, &spent, store.map(|s| s.schema))?;
         let t = Self {
