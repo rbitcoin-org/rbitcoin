@@ -2165,6 +2165,52 @@ fn get_outs_by_range_batch_skips_extend_when_need_in_first_page() {
 }
 
 #[test]
+fn get_outs_by_range_batch_parallel_decode_preserves_order_and_values() {
+    let dir = tempfile_dir("range-par-decode");
+    let t = create_tiny(&dir);
+    let n = 160usize;
+    let batch: Vec<_> = (0..n)
+        .map(|i| {
+            let mut txid = [0u8; 32];
+            txid[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            let tx = TxRecord {
+                txid,
+                version: 2,
+                locktime: i as u32,
+                input_count: 1,
+                output_count: 2,
+            };
+            let inputs = vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])];
+            let outputs = vec![
+                OutputRecord::unspent(1_000 + i as u64, vec![0x51, (i & 0xff) as u8]),
+                OutputRecord::unspent(2_000 + i as u64, vec![0x52]),
+            ];
+            (tx, inputs, outputs)
+        })
+        .collect();
+    let fks = t.put_full_batch_indexed(&batch, true).unwrap();
+    let jobs: Vec<_> = fks
+        .iter()
+        .enumerate()
+        .map(|(i, &fk)| {
+            let range = t.body_range(fk).unwrap();
+            (fk, range, batch[i].0.txid, 2u32, vec![0u32])
+        })
+        .collect();
+    let (rows, _, _, _) = t.get_outs_by_range_batch(&jobs).unwrap();
+    assert_eq!(rows.len(), n);
+    for (i, row) in rows.iter().enumerate() {
+        let (got, live, _) = row.as_ref().expect("parallel decoded row");
+        assert_eq!(got.txid, batch[i].0.txid);
+        assert_eq!(got.locktime, i as u32);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, 0);
+        assert_eq!(live[0].1.value, 1_000 + i as u64);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn head_primary_slot_stable_and_ordered() {
     let dir = std::env::temp_dir().join(format!(
         "rbitcoin-tx-slot-{}",

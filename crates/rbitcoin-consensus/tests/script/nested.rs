@@ -750,7 +750,10 @@ fn try_nested_matching_hash_enters_witness_verify() {
     )
     .expect("nested")
     .expect_err("pubkey hash");
-    assert!(format!("{err}").contains("p2wpkh pubkey hash"), "{err}");
+    assert!(
+        matches!(&err, rbitcoin_consensus::ConsensusError::Script(reason) if reason.contains("p2wpkh pubkey hash")),
+        "{err}"
+    );
 
     // Legacy OP_TRUE redeem succeeds (require_true_top path).
     let redeem = vec![0x51]; // OP_TRUE
@@ -797,4 +800,101 @@ fn try_nested_matching_hash_enters_witness_verify() {
 #[test]
 fn push_only_scan_rejects_a_truncated_script() {
     assert!(!Script::from_bytes(&[0x4e, 0x01]).is_push_only());
+}
+
+#[test]
+fn try_p2sh_nested_segwit_direct_matches_general_path() {
+    let keyhash = [0x11u8; 20];
+    let mut redeem = vec![0x00, 0x14];
+    redeem.extend_from_slice(&keyhash);
+    let spk = p2sh_spk(&redeem);
+
+    let mut ss = vec![22u8];
+    ss.extend_from_slice(&redeem);
+    let mut tx = dummy_tx();
+    tx.input[0].script_sig = ScriptBuf::from_bytes(ss);
+    tx.input[0].witness = Witness::from_slice(&[&[0x30][..], &[0x02; 33][..]]);
+
+    // Witness inactive -> None so caller falls through to legacy P2SH.
+    let job_no_wit = job_for(tx.clone(), spk.clone(), false);
+    let pre = rbitcoin_consensus::TxScriptPrecompute::from_tx(&job_no_wit.tx);
+    let (amt, spk_bytes) = spent(&job_no_wit);
+    assert!(try_p2sh_nested_segwit_direct(
+        &job_no_wit,
+        job_no_wit.inputs().next().unwrap(),
+        &job_no_wit.tx,
+        &pre,
+        amt,
+        &spk_bytes,
+    )
+    .is_none());
+
+    // Witness active -> direct path verifies redeem hash and dispatches P2WPKH.
+    let job_wit = job_for(tx.clone(), spk.clone(), true);
+    let pre = rbitcoin_consensus::TxScriptPrecompute::from_tx(&job_wit.tx);
+    let (amt, spk_bytes) = spent(&job_wit);
+    let err = try_p2sh_nested_segwit_direct(
+        &job_wit,
+        job_wit.inputs().next().unwrap(),
+        &job_wit.tx,
+        &pre,
+        amt,
+        &spk_bytes,
+    )
+    .expect("canonical P2SH-P2WPKH hits direct path")
+    .expect_err("wrong pubkey hash");
+    assert!(
+        matches!(&err, rbitcoin_consensus::ConsensusError::Script(reason) if reason.contains("p2wpkh pubkey hash")),
+        "{err}"
+    );
+
+    // All-zero witness program must still return EVAL_FALSE identically.
+    let mut zero_redeem = vec![0x00, 0x14];
+    zero_redeem.extend_from_slice(&[0u8; 20]);
+    let mut ss_zero = vec![22u8];
+    ss_zero.extend_from_slice(&zero_redeem);
+    let mut tx_zero = dummy_tx();
+    tx_zero.input[0].script_sig = ScriptBuf::from_bytes(ss_zero);
+    let job_zero = job_for(tx_zero, p2sh_spk(&zero_redeem), true);
+    let pre_z = rbitcoin_consensus::TxScriptPrecompute::from_tx(&job_zero.tx);
+    let (amt_z, spk_z) = spent(&job_zero);
+    let err_z = try_p2sh_nested_segwit_direct(
+        &job_zero,
+        job_zero.inputs().next().unwrap(),
+        &job_zero.tx,
+        &pre_z,
+        amt_z,
+        &spk_z,
+    )
+    .expect("canonical zero-program hits direct path")
+    .expect_err("all-zero program fails EVAL_FALSE");
+    assert!(
+        matches!(&err_z, rbitcoin_consensus::ConsensusError::Script(reason) if reason.contains("EVAL_FALSE")),
+        "{err_z}"
+    );
+
+    // Canonical P2SH-P2WSH hits direct path.
+    let mut wsh_redeem = vec![0x00, 0x20];
+    wsh_redeem.extend_from_slice(&[0x22u8; 32]);
+    let mut ss_wsh = vec![34u8];
+    ss_wsh.extend_from_slice(&wsh_redeem);
+    let mut tx_wsh = dummy_tx();
+    tx_wsh.input[0].script_sig = ScriptBuf::from_bytes(ss_wsh);
+    let job_wsh = job_for(tx_wsh, p2sh_spk(&wsh_redeem), true);
+    let pre_w = rbitcoin_consensus::TxScriptPrecompute::from_tx(&job_wsh.tx);
+    let (amt_w, spk_w) = spent(&job_wsh);
+    let err_w = try_p2sh_nested_segwit_direct(
+        &job_wsh,
+        job_wsh.inputs().next().unwrap(),
+        &job_wsh.tx,
+        &pre_w,
+        amt_w,
+        &spk_w,
+    )
+    .expect("canonical P2SH-P2WSH hits direct path")
+    .expect_err("empty witness fails p2wsh");
+    assert!(
+        matches!(&err_w, rbitcoin_consensus::ConsensusError::Script(reason) if reason.contains("p2wsh empty witness")),
+        "{err_w}"
+    );
 }

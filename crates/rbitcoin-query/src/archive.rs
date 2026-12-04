@@ -16,7 +16,8 @@
 use super::*;
 use rbitcoin_store::{
     encode_seqsigwit_with_secret, encode_txout_meta_and_outs, encode_unspent_output_into_secret,
-    encode_wire_seqsigwit_input, seqsigwit_input_len_upper, InputEdge, PackedCreate,
+    encode_wire_seqsigwit_input, seqsigwit_input_len_upper, FlatInputEdges, InputEdge,
+    PackedCreate,
 };
 use std::sync::{Arc, Mutex};
 
@@ -182,31 +183,29 @@ impl PackedBlockOuts {
 /// clones one when it is built). The blob then lives as long as the pins.
 #[doc(hidden)]
 pub struct WireShared {
-    block: Mutex<Option<Arc<bitcoin::Block>>>,
+    block: arc_swap::ArcSwapOption<bitcoin::Block>,
+    release_lock: Mutex<()>,
     outs: std::sync::OnceLock<Arc<PackedBlockOuts>>,
 }
 
 impl WireShared {
     fn new(block: Arc<bitcoin::Block>) -> Arc<Self> {
         Arc::new(Self {
-            block: Mutex::new(Some(block)),
+            block: arc_swap::ArcSwapOption::from(Some(block)),
+            release_lock: Mutex::new(()),
             outs: std::sync::OnceLock::new(),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<bitcoin::Block>>> {
-        self.block.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Run `f` on a cloned block `Arc`. The mutex is not held across `f`, so
-    /// txout and seqsigwit encode do not stall a reader of this block.
+    /// Run `f` on the live wire block without taking a mutex or cloning the `Arc`.
     fn with_block<R>(&self, f: impl FnOnce(&bitcoin::Block) -> R) -> Option<R> {
-        let block = self.clone_block()?;
-        Some(f(&block))
+        let guard = self.block.load();
+        let block = guard.as_deref()?;
+        Some(f(block))
     }
 
     fn clone_block(&self) -> Option<Arc<bitcoin::Block>> {
-        self.lock().clone()
+        self.block.load_full()
     }
 
     /// Blob if commit has published it, otherwise the decoded block.
@@ -223,29 +222,26 @@ impl WireShared {
         self.sealed().map(WireBytes::Outs)
     }
 
-    /// Copy this block's outputs outside the lock, then publish the blob and
-    /// drop the decoded block. A reader waits only for that pointer update.
+    /// Copy this block's outputs outside any reader path, then publish the blob
+    /// and drop the decoded block.
     ///
     /// Idempotent. Pins of one block share this value, so the first call
-    /// publishes and the rest only clear an already-empty slot.
+    /// publishes and the rest return on the lock-free fast path.
     fn release(&self) {
-        let block = {
-            let mut guard = self.lock();
-            if self.outs.get().is_some() {
-                *guard = None;
-                return;
-            }
-            let Some(block) = guard.clone() else {
-                return;
-            };
-            block
+        if self.outs.get().is_some() && self.block.load().is_none() {
+            return;
+        }
+        let _g = self.release_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.outs.get().is_some() {
+            self.block.store(None);
+            return;
+        }
+        let Some(block) = self.block.load_full() else {
+            return;
         };
         let packed = Arc::new(PackedBlockOuts::from_block(&block));
-        let mut guard = self.lock();
-        if self.outs.get().is_none() {
-            let _ = self.outs.set(packed);
-        }
-        *guard = None;
+        let _ = self.outs.set(packed);
+        self.block.store(None);
     }
 
     fn sealed(&self) -> Option<&PackedBlockOuts> {
@@ -261,7 +257,7 @@ enum WireBytes<'a> {
 impl std::fmt::Debug for WireShared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WireShared")
-            .field("block", &self.lock().is_some())
+            .field("block", &self.block.load().is_some())
             .field("outs", &self.outs.get().is_some())
             .finish()
     }
@@ -347,6 +343,13 @@ impl CreatePinInner {
     pub fn release_wire_block(&self) {
         if let Self::Wire { shared, .. } = self {
             shared.release();
+        }
+    }
+
+    pub(crate) fn wire_shared_ref(&self) -> Option<&Arc<WireShared>> {
+        match self {
+            Self::Wire { shared, .. } => Some(shared),
+            Self::Records { .. } => None,
         }
     }
 
@@ -496,8 +499,8 @@ impl PackedCreate for CreatePinInner {
             Self::Records { outs, .. } => outs.iter().map(|o| o.encoded_len()).sum(),
             Self::Wire {
                 shared, tx_index, ..
-            } => match shared.bytes() {
-                Some(WireBytes::Outs(blob)) => {
+            } => {
+                if let Some(blob) = shared.sealed() {
                     let (start, end) = blob.output_range(*tx_index).unwrap_or((0, 0));
                     blob.script_at
                         .get(start..end)
@@ -507,19 +510,27 @@ impl PackedCreate for CreatePinInner {
                                 .sum()
                         })
                         .unwrap_or(0)
+                } else {
+                    shared
+                        .with_block(|block| {
+                            block
+                                .txdata
+                                .get(*tx_index as usize)
+                                .map(|tx| {
+                                    tx.output
+                                        .iter()
+                                        .map(|o| {
+                                            OutputRecord::encoded_len_for_script(
+                                                o.script_pubkey.len(),
+                                            )
+                                        })
+                                        .sum()
+                                })
+                                .unwrap_or(0)
+                        })
+                        .unwrap_or(0)
                 }
-                Some(WireBytes::Block(block)) => block
-                    .txdata
-                    .get(*tx_index as usize)
-                    .map(|tx| {
-                        tx.output
-                            .iter()
-                            .map(|o| OutputRecord::encoded_len_for_script(o.script_pubkey.len()))
-                            .sum()
-                    })
-                    .unwrap_or(0),
-                None => 0,
-            },
+            }
         };
         16 + TxRecord::BODY_META_LEN + scripts
     }
@@ -899,7 +910,6 @@ pub struct PlanIn {
 pub struct PlanRow {
     pub tx_fk: Fk,
     pub tx: TxRecord,
-    pub ins: Vec<PlanIn>,
     pub block: Arc<bitcoin::Block>,
     pub tx_index: u32,
 }
@@ -947,7 +957,11 @@ pub fn collect_plan_need_external(
         }
     }
     for row in work {
-        for inp in row.ins.iter() {
+        let Some(tx_wire) = row.block.txdata.get(row.tx_index as usize) else {
+            continue;
+        };
+        for txin in &tx_wire.input {
+            let inp = plan_in_from_txin(txin);
             if inp.is_coinbase || inp.prev_txid == [0u8; 32] {
                 continue;
             }
@@ -1321,8 +1335,19 @@ pub fn edge_of(parent: Fk, vout: u32) -> InputEdge {
 }
 
 #[doc(hidden)]
-pub fn commit_input_edge_rows(plan: &ArchiveWritePlan) -> Result<Vec<Vec<InputEdge>>, StoreError> {
-    let mut rows = Vec::with_capacity(plan.packed.len());
+pub fn commit_input_edge_rows(plan: &ArchiveWritePlan) -> Result<FlatInputEdges, StoreError> {
+    let total_edges: usize = plan
+        .packed
+        .iter()
+        .map(|(pin, ins)| {
+            if pin.wire_tx_index().is_some() {
+                pin.tx().input_count as usize
+            } else {
+                ins.len()
+            }
+        })
+        .sum();
+    let mut flat = FlatInputEdges::with_capacity(plan.packed.len(), total_edges);
     for (i, (pin, ins)) in plan.packed.iter().enumerate() {
         if pin.wire_tx_index().is_some() {
             let fk = plan
@@ -1341,24 +1366,26 @@ pub fn commit_input_edge_rows(plan: &ArchiveWritePlan) -> Result<Vec<Vec<InputEd
             if eds.len() != n_in {
                 return Err(StoreError::Corrupt("invariant: wire plan edges missing"));
             }
-            rows.push(eds.iter().map(|e| edge_of(e.create_fk, e.vout)).collect());
+            let count = u16::try_from(n_in).map_err(|_| StoreError::Corrupt("input n_in"))?;
+            flat.counts.push(count);
+            for e in eds {
+                flat.edges.push(edge_of(e.create_fk, e.vout));
+            }
         } else if ins.is_empty() {
             return Err(StoreError::Corrupt("invariant: packed ins empty at write"));
         } else {
-            rows.push(
-                ins.iter()
-                    .map(|inp| {
-                        if inp.is_coinbase() {
-                            InputEdge::coinbase()
-                        } else {
-                            edge_of(inp.create_fk(), inp.prev_index())
-                        }
-                    })
-                    .collect(),
-            );
+            let count = u16::try_from(ins.len()).map_err(|_| StoreError::Corrupt("input n_in"))?;
+            flat.counts.push(count);
+            for inp in ins {
+                flat.edges.push(if inp.is_coinbase() {
+                    InputEdge::coinbase()
+                } else {
+                    edge_of(inp.create_fk(), inp.prev_index())
+                });
+            }
         }
     }
-    Ok(rows)
+    Ok(flat)
 }
 
 #[doc(hidden)]
@@ -1566,9 +1593,11 @@ impl Query {
         let n_headers = need.iter().filter(|(_, b, _)| !b.txdata.is_empty()).count() as u64;
 
         let t_assign = Instant::now();
-        let mut batch_map: crate::TxidMap<Fk> = crate::TxidMap::default();
+        let total_txs: usize = need.iter().map(|(_, b, _)| b.txdata.len()).sum();
+        let mut batch_map: crate::TxidMap<Fk> =
+            crate::TxidMap::with_capacity_and_hasher(total_txs, Default::default());
         let mut batch_repeats: crate::TxidMap<Vec<Fk>> = crate::TxidMap::default();
-        let mut work: Vec<PlanRow> = Vec::new();
+        let mut work: Vec<PlanRow> = Vec::with_capacity(total_txs);
         let mut per_header_ranges: Vec<(Fk, Fk, u32)> = Vec::with_capacity(need.len());
 
         for (header_fk, block, txids) in need {
@@ -1596,11 +1625,9 @@ impl Query {
                         .push(tx_fk);
                 }
                 let rec = tx_record_from_wire(tx, *txid);
-                let ins: Vec<PlanIn> = tx.input.iter().map(plan_in_from_txin).collect();
                 work.push(PlanRow {
                     tx_fk,
                     tx: rec,
-                    ins,
                     block: Arc::clone(block),
                     tx_index: tx_index as u32,
                 });
@@ -1678,21 +1705,41 @@ impl Query {
         let mut batch_pin: Vec<CreatePin> = Vec::with_capacity(work.len());
         let mut planned_fks: Vec<Fk> = Vec::with_capacity(work.len());
         let mut body_est = 0u64;
-        let mut edges: crate::SpendEdges = crate::SpendEdges::default();
-        let mut external_parent_vouts: crate::U64Map<Vec<u32>> = crate::U64Map::default();
+        let mut edges: crate::SpendEdges =
+            crate::SpendEdges::with_capacity_and_hasher(work.len(), Default::default());
+        let mut external_parent_vouts: crate::U64Map<Vec<u32>> =
+            crate::U64Map::with_capacity_and_hasher(resolved.len(), Default::default());
         let mut batch_stamp = 0u64;
         let mut resolved_stamp = 0u64;
         let mut block_shared: Option<(*const bitcoin::Block, Arc<WireShared>)> = None;
+        let has_repeats = !batch_repeats.is_empty();
+        let mut hdr_idx = 0usize;
         for row in work {
             let PlanRow {
                 tx_fk,
                 tx,
-                ins,
                 block,
                 tx_index,
             } = row;
-            let mut tx_edges: Vec<crate::SpendEdge> = Vec::with_capacity(ins.len());
-            for (i, inp) in ins.iter().enumerate() {
+            while let Some(&(_, first, n)) = per_header_ranges.get(hdr_idx) {
+                if tx_fk.0 >= first.0.saturating_add(u64::from(n)) {
+                    hdr_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let cur_hdr_range = per_header_ranges.get(hdr_idx).and_then(|&(_, first, n)| {
+                let s = first.get()?;
+                let e = s.saturating_add(u64::from(n));
+                (tx_fk.0 >= s && tx_fk.0 < e).then_some((s, e))
+            });
+            let tx_wire = block
+                .txdata
+                .get(tx_index as usize)
+                .ok_or(StoreError::Corrupt("invariant: plan tx_index"))?;
+            let mut tx_edges: Vec<crate::SpendEdge> = Vec::with_capacity(tx_wire.input.len());
+            for (i, txin) in tx_wire.input.iter().enumerate() {
+                let inp = plan_in_from_txin(txin);
                 if inp.is_coinbase {
                     tx_edges.push(crate::SpendEdge {
                         prev_txid: [0u8; 32],
@@ -1703,17 +1750,19 @@ impl Query {
                     });
                     continue;
                 }
-                let create_fk = if let Some(cfk) = batch_copy_before(
-                    batch_map.get(&inp.prev_txid).copied(),
-                    batch_repeats.get(&inp.prev_txid).map(Vec::as_slice),
-                    tx_fk,
-                ) {
+                let bm = batch_map.get(&inp.prev_txid).copied();
+                let repeats = if has_repeats {
+                    batch_repeats.get(&inp.prev_txid).map(Vec::as_slice)
+                } else {
+                    None
+                };
+                let create_fk = if let Some(cfk) = batch_copy_before(bm, repeats, tx_fk) {
                     batch_stamp = batch_stamp.saturating_add(1);
                     cfk
                 } else if let Some(&cfk) = resolved.get(&inp.prev_txid) {
                     resolved_stamp = resolved_stamp.saturating_add(1);
                     cfk
-                } else if let Some(&cfk) = batch_map.get(&inp.prev_txid) {
+                } else if let Some(cfk) = bm {
                     // Only a later copy here: not a coin yet; structural rejects it.
                     batch_stamp = batch_stamp.saturating_add(1);
                     cfk
@@ -1723,7 +1772,15 @@ impl Query {
                     ));
                 };
                 if let Some(pid) = create_fk.get() {
-                    if !ArchiveWritePlan::create_in_header_ranges(&per_header_ranges, tx_fk, pid) {
+                    let in_same_hdr = match cur_hdr_range {
+                        Some((s, e)) => pid >= s && pid < e,
+                        None => ArchiveWritePlan::create_in_header_ranges(
+                            &per_header_ranges,
+                            tx_fk,
+                            pid,
+                        ),
+                    };
+                    if !in_same_hdr {
                         external_parent_vouts
                             .entry(pid)
                             .or_default()
@@ -1748,10 +1805,6 @@ impl Query {
                     });
                 }
             }
-            let tx_wire = block
-                .txdata
-                .get(tx_index as usize)
-                .ok_or(StoreError::Corrupt("invariant: plan tx_index"))?;
             wire_edges_match(tx_wire, tx_fk, &tx_edges)?;
             if let Some(sid) = tx_fk.get() {
                 edges.insert(sid, tx_edges);
@@ -1871,7 +1924,11 @@ impl Query {
             return Ok((false, Vec::new(), Vec::new()));
         }
         let edge_rows = commit_input_edge_rows(&plan)?;
-        let seqsigwit_est = seqsigwit_append_est(&plan);
+        let seqsigwit_est = if plan.body_est > 0 {
+            ((plan.body_est as usize) * 2 / 3).max(plan.packed.len().saturating_mul(16))
+        } else {
+            seqsigwit_append_est(&plan)
+        };
         let t0 = Instant::now();
         let n_blocks = plan.per_header_ranges.len() as u64;
 
@@ -1887,7 +1944,7 @@ impl Query {
         self.confirm_stats().note_write_txstat(txstat_ns);
 
         let t = Instant::now();
-        let secret = self.store.txs.store_secret().clone();
+        let secret = self.store.txs.store_secret();
         let pins: Vec<&CreatePin> = plan.packed.iter().map(|(pin, _)| pin).collect();
         let (got_tx_fks, loc) = self.store.put_tx_pins_encoded(
             &pins,
@@ -1896,7 +1953,7 @@ impl Query {
             &plan.per_header_ranges,
             &edge_rows,
             seqsigwit_est,
-            |i, buf| encode_plan_row_seqsigwit(&plan, i, buf, &secret),
+            |i, buf| encode_plan_row_seqsigwit(&plan, i, buf, secret),
         )?;
         let body_ns = t.elapsed().as_nanos() as u64;
         if got_tx_fks.len() != plan.packed.len() {
@@ -1918,10 +1975,43 @@ impl Query {
             pin.set_loc(*pair);
         }
         // seqsigwit and txout encode have finished with the wire tx. Later
-        // spends read the output blob. Drop the decoded block before head
-        // index work so the extra window does not keep it.
+        // spends read the output blob. Drop the decoded blocks before head
+        // index work so the extra window does not keep them.
+        let mut unique_shared: Vec<&Arc<WireShared>> = Vec::new();
+        let mut last_ptr: *const WireShared = std::ptr::null();
         for (pin, _) in &plan.packed {
-            pin.release_wire_block();
+            if let Some(shared) = pin.wire_shared_ref() {
+                let ptr = Arc::as_ptr(shared);
+                if ptr != last_ptr {
+                    last_ptr = ptr;
+                    unique_shared.push(shared);
+                }
+            }
+        }
+        if unique_shared.len() >= 2 && plan.packed.len() >= 256 {
+            let n_workers = rbitcoin_primitives::aux_pool::effective_worker_count()
+                .saturating_add(1)
+                .clamp(1, 4)
+                .min(unique_shared.len());
+            if n_workers <= 1 {
+                for shared in unique_shared {
+                    shared.release();
+                }
+            } else {
+                let step = unique_shared.len().div_ceil(n_workers);
+                let active = unique_shared.len().div_ceil(step);
+                rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+                    let lo = c * step;
+                    let hi = (lo + step).min(unique_shared.len());
+                    for shared in &unique_shared[lo..hi] {
+                        shared.release();
+                    }
+                });
+            }
+        } else {
+            for shared in unique_shared {
+                shared.release();
+            }
         }
 
         // Head write-behind: publish pending txid→fk so resolve can hit before drain.

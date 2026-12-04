@@ -936,7 +936,16 @@ pub async fn ibd_cancellable(
                 run_due_hygiene(st, &mut cadence, now_cadence);
             }
 
-            if cadence.assign_due(now_cadence, st_guard.inflight.is_empty()) {
+            let inflight_empty = st_guard.inflight.is_empty();
+            let peer_idle_thin_bq = !inflight_empty
+                && !st_guard.ordered.is_empty()
+                && st_guard.inflight.len() < (cfg.window / 2).max(1)
+                && st_guard
+                    .slots
+                    .iter()
+                    .any(|s| s.alive && s.in_flight.is_empty())
+                && hub.query.block_queue_stats().1 < 64;
+            if cadence.assign_due_with_refill(now_cadence, inflight_empty, peer_idle_thin_bq) {
                 let tip_rate_opt = tip_rate_tracker.eta_rate(now_cadence);
                 let _ = hub.query.block_queue_update_soft_pressure(tip_rate_opt);
                 let (bq_bytes, bq_count) = hub.query.block_queue_stats();
@@ -1024,7 +1033,18 @@ pub async fn ibd_cancellable(
                 confirm_feed.byte_lead_holds(),
             );
             let challenge_due = header_walk::inv_challenge_due(st);
-            if cadence.headers_due(now_cadence, path_empty, challenge_due) {
+            let walk_idle_refill = !st.headers_done
+                && st.header_walk.walk.peer.is_none()
+                && (st.ordered_set.len() < ORDERED_HEADERS_SOFT_CAP
+                    || header_walk::wants_lookahead(st)
+                    || header_walk::walk_ahead_of_stored(st))
+                && header_lag_behind_peers(st, hub.tip_height().unwrap_or(0)) > 0;
+            if cadence.headers_due_with_refill(
+                now_cadence,
+                path_empty,
+                challenge_due,
+                walk_idle_refill,
+            ) {
                 let live = st.ordered_set.len();
                 let known_ready = st.body.known_len();
                 let ready_gap = st.max_ordered_height.saturating_sub(st.max_ready_height);
@@ -1580,6 +1600,11 @@ pub async fn ibd_cancellable(
     }
     if let Some(msg) = give_up {
         return Err(NetError::Protocol(msg));
+    }
+    if !cancelled_exit {
+        if let Err(e) = hub.query.join_tip_flush() {
+            return Err(NetError::Consensus(format!("IBD tip flush failed: {e}")));
+        }
     }
     Ok(n)
 }

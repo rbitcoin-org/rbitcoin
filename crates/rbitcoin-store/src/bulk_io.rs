@@ -286,10 +286,61 @@ pub fn with_bulk_session<R>(
     }
 }
 
+/// Thread-local bulk ring without globally disabling `URING_MODE` on setup error.
+///
+/// Used by optional parallel helper workers so a per-thread ring setup failure
+/// stays local to the current wave instead of demoting healthy caller rings.
+#[doc(hidden)]
+pub fn try_with_bulk_session<R>(
+    f: impl FnOnce(&mut crate::uring_session::UringSession) -> R,
+) -> Option<R> {
+    crate::uring_session::with_thread_local(RING_ENTRIES, f).ok()
+}
+
+const PARALLEL_URING_MIN_OPS: usize = 512;
+const PARALLEL_URING_MIN_CHUNK: usize = 256;
+
+/// Number of parallel thread-local Linux `io_uring` chunks for a bulk pread wave.
+#[doc(hidden)]
+#[inline]
+pub fn parallel_uring_chunks(op_count: usize, slots: usize) -> usize {
+    if op_count < PARALLEL_URING_MIN_OPS || slots <= 1 {
+        return 1;
+    }
+    slots.min(op_count / PARALLEL_URING_MIN_CHUNK).max(1)
+}
+
 /// Pipelined bulk pread via thread-local [`crate::uring_session::UringSession`].
 /// `user_data = op index`. Returns false → caller uses pread fallback.
+///
+/// On Linux `io_uring`, large waves fan out across `aux_pool` so each warm
+/// worker submits on its own persistent thread-local ring.
 #[doc(hidden)]
 pub fn pread_batch_uring(ops: &mut [ReadOp<'_>]) -> bool {
+    if PROBED_KIND.get() == Some(&crate::uring_session::SessionKind::Uring) {
+        let slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
+        let active = parallel_uring_chunks(ops.len(), slots);
+        if active > 1 {
+            let chunk_len = ops.len().div_ceil(active);
+            let chunks: Vec<std::sync::Mutex<&mut [ReadOp<'_>]>> = ops
+                .chunks_mut(chunk_len)
+                .map(std::sync::Mutex::new)
+                .collect();
+            let all_ok = AtomicBool::new(true);
+            rbitcoin_primitives::aux_pool::for_each_index(chunks.len(), |c| {
+                let mut guard = chunks[c].lock().unwrap_or_else(|e| e.into_inner());
+                all_ok.fetch_and(
+                    pread_batch_uring_serial(&mut guard, false),
+                    Ordering::Relaxed,
+                );
+            });
+            return all_ok.load(Ordering::Relaxed);
+        }
+    }
+    pread_batch_uring_serial(ops, true)
+}
+
+fn pread_batch_uring_serial(ops: &mut [ReadOp<'_>], disable_on_setup_err: bool) -> bool {
     for op in ops.iter_mut() {
         op.result = if op.buf.is_empty() { 0 } else { i32::MIN };
     }
@@ -299,13 +350,17 @@ pub fn pread_batch_uring(ops: &mut [ReadOp<'_>]) -> bool {
     }
 
     // Mid-wave false (push/submit/wait fail) → fall back for *this* batch only.
-    // Permanently disable uring only when the ring cannot be opened (None);
-    // with_bulk_session already stores mode 2 on try_open Err for the TL path.
-    match with_bulk_session(|session| pread_batch_on_session_inner(session, ops, total_nonempty)) {
-        Some(true) => true,
-        Some(false) => false,
-        None => false,
-    }
+    // Permanently disable uring only when the primary caller's ring cannot open;
+    // optional helper ring setup failures stay local to the wave.
+    let run = |session: &mut crate::uring_session::UringSession| {
+        pread_batch_on_session_inner(session, ops, total_nonempty)
+    };
+    let ok = if disable_on_setup_err {
+        with_bulk_session(run)
+    } else {
+        try_with_bulk_session(run)
+    };
+    matches!(ok, Some(true))
 }
 
 /// Bulk pread on a shared [`crate::IoCtx`].

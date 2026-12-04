@@ -994,6 +994,177 @@ fn script_wave_skips_preverified_txids() {
     confirm_scripts_phase(batch).expect("preverified skip avoids bad script fail");
 }
 
+/// Large multi-input transactions split into parallel input slices so a block
+/// with few consolidation transactions still fans out across script workers.
+#[test]
+fn large_multi_input_tx_splits_into_parallel_script_work_items() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash;
+    use bitcoin::script::ScriptBuf;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Amount, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use rbitcoin_consensus::block::ScriptCheckJob;
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::confirm_run::scripts::{apply_script, take_script_jobs};
+    use rbitcoin_query::confirm_run::{Prepared, ScriptPreverified};
+
+    let n_in = 20usize;
+    let prevouts = vec![
+        TxOut {
+            value: Amount::from_sat(1000),
+            // OP_1 OP_EQUALVERIFY OP_1 (valid when scriptSig pushes OP_1, invalid on empty)
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51, 0x88, 0x51]),
+        };
+        n_in
+    ];
+    let mut inputs: Vec<TxIn> = (0..n_in)
+        .map(|i| TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array([i as u8 + 1; 32]),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::from_bytes(vec![0x51]),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        })
+        .collect();
+    let tx_ok = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: inputs.clone(),
+        output: vec![TxOut {
+            value: Amount::from_sat(1000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let flags = rbitcoin_consensus::block::ScriptVerifyFlags::buried(true, true, true, true, true);
+    let stats = rbitcoin_query::ConfirmStats::default();
+    let mut prepared = vec![Prepared {
+        height: Height(7),
+        header_fk: Fk(1),
+        tx_fks: vec![Fk(1)],
+        jobs: vec![ScriptCheckJob::new(prevouts.clone(), tx_ok, flags)],
+        spends: vec![],
+        fees: 0,
+        check_scripts: true,
+        time: 1,
+        bits: CompactTarget::from_consensus(0x207f_ffff),
+        hash: [7u8; 32],
+        txids: Vec::new(),
+        prev_mtp: 0,
+    }];
+    let (work, heights) = take_script_jobs(&mut prepared, &ScriptPreverified::new(), &stats);
+    assert_eq!(
+        work.len(),
+        5,
+        "20-input tx must split into 5 slices of 4 inputs, got {}",
+        work.len()
+    );
+    assert_eq!(heights, vec![7; 5]);
+    for item in &work {
+        apply_script(item).expect("every valid slice passes");
+    }
+
+    // Break input 15 (slice 3) and verify error still reports vin=15.
+    inputs[15].script_sig = ScriptBuf::new();
+    let tx_bad = Transaction {
+        version: TxVersion::TWO,
+        lock_time: LockTime::ZERO,
+        input: inputs,
+        output: vec![TxOut {
+            value: Amount::from_sat(1000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let mut prepared_bad = vec![Prepared {
+        height: Height(7),
+        header_fk: Fk(1),
+        tx_fks: vec![Fk(1)],
+        jobs: vec![ScriptCheckJob::new(prevouts, tx_bad, flags)],
+        spends: vec![],
+        fees: 0,
+        check_scripts: true,
+        time: 1,
+        bits: CompactTarget::from_consensus(0x207f_ffff),
+        hash: [7u8; 32],
+        txids: Vec::new(),
+        prev_mtp: 0,
+    }];
+    let (work_bad, _) = take_script_jobs(&mut prepared_bad, &ScriptPreverified::new(), &stats);
+    let errs: Vec<_> = work_bad
+        .iter()
+        .filter_map(|item| apply_script(item).err())
+        .collect();
+    assert_eq!(errs.len(), 1);
+    let msg = errs[0].to_string();
+    assert!(msg.contains("vin=15"), "expected vin=15 in {msg}");
+}
+
+/// BIP325 signet challenge jobs must run even when `check_scripts == false`
+/// (milestone / assumevalid) and even if their txid appears in `preverified`.
+#[test]
+fn signet_challenge_job_runs_under_milestone_and_preverified() {
+    use bitcoin::script::ScriptBuf;
+    use bitcoin::CompactTarget;
+    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::confirm_run::scripts::{apply_script, take_script_jobs};
+    use rbitcoin_query::confirm_run::{Prepared, ScriptPreverified};
+
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let block = rbitcoin_consensus::mine_op_true_signet_paying(
+        &params,
+        bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest).block_hash(),
+        1_600_000_000,
+        1,
+        CompactTarget::from_consensus(0x207f_ffff),
+        ScriptBuf::from_bytes(vec![0x51]),
+        Vec::new(),
+    );
+    let txids: Vec<[u8; 32]> = block
+        .txdata
+        .iter()
+        .map(|tx| {
+            use bitcoin::hashes::Hash;
+            tx.compute_txid().to_byte_array()
+        })
+        .collect();
+    let bad_challenge = ScriptBuf::from_bytes(vec![0x00]); // OP_FALSE
+    let job = rbitcoin_consensus::build_signet_challenge_job(
+        &block,
+        bad_challenge.as_script(),
+        Some(&txids),
+    )
+    .unwrap()
+    .expect("signet job");
+    let mut pre = ScriptPreverified::new();
+    pre.insert(job.txid);
+
+    let stats = rbitcoin_query::ConfirmStats::default();
+    let mut prepared = vec![Prepared {
+        height: Height(1),
+        header_fk: Fk(1),
+        tx_fks: vec![Fk(1)],
+        jobs: vec![job],
+        spends: vec![],
+        fees: 0,
+        check_scripts: false,
+        time: 1,
+        bits: CompactTarget::from_consensus(0x207f_ffff),
+        hash: [1u8; 32],
+        txids,
+        prev_mtp: 0,
+    }];
+    let (work, heights) = take_script_jobs(&mut prepared, &pre, &stats);
+    assert_eq!(
+        work.len(),
+        1,
+        "signet challenge must not be skipped by milestone or preverified"
+    );
+    assert_eq!(heights, vec![1]);
+    let err = apply_script(&work[0]).expect_err("OP_FALSE challenge must reject");
+    assert_eq!(err.to_string(), "bad block: signet solution invalid");
+}
+
 fn tiny_query() -> (rbitcoin_query::testutil::TempDir, rbitcoin_query::Query) {
     let (path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();

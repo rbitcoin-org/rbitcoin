@@ -454,3 +454,82 @@ fn staged_rows_publish_only_after_their_sync() {
         vec![InputEdge::coinbase()]
     );
 }
+
+#[test]
+fn append_flat_roundtrips_and_rejects_mismatched_counts() {
+    let dir = TempDir::labeled("input-flat").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let mut flat = rbitcoin_store::FlatInputEdges::with_capacity(3, 4);
+    assert!(flat.is_empty());
+    flat.counts.extend_from_slice(&[1, 0, 3]);
+    flat.edges
+        .extend_from_slice(&[InputEdge::coinbase(), edge(1, 0), edge(1, 1), edge(2, 5)]);
+    assert_eq!(flat.len(), 3);
+    t.append_flat(&flat).unwrap();
+    assert_eq!(
+        t.edges(Fk(1)).unwrap().unwrap(),
+        vec![InputEdge::coinbase()]
+    );
+    assert_eq!(t.edges(Fk(2)).unwrap(), None);
+    assert_eq!(
+        t.edges(Fk(3)).unwrap().unwrap(),
+        vec![edge(1, 0), edge(1, 1), edge(2, 5)]
+    );
+
+    let bad = rbitcoin_store::FlatInputEdges {
+        counts: vec![2],
+        edges: vec![edge(1, 0)],
+    };
+    assert!(t.append_flat(&bad).is_err());
+}
+
+#[test]
+fn append_flat_parallel_edge_pack_roundtrips() {
+    let dir = TempDir::labeled("input-flat-par").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let n_tx = 4_500usize;
+    let mut flat = rbitcoin_store::FlatInputEdges::with_capacity(n_tx, n_tx * 2);
+    for i in 0..n_tx {
+        flat.counts.push(2);
+        flat.edges.push(edge((i + 1) as u64, 0));
+        flat.edges.push(edge((i + 1) as u64, 1));
+    }
+    t.append_flat(&flat).unwrap();
+    assert_eq!(
+        t.edges(Fk(1)).unwrap().unwrap(),
+        vec![edge(1, 0), edge(1, 1)]
+    );
+    assert_eq!(
+        t.edges(Fk(n_tx as u64)).unwrap().unwrap(),
+        vec![edge(n_tx as u64, 0), edge(n_tx as u64, 1)]
+    );
+
+    // Parallel packing must also surface pack errors without advancing count.
+    let mut bad = flat;
+    bad.edges[n_tx] = InputEdge {
+        parent: Fk(1),
+        vout: VOUT_LIMIT,
+    };
+    let err = t.append_flat(&bad);
+    assert!(matches!(err, Err(StoreError::Corrupt("input vout"))));
+    assert_eq!(t.count(), n_tx as u64);
+}
+
+#[test]
+fn append_flat_rejects_nonempty_edges_with_empty_counts() {
+    let dir = TempDir::labeled("input-flat-empty-counts").unwrap();
+    let t = Input::create(dir.path()).unwrap();
+    let bad = rbitcoin_store::FlatInputEdges {
+        counts: Vec::new(),
+        edges: vec![edge(1, 0)],
+    };
+    let err = t.append_flat(&bad);
+    assert!(
+        matches!(
+            err,
+            Err(StoreError::Corrupt("input edge flat batch length"))
+        ),
+        "empty counts with stray edges must fail: {err:?}"
+    );
+    assert_eq!(t.count(), 0);
+}

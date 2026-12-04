@@ -699,7 +699,7 @@ pub struct Query {
     /// Accepts redownload on restart and peak RAM of soft densify depth.
     pub block_queue: Mutex<rbitcoin_store::BlockQueue>,
     /// Lookup's decoded wires. Getdata enqueue and `has_hash` never lock this.
-    pub bq_resolved: Mutex<HashMap<u32, ResolvedWire>>,
+    pub bq_resolved: Mutex<HashMap<(u32, [u8; 32]), ResolvedWire>>,
     /// Last soft-assign restricted flag (over free-byte floor). Debug builds only.
     #[cfg(debug_assertions)]
     pub block_queue_pressure: AtomicBool,
@@ -828,6 +828,10 @@ pub struct Query {
     pub tip_flush: Mutex<connect::TipFlush>,
     /// Long-lived IBD Class C barrier thread. Absent in tip mode.
     pub tip_flush_worker: connect::TipFlushWorker,
+    /// True when a paced Direct-IBD commit left newer RAM Class C state unsealed.
+    pub tip_flush_deferred: AtomicBool,
+    /// Wall clock when the last Direct-IBD Class C barrier was started.
+    pub last_ibd_tip_flush: Mutex<Option<std::time::Instant>>,
     /// Test hook: IBD tip flush threads wait before writing while this is set.
     #[cfg(debug_assertions)]
     pub tip_flush_hold: Arc<rbitcoin_store::TipFlushHold>,
@@ -1226,6 +1230,8 @@ impl Query {
             confirm_write: Mutex::new(None),
             tip_flush: Mutex::new(connect::TipFlush::Idle),
             tip_flush_worker: connect::TipFlushWorker::default(),
+            tip_flush_deferred: AtomicBool::new(false),
+            last_ibd_tip_flush: Mutex::new(None),
             #[cfg(debug_assertions)]
             tip_flush_hold: Arc::new(rbitcoin_store::TipFlushHold::new(false)),
             #[cfg(debug_assertions)]
@@ -3367,16 +3373,36 @@ impl Query {
     pub fn flush_for_shutdown(&self) -> Result<(), QueryError> {
         let _commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
         let sealable = self
-            .join_tip_flush()
+            .join_inflight_tip_flush()
             .and_then(|()| self.require_pruned_keep_spills());
         if let Err(e) = &sealable {
             rbitcoin_log::warn!("store: shutdown flush — the tip is not sealable: {e}");
         }
         let pins = self.persist_dirty_seqsigwit_pins();
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
+        match flushed.tip_seal {
+            rbitcoin_store::store::ShutdownTipSeal::Landed(landed) => {
+                self.tip_flush_deferred
+                    .store(false, AtomicOrdering::Release);
+                if let Some(tip) = landed {
+                    self.sealed_tip.landed(tip);
+                }
+                self.reset_ibd_tip_flush_pace();
+            }
+            rbitcoin_store::store::ShutdownTipSeal::Failed => {
+                if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                    self.latch_tip_flush_failed();
+                }
+            }
+            rbitcoin_store::store::ShutdownTipSeal::Skipped => {
+                if sealable.is_ok() && self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                    self.latch_tip_flush_failed();
+                }
+            }
+        }
         sealable?;
         pins?;
-        flushed
+        flushed.result
     }
 }
 
@@ -3743,14 +3769,37 @@ impl Query {
     /// Remove RAM queue entry after combined confirm-write (or permanent drop).
     pub fn block_queue_dequeue_height(&self, height: u32) -> Result<usize, QueryError> {
         let n = self.block_queue.lock().unwrap().dequeue_height(height)?;
-        self.bq_resolved.lock().unwrap().remove(&height);
+        self.bq_resolved
+            .lock()
+            .unwrap()
+            .retain(|&(h, _), _| h != height);
+        Ok(n)
+    }
+
+    /// Remove RAM queue entry at `height` only if its hash still equals `hash`.
+    pub fn block_queue_dequeue_if_hash(
+        &self,
+        height: u32,
+        hash: [u8; 32],
+    ) -> Result<usize, QueryError> {
+        let n = self
+            .block_queue
+            .lock()
+            .unwrap()
+            .dequeue_height_if_hash(height, &hash)?;
+        if n > 0 {
+            self.bq_resolved.lock().unwrap().remove(&(height, hash));
+        }
         Ok(n)
     }
 
     /// Drop every queued body above `keep`, and the decoded stash at those heights.
     pub fn block_queue_dequeue_above(&self, keep: u32) -> Result<usize, QueryError> {
         let n = self.block_queue.lock().unwrap().dequeue_above(keep)?;
-        self.bq_resolved.lock().unwrap().retain(|&h, _| h <= keep);
+        self.bq_resolved
+            .lock()
+            .unwrap()
+            .retain(|&(h, _), _| h <= keep);
         Ok(n)
     }
 
@@ -3816,6 +3865,15 @@ impl Query {
             .map(|q| q.payload))
     }
 
+    /// Raw frame, hash, and stamp metadata under one queue lock. `None` when
+    /// missing or promoted.
+    pub(crate) fn block_queue_raw_entry(
+        &self,
+        height: u32,
+    ) -> Option<rbitcoin_store::block_queue::RawQueueEntry> {
+        self.block_queue.lock().unwrap().raw_entry(height)
+    }
+
     /// Raw frame only. `None` when missing or already promoted.
     pub fn block_queue_raw_payload(
         &self,
@@ -3862,7 +3920,7 @@ impl Query {
             .bq_resolved
             .lock()
             .unwrap()
-            .get(&height)
+            .get(&(height, *hash))
             .map(|w| serialize(w.block.as_ref())))
     }
 
@@ -3883,8 +3941,8 @@ impl Query {
     /// Take raw payload and remove the BQ row (lookup consume).
     pub fn block_queue_take_raw(&self, height: u32) -> Option<rbitcoin_store::TakenRaw> {
         let taken = self.block_queue.lock().unwrap().take_raw(height);
-        if taken.is_some() {
-            self.bq_resolved.lock().unwrap().remove(&height);
+        if let Some(ref t) = taken {
+            self.bq_resolved.lock().unwrap().remove(&(height, t.hash));
         }
         taken
     }
@@ -3935,47 +3993,67 @@ impl Query {
                         g.header_fk_at(h).unwrap_or(0),
                         g.sender_at(h),
                     ));
-                } else if g.contains_height(h) {
-                    promoted.push(h);
+                } else if let Some(hash) = g.hash_at_height(h) {
+                    promoted.push((h, hash));
                 }
             }
         }
         if !promoted.is_empty() {
             let stash = self.bq_resolved.lock().unwrap();
-            for h in promoted {
-                if let Some(wire) = stash.get(&h) {
-                    out.resolved.push((h, wire.clone()));
+            for (h, hash) in promoted {
+                if let Some(wire) = stash.get(&(h, hash)) {
+                    out.resolved.push((h, hash, wire.clone()));
                 }
             }
         }
         out
     }
 
-    /// Drop raw and insert decoded, charging `max(payload, decoded)`.
+    /// Drop raw and insert decoded, charging `max(payload, decoded)`, only for
+    /// rows whose queued hash still matches.
     ///
-    /// Decoded stash first, then the row lock, so a promoted row always has
-    /// a stash entry. The two locks are not held together.
+    /// Decoded stash first (keyed by `(height, hash)` so a stale branch cannot
+    /// overwrite a replacement branch), then the row lock, then evict any stale
+    /// entries. The two locks are not held together.
     pub fn block_queue_promote_wave(
         &self,
-        items: Vec<(u32, ResolvedWire, u64)>,
+        items: Vec<(u32, [u8; 32], ResolvedWire, u64)>,
     ) -> Result<usize, QueryError> {
         {
             let mut stash = self.bq_resolved.lock().unwrap();
-            for (height, wire, _) in &items {
-                stash.insert(*height, wire.clone());
+            for (height, hash, wire, _) in &items {
+                stash.insert((*height, *hash), wire.clone());
             }
         }
-        let charges: Vec<(u32, u64)> = items.iter().map(|(h, _, c)| (*h, *c)).collect();
-        self.block_queue.lock().unwrap().promote_wave(&charges)
+        let charges: Vec<(u32, [u8; 32], u64)> = items
+            .iter()
+            .map(|(h, hash, _, c)| (*h, *hash, *c))
+            .collect();
+        let out = self.block_queue.lock().unwrap().promote_wave(&charges)?;
+        if !out.stale.is_empty() {
+            let mut stash = self.bq_resolved.lock().unwrap();
+            for key in out.stale {
+                stash.remove(&key);
+            }
+        }
+        Ok(out.promoted)
     }
 
     pub fn block_queue_resolved(&self, height: u32) -> Option<ResolvedWire> {
-        self.bq_resolved.lock().unwrap().get(&height).cloned()
+        let hash = self.block_queue_hash_at_height(height)?;
+        self.bq_resolved
+            .lock()
+            .unwrap()
+            .get(&(height, hash))
+            .cloned()
     }
 
     /// Disconnect: drop decoded stash at `height` and above.
     pub fn block_queue_drop_resolved_from(&self, height: u32) {
-        self.bq_resolved.lock().unwrap().retain(|&h, _| h < height);
+        self.bq_resolved
+            .lock()
+            .unwrap()
+            .retain(|&(h, _), _| h < height);
     }
 
     pub fn block_queue_promoted_count(&self) -> usize {
@@ -4777,7 +4855,37 @@ impl Query {
             return Err(StoreError::NotDirectory(self.store.path().to_path_buf()));
         }
         let _commit = self.lock_tip_commit()?;
-        self.store.flush()
+        self.require_pruned_keep_spills()?;
+        // Optional secondary index flushes first: a scripthash-only failure
+        // must not latch `TipFlush::Failed` and block chain commits.
+        self.store.scripthash.flush()?;
+        let chain_flush = (|| {
+            self.store.headers.flush()?;
+            self.store.txs.flush()?;
+            self.store.spenders.flush()?;
+            self.store.flush_class_c_tip()
+        })();
+        let landed = match chain_flush {
+            Ok(landed) => landed,
+            Err(e) => {
+                if self.tip_flush_deferred.load(AtomicOrdering::Acquire) {
+                    self.latch_tip_flush_failed();
+                }
+                return Err(e);
+            }
+        };
+        if landed.is_none() && self.tip_height().is_some() {
+            return Err(StoreError::Corrupt(
+                "tip seal unpublished: tip header unreadable",
+            ));
+        }
+        self.tip_flush_deferred
+            .store(false, AtomicOrdering::Release);
+        if let Some(tip) = landed {
+            self.sealed_tip.landed(tip);
+        }
+        self.reset_ibd_tip_flush_pace();
+        Ok(())
     }
 }
 

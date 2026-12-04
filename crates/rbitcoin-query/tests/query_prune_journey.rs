@@ -1235,6 +1235,54 @@ fn direct_tweak_seal_prunes_only_the_flushed_tip() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn failed_deferred_seal_keeps_tip_flush_deferred_for_disconnect() {
+    let (dir, q) = temp_query("prune-failed-deferred-seal");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
+    connect_range(&q, Fk::NULL, None, keep + 1, &[0x73], &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(keep)));
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep)));
+
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 3, &[0x73], &mut hashes);
+    let last_h = keep + 3;
+    assert_eq!(q.tip_height(), Some(Height(last_h)));
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep + 1)));
+    assert!(q.tip_flush_deferred(), "paced Direct-IBD seal is deferred");
+
+    let spill_last = q.store().path().join(format!("seqsigwit.keep/{last_h}.ssw"));
+    assert!(spill_last.is_file());
+    std::fs::remove_file(&spill_last).unwrap();
+
+    let err = q
+        .join_tip_flush()
+        .expect_err("missing pruned keep spill must fail deferred seal");
+    assert!(format!("{err}").contains("seqsigwit window miss"), "{err}");
+    assert!(
+        q.tip_flush_deferred(),
+        "failed deferred seal must keep tip_flush_deferred armed"
+    );
+    let ferr = q
+        .flush()
+        .expect_err("Query::flush must refuse to seal while pruned keep spill is missing");
+    assert!(format!("{ferr}").contains("seqsigwit window miss"), "{ferr}");
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep + 1)));
+    assert!(
+        q.tip_flush_deferred(),
+        "failed Query::flush must keep tip_flush_deferred armed"
+    );
+    let derr = q
+        .disconnect_tip()
+        .expect_err("disconnect must not publish unsealed tip after failed deferred seal");
+    assert!(format!("{derr}").contains("seqsigwit window miss"), "{derr}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The sidecar can still say nothing was dropped after the stem is gone.
 /// Enabling tweaks has to refuse before it creates an index it cannot fill.
 #[test]

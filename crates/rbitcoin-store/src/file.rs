@@ -455,7 +455,15 @@ pub struct TableFile {
     pub flush_lock: Mutex<()>,
     /// [`GrowPolicy`] as u8. Idx uses 1 MiB; SH body uses 64 KiB; Class A slabs.
     pub grow_policy: AtomicU8,
+    /// Page-aligned offset through which async background writeback has been hinted.
+    hinted_writeback_end: AtomicU64,
 }
+
+/// Minimum newly appended page-aligned bytes before issuing a non-blocking
+/// Linux `sync_file_range(SYNC_FILE_RANGE_WRITE)` hint to stream Class A dirty
+/// pages to storage ahead of `fdatasync`.
+#[doc(hidden)]
+pub const WRITEBACK_HINT_STRIDE: u64 = 4 * 1024 * 1024;
 
 /// File capacity growth. SH body must not inherit Class A 64–256 MiB slabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +624,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            hinted_writeback_end: AtomicU64::new(0),
         })
     }
 
@@ -650,6 +659,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            hinted_writeback_end: AtomicU64::new(0),
         };
         s.write_trailer(initial)?;
         Ok(s)
@@ -707,6 +717,7 @@ impl TableFile {
                 poisoned: AtomicBool::new(false),
                 flush_lock: Mutex::new(()),
                 grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+                hinted_writeback_end: AtomicU64::new(logical & !4095),
             },
             trailing_ext,
         ))
@@ -862,6 +873,7 @@ impl TableFile {
             poisoned: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             grow_policy: AtomicU8::new(GrowPolicy::Slab as u8),
+            hinted_writeback_end: AtomicU64::new(logical & !4095),
         })
     }
 
@@ -913,6 +925,9 @@ impl TableFile {
         } else {
             self.publish_prefixed_len(logical)?;
         }
+        let page_mask = !(writeback_page_size() - 1);
+        self.hinted_writeback_end
+            .fetch_min(logical & page_mask, Ordering::AcqRel);
         self.needs_sync.store(true, Ordering::Release);
         Ok(())
     }
@@ -947,6 +962,8 @@ impl TableFile {
         set_file_len(&file, &self.path, logical)?;
         drop(file);
         self.file_cap.store(logical, Ordering::Release);
+        self.hinted_writeback_end
+            .fetch_min(logical & !4095, Ordering::AcqRel);
         Ok(())
     }
 
@@ -968,6 +985,8 @@ impl TableFile {
         set_file_len(&file, &self.path, len)?;
         drop(file);
         self.file_cap.store(len, Ordering::Release);
+        self.hinted_writeback_end
+            .fetch_min(len & !4095, Ordering::AcqRel);
         Ok(())
     }
 
@@ -1898,6 +1917,67 @@ impl TableFile {
             let _ = (offset, len);
         }
     }
+
+    /// Issue an advisory async writeback hint for newly appended complete OS
+    /// pages once at least [`WRITEBACK_HINT_STRIDE`] bytes have accumulated.
+    ///
+    /// Purely advisory — never replaces `fdatasync` barriers. Returns
+    /// `Some((offset, len))` on Linux when `sync_file_range` succeeds, and
+    /// `None` on non-Linux or when below stride / on syscall error.
+    pub fn hint_writeback_through(&self, end: u64) -> Option<(u64, u64)> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = end;
+            None
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let page_mask = !(writeback_page_size() - 1);
+            let aligned = end & page_mask;
+            let prev = self.hinted_writeback_end.load(Ordering::Acquire);
+            if aligned <= prev || aligned.saturating_sub(prev) < WRITEBACK_HINT_STRIDE {
+                return None;
+            }
+            let len = aligned - prev;
+            use std::os::unix::io::AsRawFd;
+            let fd = self.read_file.as_raw_fd();
+            // SAFETY: `fd` is the live read_file descriptor for this table;
+            // `SYNC_FILE_RANGE_WRITE` is an advisory async writeback hint.
+            let rc = unsafe {
+                libc::sync_file_range(
+                    fd,
+                    prev as libc::off64_t,
+                    len as libc::off64_t,
+                    libc::SYNC_FILE_RANGE_WRITE,
+                )
+            };
+            if rc != 0 {
+                return None;
+            }
+            self.hinted_writeback_end
+                .fetch_max(aligned, Ordering::AcqRel);
+            Some((prev, len))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn writeback_page_size() -> u64 {
+    static PAGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
+        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sz > 0 && (sz as u64).is_power_of_two() {
+            sz as u64
+        } else {
+            4096
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn writeback_page_size() -> u64 {
+    4096
 }
 
 pub const NOFILE_SOFT_TARGET: u64 = 16_384;

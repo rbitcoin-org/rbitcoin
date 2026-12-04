@@ -92,6 +92,111 @@ pub struct AssembleMeters {
     pub acc: AsmPrevoutAcc,
 }
 
+const BLOCK_BLOOM_WORDS: usize = 512; // 4 KiB = 32,768 bits (L1d resident)
+const BLOCK_BLOOM_BIT_MASK: usize = (BLOCK_BLOOM_WORDS * 64) - 1;
+
+/// Stack-allocated L1-resident Bloom filter fronting a lazily materialized
+/// `txid → block_index` map. Zero false negatives: any Bloom hit materializes
+/// and checks the exact map.
+#[doc(hidden)]
+pub struct BlockTxidIndex<'a> {
+    bits: [u64; BLOCK_BLOOM_WORDS],
+    txids: &'a [[u8; 32]],
+    map: Option<TxidMap<usize>>,
+}
+
+impl<'a> BlockTxidIndex<'a> {
+    #[inline]
+    fn probes(txid: &[u8; 32]) -> (usize, usize) {
+        let b0 = (u16::from_le_bytes([txid[0], txid[1]]) as usize) & BLOCK_BLOOM_BIT_MASK;
+        let b1 = (u16::from_le_bytes([txid[2], txid[3]]) as usize) & BLOCK_BLOOM_BIT_MASK;
+        (b0, b1)
+    }
+
+    pub fn new(txids: &'a [[u8; 32]]) -> Self {
+        let mut bits = [0u64; BLOCK_BLOOM_WORDS];
+        for id in txids {
+            let (b0, b1) = Self::probes(id);
+            bits[b0 >> 6] |= 1u64 << (b0 & 63);
+            bits[b1 >> 6] |= 1u64 << (b1 & 63);
+        }
+        Self {
+            bits,
+            txids,
+            map: None,
+        }
+    }
+
+    #[inline]
+    pub fn get(&mut self, txid: &[u8; 32]) -> Option<usize> {
+        let (b0, b1) = Self::probes(txid);
+        if (self.bits[b0 >> 6] & (1u64 << (b0 & 63))) == 0
+            || (self.bits[b1 >> 6] & (1u64 << (b1 & 63))) == 0
+        {
+            return None;
+        }
+        let map = self.map.get_or_insert_with(|| {
+            let mut m = TxidMap::with_capacity_and_hasher(self.txids.len(), Default::default());
+            for (i, id) in self.txids.iter().enumerate() {
+                m.insert(*id, i);
+            }
+            m
+        });
+        map.get(txid).copied()
+    }
+}
+
+const SPENT_FILTER_WORDS: usize = 16_384; // 128 KiB = 1,048,576 bits (L2 resident)
+const SPENT_FILTER_BIT_MASK: usize = (SPENT_FILTER_WORDS * 64) - 1;
+
+/// Fixed 128 KiB Bloom filter (3 probes) tracking txids spent earlier in the
+/// current confirm batch for BIP30 output release.
+///
+/// Zero false negatives: every spent txid sets all three probe bits so a later
+/// repeated txid always clears its outpoints from `pending_spent`. A rare false
+/// positive only calls `pending_spent.remove` on outpoints that were never
+/// inserted, which is a no-op.
+pub struct SpentTxidFilter {
+    bits: Box<[u64]>,
+}
+
+impl Default for SpentTxidFilter {
+    fn default() -> Self {
+        Self {
+            bits: vec![0u64; SPENT_FILTER_WORDS].into_boxed_slice(),
+        }
+    }
+}
+
+impl SpentTxidFilter {
+    #[inline]
+    fn probes(txid: &[u8; 32]) -> (usize, usize, usize) {
+        let b0 = (u32::from_le_bytes([txid[0], txid[1], txid[2], txid[3]]) as usize)
+            & SPENT_FILTER_BIT_MASK;
+        let b1 = (u32::from_le_bytes([txid[4], txid[5], txid[6], txid[7]]) as usize)
+            & SPENT_FILTER_BIT_MASK;
+        let b2 = (u32::from_le_bytes([txid[8], txid[9], txid[10], txid[11]]) as usize)
+            & SPENT_FILTER_BIT_MASK;
+        (b0, b1, b2)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, txid: [u8; 32]) {
+        let (b0, b1, b2) = Self::probes(&txid);
+        self.bits[b0 >> 6] |= 1u64 << (b0 & 63);
+        self.bits[b1 >> 6] |= 1u64 << (b1 & 63);
+        self.bits[b2 >> 6] |= 1u64 << (b2 & 63);
+    }
+
+    #[inline]
+    pub fn contains(&self, txid: &[u8; 32]) -> bool {
+        let (b0, b1, b2) = Self::probes(txid);
+        (self.bits[b0 >> 6] & (1u64 << (b0 & 63))) != 0
+            && (self.bits[b1 >> 6] & (1u64 << (b1 & 63))) != 0
+            && (self.bits[b2 >> 6] & (1u64 << (b2 & 63))) != 0
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 #[allow(clippy::type_complexity)] // packed row / pin / script-hash tuple is the on-disk shape
 /// Sequential assemble: resolve prevout **content**, build script jobs, collect spends.
@@ -128,7 +233,7 @@ pub fn assemble_block_prevouts(
     archived_tx_fks: Option<&[rbitcoin_primitives::Fk]>,
     pending_spent: &mut rbitcoin_consensus::OutPointSet,
     pending_creates: &mut PendingCreates,
-    spent_txids: &mut rbitcoin_consensus::TxidSet,
+    spent_txids: &mut SpentTxidFilter,
     batch_parents: &crate::BatchParents,
     spend_edges: &crate::SpendEdges,
     create_txids: &[[u8; 32]],
@@ -170,11 +275,7 @@ pub fn assemble_block_prevouts(
         rbitcoin_consensus::block::ScriptVerifyFlags::consensus_at(ctx, block_hash, bip16_active);
 
     let n_tx = block.txdata.len();
-    let mut txid_index: TxidMap<usize> =
-        TxidMap::with_capacity_and_hasher(n_tx, Default::default());
-    for (i, id) in create_txids.iter().enumerate() {
-        txid_index.insert(*id, i);
-    }
+    let mut txid_index = BlockTxidIndex::new(create_txids);
     let mut acc = AsmPrevoutAcc::default();
     let mut clk_job = 0u64;
     let mut fees = 0i64;
@@ -220,7 +321,7 @@ pub fn assemble_block_prevouts(
                 bip16_active,
                 wire,
                 pres,
-                &txid_index,
+                &mut txid_index,
                 pending_spent,
                 spent_txids,
                 pending_creates,
@@ -291,9 +392,9 @@ pub fn assemble_non_cb_tx(
     bip16_active: bool,
     wire: Option<&Arc<Block>>,
     pres: Option<&Arc<[rbitcoin_consensus::TxPrecompute]>>,
-    txid_index: &TxidMap<usize>,
+    txid_index: &mut BlockTxidIndex<'_>,
     pending_spent: &mut rbitcoin_consensus::OutPointSet,
-    spent_txids: &mut rbitcoin_consensus::TxidSet,
+    spent_txids: &mut SpentTxidFilter,
     pending_creates: &PendingCreates,
     batch_parents: &crate::BatchParents,
     spend_edges: &crate::SpendEdges,
@@ -403,9 +504,9 @@ pub fn assemble_non_cb_inputs(
     spend_fk: Option<rbitcoin_primitives::Fk>,
     flags: ScriptVerifyFlags,
     bip16_active: bool,
-    txid_index: &TxidMap<usize>,
+    txid_index: &mut BlockTxidIndex<'_>,
     pending_spent: &mut rbitcoin_consensus::OutPointSet,
-    spent_txids: &mut rbitcoin_consensus::TxidSet,
+    spent_txids: &mut SpentTxidFilter,
     pending_creates: &PendingCreates,
     batch_parents: &crate::BatchParents,
     spend_edges: &crate::SpendEdges,
@@ -450,7 +551,7 @@ pub fn assemble_non_cb_inputs(
         )?;
         rbitcoin_consensus::block::reject_duplicate_input(pending_spent.insert(key))?;
         spent_txids.insert(key.0);
-        let (skip_fee, residue, same_block) = if let Some(&pj) = txid_index.get(&key.0) {
+        let (skip_fee, residue, same_block) = if let Some(pj) = txid_index.get(&key.0) {
             let skip_fee = rbitcoin_consensus::block::reject_same_block_create(pj, ti)?;
             let residue = if skip_fee {
                 0
@@ -650,6 +751,10 @@ pub struct StructuralScratch {
     /// Offsets `meta_prefetch` was read for. Each block's disk offsets must match its slice.
     pub meta_offs: Vec<u64>,
     pub meta_at: Option<usize>,
+    /// BIP30 TipOnly `create_fk` hits prefetched once per write batch.
+    /// `bip30_at` is the next unused index; `None` falls back to per-block lookup.
+    pub bip30_prefetch: Vec<([u8; 32], Option<rbitcoin_primitives::Fk>)>,
+    pub bip30_at: Option<usize>,
 }
 
 impl Default for StructuralScratch {
@@ -671,6 +776,8 @@ impl Default for StructuralScratch {
             meta_prefetch: Vec::new(),
             meta_offs: Vec::new(),
             meta_at: None,
+            bip30_prefetch: Vec::new(),
+            bip30_at: None,
         }
     }
 }
@@ -686,6 +793,8 @@ impl StructuralScratch {
         self.meta_prefetch.clear();
         self.meta_offs.clear();
         self.meta_at = None;
+        self.bip30_prefetch.clear();
+        self.bip30_at = None;
     }
 
     #[doc(hidden)]
@@ -1139,20 +1248,29 @@ pub fn structural_create_heights(
     scratch: &mut StructuralScratch,
 ) -> Result<(), ConfirmError> {
     // `confirmed[h]` for a height in this batch is written at Class C, after
-    // structural; the batch index owns coinbase identity there.
+    // structural; the batch index owns coinbase identity there. Skip heights
+    // whose create already carries a cached coinbase flag on `batch_parents`.
     scratch.height_list.extend(
         scratch
             .height_by_id
             .iter()
-            .filter(|&(&id, &h)| run_create_height.get(rbitcoin_primitives::Fk(id)) != Some(h))
+            .filter(|&(&id, &h)| {
+                let fk = rbitcoin_primitives::Fk(id);
+                batch_parents.get_parent_coinbase(fk).is_none()
+                    && run_create_height.get(fk) != Some(h)
+            })
             .map(|(_, &h)| h),
     );
-    scratch.height_list.sort_unstable();
-    scratch.height_list.dedup();
-    let coinbase_fk_by_height = query
-        .store()
-        .coinbase_fk_at_heights(&scratch.height_list)
-        .map_err(ConfirmError::from)?;
+    let coinbase_fk_by_height = if scratch.height_list.is_empty() {
+        U32Map::default()
+    } else {
+        scratch.height_list.sort_unstable();
+        scratch.height_list.dedup();
+        query
+            .store()
+            .coinbase_fk_at_heights(&scratch.height_list)
+            .map_err(ConfirmError::from)?
+    };
     let n_unique = scratch.unique_fks.len();
     for i in 0..n_unique {
         let create_fk = scratch.unique_fks[i];
@@ -1316,12 +1434,28 @@ pub fn reject_bip30_unspent_overwrite(
             });
         rbitcoin_consensus::block::reject_bip30_unspent_prior(ctx.height.0, prior_height, unspent)?;
     }
-    let hits = query
-        .store()
-        .get_fk_by_txid_batch(create_txids)
-        .map_err(ConfirmError::from)?;
-    for (txid, row) in hits {
-        let Some((old_fk, _)) = row else {
+    let owned_hits;
+    let hits: &[([u8; 32], Option<rbitcoin_primitives::Fk>)] = match scratch.bip30_at {
+        Some(at) => {
+            let end = at.saturating_add(create_txids.len());
+            if end > scratch.bip30_prefetch.len() {
+                return Err(ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(
+                    "invariant: structural bip30 prefetch short",
+                )));
+            }
+            scratch.bip30_at = Some(end);
+            &scratch.bip30_prefetch[at..end]
+        }
+        None => {
+            owned_hits = query
+                .store()
+                .get_fk_only_by_txid_batch(create_txids)
+                .map_err(ConfirmError::from)?;
+            &owned_hits
+        }
+    };
+    for &(txid, row) in hits {
+        let Some(old_fk) = row else {
             continue;
         };
         // Connected instance at *this* height is ourselves (re-validate /

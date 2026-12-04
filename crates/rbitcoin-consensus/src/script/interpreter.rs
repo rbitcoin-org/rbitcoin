@@ -1101,8 +1101,7 @@ pub fn eval_script(
                     }
                     0xaa => {
                         let v = pop(stack)?;
-                        use bitcoin::hashes::sha256d;
-                        let digest = sha256d::Hash::hash(&v).to_byte_array();
+                        let digest = rbitcoin_primitives::sha256::sha256d(&v);
                         push(stack, altstack.len(), digest.to_vec())?;
                     }
                     0xab => {

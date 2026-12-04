@@ -2622,3 +2622,67 @@ fn cover_keeps_later_holes_and_skips_dead_retired() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn assign_densify_batches_getdata_per_peer() {
+    let (dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let (slots, mut wire) = wired_slots(1);
+    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut cfg = IbdConfig::for_test();
+    cfg.per_peer = 16;
+    cfg.window = 64;
+    for ht in 1..=12u32 {
+        plant_tip_hole(&mut st, h(ht), ht);
+    }
+    st.max_ordered_height = 12;
+    let stats = LoopStats::default();
+    assign_densify(
+        &mut st,
+        &hub,
+        &cfg,
+        &[0],
+        DensifyCtx {
+            loop_stats: &stats,
+            t0: Instant::now(),
+            issued: 0,
+            path_lo: 1,
+            tip_batch_hi: 16,
+            race_tip: false,
+            tip_rate_blocks_per_s: None,
+        },
+    );
+    let mut cmds = Vec::new();
+    while let Ok(cmd) = wire[0].try_recv() {
+        cmds.push(cmd);
+    }
+    assert_eq!(
+        cmds.len(),
+        1,
+        "densify must batch multiple hashes for one peer into a single PeerCmd::GetData"
+    );
+    match &cmds[0] {
+        PeerCmd::GetData { hashes } => {
+            assert_eq!(hashes.len(), 8);
+            for (i, &got) in hashes.iter().enumerate() {
+                assert_eq!(got, h((i + 1) as u32));
+            }
+        }
+        _ => panic!("expected PeerCmd::GetData"),
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn coalesce_pending_getdata_merges_adjacent_and_preserves_following_cmd() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _ = tx.send(PeerCmd::GetData {
+        hashes: vec![h(2), h(3)],
+    });
+    let _ = tx.send(PeerCmd::GetData { hashes: vec![h(4)] });
+    let _ = tx.send(PeerCmd::Shutdown);
+    let mut first = vec![h(1)];
+    let next = rbitcoin_ibd::ibd::peer_io::coalesce_pending_getdata(&mut first, &mut rx);
+    assert_eq!(first, vec![h(1), h(2), h(3), h(4)]);
+    assert!(matches!(next, Some(PeerCmd::Shutdown)));
+}

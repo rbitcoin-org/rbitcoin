@@ -92,6 +92,8 @@ pub struct SegmentedTxHead {
     pub write: Mutex<()>,
     /// Background seal of the previous open segment (not joined on insert).
     pub seal_rx: Mutex<Option<Receiver<Result<SealPublish, StoreError>>>>,
+    /// True when open-tail inserts advanced `count` past the last persisted `meta`.
+    meta_dirty: AtomicBool,
 }
 
 #[cfg(debug_assertions)]
@@ -131,6 +133,7 @@ impl SegmentedTxHead {
             next_file_id: AtomicU32::new(0),
             write: Mutex::new(()),
             seal_rx: Mutex::new(None),
+            meta_dirty: AtomicBool::new(false),
         })
     }
 
@@ -291,6 +294,7 @@ impl SegmentedTxHead {
             max_keys,
             write: Mutex::new(()),
             seal_rx: Mutex::new(None),
+            meta_dirty: AtomicBool::new(false),
         })
     }
 
@@ -562,13 +566,13 @@ impl SegmentedTxHead {
                 .ok_or(StoreError::Corrupt("tx.head insert: open missing OA"))?
                 .insert_many_in_place(batch)?;
             last.count.fetch_max(max_rel, Ordering::Relaxed);
+            self.meta_dirty.store(true, Ordering::Release);
             i += take;
 
             if max_rel >= self.max_keys {
                 self.roll_tail_background_locked(collect.clone())?;
             }
         }
-        self.persist_meta_locked()?;
         Ok(())
     }
 }
@@ -714,13 +718,27 @@ impl SegmentedTxHead {
         Self::probe_unsealed_segments(&self.segments_snapshot(), mixed, active, out);
     }
 
+    fn push_unsealed_rel_lists(
+        first_fk: u64,
+        orig_indices: impl Iterator<Item = usize>,
+        rel_lists: Vec<Vec<Fk>>,
+        out: &mut [Vec<Fk>],
+    ) {
+        for (orig_i, rels) in orig_indices.zip(rel_lists) {
+            for r in rels.into_iter().rev() {
+                if let Some(fk) = rel_to_abs(first_fk, r.0) {
+                    out[orig_i].push(fk);
+                }
+            }
+        }
+    }
+
     fn probe_unsealed_segments(
         segs: &[Arc<Segment>],
         mixed: &[[u8; 32]],
         active: Option<&[bool]>,
         out: &mut [Vec<Fk>],
     ) {
-        let key_on = |i: usize| active.map(|a| a[i]).unwrap_or(true);
         for seg in segs.iter().rev() {
             if seg.sealed {
                 continue;
@@ -728,23 +746,26 @@ impl SegmentedTxHead {
             let Some(head) = seg.head.as_ref() else {
                 continue;
             };
-            let mut pass_i: Vec<usize> = Vec::new();
-            let mut pass_keys: Vec<[u8; 32]> = Vec::new();
-            for (i, key) in mixed.iter().enumerate() {
-                if !key_on(i) {
-                    continue;
+            match active {
+                None => {
+                    let rel_lists = head.probe_fks_batch(mixed);
+                    Self::push_unsealed_rel_lists(seg.first_fk, 0..mixed.len(), rel_lists, out);
                 }
-                pass_i.push(i);
-                pass_keys.push(*key);
-            }
-            if pass_keys.is_empty() {
-                continue;
-            }
-            let rel_lists = head.probe_fks_batch(&pass_keys);
-            for (orig_i, rels) in pass_i.into_iter().zip(rel_lists) {
-                for r in rels.into_iter().rev() {
-                    if let Some(fk) = rel_to_abs(seg.first_fk, r.0) {
-                        out[orig_i].push(fk);
+                Some(mask) => {
+                    let (pass_i, pass_keys): (Vec<usize>, Vec<[u8; 32]>) = mixed
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| mask[i])
+                        .map(|(i, k)| (i, *k))
+                        .unzip();
+                    if !pass_keys.is_empty() {
+                        let rel_lists = head.probe_fks_batch(&pass_keys);
+                        Self::push_unsealed_rel_lists(
+                            seg.first_fk,
+                            pass_i.into_iter(),
+                            rel_lists,
+                            out,
+                        );
                     }
                 }
             }
@@ -856,7 +877,7 @@ impl SegmentedTxHead {
         // A seal error still leaves the open tables on disk. Returning
         // first would skip the snapshot.
         let seal = self.wait_seal_locked();
-        self.snapshot_open_heads_locked()?;
+        let _ = self.snapshot_open_heads_locked()?;
         let meta = self.persist_meta_locked();
         seal.and(meta)
     }
@@ -894,8 +915,9 @@ impl SegmentedTxHead {
         Ok(Some(tail.first_fk))
     }
 
-    fn snapshot_open_heads_locked(&self) -> Result<(), StoreError> {
+    fn snapshot_open_heads_locked(&self) -> Result<bool, StoreError> {
         let segs = self.segments_snapshot();
+        let mut wrote = false;
         for s in segs.iter() {
             if s.sealed {
                 continue;
@@ -909,8 +931,9 @@ impl SegmentedTxHead {
             let count = s.count.load(Ordering::Relaxed);
             let path = segment_head_path(&self.dir, s.file_id);
             h.write_snapshot(&path, count)?;
+            wrote = true;
         }
-        Ok(())
+        Ok(wrote)
     }
 
     #[doc(hidden)]
@@ -1090,7 +1113,6 @@ impl SegmentedTxHead {
         let first_fk = last.first_fk;
         let next_fk = first_fk.saturating_add(count);
         self.open_new_locked(next_fk)?;
-        self.persist_meta_locked()?;
         self.spawn_seal(file_id, first_fk, count, collect);
         Ok(())
     }
@@ -1280,7 +1302,9 @@ impl SegmentedTxHead {
                 )
             })
             .collect();
-        write_meta(&self.dir, self.layout.bits, &descs)
+        write_meta(&self.dir, self.layout.bits, &descs)?;
+        self.meta_dirty.store(false, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -1288,14 +1312,23 @@ impl Drop for SegmentedTxHead {
     fn drop(&mut self) {
         let _w = self.write.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self.wait_seal_locked();
-        if let Err(e) = self.snapshot_open_heads_locked() {
-            rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
+        match self.snapshot_open_heads_locked() {
+            Ok(_) => {
+                if self.meta_dirty.load(Ordering::Acquire) {
+                    if let Err(e) = self.persist_meta_locked() {
+                        rbitcoin_log::warn!("store: tx.head meta on drop failed: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                rbitcoin_log::warn!("store: tx.head snapshot on drop failed: {e}");
+            }
         }
     }
 }
 
-/// Snapshot whose footer generation equals `count`. Missing, generation 0
-/// (when `count` is not 0), a short image, or a read error is `None`.
+/// Snapshot whose non-zero footer generation equals `count`. Missing,
+/// generation 0, a short image, or a read error is `None`.
 fn load_trusted_snapshot(
     path: &Path,
     layout: HeadLayout,
@@ -1313,7 +1346,7 @@ fn load_trusted_snapshot(
     if image.layout().bits != layout.bits {
         return Err(StoreError::Corrupt("tx.head segment layout mismatch"));
     }
-    if image.generation() != count {
+    if image.generation() == 0 || image.generation() != count {
         return Ok(None);
     }
     Ok(image.load().map_or_else(|e| ignored_snapshot(&e), Some))

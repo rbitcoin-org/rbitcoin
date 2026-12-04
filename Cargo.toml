@@ -117,3 +117,8 @@ debug = false
 # rust-cache holds the dep build across CI runs.
 opt-level = 2
 debug = false
+
+[profile.release]
+# Cross-crate inlining across primitives (SHA-NI, Fk), consensus, store, and
+# query while keeping parallel thin-LTO link times and RAM modest.
+lto = "thin"

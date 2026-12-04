@@ -195,26 +195,65 @@ fn open_refuses_a_dangling_txstat_ahead_entry() {
     let _ = std::fs::remove_dir_all(dir.path());
 }
 
-/// The IBD archive syncs `txstat.ovf` once for the batch before any slot,
-/// and leaves the slots to the Class A barrier. It does not sync per header.
+/// The IBD archive appends `txstat.ovf` without a per-batch sync and stages
+/// `txstat.blk` slots in RAM until the Class A barrier (or `flush`) syncs
+/// `txstat.ovf` first, then writes and syncs `txstat.blk`.
 #[cfg(debug_assertions)]
 #[test]
-fn ibd_overflows_sync_the_overflow_once_per_batch() {
+fn ibd_overflows_stage_blk_until_barrier_syncs_ovf_first() {
     let dir = TempDir::labeled("txstat-ovf-batch").unwrap();
     let t = TxStat::create(&dir).unwrap();
     t.flush().unwrap();
     let ranges = [(Fk(1), Fk(1), 1), (Fk(2), Fk(2), 1), (Fk(3), Fk(3), 1)];
     let tails: Vec<(u64, Vec<u8>)> = (1..=3u64).map(|fk| (fk, vec![fk as u8; 4])).collect();
     let (ovf, blk) = (t.ovf.io_handle(), t.blk.io_handle());
-    rbitcoin_store::io_handle::arm_fail_sync_after(ovf, 1, 1);
+    // Neither ovf nor blk may flush/sync during per-batch archive writes.
+    rbitcoin_store::io_handle::arm_fail_flush(ovf, 1);
+    rbitcoin_store::io_handle::arm_fail_flush(blk, 1);
+    rbitcoin_store::io_handle::arm_fail_sync(ovf, 1);
     rbitcoin_store::io_handle::arm_fail_sync(blk, 1);
     let put = t.put_overflows_for_headers(&ranges, &tails);
+    rbitcoin_store::io_handle::arm_fail_flush(ovf, 0);
+    rbitcoin_store::io_handle::arm_fail_flush(blk, 0);
     rbitcoin_store::io_handle::disarm_pwrite(ovf);
     rbitcoin_store::io_handle::disarm_pwrite(blk);
-    put.expect("one overflow sync and no slot sync for the batch");
+    put.expect("per-batch overflow append does not sync ovf or blk");
+    // In-process reads see staged slots immediately.
     for fk in 1..=3u64 {
         let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();
         assert_eq!(t.header_blob(Fk(fk)).unwrap(), want);
+    }
+    let blk_before = std::fs::read(dir.join("txstat.blk")).unwrap();
+    // If ovf flush/sync fails, flush must error BEFORE writing any staged slot to txstat.blk.
+    rbitcoin_store::io_handle::arm_fail_flush(ovf, 1);
+    let failed = t.flush();
+    rbitcoin_store::io_handle::arm_fail_flush(ovf, 0);
+    assert!(
+        failed.is_err(),
+        "flush must fail when txstat.ovf sync fails"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("txstat.blk")).unwrap(),
+        blk_before,
+        "failed ovf sync must not write staged slots to txstat.blk"
+    );
+    // Flush syncs ovf once, then writes and syncs blk once.
+    rbitcoin_store::io_handle::arm_fail_sync_after(ovf, 1, 1);
+    rbitcoin_store::io_handle::arm_fail_sync_after(blk, 1, 1);
+    let flushed = t.flush();
+    rbitcoin_store::io_handle::disarm_pwrite(ovf);
+    rbitcoin_store::io_handle::disarm_pwrite(blk);
+    flushed.expect("flush syncs ovf once before writing and syncing blk once");
+    assert_ne!(
+        std::fs::read(dir.join("txstat.blk")).unwrap(),
+        blk_before,
+        "successful flush must persist staged slots to txstat.blk"
+    );
+    drop(t);
+    let reopened = TxStat::open(&dir).unwrap();
+    for fk in 1..=3u64 {
+        let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();
+        assert_eq!(reopened.header_blob(Fk(fk)).unwrap(), want);
     }
     let _ = std::fs::remove_dir_all(dir.path());
 }
@@ -281,5 +320,92 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
     );
     rbitcoin_store::io_handle::arm_fail_sync(t.body.io_handle(), 1);
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn append_batch_parallel_pack_matches_cell_and_overflow_order() {
+    let dir = TempDir::labeled("txstat-par-pack").unwrap();
+    let t = TxStat::create(&dir).unwrap();
+    // Strictly above PAR_ROW_THRESHOLD (4_096) so the parallel packing branch runs.
+    let n = 4_500usize;
+    let rows: Vec<TxStatRow> = (0..n)
+        .map(|i| {
+            if i % 250 == 0 {
+                // Force overflow tail (>8 ULEB bytes).
+                TxStatRow {
+                    fee_sat: 1_000_000_000 + i as u64,
+                    base: 200_000 + i as u32,
+                    wit_extra: 300_000 + i as u32,
+                }
+            } else {
+                tiny((i + 1) as u64, 150 + (i % 50) as u32, (i % 30) as u32)
+            }
+        })
+        .collect();
+    let tails = t.append_batch(0, &rows).unwrap();
+    assert_eq!(tails.len(), n / 250);
+    assert!(tails.windows(2).all(|w| w[0].0 < w[1].0));
+    t.put_overflows_for_headers(&[(Fk(1), Fk(1), n as u32)], &tails)
+        .unwrap();
+    t.flush().unwrap();
+    let blob = t.header_blob(Fk(1)).unwrap();
+    let got = t.get_range(1, n as u64, Some(&blob)).unwrap();
+    assert_eq!(got.len(), n);
+    for (i, row) in got.iter().enumerate() {
+        assert_eq!(*row, Some(rows[i]), "row mismatch at {i}");
+    }
+    let _ = std::fs::remove_dir_all(dir.path());
+}
+
+#[test]
+fn flush_pending_blk_respects_ovf_synced_end_and_sector_rule() {
+    let dir = TempDir::labeled("txstat-ovf-bound").unwrap();
+    let t = TxStat::create(&dir).unwrap();
+    let fat = tiny(u64::from(u32::MAX), 4_000_000, 4_000_000);
+    let rows = vec![fat; 40];
+    let tails = t.append_batch(0, &rows).unwrap();
+    assert_eq!(tails.len(), 40);
+
+    // Stage headers 1..=35 first, snapshot ovf end, then stage headers 36..=40.
+    let first_ranges: Vec<(Fk, Fk, u32)> = (1..=35u64).map(|h| (Fk(h), Fk(h), 1)).collect();
+    let second_ranges: Vec<(Fk, Fk, u32)> = (36..=40u64).map(|h| (Fk(h), Fk(h), 1)).collect();
+    t.put_overflows_for_headers(&first_ranges, &tails[..35])
+        .unwrap();
+    let ovf_synced_end = t.ovf.logical_len();
+    t.ovf.sync_data_only().unwrap();
+    t.put_overflows_for_headers(&second_ranges, &tails[35..])
+        .unwrap();
+
+    // Flush ONLY up to `ovf_synced_end`: headers 1..=35 land in txstat.blk,
+    // while headers 36..=40 remain staged (not written past the synced ovf end).
+    assert!(t.flush_pending_blk_after_ovf_sync(ovf_synced_end).unwrap());
+    let blk_after_first = t.blk.logical_len();
+    assert_eq!(
+        blk_after_first,
+        32 + 35 * 16,
+        "only headers within ovf_synced_end may land in txstat.blk"
+    );
+    // Headers 36..=40 are still visible to live readers via staged map.
+    assert!(!t.header_blob(Fk(40)).unwrap().is_empty());
+
+    // Now sync ovf and flush remaining headers 36..=40.
+    let ovf_all = t.ovf.logical_len();
+    t.ovf.sync_data_only().unwrap();
+    assert!(t.flush_pending_blk_after_ovf_sync(ovf_all).unwrap());
+    assert_eq!(t.blk.logical_len(), 32 + 40 * 16);
+
+    // Re-stage headers 30..=35 below blk.logical_len() (straddling the 512 B
+    // sector boundary between slot 30 at byte 496 and slot 31 at byte 512):
+    // flush must split at the sector boundary (no unguarded multi-sector write).
+    let restage_ranges: Vec<(Fk, Fk, u32)> = (30..=35u64).map(|h| (Fk(h), Fk(h), 1)).collect();
+    t.put_overflows_for_headers(&restage_ranges, &tails[29..35])
+        .unwrap();
+    let ovf_restage = t.ovf.logical_len();
+    t.ovf.sync_data_only().unwrap();
+    assert!(t.flush_pending_blk_after_ovf_sync(ovf_restage).unwrap());
+    for h in 1..=40u64 {
+        assert!(!t.header_blob(Fk(h)).unwrap().is_empty(), "h={h}");
+    }
     let _ = std::fs::remove_dir_all(dir.path());
 }

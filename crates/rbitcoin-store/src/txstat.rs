@@ -18,9 +18,8 @@
 
 use crate::error::StoreError;
 use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
-use rbitcoin_primitives::{
-    le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128, Fk, TableKind,
-};
+use rbitcoin_primitives::{le_u32, le_u64, read_uleb128, uleb128_len, Fk, TableKind};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -68,23 +67,44 @@ impl TxStatRow {
     }
 }
 
+#[inline]
+fn write_uleb_stack(buf: &mut [u8; 20], pos: &mut usize, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        buf[*pos] = byte;
+        *pos += 1;
+        if v == 0 {
+            break;
+        }
+    }
+}
+
 pub fn encode_stream(row: &TxStatRow) -> Result<Vec<u8>, StoreError> {
-    let mut v = Vec::new();
-    write_uleb128(&mut v, row.fee_sat);
-    write_uleb128(&mut v, u64::from(row.base));
-    write_uleb128(&mut v, u64::from(row.wit_extra));
-    Ok(v)
+    let mut tmp = [0u8; 20];
+    let mut len = 0usize;
+    write_uleb_stack(&mut tmp, &mut len, row.fee_sat);
+    write_uleb_stack(&mut tmp, &mut len, u64::from(row.base));
+    write_uleb_stack(&mut tmp, &mut len, u64::from(row.wit_extra));
+    Ok(tmp[..len].to_vec())
 }
 
 pub fn pack_cell(row: &TxStatRow) -> Result<([u8; 8], Option<Vec<u8>>), StoreError> {
-    let s = encode_stream(row)?;
+    let mut tmp = [0u8; 20];
+    let mut len = 0usize;
+    write_uleb_stack(&mut tmp, &mut len, row.fee_sat);
+    write_uleb_stack(&mut tmp, &mut len, u64::from(row.base));
+    write_uleb_stack(&mut tmp, &mut len, u64::from(row.wit_extra));
     let mut cell = [0u8; 8];
-    if s.len() <= 8 {
-        cell[..s.len()].copy_from_slice(&s);
+    if len <= 8 {
+        cell[..len].copy_from_slice(&tmp[..len]);
         Ok((cell, None))
     } else {
-        cell.copy_from_slice(&s[..8]);
-        Ok((cell, Some(s[8..].to_vec())))
+        cell.copy_from_slice(&tmp[..8]);
+        Ok((cell, Some(tmp[8..len].to_vec())))
     }
 }
 
@@ -232,6 +252,15 @@ pub struct TxStat {
     /// One body writer at a time. The IBD append checks the count it extends,
     /// and a read-side stamp must not race it.
     journal: Mutex<()>,
+    /// Overflow `txstat.blk` slots staged during IBD archive appends until the
+    /// next Class A barrier (or `flush`) syncs `txstat.ovf` first, then writes
+    /// and syncs `txstat.blk`. Guarantees `txstat.blk` on disk never names an
+    /// unsynced `txstat.ovf` blob without per-batch `fdatasync`.
+    pending_blk: Mutex<BTreeMap<u64, [u8; 16]>>,
+    /// Serializes `txstat.blk` slot writes between [`Self::put_header_blob`]
+    /// and [`Self::flush_pending_blk_after_ovf_sync`] so a flush never
+    /// clobbers a concurrent read-side stamp.
+    blk_write: Mutex<()>,
 }
 
 /// Write stamp bytes in place, then sync them.
@@ -251,14 +280,23 @@ fn stamp(file: &TableFile, start: u64, bytes: &[u8]) -> Result<(), StoreError> {
 impl TxStat {
     pub fn flush(&self) -> Result<(), StoreError> {
         self.body.flush()?;
+        let ovf_synced_end = self.ovf.logical_len();
         self.ovf.flush()?;
+        let _ = self.flush_pending_blk_after_ovf_sync(ovf_synced_end)?;
         self.blk.flush()?;
         Ok(())
     }
 
     #[cfg(debug_assertions)]
     pub fn pending_sync(&self) -> bool {
-        self.body.pending_sync() || self.ovf.pending_sync() || self.blk.pending_sync()
+        self.body.pending_sync()
+            || self.ovf.pending_sync()
+            || self.blk.pending_sync()
+            || !self
+                .pending_blk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
 
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
@@ -282,6 +320,8 @@ impl TxStat {
             count: AtomicU64::new(0),
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
+            pending_blk: Mutex::new(BTreeMap::new()),
+            blk_write: Mutex::new(()),
         })
     }
 
@@ -347,6 +387,8 @@ impl TxStat {
             count: AtomicU64::new(count),
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
+            pending_blk: Mutex::new(BTreeMap::new()),
+            blk_write: Mutex::new(()),
         })
     }
 
@@ -498,15 +540,71 @@ impl TxStat {
             return Err(StoreError::Corrupt("txstat.body count mismatch on append"));
         }
         let start = TXSTAT_BODY_HEADER + base_count * TXSTAT_ENTRY_LEN;
-        let mut blob = Vec::with_capacity(rows.len() * TXSTAT_ENTRY_LEN as usize);
+        let total_bytes = rows.len() * TXSTAT_ENTRY_LEN as usize;
         let mut tails = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            let (cell, tail) = pack_cell(row)?;
-            blob.extend_from_slice(&cell);
-            if let Some(t) = tail {
-                tails.push((base_count + 1 + i as u64, t));
+        const PAR_PACK_THRESHOLD: usize = 4096;
+        let par_slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
+        let blob: Vec<u8> = if rows.len() >= PAR_PACK_THRESHOLD && par_slots > 1 {
+            let step = rows.len().div_ceil(par_slots);
+            let active = rows.len().div_ceil(step);
+            let mut blob = vec![0u8; total_bytes];
+            let mut rest = blob.as_mut_slice();
+            let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [u8]>>> =
+                Vec::with_capacity(active);
+            type TailSlot = std::sync::Mutex<Option<Result<Vec<(u64, Vec<u8>)>, StoreError>>>;
+            let mut tail_parts: Vec<TailSlot> = Vec::with_capacity(active);
+            for c in 0..active {
+                let lo = c * step;
+                let n_c = (lo + step).min(rows.len()) - lo;
+                let (head, tail) = rest.split_at_mut(n_c * TXSTAT_ENTRY_LEN as usize);
+                dst_slices.push(std::sync::Mutex::new(Some(head)));
+                tail_parts.push(std::sync::Mutex::new(None));
+                rest = tail;
             }
-        }
+            rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+                let lo = c * step;
+                let hi = (lo + step).min(rows.len());
+                let Some(dst) = dst_slices[c]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                else {
+                    return;
+                };
+                let mut local_tails = Vec::new();
+                let res: Result<(), StoreError> = (|| {
+                    for (local_i, row) in rows[lo..hi].iter().enumerate() {
+                        let (cell, tail) = pack_cell(row)?;
+                        let off = local_i * TXSTAT_ENTRY_LEN as usize;
+                        dst[off..off + TXSTAT_ENTRY_LEN as usize].copy_from_slice(&cell);
+                        if let Some(t) = tail {
+                            local_tails.push((base_count + 1 + (lo + local_i) as u64, t));
+                        }
+                    }
+                    Ok(())
+                })();
+                *tail_parts[c].lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(res.map(|()| local_tails));
+            });
+            for part in tail_parts {
+                let mut local = part
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect("txstat pack chunk populated")?;
+                tails.append(&mut local);
+            }
+            blob
+        } else {
+            let mut blob = Vec::with_capacity(total_bytes);
+            for (i, row) in rows.iter().enumerate() {
+                let (cell, tail) = pack_cell(row)?;
+                blob.extend_from_slice(&cell);
+                if let Some(t) = tail {
+                    tails.push((base_count + 1 + i as u64, t));
+                }
+            }
+            blob
+        };
         // Append-only: under the sector rule committed bytes land unchanged.
         self.body.write_at_pwrite(start, &blob)?;
         let new = base_count + rows.len() as u64;
@@ -573,6 +671,10 @@ impl TxStat {
             }
             return Ok(());
         }
+        if tails.is_empty() {
+            return Ok(());
+        }
+        let sorted = tails.windows(2).all(|w| w[0].0 <= w[1].0);
         let mut slots = Vec::new();
         for &(hfk, first, n) in ranges {
             let Some(first_id) = first.get() else {
@@ -580,13 +682,25 @@ impl TxStat {
             };
             let last = first_id.saturating_add(u64::from(n.saturating_sub(1)));
             let mut chunk = Vec::new();
-            for (fk, rest) in tails {
-                if *fk < first_id || *fk > last {
-                    continue;
+            if sorted {
+                let lo = tails.partition_point(|(fk, _)| *fk < first_id);
+                for (fk, rest) in &tails[lo..] {
+                    if *fk > last {
+                        break;
+                    }
+                    let idx = u16::try_from(*fk - first_id)
+                        .map_err(|_| StoreError::Corrupt("txstat overflow index"))?;
+                    chunk.push((idx, rest.clone()));
                 }
-                let idx = u16::try_from(*fk - first_id)
-                    .map_err(|_| StoreError::Corrupt("txstat overflow index"))?;
-                chunk.push((idx, rest.clone()));
+            } else {
+                for (fk, rest) in tails {
+                    if *fk < first_id || *fk > last {
+                        continue;
+                    }
+                    let idx = u16::try_from(*fk - first_id)
+                        .map_err(|_| StoreError::Corrupt("txstat overflow index"))?;
+                    chunk.push((idx, rest.clone()));
+                }
             }
             if chunk.is_empty() {
                 continue;
@@ -598,13 +712,78 @@ impl TxStat {
         if slots.is_empty() {
             return Ok(());
         }
-        // One overflow sync for the batch, before any slot names a blob. The
-        // Class A barrier syncs the slots before Class C names the block.
-        self.ovf.sync_data_only()?;
+        // Stage `txstat.blk` slots in RAM until the Class A barrier (or
+        // `flush`) syncs `txstat.ovf`, then writes and syncs `txstat.blk`.
+        let mut pending = self.pending_blk.lock().unwrap_or_else(|e| e.into_inner());
         for (hfk, slot) in slots {
-            self.blk.write_at_pwrite(Self::slot_offset(hfk), &slot)?;
+            pending.insert(hfk, slot);
         }
         Ok(())
+    }
+
+    /// Write staged `txstat.blk` slots whose overflow blobs lie within
+    /// `ovf_synced_end` in coalesced contiguous runs.
+    ///
+    /// Callers must snapshot `ovf_synced_end = self.ovf.logical_len()` before
+    /// syncing `self.ovf` so no on-disk slot ever names an unsynced overflow
+    /// blob. Staged entries stay visible in `pending_blk` until their disk
+    /// write succeeds, serialized against [`Self::put_header_blob`], and
+    /// in-place rewrites below `self.blk.logical_len()` never coalesce across
+    /// a 512-byte sector boundary. Returns `true` when at least one slot was
+    /// written (and `self.blk` now needs a sync).
+    pub fn flush_pending_blk_after_ovf_sync(
+        &self,
+        ovf_synced_end: u64,
+    ) -> Result<bool, StoreError> {
+        let _blk = self.blk_write.lock().unwrap_or_else(|e| e.into_inner());
+        let entries: Vec<(u64, [u8; 16])> = {
+            let pending = self.pending_blk.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .iter()
+                .filter(|&(_, slot)| {
+                    let off = le_u64!(slot, 0);
+                    let len = u64::from(le_u32!(slot, 8));
+                    len == 0 || off.saturating_add(len) <= ovf_synced_end
+                })
+                .map(|(&hfk, &slot)| (hfk, slot))
+                .collect()
+        };
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        let mut i = 0usize;
+        while i < entries.len() {
+            let blk_end = self.blk.logical_len();
+            let start_hfk = entries[i].0;
+            let start_off = Self::slot_offset(start_hfk);
+            let is_append = start_off >= blk_end;
+            let start_sector = start_off / 512;
+            let mut j = i + 1;
+            while j < entries.len() && entries[j].0 == entries[j - 1].0.saturating_add(1) {
+                let next_off = Self::slot_offset(entries[j].0);
+                if !is_append && next_off / 512 != start_sector {
+                    break;
+                }
+                j += 1;
+            }
+            if j == i + 1 {
+                self.blk.write_at_pwrite(start_off, &entries[i].1)?;
+            } else {
+                let mut run = Vec::with_capacity((j - i) * BLK_SLOT as usize);
+                for &(_, slot) in &entries[i..j] {
+                    run.extend_from_slice(&slot);
+                }
+                self.blk.write_at_pwrite(start_off, &run)?;
+            }
+            let mut pending = self.pending_blk.lock().unwrap_or_else(|e| e.into_inner());
+            for &(hfk, slot) in &entries[i..j] {
+                if pending.get(&hfk) == Some(&slot) {
+                    pending.remove(&hfk);
+                }
+            }
+            i = j;
+        }
+        Ok(true)
     }
 
     pub fn put_header_blob(&self, header_fk: Fk, blob: &[u8]) -> Result<(), StoreError> {
@@ -618,7 +797,12 @@ impl TxStat {
             self.ovf.sync_data_only()?;
             slot
         };
+        let _blk = self.blk_write.lock().unwrap_or_else(|e| e.into_inner());
         stamp(&self.blk, Self::slot_offset(hfk), &slot)?;
+        self.pending_blk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hfk);
         Ok(())
     }
 
@@ -652,12 +836,23 @@ impl TxStat {
 
     pub fn header_blob(&self, header_fk: Fk) -> Result<Vec<u8>, StoreError> {
         let hfk = header_fk.get().ok_or(StoreError::InvalidFk)?;
-        let slot_off = BLK_HEADER + (hfk - 1) * BLK_SLOT;
-        if slot_off + BLK_SLOT > self.blk.logical_len() {
-            return Ok(Vec::new());
-        }
-        let mut slot = [0u8; 16];
-        self.blk.read_at(slot_off, &mut slot)?;
+        let slot = if let Some(staged) = self
+            .pending_blk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&hfk)
+            .copied()
+        {
+            staged
+        } else {
+            let slot_off = BLK_HEADER + (hfk - 1) * BLK_SLOT;
+            if slot_off + BLK_SLOT > self.blk.logical_len() {
+                return Ok(Vec::new());
+            }
+            let mut buf = [0u8; 16];
+            self.blk.read_at(slot_off, &mut buf)?;
+            buf
+        };
         let off = le_u64!(slot, 0);
         let len = le_u32!(slot, 8) as usize;
         if len == 0 {

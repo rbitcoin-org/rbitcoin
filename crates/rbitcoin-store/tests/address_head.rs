@@ -1014,3 +1014,34 @@ fn snapshot_image_reads_the_footer_before_the_slots() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn probe_fks_batch_parallel_matches_serial_over_threshold() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("addr-head-par").unwrap();
+    let path = dir.join("tx.head");
+    let h = head_bits(&path, 14).unwrap();
+    let n = rbitcoin_store::address_head::PROBE_PAR_THRESHOLD + 250;
+    let mut entries = Vec::with_capacity(n);
+    for i in 1..=(n as u64) {
+        let mut txid = [0u8; 32];
+        let v = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        txid[0..8].copy_from_slice(&v.to_le_bytes());
+        txid[8..16].copy_from_slice(&i.to_le_bytes());
+        entries.push((txid, Fk(i)));
+    }
+    h.insert_many_in_place(&mut entries).unwrap();
+
+    // Mix of hits and misses above PROBE_PAR_THRESHOLD.
+    let mut keys: Vec<[u8; 32]> = entries.iter().map(|(t, _)| *t).collect();
+    for i in 0..300u64 {
+        let mut miss = [0xEEu8; 32];
+        miss[0..8].copy_from_slice(&i.to_le_bytes());
+        keys.push(miss);
+    }
+    let batch = h.probe_fks_batch(&keys);
+    assert_eq!(batch.len(), keys.len());
+    for (i, k) in keys.iter().enumerate() {
+        let one = h.probe_fks_batch(std::slice::from_ref(k));
+        assert_eq!(batch[i], one[0], "mismatch at key {i}");
+    }
+}
