@@ -4573,7 +4573,7 @@ fn broadcast_waits_for_settle_after_its_tx_left() {
     // The parent is a package member whose admit has not settled. The child
     // inherits that mark when relay admits it.
     let admit = hub.begin_tentative();
-    hub.accept_tx_defer_trim(&parent, admit)
+    hub.accept_tx_defer_trim(&parent, admit, 0)
         .expect("the parent pays for itself");
     hub.pause_after_broadcast_admit
         .store(true, Ordering::Release);
@@ -5521,7 +5521,7 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     );
     assert!(!hub.try_contains(&parent.compute_txid()));
     let held = hub
-        .submit_package_rpc_eval(&[parent.clone(), child.clone()], false)
+        .submit_package_rpc_eval(&[parent.clone(), child.clone()], false, 0)
         .rows;
     assert!(
         held[0].result.is_err(),
@@ -5627,7 +5627,7 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         }],
     };
     let held =
-        block_on(hub2.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], false))
+        block_on(hub2.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], false, 0))
             .rows;
     assert!(
         held[0].result.is_err(),
@@ -5635,7 +5635,7 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     );
     assert!(!hub2.try_contains(&parent.compute_txid()));
     let rows =
-        block_on(hub2.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true))
+        block_on(hub2.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true, 0))
             .rows;
     assert!(
         rows.iter().all(|r| r.result.is_ok()),
@@ -5663,13 +5663,13 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
         g.max_weight = g.graph.total_weight();
     }
     let package = hub3.begin_tentative();
-    hub3.accept_tx_defer_trim(&paying_parent, package)
+    hub3.accept_tx_defer_trim(&paying_parent, package, 0)
         .expect("package parent");
     assert!(
         hub3.try_contains(&filler.compute_txid()),
         "a package member must not trim until the child is in"
     );
-    hub3.accept_tx_defer_trim(&paying_child, package)
+    hub3.accept_tx_defer_trim(&paying_child, package, 0)
         .expect("package child");
     hub3.trim_over_budget();
     hub3.settle(package);
@@ -5704,12 +5704,12 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     let mut locked = spend_true(cbs[4], 1_000, ScriptBuf::from_bytes(vec![0x51]));
     locked.lock_time = LockTime::from_height(1_000_000).unwrap();
     locked.input[0].sequence = Sequence::from_consensus(0xfffffffe);
-    let rows =
-        block_on(hub4.submit_package_rpc_eval_async(
-            vec![parent.clone(), child.clone(), locked.clone()],
-            true,
-        ))
-        .rows;
+    let rows = block_on(hub4.submit_package_rpc_eval_async(
+        vec![parent.clone(), child.clone(), locked.clone()],
+        true,
+        0,
+    ))
+    .rows;
     assert!(
         rows[0].result.is_ok() && rows[1].result.is_ok(),
         "retryable remainder must still package-eval, got {rows:?}"
@@ -5721,6 +5721,33 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     assert!(hub4.try_contains(&parent.compute_txid()));
     assert!(hub4.try_contains(&child.compute_txid()));
     assert!(!hub4.try_contains(&locked.compute_txid()));
+
+    // Sync package-eval must enforce max_feerate and stamp the over-cap child.
+    let cpfp_parent = spend_true(cbs[5], 0, ScriptBuf::from_bytes(vec![0x51]));
+    let cpfp_child = spend_vout(
+        OutPoint {
+            txid: cpfp_parent.compute_txid(),
+            vout: 0,
+        },
+        50_0000_0000 - 50_000,
+    );
+    let capped = hub4
+        .submit_package_rpc_eval(&[cpfp_parent.clone(), cpfp_child.clone()], true, 1_000)
+        .rows;
+    assert!(
+        matches!(capped[0].result, Err(AcceptError::Policy("min relay fee"))),
+        "sync CPFP parent keeps pass-1 error, got {capped:?}"
+    );
+    assert!(
+        matches!(
+            capped[1].result,
+            Err(AcceptError::Policy("max feerate exceeded"))
+        ),
+        "sync CPFP child must fail maxfeerate, got {capped:?}"
+    );
+    assert!(!hub4.try_contains(&cpfp_parent.compute_txid()));
+    assert!(!hub4.try_contains(&cpfp_child.compute_txid()));
+
     let _ = std::fs::remove_dir_all(&dir4);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);

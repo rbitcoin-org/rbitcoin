@@ -4752,6 +4752,162 @@ fn submitpackage_maxfeerate_skips_package_eval_and_reports_replacements() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn submitpackage_refused_parent_reports_missing_inputs_not_maxfeerate() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Sequence, TxOut};
+    let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let w = |t: &Transaction| hash_hex_display(&t.compute_wtxid().to_byte_array());
+    let hex_of = |t: &Transaction| rbitcoin_primitives::hex_encode(serialize(t));
+
+    // 1. Non-final parent + high-fee child at default maxfeerate.
+    let (_, mut non_final) = spend_generated_coinbase(&ctx, 1, 50_0000_0000 - 1_000, spk.clone());
+    non_final.lock_time = LockTime::from_height(400_000).unwrap();
+    non_final.input[0].sequence = Sequence::from_consensus(0xffff_fffe);
+    let nf_child = child_of(&non_final, 1_000_000);
+    let pkg_nf = dispatch(
+        &ctx,
+        "submitpackage",
+        vec![json!([hex_of(&non_final), hex_of(&nf_child)])],
+    )
+    .unwrap();
+    assert_eq!(pkg_nf["package_msg"], "transaction failed", "{pkg_nf}");
+    assert_eq!(
+        pkg_nf["tx-results"][w(&non_final)]["error"],
+        "non-final",
+        "{pkg_nf}"
+    );
+    assert_eq!(
+        pkg_nf["tx-results"][w(&nf_child)]["error"],
+        "bad-txns-inputs-missingorspent",
+        "{pkg_nf}"
+    );
+
+    // 2. Negative-fee parent (outputs exceed inputs) + high-fee child.
+    let (_, mut neg_fee) = spend_generated_coinbase(&ctx, 2, 50_0000_0000 - 1_000, spk.clone());
+    neg_fee.output.push(TxOut {
+        value: Amount::from_sat(10_000),
+        script_pubkey: spk.clone(),
+    });
+    let neg_child = child_of(&neg_fee, 1_000_000);
+    let pkg_neg = dispatch(
+        &ctx,
+        "submitpackage",
+        vec![json!([hex_of(&neg_fee), hex_of(&neg_child)])],
+    )
+    .unwrap();
+    assert_eq!(pkg_neg["package_msg"], "transaction failed", "{pkg_neg}");
+    assert_eq!(
+        pkg_neg["tx-results"][w(&neg_fee)]["error"],
+        "bad-txns-in-belowout",
+        "{pkg_neg}"
+    );
+    assert_eq!(
+        pkg_neg["tx-results"][w(&neg_child)]["error"],
+        "bad-txns-inputs-missingorspent",
+        "{pkg_neg}"
+    );
+
+    // 3. Non-standard version parent + child at tight maxfeerate.
+    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let (_, mut bad_ver) = spend_generated_coinbase(&ctx, 3, 50_0000_0000 - 1_000, spk);
+    bad_ver.version = TxVersion::non_standard(4);
+    let ver_child = child_of(&bad_ver, 1_000_000);
+    let pkg_ver = dispatch(
+        &ctx,
+        "submitpackage",
+        vec![
+            json!([hex_of(&bad_ver), hex_of(&ver_child)]),
+            json!(0.00001),
+        ],
+    )
+    .unwrap();
+    assert_eq!(pkg_ver["package_msg"], "transaction failed", "{pkg_ver}");
+    assert_eq!(
+        pkg_ver["tx-results"][w(&bad_ver)]["error"],
+        "version",
+        "{pkg_ver}"
+    );
+    assert_eq!(
+        pkg_ver["tx-results"][w(&ver_child)]["error"],
+        "bad-txns-inputs-missingorspent",
+        "{pkg_ver}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn submitpackage_cpfp_never_rescues_member_over_maxfeerate() {
+    use bitcoin::consensus::encode::serialize;
+    let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let w = |t: &Transaction| hash_hex_display(&t.compute_wtxid().to_byte_array());
+    let hex_of = |t: &Transaction| rbitcoin_primitives::hex_encode(serialize(t));
+    let mp = ctx.mempool.as_ref().unwrap();
+
+    // 1. 0-fee CPFP parent + high-fee child well above maxfeerate (1 sat/vB).
+    let (_, p_zero) = spend_generated_coinbase(&ctx, 1, 50_0000_0000, spk.clone());
+    let c_rich = child_of(&p_zero, 5_000);
+    let pkg_rich = dispatch(
+        &ctx,
+        "submitpackage",
+        vec![json!([hex_of(&p_zero), hex_of(&c_rich)]), json!(0.00001)],
+    )
+    .unwrap();
+    assert_eq!(pkg_rich["package_msg"], "transaction failed", "{pkg_rich}");
+    assert_eq!(
+        pkg_rich["tx-results"][w(&p_zero)]["error"],
+        "min relay fee not met",
+        "{pkg_rich}"
+    );
+    assert_eq!(
+        pkg_rich["tx-results"][w(&c_rich)]["error"],
+        "max feerate exceeded",
+        "{pkg_rich}"
+    );
+    assert!(!mp.contains(&p_zero.compute_txid()), "{pkg_rich}");
+    assert!(!mp.contains(&c_rich.compute_txid()), "{pkg_rich}");
+
+    // 2. 0-fee CPFP parent dilutes package feerate below 1 sat/vB, while the
+    // child alone still exceeds maxfeerate (1 sat/vB).
+    let (_, p_big) = spend_generated_coinbase(&ctx, 2, 50_0000_0000, spk);
+    let c_just_over = child_of(&p_big, 100);
+    let p_vb = bitcoin::Weight::from_wu(p_big.weight().to_wu()).to_vbytes_ceil();
+    let c_vb = bitcoin::Weight::from_wu(c_just_over.weight().to_wu()).to_vbytes_ceil();
+    assert!(100 > c_vb && 100 < p_vb + c_vb, "p_vb={p_vb} c_vb={c_vb}");
+    let pkg_diluted = dispatch(
+        &ctx,
+        "submitpackage",
+        vec![
+            json!([hex_of(&p_big), hex_of(&c_just_over)]),
+            json!(0.00001),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        pkg_diluted["package_msg"], "transaction failed",
+        "{pkg_diluted}"
+    );
+    assert_eq!(
+        pkg_diluted["tx-results"][w(&p_big)]["error"],
+        "min relay fee not met",
+        "{pkg_diluted}"
+    );
+    assert_eq!(
+        pkg_diluted["tx-results"][w(&c_just_over)]["error"],
+        "max feerate exceeded",
+        "{pkg_diluted}"
+    );
+    assert!(!mp.contains(&p_big.compute_txid()), "{pkg_diluted}");
+    assert!(!mp.contains(&c_just_over.compute_txid()), "{pkg_diluted}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A 0-fee parent's anchor stays in only while a child spends it, so
 /// `prioritisetransaction` refuses it, as Core does.
 #[test]

@@ -1683,8 +1683,6 @@ struct PackagePlan {
     /// after the package's trim ([`submitpackage_apply`]).
     live: Vec<Transaction>,
     eval_txs: Vec<Transaction>,
-    over_max: Vec<Transaction>,
-    package_eval: bool,
 }
 
 /// HTTP `submitpackage` admit. Scripts are awaited on the request task.
@@ -1695,13 +1693,13 @@ pub async fn submitpackage_admit_async(
 ) -> Value {
     let mp_p = Arc::clone(mp);
     let txs_p = txs;
-    let plan = rbitcoin_net::off_pool(move || submitpackage_plan(&mp_p, &txs_p, max_feerate)).await;
+    let plan = rbitcoin_net::off_pool(move || submitpackage_plan(&mp_p, &txs_p)).await;
     let mp_a = Arc::clone(mp);
     // `note_unbroadcast` is inside `submitpackage_apply`. That call shares
     // the admit task so a dropped request still records each published member.
     rbitcoin_net::spawn_with_store_budget(async move {
         let outcome = mp_a
-            .submit_package_rpc_eval_async(plan.eval_txs.clone(), plan.package_eval)
+            .submit_package_rpc_eval_async(plan.eval_txs.clone(), true, max_feerate)
             .await;
         park_before_unbroadcast_note(&mp_a).await;
         let mp_b = Arc::clone(&mp_a);
@@ -1711,10 +1709,10 @@ pub async fn submitpackage_admit_async(
     .expect("submitpackage")
 }
 
-fn submitpackage_plan(mp: &MempoolHub, txs: &[Transaction], max_feerate: u64) -> PackagePlan {
+fn submitpackage_plan(mp: &MempoolHub, txs: &[Transaction]) -> PackagePlan {
     let mut tx_results = serde_json::Map::new();
     let replaced = Vec::new();
-    let mut to_admit = Vec::new();
+    let mut eval_txs = Vec::new();
     let mut live = Vec::new();
     let mut any_fail = false;
     for tx in txs {
@@ -1734,55 +1732,15 @@ fn submitpackage_plan(mp: &MempoolHub, txs: &[Transaction], max_feerate: u64) ->
         if mp.contains(&tx.compute_txid()) {
             live.push(tx.clone());
         } else {
-            to_admit.push(tx.clone());
+            eval_txs.push(tx.clone());
         }
     }
-    // Core compares each member's own feerate with `maxfeerate` before
-    // that member can enter, including a parent that exists only in this
-    // package. Such a member is not submitted: package feerate must not
-    // rescue it, and it must not rescue the others (`rpc_packages.py`).
-    // Core tries each member alone in package order, so a member that
-    // spends a refused one (directly or through another) is missing inputs,
-    // not over the cap.
-    // Core runs `CheckTransaction` before the cap, and finds the inputs
-    // before it, so a member that fails either is evaluated and reports its
-    // own error. It is refused too, so its child is missing inputs and not
-    // priced from its outputs.
-    let mut eval_txs = Vec::new();
-    let mut over_max = Vec::new();
-    let mut refused = std::collections::HashSet::new();
-    for tx in to_admit {
-        let spends_refused = tx
-            .input
-            .iter()
-            .any(|i| refused.contains(&i.previous_output.txid));
-        let over = if spends_refused || rbitcoin_net::check_transaction(&tx, false).is_err() {
-            None
-        } else {
-            rbitcoin_net::package_tx_fee_exceeds_max(mp, &tx, txs, max_feerate)
-        };
-        match over {
-            Some(false) => {}
-            Some(true) => {
-                refused.insert(tx.compute_txid());
-                over_max.push(tx);
-                continue;
-            }
-            None => {
-                refused.insert(tx.compute_txid());
-            }
-        }
-        eval_txs.push(tx);
-    }
-    let package_eval = over_max.is_empty();
     PackagePlan {
         tx_results,
         replaced,
         any_fail,
         live,
         eval_txs,
-        over_max,
-        package_eval,
     }
 }
 
@@ -1797,8 +1755,6 @@ fn submitpackage_apply(
         mut any_fail,
         live,
         eval_txs,
-        over_max,
-        package_eval: _,
     } = plan;
     // A `version` member is a Core pre-check failure, which skips package
     // evaluation and its reason.
@@ -1870,16 +1826,6 @@ fn submitpackage_apply(
             },
         };
         tx_results.insert(wtxid, row);
-    }
-    for tx in over_max {
-        any_fail = true;
-        tx_results.insert(
-            hash_hex_display(&tx.compute_wtxid().to_byte_array()),
-            json!({
-                "txid": hash_hex_display(&tx.compute_txid().to_byte_array()),
-                "error": "max feerate exceeded",
-            }),
-        );
     }
     let package_msg = if any_fail {
         reason.unwrap_or("transaction failed")
