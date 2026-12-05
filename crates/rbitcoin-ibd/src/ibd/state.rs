@@ -417,6 +417,9 @@ pub struct IbdWorkState {
     /// [`ConfirmQuiesce::Plan`] keeps the lead reserved. [`ConfirmQuiesce::Refund`]
     /// is a confirmed rewind.
     pub confirm_quiesce: ConfirmQuiesce,
+    /// Lowest download-path cut since the last confirm drain. The drain lowers
+    /// the lookup mark to it after the plan drop moves the feed epoch.
+    pub lookup_cut: Option<u32>,
     /// Repeated Cascade at the same tip for the same hash → escalate to halt.
     pub cascade_at: Option<(BlockHash, [u8; 32], u8)>,
     /// Tip-child BadPrev retries. Another block's soft reject does not clear this.
@@ -548,6 +551,7 @@ impl IbdWorkState {
             halt: None,
             confirm_stuck_since: None,
             confirm_quiesce: ConfirmQuiesce::Live,
+            lookup_cut: None,
             cascade_at: None,
             tip_child_bad_prev: None,
             intake_stop: u64::MAX,

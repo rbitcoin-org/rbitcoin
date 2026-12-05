@@ -1537,6 +1537,13 @@ pub fn take_confirm_events(
             super::state::ConfirmQuiesce::Live => {}
         }
     }
+    // Lower the mark only after the epoch moved: lookup can take again between
+    // the cut and the plan drop, and that batch goes stale too. Every batch
+    // above the confirmed tip went stale, so the mark goes no higher than it.
+    if let Some(cut) = st.lookup_cut.take() {
+        let hi = hub.tip_height().map_or(cut, |tip| cut.min(tip));
+        hub.query.lower_lookup_taken_hi(hi);
+    }
     deferred
 }
 

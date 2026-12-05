@@ -26,9 +26,6 @@ const A_ASKS_AFTER_B: usize = 8;
 /// the first body for a recorded sibling is dropped so the header thread can
 /// write the header, and the body is asked for again.
 const B_ASKS_BEFORE_GIVE_UP: usize = 12;
-/// A's ask count after which the peer re-announces the abandoned A. The third
-/// copy is the one that abandons it.
-const REANNOUNCE_AFTER_A_ASKS: usize = 3;
 
 /// The sibling body the peer serves for B.
 #[derive(Clone, Copy, PartialEq)]
@@ -135,6 +132,7 @@ struct Seen {
     a_asks: usize,
     a_asks_after_b: usize,
     a_reannounced: usize,
+    a_asks_after_reannounce: usize,
     b_asks: usize,
     b_asked: bool,
     gave_up: bool,
@@ -184,10 +182,10 @@ async fn serve(
             let mut seen = seen.lock().unwrap();
             match message.payload() {
                 NetworkMessage::GetHeaders(request) => {
-                    let reannounce = sibling == Sibling::InvalidReannounced
-                        && b_announced
-                        && seen.a_asks >= REANNOUNCE_AFTER_A_ASKS
-                        && reannounced < 2;
+                    // B takes the slot only once A is abandoned, so a
+                    // `getheaders` read after B's ask follows the abandon.
+                    let reannounce =
+                        sibling == Sibling::InvalidReannounced && seen.b_asked && reannounced < 2;
                     if reannounce {
                         send.push(NetworkMessage::Headers(vec![fx.a.header]));
                         reannounced += 1;
@@ -217,6 +215,9 @@ async fn serve(
                             seen.a_asks += 1;
                             if b_announced {
                                 seen.a_asks_after_b += 1;
+                            }
+                            if reannounced > 0 {
+                                seen.a_asks_after_reannounce += 1;
                             }
                             send.push(NetworkMessage::Block(fx.mutated_a()));
                             if seen.a_asks == 2 {
@@ -355,6 +356,12 @@ async fn a_mutated_equal_work_sibling_stops_being_asked() {
 /// The abandoned header must stay off the path when the kept peer announces it
 /// again: a stored reply that continues the cut-back walk tip is not a new
 /// candidate, and asking for its body only produces another mutated copy.
+///
+/// The peer re-announces A on the first `getheaders` after B is asked for. B
+/// takes the slot only once A is abandoned, and one connection keeps its
+/// messages in order, so every ask the peer reads after the re-announcement
+/// was sent after the abandon. Asks before it are not counted: two can
+/// overlap before the third copy abandons A.
 #[tokio::test(flavor = "current_thread")]
 async fn a_reannounced_abandoned_header_is_not_asked_again() {
     let out = run(Sibling::InvalidReannounced).await;
@@ -364,8 +371,8 @@ async fn a_reannounced_abandoned_header_is_not_asked_again() {
         "the fixture must re-announce A after the abandon: {:?}",
         out.seen
     );
-    assert!(
-        out.seen.a_asks <= REANNOUNCE_AFTER_A_ASKS,
+    assert_eq!(
+        out.seen.a_asks_after_reannounce, 0,
         "the re-announced abandoned header must not be asked for again: {:?}",
         out.seen
     );

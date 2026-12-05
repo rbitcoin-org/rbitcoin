@@ -3575,6 +3575,22 @@ impl Query {
                 });
     }
 
+    /// Lower the mark to `hi` if it is above, in one step, so a rewind another
+    /// thread makes in between is kept. An unset mark stays unset. Bumps the
+    /// generation like [`Self::set_lookup_taken_hi`].
+    pub fn lower_lookup_taken_hi(&self, hi: u32) {
+        let _ =
+            self.lookup_taken
+                .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
+                    let gen = ((cur >> 32) as u32).wrapping_add(1);
+                    let lo = match cur as u32 {
+                        u32::MAX => u32::MAX,
+                        cur_lo => cur_lo.min(hi),
+                    };
+                    Some((u64::from(gen) << 32) | u64::from(lo))
+                });
+    }
+
     /// Lookup took `hi` off the BQ in a wave selected at generation `gen`.
     /// Returns false, leaving the mark, when a re-arm came in between.
     pub fn advance_lookup_taken_hi(&self, gen: u32, hi: u32) -> bool {

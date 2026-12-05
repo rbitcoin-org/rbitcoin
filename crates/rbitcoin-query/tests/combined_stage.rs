@@ -347,6 +347,31 @@ fn lookup_take_after_a_rearm_keeps_the_rearm() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Lowering the mark keeps a lower re-arm another thread made first, and
+/// leaves an unset mark unset. Every call bumps the generation.
+#[test]
+fn lowering_the_lookup_mark_keeps_a_lower_rearm() {
+    let (dir, q) = temp_query();
+    q.set_lookup_taken_hi(Some(300));
+    let gen = q.lookup_taken_gen();
+    q.lower_lookup_taken_hi(200);
+    assert_eq!(q.lookup_taken_hi(), Some(200));
+    assert_ne!(q.lookup_taken_gen(), gen);
+
+    q.set_lookup_taken_hi(Some(100));
+    let gen = q.lookup_taken_gen();
+    q.lower_lookup_taken_hi(200);
+    assert_eq!(q.lookup_taken_hi(), Some(100), "a lower re-arm is kept");
+    assert_ne!(q.lookup_taken_gen(), gen);
+
+    q.set_lookup_taken_hi(None);
+    let gen = q.lookup_taken_gen();
+    q.lower_lookup_taken_hi(200);
+    assert_eq!(q.lookup_taken_hi(), None, "an unset mark stays unset");
+    assert_ne!(q.lookup_taken_gen(), gen);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn lookup_take_removes_bq_row_via_query() {
     let (dir, q) = temp_query();

@@ -5449,6 +5449,127 @@ fn abandoning_a_planted_sibling_plants_the_next_recorded_one() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Lookup took a copy of the abandoned header off the queue. That batch goes
+/// stale with the plan and its body comes back to the queue, so the lookup
+/// mark must not keep the height in hand: every body at that height would be
+/// skipped and catch-up stalls. The drain drops the plan after the cut, and
+/// lookup can take again in between, so the mark comes down only after the
+/// feed epoch moves.
+#[test]
+fn abandoning_a_header_re_arms_lookup_at_the_cut() {
+    use bitcoin::Network;
+    use rbitcoin_ibd::ibd::confirm::ConfirmFeed;
+    use rbitcoin_ibd::ibd::events::take_confirm_events;
+    use rbitcoin_ibd::ibd::header_walk::retire_unservable;
+    use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("abandon-lookup-mark");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let t = hub.tip_height().unwrap();
+    let height = t + 1;
+    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+        .header
+        .time
+        .saturating_add(600);
+    let abandoned = rbitcoin_consensus::mine_empty_regtest(tip, time, height);
+    let fks = hub.ensure_headers_batch(&[abandoned.header]).unwrap();
+
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
+    st.header_walk.origin = true;
+    let hash = abandoned.block_hash();
+    st.record_height(hash, height);
+    st.known_headers.insert(hash);
+    st.header_fks.insert(hash, fks[0]);
+    st.unservable.insert(hash);
+    hub.query.set_lookup_taken_hi(Some(height));
+    let feed = ConfirmFeed::new();
+    let epoch = feed.epoch();
+
+    retire_unservable(&mut st, &hub, hash, height);
+    // Lookup takes the abandoned height before the drain drops the plan.
+    let gen = hub.query.lookup_taken_gen();
+    let _ = hub.query.advance_lookup_taken_hi(gen, height);
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(tx);
+    let _ = take_confirm_events(
+        &mut st,
+        &hub,
+        &rx,
+        &AtomicU32::new(0),
+        &AtomicU32::new(0),
+        &mut Instant::now(),
+        Some(&feed),
+    );
+
+    assert_ne!(feed.epoch(), epoch);
+    assert_eq!(hub.query.lookup_taken_hi(), Some(t));
+    assert_ne!(hub.query.lookup_taken_gen(), gen);
+    hub.query.set_lookup_taken_hi(None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A cut above the confirmed tip still stales every batch above that tip, so
+/// a body lookup took between the tip and the cut comes back to the queue too.
+/// The mark goes down to the tip, not to the cut.
+#[test]
+fn abandoning_a_header_above_the_tip_re_arms_lookup_at_the_tip() {
+    use bitcoin::Network;
+    use rbitcoin_ibd::ibd::confirm::ConfirmFeed;
+    use rbitcoin_ibd::ibd::events::take_confirm_events;
+    use rbitcoin_ibd::ibd::header_walk::retire_unservable;
+    use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
+
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("abandon-above-tip");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let t = hub.tip_height().unwrap();
+    let time = bitcoin::blockdata::constants::genesis_block(Network::Regtest)
+        .header
+        .time
+        .saturating_add(600);
+    let kept = rbitcoin_consensus::mine_empty_regtest(tip, time, t + 1);
+    let abandoned = rbitcoin_consensus::mine_empty_regtest(kept.block_hash(), time + 1, t + 2);
+    let fks = hub
+        .ensure_headers_batch(&[kept.header, abandoned.header])
+        .unwrap();
+
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(t));
+    st.header_walk.origin = true;
+    for (block, height, fk) in [(&kept, t + 1, fks[0]), (&abandoned, t + 2, fks[1])] {
+        st.record_height(block.block_hash(), height);
+        st.known_headers.insert(block.block_hash());
+        st.header_fks.insert(block.block_hash(), fk);
+    }
+    let hash = abandoned.block_hash();
+    st.unservable.insert(hash);
+    hub.query.set_lookup_taken_hi(Some(t + 2));
+    let feed = ConfirmFeed::new();
+
+    retire_unservable(&mut st, &hub, hash, t + 2);
+    assert!(
+        st.is_on_path(&kept.block_hash(), t + 1),
+        "the cut keeps tip+1"
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(tx);
+    let _ = take_confirm_events(
+        &mut st,
+        &hub,
+        &rx,
+        &AtomicU32::new(0),
+        &AtomicU32::new(0),
+        &mut Instant::now(),
+        Some(&feed),
+    );
+
+    assert_eq!(hub.query.lookup_taken_hi(), Some(t));
+    hub.query.set_lookup_taken_hi(None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The confirmed tip retires the siblings it reached and keeps the ones above
 /// it: a planted sibling at the confirmed height keeps its rows (it is the path
 /// occupant), a recorded sibling above it is still the next target, and one the

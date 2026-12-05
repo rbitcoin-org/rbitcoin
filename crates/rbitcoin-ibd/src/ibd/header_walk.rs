@@ -1431,6 +1431,9 @@ pub(crate) fn drop_dead_path(
     if let Some(query) = query {
         let _ = query.block_queue_dequeue_above(keep);
     }
+    // A batch lookup took above `keep` goes stale with the plan and its bodies
+    // come back to the queue. The drain lowers the mark once it drops the plan.
+    st.lookup_cut = Some(st.lookup_cut.map_or(keep, |cut| cut.min(keep)));
     st.quiesce_plan();
     st.max_ready_height = st.max_ready_height.min(keep);
     let next = keep.saturating_add(1);
