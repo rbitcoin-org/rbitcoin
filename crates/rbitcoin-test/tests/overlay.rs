@@ -376,20 +376,32 @@ async fn i2p_sam_two_node() {
         |v| v["result"] == 3,
     )
     .await;
-    let peers = wait_peer_network(a_rpc, "i2p", false, Duration::from_secs(60)).await;
-    assert_eq!(peers["result"][0]["network"], "i2p", "{peers}");
-    assert_eq!(
-        peers["result"][0]["transport_protocol_type"], "v2",
-        "{peers}"
-    );
-    let addr = peers["result"][0]["addr"].as_str().unwrap_or("");
+    // The peer row is visible after VERACK, but the I2P node queues its
+    // BIP155 self-announcement after the handshake. Wait for the addrv2
+    // itself rather than racing the first post-handshake writer turn.
+    let peers = wait_jsonrpc(
+        a_rpc,
+        "getpeerinfo",
+        json!([]),
+        Duration::from_secs(60),
+        |v| {
+            handshaken_peer_on_network(v, "i2p", false).is_some_and(|row| {
+                row["bytesrecv_per_msg"]["addrv2"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+            })
+        },
+    )
+    .await;
+    let row = handshaken_peer_on_network(&peers, "i2p", false).expect("i2p outbound peer");
+    assert_eq!(row["network"], "i2p", "{peers}");
+    assert_eq!(row["transport_protocol_type"], "v2", "{peers}");
+    let addr = row["addr"].as_str().unwrap_or("");
     assert!(
         addr.starts_with(&b32) && addr.ends_with(":0"),
         "dialed peer must be the published dest: {peers}"
     );
-    let addrv2 = peers["result"][0]["bytesrecv_per_msg"]["addrv2"]
-        .as_u64()
-        .unwrap_or(0);
+    let addrv2 = row["bytesrecv_per_msg"]["addrv2"].as_u64().unwrap_or(0);
     assert!(
         addrv2 > 0,
         "inbound I2P node must addrv2 its destination: {peers}"
