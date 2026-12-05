@@ -1,0 +1,463 @@
+//! Native Stratum Local (v0.2.0) mining server over TCP and Unix domain sockets.
+//!
+//! Serves `stratum-local://` (Direct Framed TCP, default port 3332) and
+//! `stratum-local+unix://` (Unix domain socket IPC) directly from [`ChainHub`]
+//! and [`rbitcoin_net::MempoolHub`] without an intermediate RPC or SV2 hop.
+
+#![forbid(unsafe_code)]
+
+pub mod extranonce;
+pub mod session;
+pub mod template;
+pub mod transport;
+pub mod vardiff;
+
+use bitcoin::ScriptBuf;
+use extranonce::{ExtranonceAllocator, QUARANTINE_DURATION};
+use rbitcoin_consensus::params::ChainParams;
+use rbitcoin_net::{ChainHub, RequestMeter};
+use session::{run_session, SessionContext};
+use std::io;
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use stratum_local::{
+    MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_SERVER_AGENT_LEN, MAX_SERVER_IDENTITY_LEN,
+    TESTNET5_MAGIC,
+};
+use template::{TemplateManager, TemplateSettings, MIN_COINBASE_RESERVE_WU, OPEN_MODE_SIGOP_SHIELD};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+
+/// Default Direct Framed TCP port for `stratum-local://`.
+pub const DEFAULT_PORT: u16 = stratum_local::DEFAULT_PORT;
+
+/// Default maximum concurrent Stratum Local sessions.
+pub const DEFAULT_MAX_SESSIONS: usize = 64;
+
+/// Default handshake timeout for `RegisterRequest`.
+pub const DEFAULT_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default socket write timeout.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default fee delta (satoshis) before broadcasting a same-tip template update.
+pub const DEFAULT_FEE_DELTA: u64 = 1_000;
+
+/// Default mempool poll interval for same-tip template updates.
+pub const DEFAULT_TEMPLATE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Default retention window for superseded jobs (Spec §2.3 requires >= 120s).
+pub const DEFAULT_STALE_JOB_RETENTION: Duration = Duration::from_secs(120);
+
+/// Default maximum coinbase weight reservation (WU).
+pub const DEFAULT_MAX_COINBASE_WEIGHT: u32 = 80_000;
+
+/// Default miner graffiti byte budget.
+pub const DEFAULT_GRAFFITI_BUDGET: u8 = 16;
+
+/// Default BIP 320 16-bit version rolling mask.
+pub const DEFAULT_VERSION_ROLLING_MASK: u32 = 0x1fff_e000;
+
+/// Default target share interval for per-session vardiff.
+pub const DEFAULT_TARGET_SHARE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Default Unix socket file permissions (`0600`).
+#[cfg(unix)]
+pub const DEFAULT_IPC_MODE: u32 = 0o600;
+
+/// Configuration for [`run_sl`].
+pub struct SlConfig {
+    /// Direct Framed TCP bind address (`stratum-local://`).
+    pub listen: Option<SocketAddr>,
+    /// Unix domain socket path (`stratum-local+unix://`).
+    #[cfg(unix)]
+    pub ipc: Option<PathBuf>,
+    /// File mode applied to the Unix domain socket after bind.
+    #[cfg(unix)]
+    pub ipc_mode: u32,
+    /// Chain and mempool hub used to build templates and submit blocks.
+    pub chain: Arc<ChainHub>,
+    /// Human-readable server identity reported in `RegisterResponse`.
+    pub server_identity: String,
+    /// Server software agent reported in `RegisterResponse`.
+    pub server_agent: String,
+    /// Optional server graffiti inserted into `MiningJob.templateGraffiti`.
+    pub template_graffiti: Vec<u8>,
+    /// Byte budget for `SubmitShare.minerGraffiti` (0 disables miner graffiti).
+    pub graffiti_budget: u8,
+    /// Optional server-managed payout `scriptPubKey`.
+    ///
+    /// - `None`: Open Mode (`unallocatedSats = totalSats`), miners supply their
+    ///   own payout outputs in `SubmitShare.minerVouts`.
+    /// - `Some(spk)`: Server-Managed Mode (`unallocatedSats = 0`), server pays
+    ///   the full reward to `spk` in `MiningJob.templateVouts`.
+    pub payout_script: Option<ScriptBuf>,
+    /// Minimum session difficulty floor (clamped to network difficulty).
+    pub min_difficulty: f64,
+    /// Initial session difficulty when `RegisterRequest.nominalHashRate == 0`.
+    pub start_difficulty: f64,
+    /// Target interval between accepted shares for vardiff.
+    pub target_share_interval: Duration,
+    /// Minimum fee gain (satoshis) required for a same-tip job broadcast.
+    pub fee_delta: u64,
+    /// Poll interval for same-tip mempool updates.
+    pub template_interval: Duration,
+    /// Retention window for superseded jobs (for `stale-prevhash` attribution).
+    pub stale_job_retention: Duration,
+    /// Upper bound on dynamic coinbase weight reservation (WU).
+    pub max_coinbase_weight: u32,
+    /// Maximum concurrent client sessions across TCP and Unix listeners.
+    pub max_sessions: usize,
+    /// Handshake deadline from accept to `RegisterRequest`.
+    pub setup_timeout: Duration,
+    /// Socket write deadline before dropping a stalled client.
+    pub write_timeout: Duration,
+    /// BIP 320 version rolling mask advertised in `MiningJob`.
+    pub version_rolling_mask: u32,
+}
+
+impl SlConfig {
+    /// Construct a configuration with spec-compliant defaults for `chain`.
+    pub fn with_defaults(chain: Arc<ChainHub>) -> Self {
+        Self {
+            listen: None,
+            #[cfg(unix)]
+            ipc: None,
+            #[cfg(unix)]
+            ipc_mode: DEFAULT_IPC_MODE,
+            chain,
+            server_identity: "rbitcoin".to_owned(),
+            server_agent: format!("rbitcoin/{}", env!("CARGO_PKG_VERSION")),
+            template_graffiti: b"/rbitcoin/".to_vec(),
+            graffiti_budget: DEFAULT_GRAFFITI_BUDGET,
+            payout_script: None,
+            min_difficulty: 1.0,
+            start_difficulty: 1.0,
+            target_share_interval: DEFAULT_TARGET_SHARE_INTERVAL,
+            fee_delta: DEFAULT_FEE_DELTA,
+            template_interval: DEFAULT_TEMPLATE_INTERVAL,
+            stale_job_retention: DEFAULT_STALE_JOB_RETENTION,
+            max_coinbase_weight: DEFAULT_MAX_COINBASE_WEIGHT,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            setup_timeout: DEFAULT_SETUP_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            version_rolling_mask: DEFAULT_VERSION_ROLLING_MASK,
+        }
+    }
+}
+
+/// Live telemetry counters for the Stratum Local server.
+#[derive(Default)]
+pub struct SlStats {
+    pub builds: RequestMeter,
+    pub shares_accepted: AtomicU64,
+    pub shares_rejected: AtomicU64,
+    pub blocks_found: AtomicU64,
+    pub active_sessions: AtomicUsize,
+}
+
+/// Handle to a running Stratum Local server.
+pub struct SlHandle {
+    pub local_addr: Option<SocketAddr>,
+    #[cfg(unix)]
+    pub ipc_path: Option<PathBuf>,
+    pub stats: Arc<SlStats>,
+    template_task: JoinHandle<()>,
+    accept_tasks: Vec<JoinHandle<()>>,
+    sessions: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl SlHandle {
+    pub fn stats(&self) -> Arc<SlStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Stop accepting new connections, abort active sessions, and unlink any
+    /// bound Unix domain socket file.
+    pub async fn shutdown(self) {
+        self.template_task.abort();
+        for task in self.accept_tasks {
+            task.abort();
+        }
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        for task in sessions.drain(..) {
+            task.abort();
+        }
+        #[cfg(unix)]
+        if let Some(path) = self.ipc_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Derive the 4-byte little-endian P2P network magic (`RegisterResponse.networkMagic`)
+/// from `ChainParams`.
+pub fn network_magic_u32(params: &ChainParams) -> u32 {
+    if let Some(challenge) = &params.signet_challenge {
+        return u32::from_le_bytes(rbitcoin_consensus::signet_magic(challenge));
+    }
+    if params.testnet5 {
+        return TESTNET5_MAGIC;
+    }
+    u32::from_le_bytes(params.network.magic().to_bytes())
+}
+
+fn validate_config(cfg: &SlConfig) -> io::Result<()> {
+    #[cfg(unix)]
+    let has_listener = cfg.listen.is_some() || cfg.ipc.is_some();
+    #[cfg(not(unix))]
+    let has_listener = cfg.listen.is_some();
+
+    if !has_listener {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sl: at least one of listen (TCP) or ipc (Unix socket) must be set",
+        ));
+    }
+    if cfg.max_sessions == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sl: max_sessions must be >= 1",
+        ));
+    }
+    if cfg.server_identity.len() > MAX_SERVER_IDENTITY_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sl: server_identity exceeds {MAX_SERVER_IDENTITY_LEN} bytes"
+            ),
+        ));
+    }
+    if cfg.server_agent.len() > MAX_SERVER_AGENT_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sl: server_agent exceeds {MAX_SERVER_AGENT_LEN} bytes"),
+        ));
+    }
+    if cfg.max_coinbase_weight < MIN_COINBASE_RESERVE_WU
+        || cfg.max_coinbase_weight > stratum_local::MAX_COINBASE_WEIGHT_NEED
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sl: max_coinbase_weight must be in {}..={}",
+                MIN_COINBASE_RESERVE_WU,
+                stratum_local::MAX_COINBASE_WEIGHT_NEED
+            ),
+        ));
+    }
+    // Worst-case scriptSig: BIP34 height push (up to 6B) + sigop shield (3B)
+    // + minerExtranonce (16B) + templateGraffiti + graffitiBudget <= 100B.
+    let worst_scriptsig = 6
+        + OPEN_MODE_SIGOP_SHIELD.len()
+        + MAX_MINER_EXTRANONCE_LEN
+        + cfg.template_graffiti.len()
+        + usize::from(cfg.graffiti_budget);
+    if worst_scriptsig > MAX_SCRIPTSIG_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sl: template_graffiti ({}) + graffiti_budget ({}) exceeds 100-byte scriptSig headroom",
+                cfg.template_graffiti.len(),
+                cfg.graffiti_budget
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn set_tcp_keepalive(stream: &tokio::net::TcpStream) -> io::Result<()> {
+    let sock = socket2::SockRef::from(stream);
+    let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30));
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let ka = ka.with_interval(Duration::from_secs(10)).with_retries(3);
+    #[cfg(target_os = "linux")]
+    let user_timeout = sock.set_tcp_user_timeout(Some(Duration::from_secs(60)));
+    #[cfg(not(target_os = "linux"))]
+    let user_timeout = Ok(());
+    sock.set_tcp_keepalive(&ka).and(user_timeout)
+}
+
+/// Bind the configured Stratum Local listener(s) and serve sessions until
+/// [`SlHandle::shutdown`].
+pub async fn run_sl(config: SlConfig) -> io::Result<SlHandle> {
+    validate_config(&config)?;
+
+    let stats = Arc::new(SlStats::default());
+    let network_magic = network_magic_u32(&config.chain.params);
+    let pow_limit_le = config.chain.params.pow_limit.to_le_bytes();
+
+    let templates = TemplateManager::new(
+        TemplateSettings {
+            chain: Arc::clone(&config.chain),
+            payout_script: config.payout_script,
+            template_graffiti: config.template_graffiti,
+            graffiti_budget: config.graffiti_budget,
+            version_rolling_mask: config.version_rolling_mask,
+            fee_delta: config.fee_delta,
+            template_interval: config.template_interval,
+            stale_job_retention: config.stale_job_retention,
+            max_coinbase_weight: config.max_coinbase_weight,
+        },
+        Arc::clone(&stats),
+    );
+
+    let ctx = Arc::new(SessionContext {
+        chain: Arc::clone(&config.chain),
+        templates: Arc::clone(&templates),
+        extranonce: Arc::new(ExtranonceAllocator::new(QUARANTINE_DURATION)),
+        stats: Arc::clone(&stats),
+        server_identity: config.server_identity,
+        server_agent: config.server_agent,
+        network_magic,
+        pow_limit_le,
+        min_difficulty: config.min_difficulty,
+        start_difficulty: config.start_difficulty,
+        target_share_interval: config.target_share_interval,
+        setup_timeout: config.setup_timeout,
+        write_timeout: config.write_timeout,
+    });
+
+    let sem = Arc::new(Semaphore::new(config.max_sessions));
+    let next_session_id = Arc::new(AtomicU64::new(1));
+    let sessions: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut accept_tasks = Vec::new();
+
+    let local_addr = if let Some(addr) = config.listen {
+        let listener = rbitcoin_net::listen::bind_tcp(addr)?;
+        let bound = listener.local_addr()?;
+        let task = spawn_tcp_accept(
+            listener,
+            Arc::clone(&ctx),
+            Arc::clone(&sem),
+            Arc::clone(&next_session_id),
+            Arc::clone(&sessions),
+        );
+        accept_tasks.push(task);
+        Some(bound)
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    let ipc_path = if let Some(path) = config.ipc {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        // Remove stale socket file if present.
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(config.ipc_mode))?;
+        let task = spawn_unix_accept(
+            listener,
+            Arc::clone(&ctx),
+            Arc::clone(&sem),
+            Arc::clone(&next_session_id),
+            Arc::clone(&sessions),
+        );
+        accept_tasks.push(task);
+        Some(path)
+    } else {
+        None
+    };
+
+    let template_task = templates.spawn_loop();
+
+    Ok(SlHandle {
+        local_addr,
+        #[cfg(unix)]
+        ipc_path,
+        stats,
+        template_task,
+        accept_tasks,
+        sessions,
+    })
+}
+
+fn spawn_tcp_accept(
+    listener: tokio::net::TcpListener,
+    ctx: Arc<SessionContext>,
+    sem: Arc<Semaphore>,
+    next_id: Arc<AtomicU64>,
+    sessions: Arc<Mutex<Vec<JoinHandle<()>>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    rbitcoin_log::warn!("sl: tcp accept error: {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            let _ = set_tcp_keepalive(&stream);
+            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                rbitcoin_log::debug!(Sl, "tcp reject {peer}: at max sessions");
+                continue;
+            };
+            let sid = next_id.fetch_add(1, Ordering::Relaxed);
+            let s_ctx = Arc::clone(&ctx);
+            let peer_label = peer.to_string();
+            let handle = tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(err) = run_session(stream, sid, peer_label.clone(), s_ctx).await {
+                    rbitcoin_log::debug!(Sl, "session {sid} ({peer_label}) ended: {err}");
+                }
+            });
+            record_session_handle(&sessions, handle);
+        }
+    })
+}
+
+#[cfg(unix)]
+fn spawn_unix_accept(
+    listener: tokio::net::UnixListener,
+    ctx: Arc<SessionContext>,
+    sem: Arc<Semaphore>,
+    next_id: Arc<AtomicU64>,
+    sessions: Arc<Mutex<Vec<JoinHandle<()>>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    rbitcoin_log::warn!("sl: unix accept error: {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                rbitcoin_log::debug!(Sl, "unix reject: at max sessions");
+                continue;
+            };
+            let sid = next_id.fetch_add(1, Ordering::Relaxed);
+            let s_ctx = Arc::clone(&ctx);
+            let peer_label = format!("unix#{sid}");
+            let handle = tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(err) = run_session(stream, sid, peer_label.clone(), s_ctx).await {
+                    rbitcoin_log::debug!(Sl, "session {sid} ({peer_label}) ended: {err}");
+                }
+            });
+            record_session_handle(&sessions, handle);
+        }
+    })
+}
+
+fn record_session_handle(sessions: &Mutex<Vec<JoinHandle<()>>>, handle: JoinHandle<()>) {
+    let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|h| !h.is_finished());
+    guard.push(handle);
+}

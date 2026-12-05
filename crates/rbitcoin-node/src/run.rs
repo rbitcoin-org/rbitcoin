@@ -24,6 +24,7 @@ use rbitcoin_rpc::{
 };
 use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::StoreError;
+use rbitcoin_sl::{run_sl, SlConfig, SlHandle};
 use rbitcoin_sv2::{run_sv2_tp, Sv2TpConfig, Sv2TpHandle};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -1499,6 +1500,11 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if let Some(s) = &sv2_stats {
         status.attach_sv2(Arc::clone(s));
     }
+    let sl_server = if shutdown.requested() {
+        None
+    } else {
+        shutdown.or_fail(start_sl(&config, &node.hub).await)
+    };
     let mut i2p_wallet = Vec::new();
     if !shutdown.requested() {
         if let Some(addr) = config.listen.i2p_sam {
@@ -1933,6 +1939,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     for e in esplora_handles {
         e.shutdown().await;
+    }
+    if let Some(h) = sl_server {
+        h.shutdown().await;
     }
     if let Some(h) = sv2_tp {
         h.shutdown().await;
@@ -3352,6 +3361,60 @@ pub async fn start_sv2_tp(
         h.local_addr,
         h.authority_key()
     );
+    Ok(Some(h))
+}
+
+pub async fn start_sl(
+    config: &NodeConfig,
+    hub: &Arc<ChainHub>,
+) -> Result<Option<SlHandle>, NodeError> {
+    #[cfg(unix)]
+    let enabled = config.sl_listen.is_some() || config.sl_ipc.is_some();
+    #[cfg(not(unix))]
+    let enabled = config.sl_listen.is_some();
+    if !enabled {
+        return Ok(None);
+    }
+
+    let payout_script = match &config.sl_payout_address {
+        Some(raw) => {
+            let parsed: bitcoin::Address<bitcoin::address::NetworkUnchecked> = raw
+                .parse()
+                .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+            let checked = parsed
+                .require_network(hub.params.network)
+                .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+            Some(checked.script_pubkey())
+        }
+        None => None,
+    };
+
+    let mut cfg = SlConfig::with_defaults(Arc::clone(hub));
+    cfg.listen = config.sl_listen;
+    #[cfg(unix)]
+    {
+        cfg.ipc = config.sl_ipc.clone();
+    }
+    cfg.payout_script = payout_script;
+    cfg.template_graffiti = config.sl_graffiti.as_bytes().to_vec();
+    cfg.graffiti_budget = config.sl_graffiti_budget;
+    let min_diff = f64::from_bits(config.sl_min_difficulty_bits);
+    cfg.min_difficulty = min_diff;
+    cfg.start_difficulty = min_diff;
+    cfg.max_coinbase_weight = config.sl_max_coinbase_weight;
+    cfg.fee_delta = config.sl_fee_delta;
+    cfg.template_interval = config.sl_template_interval;
+
+    let h = run_sl(cfg)
+        .await
+        .map_err(|e| NodeError::Config(format!("sl start: {e}")))?;
+    if let Some(addr) = h.local_addr {
+        info!("sl server listening on stratum-local://{addr}");
+    }
+    #[cfg(unix)]
+    if let Some(path) = &h.ipc_path {
+        info!("sl server listening on stratum-local+unix://{}", path.display());
+    }
     Ok(Some(h))
 }
 
