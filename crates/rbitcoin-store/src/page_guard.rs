@@ -314,12 +314,26 @@ pub fn clear_page_guard_files(path: &Path, files: &[(&File, &Path)]) -> Result<(
         #[cfg(feature = "write-probe")]
         crate::write_probe::synced(data_path, probe_n);
     }
-    let mut synced = HashSet::with_capacity(files.len());
-    for (_, data_path) in files {
+    let paths: Vec<&Path> = files.iter().map(|(_, data_path)| *data_path).collect();
+    drop_page_guard_files_after_sync(path, &paths)
+}
+
+/// Drops `paths`' images from `path` after the caller has already synced every
+/// listed live file (for example via [`crate::file::TableFile::sync_length_wave`]).
+///
+/// Records for a file not listed in `paths` stay armed. The mark file goes away
+/// only when nothing remains.
+pub(crate) fn drop_page_guard_files_after_sync(
+    path: &Path,
+    paths: &[&Path],
+) -> Result<(), StoreError> {
+    mark_parent(path)?;
+    let mut synced = HashSet::with_capacity(paths.len());
+    for data_path in paths {
         synced.insert(guard_file_name(data_path)?.to_string());
     }
     retain_unsynced(path, &synced)?;
-    for (_, data_path) in files {
+    for data_path in paths {
         forget_armed(data_path);
     }
     Ok(())

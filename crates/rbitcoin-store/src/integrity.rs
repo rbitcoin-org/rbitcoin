@@ -256,20 +256,22 @@ pub(crate) fn cut_or_refuse_confirmed_hole(
 impl Store {
     /// Persist tip seal after a complete Class C tip barrier (connect or disconnect).
     ///
-    /// Soft: if tip header is not loadable (synthetic Class C barrier tests, or
-    /// mid-repair), skip the seal rather than failing the barrier — open
-    /// revalidate still walks the tip window.
-    pub fn publish_tip_seal(&self) -> Result<(), StoreError> {
+    /// Returns `Ok(true)` when the on-disk `tip_seal` reflects the current tip
+    /// (written for a live tip, or removed for an empty chain). Returns
+    /// `Ok(false)` when a tip exists in `confirmed[]` but its header is not
+    /// loadable (synthetic Class C barrier tests, or mid-repair), leaving any
+    /// previous marker untouched so open revalidate still walks the tip window.
+    pub fn publish_tip_seal(&self) -> Result<bool, StoreError> {
         let Some(tip) = self.confirmed.tip_height() else {
             let p = TipSeal::path(self.path());
             let _ = std::fs::remove_file(&p);
-            return Ok(());
+            return Ok(true);
         };
         let Some(fk) = self.confirmed.get(tip)? else {
-            return Ok(());
+            return Ok(false);
         };
         let Ok(rec) = self.headers.get(fk) else {
-            return Ok(());
+            return Ok(false);
         };
         let prev_gen = TipSeal::load(self.path())?
             .map(|s| s.generation)
@@ -280,7 +282,8 @@ impl Store {
             confirmed_len: u64::from(tip.0) + 1,
             generation: prev_gen.saturating_add(1),
         };
-        seal.store(self.path())
+        seal.store(self.path())?;
+        Ok(true)
     }
 
     /// Drop a confirmed tip that advanced past the last barrier seal, or a

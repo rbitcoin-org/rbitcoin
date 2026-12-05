@@ -23,6 +23,7 @@ fn shutdown_head_snapshot_error_still_returns_ok() {
     let block = dir.join("tx.head").join("meta.tmp");
     std::fs::create_dir(&block).unwrap();
     s.flush_for_shutdown(true)
+        .result
         .expect("a head snapshot error is logged, not returned");
     let _ = std::fs::remove_dir(&block);
 }
@@ -642,7 +643,7 @@ fn store_create_open_archive_spend_and_meta_errors() {
 
     assert_eq!(s.archived_block_count().unwrap(), 1);
     s.flush_header_archive().unwrap();
-    s.flush_for_shutdown(true).unwrap();
+    s.flush_for_shutdown(true).result.unwrap();
 
     // repair: strong not on the fence
     s.strong_tx
@@ -3473,6 +3474,105 @@ fn store_fence_and_seqsigwit_cells() {
     keys.sort();
     let hits = s.connected_in_unsynced_head(1, &keys, || false).unwrap();
     assert_eq!(hits.len(), 2);
+}
+
+/// Malformed `FlatInputEdges` passed to `put_pins_encoded` must fail before
+/// writing any Class A tables or latching a Class A failure.
+#[test]
+fn put_pins_encoded_validates_flat_input_edges_before_writing_class_a() {
+    struct TestPin(TxRecord);
+    impl rbitcoin_store::PackedCreate for TestPin {
+        fn packed_txid(&self) -> [u8; 32] {
+            self.0.txid
+        }
+        fn packed_tx(&self) -> &TxRecord {
+            &self.0
+        }
+        fn packed_n_out(&self) -> u32 {
+            1
+        }
+        fn packed_outs_est(&self) -> usize {
+            16
+        }
+        fn encode_txout_body(
+            &self,
+            buf: &mut Vec<u8>,
+            secret: Option<&rbitcoin_store::StoreSecret>,
+        ) {
+            let mut raw = vec![0u8; 16];
+            if let Some(sec) = secret {
+                sec.xor_bytes(0, &mut raw);
+            }
+            buf.extend_from_slice(&raw);
+        }
+    }
+
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let pin = TestPin(TxRecord {
+        txid: [0x61; 32],
+        version: 1,
+        locktime: 0,
+        input_count: 1,
+        output_count: 1,
+    });
+    let txstat = [rbitcoin_store::TxStatRow {
+        fee_sat: 0,
+        base: 60,
+        wit_extra: 0,
+    }];
+    // Snapshot all Class A files before the rejected call so even unpublished
+    // payload writes to txout.body / seqsigwit.body / input.* are caught.
+    let snapshot_files = |root: &std::path::Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_file() {
+                out.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+        out
+    };
+    let before_files = snapshot_files(&dir);
+
+    // counts.len() == 1 matches pins.len(), but edges.len() == 0 != counts[0] == 2.
+    let bad_edges = rbitcoin_store::FlatInputEdges {
+        counts: vec![2],
+        edges: Vec::new(),
+    };
+    let err = s
+        .txs
+        .put_pins_encoded(&[&pin], true, &txstat, &[], &bad_edges, 0, |_, _| {})
+        .expect_err("mismatched flat edge count must fail");
+    assert!(matches!(
+        err,
+        StoreError::Corrupt("input edge flat batch length")
+    ));
+    assert_eq!(
+        s.txs.body.count(),
+        0,
+        "malformed FlatInputEdges must not advance published body count"
+    );
+    assert_eq!(
+        snapshot_files(&dir),
+        before_files,
+        "malformed FlatInputEdges must not write any Class A payload bytes before validation"
+    );
+    // Subsequent valid Class A append must succeed (Class A must NOT be latched failed).
+    let good_edges = rbitcoin_store::FlatInputEdges {
+        counts: vec![1],
+        edges: vec![rbitcoin_store::InputEdge::coinbase()],
+    };
+    let (fks, _) = s
+        .txs
+        .put_pins_encoded(&[&pin], true, &txstat, &[], &good_edges, 0, |_, _| {})
+        .expect("subsequent valid append must succeed without Class A latch");
+    assert_eq!(fks, vec![Fk(1)]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// TipOnly lookup must check cancellation even when fence filtering empties

@@ -1294,6 +1294,8 @@ pub enum ConfirmEvent {
         sender: Option<usize>,
         parent: RejectParent,
     },
+    /// Deferred or exit IBD Class C tip seal failed; the IBD loop must halt.
+    TipFlushFailed { err: String },
 }
 
 thread_local! {
@@ -2432,6 +2434,7 @@ pub fn spawn_confirm_engine(
             // Non-contig leftover already note_write_recv'd; write it next iter.
             let mut leftover: Option<rbitcoin_query::ScriptOkBatch> = None;
             let mut pending_clear: Option<ArchivedBodyClear> = None;
+            let mut tip_flush_failed = false;
             loop {
                 if let Some(clear) = pending_clear.take() {
                     finish_archived_clear(&hub_wb.query, clear);
@@ -2468,6 +2471,16 @@ pub fn spawn_confirm_engine(
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if feed_wb.stopped() || hub_wb.query.confirm_cancelled() {
                                 break;
+                            }
+                            if hub_wb.query.tip_flush_needs_idle_join() {
+                                if let Err(e) = hub_wb.query.join_tip_flush() {
+                                    warn!("ibd: idle tip flush: {e}");
+                                    tip_flush_failed = true;
+                                    let _ = event_tx_wb.send(ConfirmEvent::TipFlushFailed {
+                                        err: format!("IBD tip flush failed: {e}"),
+                                    });
+                                    break;
+                                }
                             }
                             continue;
                         }
@@ -2740,6 +2753,14 @@ pub fn spawn_confirm_engine(
                             RejectParent::from_lookup(&hub_wb, hash),
                         );
                     }
+                }
+            }
+            if !tip_flush_failed {
+                if let Err(e) = hub_wb.query.join_tip_flush() {
+                    warn!("ibd: exit tip flush: {e}");
+                    let _ = event_tx_wb.send(ConfirmEvent::TipFlushFailed {
+                        err: format!("IBD tip flush failed: {e}"),
+                    });
                 }
             }
             info!("ibd: confirm write exit");

@@ -401,24 +401,28 @@ pub fn edges_from_seqsigwit_ranges(
 
 #[doc(hidden)]
 pub fn input_edges(ins: &[InputRecord]) -> Vec<crate::input::InputEdge> {
-    ins.iter()
-        .map(|inp| match inp.parent() {
-            InputParent::Coinbase => crate::input::InputEdge::coinbase(),
-            InputParent::Prevout { create_fk, vout } => crate::input::InputEdge {
-                parent: create_fk,
-                vout,
-            },
-            // Edges not applied yet. Same bytes the old `(NULL, 0)` pair wrote.
-            InputParent::Unstamped => crate::input::InputEdge {
-                parent: Fk::NULL,
-                vout: 0,
-            },
-            InputParent::Unlinked { vout } => crate::input::InputEdge {
-                parent: Fk::NULL,
-                vout,
-            },
-        })
-        .collect()
+    ins.iter().map(input_edge_of).collect()
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn input_edge_of(inp: &InputRecord) -> crate::input::InputEdge {
+    match inp.parent() {
+        InputParent::Coinbase => crate::input::InputEdge::coinbase(),
+        InputParent::Prevout { create_fk, vout } => crate::input::InputEdge {
+            parent: create_fk,
+            vout,
+        },
+        // Edges not applied yet. Same bytes the old `(NULL, 0)` pair wrote.
+        InputParent::Unstamped => crate::input::InputEdge {
+            parent: Fk::NULL,
+            vout: 0,
+        },
+        InputParent::Unlinked { vout } => crate::input::InputEdge {
+            parent: Fk::NULL,
+            vout,
+        },
+    }
 }
 
 #[doc(hidden)]
@@ -471,12 +475,26 @@ impl OutputRecord {
 
     /// Same bytes as [`Self::encode_into`] for an unspent `(value, script)` pair.
     pub fn encode_unspent_into(value: u64, script: &[u8], out: &mut Vec<u8>) {
+        Self::encode_unspent_into_secret(value, script, out, None);
+    }
+
+    /// Encode one unspent `(value, script)` pair and XOR its script payload in one pass.
+    pub fn encode_unspent_into_secret(
+        value: u64,
+        script: &[u8],
+        out: &mut Vec<u8>,
+        secret: Option<&crate::store_secret::StoreSecret>,
+    ) {
         let flags_at = out.len();
         out.push(0);
         let (exp, mantissa) = amount_exp_mantissa(value);
         write_uleb128(out, mantissa);
+        let payload_at = out.len();
         let kind = encode_script_kind_v17(script, out);
         out[flags_at] = DisjointBits::place_above(u64::from(kind), u64::from(exp), 4) as u8;
+        if let Some(sec) = secret {
+            packed::xor_script_kind_v17_payload(kind, &mut out[payload_at..], sec);
+        }
     }
 
     /// Capacity upper bound matching [`Self::encoded_len`] without an [`OutputRecord`].
@@ -510,9 +528,17 @@ impl OutputRecord {
         off += n;
         let used = script_kind_v17_disk_used(kind, &buf[off..])?;
         let script = if let Some(sec) = secret {
-            let mut payload = buf[off..off + used].to_vec();
-            packed::xor_script_kind_v17_payload(kind, &mut payload, sec);
-            decode_script_kind_v17(kind, &payload)?.0
+            if used <= 64 {
+                let mut stack = [0u8; 64];
+                let payload = &mut stack[..used];
+                payload.copy_from_slice(&buf[off..off + used]);
+                packed::xor_script_kind_v17_payload(kind, payload, sec);
+                decode_script_kind_v17(kind, payload)?.0
+            } else {
+                let mut payload = buf[off..off + used].to_vec();
+                packed::xor_script_kind_v17_payload(kind, &mut payload, sec);
+                decode_script_kind_v17(kind, &payload)?.0
+            }
         } else {
             decode_script_kind_v17(kind, &buf[off..])?.0
         };
@@ -3606,7 +3632,7 @@ impl TxTable {
 
     /// Like [`Self::put_full_batch_indexed`], but outs live in a shared pin
     /// ([`PackedCreate`]). Encode borrows pin fields — no outs deep clone.
-    pub fn put_full_batch_from_pins<P: PackedCreate>(
+    pub fn put_full_batch_from_pins<P: PackedCreate + Sync>(
         &self,
         items: &[(P, Vec<InputRecord>)],
         index: bool,
@@ -3616,7 +3642,7 @@ impl TxTable {
         self.put_full_batch_from_pins_with_txstat(items, index, &rows, &[])
     }
 
-    pub fn put_full_batch_from_pins_with_txstat<P: PackedCreate>(
+    pub fn put_full_batch_from_pins_with_txstat<P: PackedCreate + Sync>(
         &self,
         items: &[(P, Vec<InputRecord>)],
         index: bool,
@@ -3624,37 +3650,43 @@ impl TxTable {
         header_ranges: &[(Fk, Fk, u32)],
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         let pins: Vec<&P> = items.iter().map(|(pin, _)| pin).collect();
-        let edges: Vec<Vec<crate::input::InputEdge>> =
-            items.iter().map(|(_, ins)| input_edges(ins)).collect();
+        let total_edges: usize = items.iter().map(|(_, ins)| ins.len()).sum();
+        let mut flat = crate::input::FlatInputEdges::with_capacity(items.len(), total_edges);
+        for (_, ins) in items {
+            let n = u16::try_from(ins.len()).map_err(|_| StoreError::Corrupt("input n_in"))?;
+            flat.counts.push(n);
+            for inp in ins {
+                flat.edges.push(input_edge_of(inp));
+            }
+        }
         let est_seqsigwit: usize = items
             .iter()
             .map(|(_, ins)| 16 + ins.iter().map(|i| i.encoded_len()).sum::<usize>())
             .sum();
-        let secret = self.secret.clone();
         self.put_pins_with_edges(
             &pins,
             index,
             txstat,
             header_ranges,
-            &edges,
+            &flat,
             est_seqsigwit,
-            |i, buf| encode_seqsigwit_with_secret(&items[i].1, buf, Some(&secret)),
+            |i, buf| encode_seqsigwit_with_secret(&items[i].1, buf, Some(&self.secret)),
         )
     }
 
     #[allow(clippy::too_many_arguments)] // same wave as append_stems_one_wave
-    /// Class A append from pins. `input_edges[i]` is `(parent_fk, vout)` per vin.
-    /// A null parent is coinbase (`vout` ignored). `encode_in` writes that row's
-    /// `seqsigwit` bytes, XOR included when a secret applies.
-    pub fn put_pins_encoded<P: PackedCreate>(
+    /// Class A append from pins. `input_edges` holds flattened `(parent_fk, vout)`
+    /// rows for each pin. A null parent is coinbase (`vout` ignored). `encode_in`
+    /// writes that row's `seqsigwit` bytes, XOR included when a secret applies.
+    pub fn put_pins_encoded<P: PackedCreate + Sync>(
         &self,
         pins: &[&P],
         index: bool,
         txstat: &[crate::txstat::TxStatRow],
         header_ranges: &[(Fk, Fk, u32)],
-        input_edges: &[Vec<crate::input::InputEdge>],
+        input_edges: &crate::input::FlatInputEdges,
         est_seqsigwit: usize,
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
+        encode_in: impl Fn(usize, &mut Vec<u8>) + Sync,
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         self.put_pins_with_edges(
             pins,
@@ -3669,27 +3701,27 @@ impl TxTable {
 
     #[allow(clippy::too_many_arguments)] // same wave as append_stems_one_wave
     #[doc(hidden)]
-    pub fn put_pins_with_edges<P: PackedCreate>(
+    pub fn put_pins_with_edges<P: PackedCreate + Sync>(
         &self,
         pins: &[&P],
         index: bool,
         txstat: &[crate::txstat::TxStatRow],
         header_ranges: &[(Fk, Fk, u32)],
-        input_edges: &[Vec<crate::input::InputEdge>],
+        input_edges: &crate::input::FlatInputEdges,
         est_seqsigwit: usize,
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
+        encode_in: impl Fn(usize, &mut Vec<u8>) + Sync,
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
-        if pins.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        self.refuse_if_class_a_failed()?;
         if txstat.len() != pins.len() {
             return Err(StoreError::Corrupt("txstat batch length"));
         }
         if input_edges.len() != pins.len() {
             return Err(StoreError::Corrupt("input edge batch length"));
         }
-        let est_out: usize = pins.iter().map(|pin| pin.packed_outs_est()).sum();
+        input_edges.validate()?;
+        if pins.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.refuse_if_class_a_failed()?;
         let base = self.body.count();
         if (!self.prune_seqsigwit_mode() && self.seqsigwit.count() != base)
             || self.spent.count() != base
@@ -3698,43 +3730,71 @@ impl TxTable {
         {
             return Err(StoreError::Corrupt("Class A stem count mismatch on append"));
         }
+        let mut est_out = 0usize;
         let mut n_outs = Vec::with_capacity(pins.len());
+        let mut ids = Vec::with_capacity(pins.len());
         for pin in pins {
             let n_out = pin.packed_n_out();
             if n_out == 0 {
                 return Err(StoreError::Corrupt("invariant: create n_out"));
             }
+            est_out = est_out.saturating_add(pin.packed_outs_est());
             n_outs.push(n_out);
+            ids.push(pin.packed_txid());
         }
-        let (fks, loc) = self.class_a_append(|| {
-            let spent = self.spent.prepare_sized(&spent_lens(&n_outs))?;
-            let (fks, loc) = self.append_stems_one_wave(
-                pins.len(),
+        // CPU-only preparation runs outside `class_a_append` so parallel body
+        // encoding and locator staging overlap any background Class A barrier
+        // or spend checkpoint holding `class_a_sync`.
+        let p_sp = self.spent.prepare_sized(&spent_lens(&n_outs))?;
+        let (p_out, p_in_seq, staged_loc, loc) = if self.prune_seqsigwit_mode() {
+            let p_out = self
+                .body
+                .prepare_batch_encode(pins.len(), est_out, |i, buf| {
+                    pins[i].encode_txout_body(buf, Some(&self.secret));
+                })?
+                .ok_or(StoreError::Corrupt("Class A pruned prepare empty"))?;
+            let (recs, loc) = class_a_loc_pairs(pins.len(), &n_outs, &p_out, &p_sp);
+            let staged_loc = self.create_loc.stage(&recs)?;
+            (p_out, None, staged_loc, loc)
+        } else {
+            let (p_out, p_in) = crate::var_table::prepare_pair_encode_parallel(
+                &self.body,
                 est_out,
-                est_seqsigwit,
-                &n_outs,
-                |i, buf| {
+                &|i, buf| {
                     pins[i].encode_txout_body(buf, Some(&self.secret));
                 },
-                encode_in,
-                spent,
+                &self.seqsigwit,
+                est_seqsigwit,
+                &encode_in,
+                pins.len(),
             )?;
+            let (recs, loc) = class_a_loc_pairs(pins.len(), &n_outs, &p_out, &p_sp);
+            let staged_loc = self.create_loc.stage(&recs)?;
+            let seq_lens = p_in.aligned_lens();
+            let staged_seq = self.seqsigwit_loc.stage(&p_in.starts, &seq_lens)?;
+            (p_out, Some((p_in, staged_seq)), staged_loc, loc)
+        };
+        let (fks, loc) = self.class_a_append(|| {
+            if self.body.count() != base {
+                return Err(StoreError::Corrupt("Class A concurrent append race"));
+            }
+            let fks = match p_in_seq {
+                None => self.commit_pruned_wave(p_out, p_sp, staged_loc)?,
+                Some((p_in, staged_seq)) => {
+                    self.commit_seq_wave_staged(p_out, p_in, p_sp, staged_loc, staged_seq)?
+                }
+            };
             run_after_bodies_hook();
-            let ids: Vec<[u8; 32]> = pins.iter().map(|pin| pin.packed_txid()).collect();
             self.txids.append_batch(base, &ids)?;
             let tails = self.txstat.append_batch(base, txstat)?;
             self.txstat
                 .put_overflows_for_headers(header_ranges, &tails)?;
-            self.input.append(input_edges)?;
+            self.input.append_flat(input_edges)?;
             Ok((fks, loc))
         })?;
         self.settle(base, pins.len());
         if index {
-            let heads: Vec<([u8; 32], Fk)> = pins
-                .iter()
-                .zip(fks.iter())
-                .map(|(pin, fk)| (pin.packed_txid(), *fk))
-                .collect();
+            let heads: Vec<([u8; 32], Fk)> = ids.into_iter().zip(fks.iter().copied()).collect();
             self.head_insert_many(&heads)?;
         }
         Ok((fks, loc))
@@ -3776,23 +3836,37 @@ impl TxTable {
         est_out: usize,
         est_seqsigwit: usize,
         n_outs: &[u32],
-        encode_out: impl FnMut(usize, &mut Vec<u8>),
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
+        encode_out: impl Fn(usize, &mut Vec<u8>) + Sync,
+        encode_in: impl Fn(usize, &mut Vec<u8>) + Sync,
         p_sp: crate::var_table::PreparedAppend,
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         if n_outs.len() != n || p_sp.starts.len() != n {
             return Err(StoreError::Corrupt("invariant: create n_out"));
         }
-        let Some(p_out) = self.body.prepare_batch_encode(n, est_out, encode_out)? else {
+        if n == 0 {
             return Ok((Vec::new(), Vec::new()));
-        };
+        }
+        if self.prune_seqsigwit_mode() {
+            let Some(p_out) = self.body.prepare_batch_encode(n, est_out, encode_out)? else {
+                return Ok((Vec::new(), Vec::new()));
+            };
+            let (recs, loc) = class_a_loc_pairs(n, n_outs, &p_out, &p_sp);
+            let staged_loc = self.create_loc.stage(&recs)?;
+            let fks = self.commit_pruned_wave(p_out, p_sp, staged_loc)?;
+            return Ok((fks, loc));
+        }
+        let (p_out, p_in) = crate::var_table::prepare_pair_encode_parallel(
+            &self.body,
+            est_out,
+            &encode_out,
+            &self.seqsigwit,
+            est_seqsigwit,
+            &encode_in,
+            n,
+        )?;
         let (recs, loc) = class_a_loc_pairs(n, n_outs, &p_out, &p_sp);
         let staged_loc = self.create_loc.stage(&recs)?;
-        let fks = if self.prune_seqsigwit_mode() {
-            self.commit_pruned_wave(p_out, p_sp, staged_loc)?
-        } else {
-            self.commit_seq_wave(n, est_seqsigwit, encode_in, p_out, p_sp, staged_loc)?
-        };
+        let fks = self.commit_seq_wave_prepared(p_out, p_in, p_sp, staged_loc)?;
         Ok((fks, loc))
     }
 
@@ -3825,23 +3899,26 @@ impl TxTable {
         Ok(fks)
     }
 
-    fn commit_seq_wave(
+    fn commit_seq_wave_prepared(
         &self,
-        n: usize,
-        est_seqsigwit: usize,
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
         p_out: crate::var_table::PreparedAppend,
+        p_in: crate::var_table::PreparedAppend,
         p_sp: crate::var_table::PreparedAppend,
         staged_loc: crate::create_loc::StagedCreate,
     ) -> Result<Vec<Fk>, StoreError> {
-        let Some(p_in) = self
-            .seqsigwit
-            .prepare_batch_encode(n, est_seqsigwit, encode_in)?
-        else {
-            return Err(StoreError::Corrupt("Class A seqsigwit prepare empty"));
-        };
         let seq_lens = p_in.aligned_lens();
         let staged_seq = self.seqsigwit_loc.stage(&p_in.starts, &seq_lens)?;
+        self.commit_seq_wave_staged(p_out, p_in, p_sp, staged_loc, staged_seq)
+    }
+
+    fn commit_seq_wave_staged(
+        &self,
+        p_out: crate::var_table::PreparedAppend,
+        p_in: crate::var_table::PreparedAppend,
+        p_sp: crate::var_table::PreparedAppend,
+        staged_loc: crate::create_loc::StagedCreate,
+        staged_seq: crate::delta_loc::StagedDelta,
+    ) -> Result<Vec<Fk>, StoreError> {
         crate::var_table::write_prepared_bodies_one_wave(
             &[(&self.body, &p_out), (&self.seqsigwit, &p_in)],
             self.datadir_hdd(),
@@ -4274,7 +4351,7 @@ impl TxTable {
     /// latch: `TableFile::flush` retries a failed sync, and a retry can
     /// return 0 over pages the kernel dropped.
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.class_a_latched(|| self.flush_class_a_files())?;
+        self.run_class_a_quiescent(false, || self.flush_class_a_files())?;
         self.head.flush()?;
         Ok(())
     }
@@ -4328,6 +4405,15 @@ impl TxTable {
     /// finish. Any other thread waits until the count is zero, so a failure
     /// an append latched is seen before the seal.
     fn sync_class_a_quiescent(&self, named: Option<u64>) -> Result<(), StoreError> {
+        let named = named.unwrap_or(0);
+        self.run_class_a_quiescent(true, || self.sync_class_a_stems(named))
+    }
+
+    fn run_class_a_quiescent(
+        &self,
+        run_hook: bool,
+        mut op: impl FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         loop {
             self.refuse_if_class_a_failed()?;
@@ -4338,7 +4424,9 @@ impl TxTable {
             }
             let mut sealed = false;
             self.class_a_latched(|| {
-                run_before_seal_hook(self);
+                if run_hook {
+                    run_before_seal_hook(self);
+                }
                 let mine = class_a_writer_depth(self as *const Self as *const ());
                 if self.class_a_writes.load(Ordering::Acquire) != mine {
                     return Ok(());
@@ -4347,9 +4435,7 @@ impl TxTable {
                 // have done both since the check at entry, so check again
                 // after the count, before the seal.
                 self.refuse_if_class_a_failed()?;
-                // The sidecar only rises: a lower `named` leaves it.
-                let named = named.unwrap_or(0);
-                self.sync_class_a_stems(named)?;
+                op()?;
                 sealed = true;
                 Ok(())
             })?;
@@ -4495,7 +4581,16 @@ impl TxTable {
         use std::sync::atomic::Ordering;
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
+        let ovf_synced_end = self.txstat.ovf.logical_len();
         crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
+        // `txstat.ovf` through `ovf_synced_end` is now durable; flush staged
+        // `txstat.blk` overflow slots within that bound and sync `txstat.blk`.
+        if self
+            .txstat
+            .flush_pending_blk_after_ovf_sync(ovf_synced_end)?
+        {
+            self.txstat.blk.sync_data_only()?;
+        }
         // The sidecar moves even with an append in flight: a spend commit
         // or scripthash mark on this thread names `named`, and open keeps
         // those creates.
@@ -4515,5 +4610,30 @@ impl TxTable {
         self.spent.flush_async()?;
         self.head.flush_async()?;
         Ok(())
+    }
+
+    /// Stream newly appended complete pages of the main Class A append files
+    /// into background writeback so later `fdatasync` barriers do not stall on
+    /// hundreds of megabytes of cold dirty pages at once.
+    /// Issue advisory async writeback hints for newly appended Class A pages.
+    ///
+    /// Skipped under `--datadir-hdd` and invoked outside the HDD spindle hold so
+    /// Linux `SYNC_FILE_RANGE_WRITE` queue pressure cannot stall HDD readers.
+    pub fn hint_class_a_writeback(&self) {
+        if self.datadir_hdd() {
+            return;
+        }
+        for f in [
+            &self.body.body,
+            &self.seqsigwit.body,
+            &self.spent.body,
+            &self.txids.file,
+            &self.input.body,
+            &self.create_loc.loc,
+            &self.seqsigwit_loc.loc,
+            &self.txstat.body,
+        ] {
+            f.hint_writeback_through(f.logical_len());
+        }
     }
 }

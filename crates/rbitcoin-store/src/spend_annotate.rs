@@ -97,18 +97,16 @@ pub fn put_spend_batch_by_abs_meta_known(
             return Err(StoreError::InvalidFk);
         }
     }
-    let mut order: Vec<usize> = (0..abs_edges.len()).collect();
-    order.sort_unstable_by_key(|&i| abs_edges[i].0);
     let body_pub = txs.spent.body_published_len();
     let mut cold = Vec::new();
-    let mut notes: Vec<(u64, [u8; META_LEN])> = Vec::with_capacity(order.len());
-    for &i in &order {
-        let (abs, cfk, vout, sfk, vin) = abs_edges[i];
+    let mut notes: Vec<(u64, [u8; META_LEN])> = Vec::with_capacity(abs_edges.len());
+    for (&(abs, cfk, vout, sfk, vin), &(field, flags, field_vin)) in
+        abs_edges.iter().zip(known.iter())
+    {
         if !crate::spend_delta::is_historical(body_pub, abs) {
             cold.push((cfk, vout, sfk, vin));
             continue;
         }
-        let (field, flags, field_vin) = known[i];
         let meta = match decide_annotate(field, flags, field_vin, sfk, vin, spenders)? {
             AnnotateOp::Skip => encode_spent_slot(flags, field, field_vin)?,
             AnnotateOp::Write(meta) => meta,

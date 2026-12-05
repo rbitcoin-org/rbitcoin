@@ -117,6 +117,8 @@ confirm_window! {
     write_class_c_join_ns,
     // Commit wait for the previous IBD batch's tip flush (`rbtc-tip-flush`).
     write_tip_flush_wait_ns,
+    // Synchronous deferred Class C tip seal (idle / exit / disconnect join).
+    write_deferred_tip_flush_ns,
     write_drain_join_ns,
     write_dequeue_ns,
     // Write-thread wait to hand a finished ScriptOkBatch to the background drop reaper.

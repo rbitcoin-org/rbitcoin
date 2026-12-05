@@ -291,6 +291,8 @@ pub struct CheckpointReport {
     pub body_sync_ms: u64,
     /// Record bytes appended to segments.
     pub record_bytes: u64,
+    /// `write_uncommitted` calls issued while appending segment records.
+    pub seg_writes: u64,
     pub seg_write_ms: u64,
     pub seg_sync_ms: u64,
     /// `idx` entries written.
@@ -903,10 +905,6 @@ impl PlanPages {
         }
         self.end(start, page_off, base)
     }
-
-    fn iter(&self) -> impl Iterator<Item = (&PagePlan, &[u8])> + '_ {
-        self.pages.iter().map(|p| (p, &self.bytes[p.at.clone()]))
-    }
 }
 
 /// Append one page's entries to the record open in `pages`: its committed
@@ -1259,6 +1257,7 @@ fn open_aligned(path: PathBuf, kind: TableKind) -> Result<TableFile, StoreError>
 struct Appended {
     placed: Vec<(u64, Placed)>,
     record_bytes: u64,
+    seg_writes: u64,
     wrote_segs: BTreeSet<u32>,
     /// One past the highest page written.
     pages: u64,
@@ -2171,6 +2170,7 @@ impl SpendPageLog {
         }
         let arm = {
             let mut g = self.lock();
+            g.open.reserve(slots.len());
             let mut added = false;
             for &(abs, meta) in slots {
                 added |= g.open.insert(slot_key(abs), meta).is_none();
@@ -2951,11 +2951,13 @@ impl SpendPageLog {
         let Appended {
             mut placed,
             record_bytes,
+            seg_writes,
             wrote_segs,
             pages: written_pages,
         } = self.append_records(w, [&plan.pages, &plan.carried], plan.folded.len())?;
         let mut dir_pages = u64::from(plan.dir_pages).max(written_pages);
         report.record_bytes = record_bytes;
+        report.seg_writes = seg_writes;
         report.seg_write_ms = ms_since(t);
         let t = Instant::now();
         for &(page_off, at) in &plan.folded {
@@ -3109,30 +3111,69 @@ impl SpendPageLog {
         let mut out = Appended {
             placed: Vec::with_capacity(plans.iter().map(|p| p.len()).sum::<usize>() + extra),
             record_bytes: 0,
+            seg_writes: 0,
             wrote_segs: BTreeSet::new(),
             pages: 0,
         };
         let cap = BLOCK + self.policy.segment_cap;
-        for (i, (p, bytes)) in plans.iter().flat_map(|p| p.iter()).enumerate() {
-            let len = bytes.len() as u64;
-            if i == 0 {
-                let aligned = align_block(w.active.end.max(BLOCK));
-                if aligned + len <= cap {
-                    w.active.end = aligned;
-                } else {
+        let mut first = true;
+        let mut cursor = w.active.end;
+        for plan in plans {
+            let mut run: Option<(u64, usize, usize)> = None;
+            for p in &plan.pages {
+                let rec_len = p.at.end - p.at.start;
+                let len = rec_len as u64;
+                if first {
+                    first = false;
+                    let aligned = align_block(cursor.max(BLOCK));
+                    if aligned + len <= cap {
+                        cursor = aligned;
+                    } else {
+                        self.roll(w)?;
+                        cursor = w.active.end;
+                    }
+                } else if cursor + len > cap {
+                    if let Some((off, start, end)) = run.take() {
+                        w.active
+                            .file
+                            .write_uncommitted(off, &plan.bytes[start..end])?;
+                        w.active.end = off + (end - start) as u64;
+                        out.seg_writes += 1;
+                    }
                     self.roll(w)?;
+                    cursor = w.active.end;
                 }
-            } else if w.active.end + len > cap {
-                self.roll(w)?;
+                let page = p.page_off / PAGE;
+                let at = Placed::rec(w.active.id, cursor, rec_len, p.base)?;
+                match run {
+                    Some((_, _, ref mut end)) if *end == p.at.start => {
+                        *end = p.at.end;
+                    }
+                    Some((off, start, end)) => {
+                        w.active
+                            .file
+                            .write_uncommitted(off, &plan.bytes[start..end])?;
+                        w.active.end = off + (end - start) as u64;
+                        out.seg_writes += 1;
+                        run = Some((cursor, p.at.start, p.at.end));
+                    }
+                    None => {
+                        run = Some((cursor, p.at.start, p.at.end));
+                    }
+                }
+                cursor += len;
+                out.record_bytes += len;
+                out.wrote_segs.insert(w.active.id);
+                out.pages = out.pages.max(page + 1);
+                out.placed.push((page, at));
             }
-            let page = p.page_off / PAGE;
-            let at = Placed::rec(w.active.id, w.active.end, bytes.len(), p.base)?;
-            w.active.file.write_uncommitted(w.active.end, bytes)?;
-            w.active.end += len;
-            out.record_bytes += len;
-            out.wrote_segs.insert(w.active.id);
-            out.pages = out.pages.max(page + 1);
-            out.placed.push((page, at));
+            if let Some((off, start, end)) = run {
+                w.active
+                    .file
+                    .write_uncommitted(off, &plan.bytes[start..end])?;
+                w.active.end = off + (end - start) as u64;
+                out.seg_writes += 1;
+            }
         }
         Ok(out)
     }

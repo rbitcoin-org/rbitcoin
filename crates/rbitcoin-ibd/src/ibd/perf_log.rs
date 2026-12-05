@@ -209,6 +209,9 @@ pub struct IbdPerfSample {
     pub idx_asm_ms: u64,
     /// Write-stage exclusive tokens (`write=` = [`WriteStageSample::stage_ms`]).
     pub write: WriteStageSample,
+    /// Synchronous deferred Class C tip seal (`seal_deferred_tip_in_commit`),
+    /// run outside a single batch's `write_work` (e.g. on idle or exit join).
+    pub deferred_tip_flush_ms: u64,
     /// Ensure mix: residency/pin hits vs cold denserels body loads.
     pub ensure_res_hit: u64,
     pub ensure_cold_n: u64,
@@ -490,6 +493,7 @@ impl Default for IbdPerfSample {
             script_ms: 0,
             idx_asm_ms: 0,
             write: WriteStageSample::default(),
+            deferred_tip_flush_ms: 0,
             ensure_res_hit: 0,
             ensure_cold_n: 0,
             pins_take_ms: 0,
@@ -907,6 +911,7 @@ pub fn sample(
     let ensure_ns = w.ensure_layout_ns;
     let drain_join_ns = w.write_drain_join_ns;
     let tip_flush_wait_ns = w.write_tip_flush_wait_ns;
+    let deferred_tip_flush_ns = w.write_deferred_tip_flush_ns;
     let dequeue_ns = w.write_dequeue_ns;
     let drop_reap_ns = w.write_drop_reap_ns;
     let pins_take_ns = w.write_plan_take_ns;
@@ -1011,6 +1016,7 @@ pub fn sample(
             idx_put_ms: ns_ms(idx_put_ns),
             idx_put_ns,
         },
+        deferred_tip_flush_ms: ns_ms(deferred_tip_flush_ns),
         ensure_res_hit,
         ensure_cold_n,
         pins_take_ms: ns_ms(pins_take_ns),

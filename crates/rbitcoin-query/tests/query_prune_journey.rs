@@ -1235,6 +1235,116 @@ fn direct_tweak_seal_prunes_only_the_flushed_tip() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn failed_deferred_seal_keeps_tip_flush_deferred_for_disconnect() {
+    let (dir, q) = temp_query("prune-failed-deferred-seal");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
+    connect_range(&q, Fk::NULL, None, keep + 1, &[0x73], &mut hashes);
+    assert_eq!(q.tip_height(), Some(Height(keep)));
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep)));
+
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 3, &[0x73], &mut hashes);
+    let last_h = keep + 3;
+    assert_eq!(q.tip_height(), Some(Height(last_h)));
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep + 1)));
+    assert!(q.tip_flush_deferred(), "paced Direct-IBD seal is deferred");
+
+    let spill_last = q.store().path().join(format!("seqsigwit.keep/{last_h}.ssw"));
+    assert!(spill_last.is_file());
+    let spill_last_bytes = std::fs::read(&spill_last).unwrap();
+    std::fs::remove_file(&spill_last).unwrap();
+
+    let err = q
+        .join_tip_flush()
+        .expect_err("missing pruned keep spill must fail deferred seal");
+    assert!(format!("{err}").contains("seqsigwit window miss"), "{err}");
+    assert!(
+        q.tip_flush_deferred(),
+        "failed deferred seal must keep tip_flush_deferred armed"
+    );
+
+    // Restoring `last_h` but removing an earlier pending height (`keep + 2`) must
+    // still fail: an earlier check failure must restore ALL pending heights.
+    std::fs::write(&spill_last, &spill_last_bytes).unwrap();
+    let earlier_h = keep + 2;
+    let spill_earlier = q
+        .store()
+        .path()
+        .join(format!("seqsigwit.keep/{earlier_h}.ssw"));
+    assert!(spill_earlier.is_file());
+    std::fs::remove_file(&spill_earlier).unwrap();
+
+    let ferr = q
+        .flush()
+        .expect_err("Query::flush must refuse to seal while an earlier pending keep spill is missing");
+    assert!(format!("{ferr}").contains("seqsigwit window miss"), "{ferr}");
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep + 1)));
+    assert!(
+        q.tip_flush_deferred(),
+        "failed Query::flush must keep tip_flush_deferred armed"
+    );
+    let derr = q
+        .disconnect_tip()
+        .expect_err("disconnect must not publish unsealed tip after failed deferred seal");
+    assert!(format!("{derr}").contains("seqsigwit window miss"), "{derr}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Checked keep-spill heights must stay pending until the tip seal actually
+/// lands: if a step after the keep-spill check fails (e.g. `scripthash.flush`),
+/// a subsequent seal attempt must re-verify those keep files instead of sealing
+/// after a spill file disappeared.
+#[test]
+fn failed_scripthash_flush_preserves_pending_keep_spills_for_retry() {
+    let (dir, q) = temp_query("prune-keep-pending-restore");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    let keep = Query::SEQSIGWIT_KEEP_HEIGHTS;
+    connect_range(&q, Fk::NULL, None, keep + 1, &[0x74], &mut hashes);
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep)));
+
+    let (cw_tx, _cw_rx) = std::sync::mpsc::sync_channel(1);
+    q.attach_confirm_write(cw_tx);
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let (prev, parent) = resume(&q, &mut hashes);
+    connect_range(&q, prev, Some(parent), 3, &[0x74], &mut hashes);
+    let last_h = keep + 3;
+    assert!(q.tip_flush_deferred(), "paced Direct-IBD seal is deferred");
+
+    // Force `scripthash.flush()` inside `Query::flush()` to fail after keep-spill
+    // validation succeeds.
+    drop(q.store.scripthash.begin_dirty_write().unwrap());
+    let dirty_path = q.store.path().join("scripthash.dirty");
+    std::fs::remove_file(&dirty_path).unwrap();
+    std::fs::create_dir(&dirty_path).unwrap();
+
+    assert!(
+        q.flush().is_err(),
+        "scripthash flush error must fail Query::flush"
+    );
+    std::fs::remove_dir(&dirty_path).unwrap();
+
+    // Remove the unsealed height's keep spill; the next seal attempt must still
+    // check `last_h` and reject instead of sealing an unverified keep window.
+    let spill_last = q.store().path().join(format!("seqsigwit.keep/{last_h}.ssw"));
+    assert!(spill_last.is_file());
+    std::fs::remove_file(&spill_last).unwrap();
+
+    let err = q
+        .join_tip_flush()
+        .expect_err("retry after failed scripthash flush must still check pending keep spills");
+    assert!(format!("{err}").contains("seqsigwit window miss"), "{err}");
+    assert_eq!(q.sealed_tip.get(), Some(Height(keep + 1)));
+    q.detach_confirm_write();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The sidecar can still say nothing was dropped after the stem is gone.
 /// Enabling tweaks has to refuse before it creates an index it cannot fill.
 #[test]

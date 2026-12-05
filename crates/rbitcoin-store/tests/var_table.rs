@@ -26,7 +26,7 @@ fn put_batch(
     t: &VarTable,
     n: usize,
     estimate_bytes: usize,
-    encode: impl FnMut(usize, &mut Vec<u8>),
+    encode: impl Fn(usize, &mut Vec<u8>) + Sync,
 ) -> Result<(Vec<Fk>, Vec<u64>, u64), StoreError> {
     let Some(prep) = t.prepare_batch_encode(n, estimate_bytes, encode)? else {
         return Ok((Vec::new(), Vec::new(), 0));
@@ -422,5 +422,125 @@ fn truncate_and_empty_helpers() {
     let _ = t.body_logical_len();
     let empty = put_batch(&t, 0, 0, |_, _| {}).unwrap().0;
     assert!(empty.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prepare_batch_encode_parallel_matches_serial_byte_for_byte() {
+    let dir_par = rbitcoin_store::testutil::fresh_path("var-par");
+    let dir_ser = rbitcoin_store::testutil::fresh_path("var-ser");
+    std::fs::create_dir_all(&dir_par).unwrap();
+    std::fs::create_dir_all(&dir_ser).unwrap();
+    let t_par = VarTable::create(&dir_par, "tx", TableKind::TxOut).unwrap();
+    let t_ser = VarTable::create(&dir_ser, "tx", TableKind::TxOut).unwrap();
+
+    // Exceed the 512 KiB parallel-copy threshold (300 * 2048 B ≈ 614 KiB) so
+    // disjoint destination-slice copying is exercised alongside chunked encode.
+    let n = 1500usize;
+    let encode = |i: usize, buf: &mut Vec<u8>| match i % 5 {
+        0 => {}
+        1 => buf.extend_from_slice(&[(i & 0xff) as u8; 3]),
+        2 => buf.extend_from_slice(&[(i & 0xff) as u8; 8]),
+        3 => buf.extend_from_slice(&[(i & 0xff) as u8; 19]),
+        _ => buf.extend_from_slice(&[(i & 0xff) as u8; 2048]),
+    };
+
+    let prep_par = t_par
+        .prepare_batch_encode_chunks(n, n * 24, 3, encode)
+        .unwrap()
+        .expect("non-empty par");
+    assert!(
+        prep_par.body_blob.len() >= 512 * 1024,
+        "fixture must exceed 512 KiB parallel-copy threshold (got {})",
+        prep_par.body_blob.len()
+    );
+    let prep_default = t_par
+        .prepare_batch_encode(n, n * 24, encode)
+        .unwrap()
+        .expect("non-empty default");
+    assert_eq!(prep_default.body_blob, prep_par.body_blob);
+    assert_eq!(prep_default.starts, prep_par.starts);
+    assert_eq!(prep_default.end, prep_par.end);
+    let starts_par = prep_par.starts.clone();
+    let end_par = prep_par.end;
+    let blob_par = prep_par.body_blob.clone();
+    write_prepared_bodies_one_wave(&[(&t_par, &prep_par)], false).unwrap();
+    assert!(t_par.note_body_end(end_par, true));
+    let fks_par = t_par.finish_prepared(prep_par).unwrap();
+
+    let prep_ser = t_ser
+        .prepare_batch_encode_chunks(n, n * 24, 1, encode)
+        .unwrap()
+        .expect("non-empty ser");
+    assert_eq!(blob_par, prep_ser.body_blob);
+    let starts_ser = prep_ser.starts.clone();
+    let end_ser = prep_ser.end;
+    write_prepared_bodies_one_wave(&[(&t_ser, &prep_ser)], true).unwrap();
+    assert!(t_ser.note_body_end(end_ser, true));
+    let fks_ser = t_ser.finish_prepared(prep_ser).unwrap();
+
+    assert_eq!(fks_par, fks_ser);
+    assert_eq!(starts_par, starts_ser);
+    assert_eq!(end_par, end_ser);
+    let len = end_par - FILE_HEADER_LEN as u64;
+    let raw_par = read_at(&t_par, FILE_HEADER_LEN as u64, len);
+    let raw_ser = read_at(&t_ser, FILE_HEADER_LEN as u64, len);
+    assert_eq!(raw_par, raw_ser);
+
+    let _ = std::fs::remove_dir_all(&dir_par);
+    let _ = std::fs::remove_dir_all(&dir_ser);
+}
+
+#[test]
+fn prepare_batch_encode_aligns_starts_from_unaligned_body_offset() {
+    let dir = rbitcoin_store::testutil::fresh_path("var-unaligned");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
+
+    // Force an unaligned body logical_len (FILE_HEADER_LEN + 3, so % 8 == 3).
+    let unaligned_start = FILE_HEADER_LEN as u64 + 3;
+    t.body
+        .write_at_pwrite(FILE_HEADER_LEN as u64, &[0xAAu8; 3])
+        .unwrap();
+    assert_eq!(t.body.logical_len(), unaligned_start);
+
+    let n = 600usize;
+    let encode = |i: usize, buf: &mut Vec<u8>| {
+        let payload = [((i * 7 + 3) & 0xff) as u8; 11];
+        buf.extend_from_slice(&payload);
+    };
+    let prep = t
+        .prepare_batch_encode_chunks(n, n * 16, 3, encode)
+        .unwrap()
+        .expect("non-empty prep");
+    let expected_first = rbitcoin_store::var_table::next_aligned_tx_start(unaligned_start);
+    assert_eq!(
+        prep.starts[0], expected_first,
+        "first start must land at next_aligned_tx_start({unaligned_start})={expected_first}, got {}",
+        prep.starts[0]
+    );
+    for (i, &s) in prep.starts.iter().enumerate() {
+        assert_eq!(s % 8, 0, "record {i} start {s} is not 8-byte aligned");
+    }
+    assert_eq!(
+        prep.end % 8,
+        0,
+        "prep.end {} is not 8-byte aligned",
+        prep.end
+    );
+
+    let starts = prep.starts.clone();
+    let end = prep.end;
+    write_prepared_bodies_one_wave(&[(&t, &prep)], true).unwrap();
+    assert!(t.note_body_end(end, true));
+    let _fks = t.finish_prepared(prep).unwrap();
+    for (i, &off) in starts.iter().enumerate() {
+        let got = read_at(&t, off, 11);
+        assert_eq!(
+            got,
+            vec![((i * 7 + 3) & 0xff) as u8; 11],
+            "payload mismatch at {i}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

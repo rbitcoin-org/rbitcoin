@@ -1527,6 +1527,9 @@ pub fn take_confirm_events(
                     deferred.push(item);
                 }
             }
+            super::confirm::ConfirmEvent::TipFlushFailed { err } => {
+                st.halt = Some(err);
+            }
         }
     }
     let quiesce = std::mem::replace(&mut st.confirm_quiesce, super::state::ConfirmQuiesce::Live);

@@ -10,7 +10,6 @@ use crate::hashhead::HeadScale;
 use crate::page_guard;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use rbitcoin_primitives::{Fk, Height, TableKind};
-use std::fs::File;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -40,12 +39,14 @@ fn bit_on(words: &[AtomicU64], n_bits: u64, fk: Fk) -> bool {
 /// Best-chain height → header fk. Length = tip_height + 1 when non-empty.
 pub struct ConfirmedTable {
     pub arr: ArrayTable,
+    max_header_fk: AtomicU64,
 }
 
 impl ConfirmedTable {
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             arr: ArrayTable::create(dir.join("confirmed.body"), TableKind::Confirmed)?,
+            max_header_fk: AtomicU64::new(0),
         })
     }
 
@@ -57,7 +58,13 @@ impl ConfirmedTable {
         page_guard::restore_store_group(dir, page_guard::CLASS_C_MARK)?;
         Ok(Self {
             arr: ArrayTable::open(path, TableKind::Confirmed)?,
+            max_header_fk: AtomicU64::new(0),
         })
+    }
+
+    /// Highest header fk written through this handle since open.
+    pub fn max_header_fk(&self) -> u64 {
+        self.max_header_fk.load(Ordering::Acquire)
     }
 
     pub fn l2_resident_bytes(&self) -> u64 {
@@ -100,6 +107,7 @@ impl ConfirmedTable {
         height: Height,
         value: u64,
     ) -> Result<(), StoreError> {
+        self.max_header_fk.fetch_max(value, Ordering::Release);
         self.arr.set(write, u64::from(height.0), value)
     }
 
@@ -112,6 +120,7 @@ impl ConfirmedTable {
         if header_fk.is_null() {
             return Err(StoreError::InvalidFk);
         }
+        self.max_header_fk.fetch_max(header_fk.0, Ordering::Release);
         self.arr.set(write, u64::from(height.0), header_fk.0)
     }
 
@@ -123,12 +132,15 @@ impl ConfirmedTable {
             return Ok(());
         }
         let mut raw = Vec::with_capacity(pairs.len());
+        let mut max_fk = 0u64;
         for &(h, fk) in pairs {
             if fk.is_null() {
                 return Err(StoreError::InvalidFk);
             }
+            max_fk = max_fk.max(fk.0);
             raw.push((u64::from(h.0), fk.0));
         }
+        self.max_header_fk.fetch_max(max_fk, Ordering::Release);
         self.arr.set_many(write, &raw)
     }
 
@@ -1117,6 +1129,27 @@ pub fn release_class_c_group_pause() {
     class_c_pause::release();
 }
 
+fn persist_class_c_wave<'a>(
+    group: &[(&'a ArrayTable, &str, crate::array_table::GuardSpan<'_>)],
+    spans: &mut Vec<(&'a ArrayTable, (u64, u64))>,
+) -> Result<(), StoreError> {
+    if group.is_empty() {
+        return Ok(());
+    }
+    for (t, _, imaged) in group {
+        spans.push((*t, t.persist_dirty(imaged)?));
+        #[cfg(debug_assertions)]
+        if take_fail_after_first(t.file.path()) {
+            return Err(StoreError::io(
+                t.file.path(),
+                std::io::Error::other("injected header_txs first-column failure"),
+            ));
+        }
+    }
+    let group_files: Vec<&TableFile> = group.iter().map(|(t, _, _)| &t.file).collect();
+    TableFile::sync_length_wave(&group_files)
+}
+
 /// One `store/guard/class_c` mark for every table in the group, then those
 /// images written as the live pages, then the clear. Unstored stays set until
 /// the mark is gone so a retry re-images every column.
@@ -1178,18 +1211,22 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
             }
         }
     }
+    // Keep `confirmed[]` strictly after `strong_tx` and `header_txs` on
+    // connect: overlap all non-tip Class C tables in one write+sync wave,
+    // then persist and sync `confirmed[]` only after that wave is durable.
+    let split = if dirty.len() > 1
+        && dirty
+            .last()
+            .is_some_and(|(t, _, _)| t.file.kind == rbitcoin_primitives::TableKind::Confirmed)
+    {
+        dirty.len() - 1
+    } else {
+        dirty.len()
+    };
     let mut spans = Vec::with_capacity(dirty.len());
-    for (t, _, imaged) in &dirty {
-        spans.push((*t, t.persist_dirty(imaged)?));
-        #[cfg(debug_assertions)]
-        if take_fail_after_first(t.file.path()) {
-            return Err(StoreError::io(
-                t.file.path(),
-                std::io::Error::other("injected header_txs first-column failure"),
-            ));
-        }
-        t.file.flush()?;
-        #[cfg(debug_assertions)]
+    persist_class_c_wave(&dirty[..split], &mut spans)?;
+    #[cfg(debug_assertions)]
+    for (t, _, _) in &dirty[..split] {
         if take_fail_after_payload(t.file.path()) {
             return Err(StoreError::io(
                 t.file.path(),
@@ -1197,11 +1234,21 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
             ));
         }
     }
-    let files: Vec<(&File, &Path)> = dirty
+    persist_class_c_wave(&dirty[split..], &mut spans)?;
+    #[cfg(debug_assertions)]
+    for (t, _, _) in &dirty[split..] {
+        if take_fail_after_payload(t.file.path()) {
+            return Err(StoreError::io(
+                t.file.path(),
+                std::io::Error::other("injected array payload failure"),
+            ));
+        }
+    }
+    let paths: Vec<&Path> = dirty
         .iter()
-        .map(|(t, _, _)| (&t.file.read_file, t.file.path() as &Path))
+        .map(|(t, _, _)| t.file.path() as &Path)
         .collect();
-    page_guard::clear_page_guard_files(&dir.join(page_guard::CLASS_C_MARK), &files)?;
+    page_guard::drop_page_guard_files_after_sync(&dir.join(page_guard::CLASS_C_MARK), &paths)?;
     for (t, (n, gen)) in spans {
         t.publish_clean(n, gen);
     }
