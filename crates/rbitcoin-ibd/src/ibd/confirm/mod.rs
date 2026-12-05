@@ -2428,6 +2428,7 @@ pub fn spawn_confirm_engine(
             info!("ibd: confirm write on dedicated OS thread");
             let stats = hub_wb.query.confirm_stats_arc();
             let _detach = ConfirmWriteDetach(&hub_wb.query);
+            let mut drop_reaper = BatchDropReaper::spawn();
             // Non-contig leftover already note_write_recv'd; write it next iter.
             let mut leftover: Option<rbitcoin_query::ScriptOkBatch> = None;
             let mut pending_clear: Option<ArchivedBodyClear> = None;
@@ -2473,7 +2474,7 @@ pub fn spawn_confirm_engine(
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     },
                 };
-                let (batch, parts, next_left, clear) = drain_script_ok_write_queue(
+                let (mut batch, parts, next_left, clear) = drain_script_ok_write_queue(
                     &hub_wb.query,
                     first,
                     &write_rx,
@@ -2499,11 +2500,7 @@ pub fn spawn_confirm_engine(
                 let first_h = batch.heights_hashes().first().map(|(h, _)| *h).unwrap_or(0);
                 let t0 = Instant::now();
                 let heights_hashes = batch.heights_hashes();
-                let wire_sizes: Vec<u64> = batch
-                    .wire_blocks()
-                    .iter()
-                    .map(|b| b.total_size() as u64)
-                    .collect();
+                let wire_sizes = batch_wire_sizes(&batch);
                 let batch_epoch = batch.epoch;
                 if write_batch_is_stale_plan(&hub_wb, &feed_wb, first_h) {
                     debug!(Ibd,
@@ -2537,17 +2534,24 @@ pub fn spawn_confirm_engine(
                 // while the relay-on purge is choosing the tip it stripped.
                 let mp_hold = hub_wb.mempool().cloned();
                 let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
-                match write_batch_trusted(&hub_wb, batch) {
+                match write_batch_trusted(&hub_wb, &mut batch) {
                     Ok(_fks) => {
                         if let Err(e) =
                             hub_wb.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut())
                         {
                             warn!("ibd: confirm write note tip: {e}");
                         }
+                        drop(template_hold);
+                        let t_reap = Instant::now();
+                        drop_reaper.drop_async(batch);
+                        rbitcoin_query::note_confirm(
+                            &stats.write_drop_reap_ns,
+                            t_reap.elapsed().as_nanos() as u64,
+                        );
                         let t_deq = Instant::now();
                         for (index, (height, raw)) in heights_hashes.iter().enumerate() {
                             let hash = BlockHash::from_byte_array(*raw);
-                            if let Err(e) = hub_wb.query.block_queue_dequeue_height(*height) {
+                            if let Err(e) = hub_wb.query.block_queue_dequeue_if_hash(*height, *raw) {
                                 rbitcoin_log::debug!(Ibd,
                                     "block_queue dequeue h={height}: {e}"
                                 );
@@ -2575,7 +2579,8 @@ pub fn spawn_confirm_engine(
                         let elapsed = t0.elapsed();
                         confirm_thr_stats::add_write_work(&stats, elapsed);
                     }
-                    Err((e, failed)) => {
+                    Err(e) => {
+                        let failed = batch;
                         confirm_thr_stats::add_write_work(&stats, t0.elapsed());
                         let mut err = e;
                         let msg = err.to_string();
@@ -2608,7 +2613,7 @@ pub fn spawn_confirm_engine(
                                         for (index, (h, raw)) in heights_hashes.iter().enumerate() {
                                             let ha = BlockHash::from_byte_array(*raw);
                                             if let Err(e) =
-                                                hub_wb.query.block_queue_dequeue_height(*h)
+                                                hub_wb.query.block_queue_dequeue_if_hash(*h, *raw)
                                             {
                                                 rbitcoin_log::debug!(Ibd,
                                                     "block_queue dequeue h={h}: {e}"
@@ -3776,17 +3781,93 @@ pub fn take_unproven_lead_at(
     out
 }
 
+/// Exact per-block wire byte lengths from precomputed `tx_sizes` when an
+/// archive plan is attached, falling back to `Block::total_size` otherwise.
+fn batch_wire_sizes(batch: &rbitcoin_query::ScriptOkBatch) -> Vec<u64> {
+    if let Some(plan) = batch.archive_plan.as_ref() {
+        let total_txs: usize = batch.prepared.iter().map(|p| p.txids.len()).sum();
+        if plan.tx_sizes.len() == total_txs {
+            let mut sizes = Vec::with_capacity(batch.prepared.len());
+            let mut off = 0usize;
+            for p in &batch.prepared {
+                let n = p.txids.len();
+                let txs_bytes: u64 = plan.tx_sizes[off..off + n]
+                    .iter()
+                    .map(|&(_, total)| u64::from(total))
+                    .sum();
+                let header_and_cnt =
+                    80u64 + bitcoin::consensus::encode::VarInt(n as u64).size() as u64;
+                sizes.push(header_and_cnt.saturating_add(txs_bytes));
+                off += n;
+            }
+            return sizes;
+        }
+    }
+    batch
+        .wire_blocks()
+        .iter()
+        .map(|b| b.total_size() as u64)
+        .collect()
+}
+
+/// Bounded 1-slot background drop thread for finished [`rbitcoin_query::ScriptOkBatch`]
+/// values so freeing decoded blocks and parent maps overlaps the next write
+/// batch without growing unbounded RAM.
+struct BatchDropReaper {
+    tx: Option<std::sync::mpsc::SyncSender<rbitcoin_query::ScriptOkBatch>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BatchDropReaper {
+    fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<rbitcoin_query::ScriptOkBatch>(1);
+        match std::thread::Builder::new()
+            .name("rbtc-ibd-drop".into())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            }) {
+            Ok(join) => Self {
+                tx: Some(tx),
+                join: Some(join),
+            },
+            Err(_) => Self {
+                tx: None,
+                join: None,
+            },
+        }
+    }
+
+    fn drop_async(&mut self, batch: rbitcoin_query::ScriptOkBatch) {
+        if let Some(tx) = self.tx.as_ref() {
+            let _ = tx.send(batch);
+        }
+    }
+}
+
+impl Drop for BatchDropReaper {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 /// The write batch's error carries the batch so the caller can offer it back.
 #[allow(clippy::result_large_err)]
 fn write_batch_trusted(
     hub: &rbitcoin_net::ChainHub,
-    batch: rbitcoin_query::ScriptOkBatch,
-) -> Result<
-    Vec<rbitcoin_primitives::Fk>,
-    (rbitcoin_query::ConfirmError, rbitcoin_query::ScriptOkBatch),
-> {
+    batch: &mut rbitcoin_query::ScriptOkBatch,
+) -> Result<Vec<rbitcoin_primitives::Fk>, rbitcoin_query::ConfirmError> {
     rbitcoin_query::confirm_run::waive_batch(hub.query.trust_peer(), || {
-        rbitcoin_query::confirm_write_phase_or_return(&hub.query, &hub.params, hub.milestone, batch)
+        rbitcoin_query::confirm_run::write::write_phase(
+            &hub.query,
+            &hub.params,
+            hub.milestone,
+            batch,
+        )
     })
 }
 

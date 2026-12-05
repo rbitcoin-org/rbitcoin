@@ -61,7 +61,7 @@ fn dequeue_above_keeps_the_cut_and_drops_the_unknown_height() {
     q.enqueue(10, [1u8; 32], 1, b"a").unwrap();
     q.enqueue(12, [2u8; 32], 2, b"bb").unwrap();
     q.enqueue(u32::MAX, [9u8; 32], 0, b"unk").unwrap();
-    q.promote_wave(&[(12, 4)]).unwrap();
+    assert_eq!(q.promote_wave(&[(12, [2u8; 32], 4)]).unwrap().promoted, 1);
     assert_eq!(q.promoted_count(), 1);
     assert_eq!(q.dequeue_above(10).unwrap(), 2);
     assert!(q.contains_height(10));
@@ -393,7 +393,12 @@ fn promote_wave_drops_raw_and_charges_decoded() {
     assert_eq!(q.bytes(), 7);
     let raw = q.raw_payloads(&[10, 11, 99]);
     assert_eq!(raw.len(), 2);
-    assert_eq!(q.promote_wave(&[(10, 16), (11, 8)]).unwrap(), 2);
+    assert_eq!(
+        q.promote_wave(&[(10, [1u8; 32], 16), (11, [2u8; 32], 8)])
+            .unwrap()
+            .promoted,
+        2
+    );
     assert_eq!(
         q.bytes(),
         16 + 8 + 1,
@@ -410,7 +415,11 @@ fn promote_wave_drops_raw_and_charges_decoded() {
     assert_eq!(q.bytes(), 8 + 1);
     assert_eq!(q.promoted_count(), 1);
     assert!(q.get_by_height(10).unwrap().is_none());
-    assert_eq!(q.promote_wave(&[(11, 8)]).unwrap(), 0, "already promoted");
+    assert_eq!(
+        q.promote_wave(&[(11, [2u8; 32], 8)]).unwrap().promoted,
+        0,
+        "already promoted"
+    );
     assert!(q.take_raw(11).is_none(), "a promoted row is not raw");
     assert_eq!(q.promoted_count(), 1);
     assert_eq!(q.dequeue_height(12).unwrap(), 1, "raw row");
@@ -455,7 +464,7 @@ fn height_index_survives_promote_and_dequeue() {
     q.mark_resolve_complete(11).unwrap();
     assert!(q.is_resolve_complete(11));
     assert!(!q.is_resolve_complete(10));
-    assert_eq!(q.promote_wave(&[(11, 32)]).unwrap(), 1);
+    assert_eq!(q.promote_wave(&[(11, [11u8; 32], 32)]).unwrap().promoted, 1);
     assert_eq!(q.hash_at_height(11), Some([11u8; 32]));
     let snap = q.pack_snapshot(&[10, 11, 12, 99]);
     assert_eq!(snap.len(), 3);

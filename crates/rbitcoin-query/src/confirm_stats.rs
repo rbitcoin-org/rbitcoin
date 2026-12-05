@@ -119,6 +119,8 @@ confirm_window! {
     write_tip_flush_wait_ns,
     write_drain_join_ns,
     write_dequeue_ns,
+    // Write-thread wait to hand a finished ScriptOkBatch to the background drop reaper.
+    write_drop_reap_ns,
     write_plan_take_ns,
     write_create_map_ns,
     write_head_sub_ns,

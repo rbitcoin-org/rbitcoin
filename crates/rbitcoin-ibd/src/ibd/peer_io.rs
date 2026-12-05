@@ -1218,6 +1218,73 @@ async fn write_ibd_msg(
     write_counted(writer, session, contents).await
 }
 
+/// Merge queued consecutive [`PeerCmd::GetData`] batches into `hashes` up to
+/// [`MAX_INV_SIZE`], returning any following non-GetData command to execute
+/// right after so command ordering is preserved.
+#[doc(hidden)]
+pub fn coalesce_pending_getdata(
+    hashes: &mut Vec<BlockHash>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<PeerCmd>,
+) -> Option<PeerCmd> {
+    while hashes.len() < MAX_INV_SIZE {
+        match cmd_rx.try_recv() {
+            Ok(PeerCmd::GetData { hashes: more }) => hashes.extend(more),
+            Ok(other) => return Some(other),
+            Err(_) => break,
+        }
+    }
+    None
+}
+
+async fn handle_ibd_peer_cmd(
+    id: usize,
+    cmd: PeerCmd,
+    cmd_rx: &mut mpsc::UnboundedReceiver<PeerCmd>,
+    writer: &mut PeerWriter,
+    session: Option<&LivePeer>,
+    wire: &GetdataWire,
+    sinks_w: &PeerEventSinks,
+) -> bool {
+    let mut cur = Some(cmd);
+    while let Some(c) = cur.take() {
+        match c {
+            PeerCmd::GetHeaders { locator } => {
+                let locator = if locator.len() > rbitcoin_net::codec::MAX_LOCATOR_SZ {
+                    locator[..rbitcoin_net::codec::MAX_LOCATOR_SZ].to_vec()
+                } else {
+                    locator
+                };
+                let gh = GetHeadersMessage::new(locator, BlockHash::from_byte_array([0u8; 32]));
+                if write_ibd_msg(writer, session, NetworkMessage::GetHeaders(gh))
+                    .await
+                    .is_err()
+                {
+                    sinks_w.send_body(PeerEvent::Dead {
+                        peer: id,
+                        reason: "write getheaders failed".into(),
+                    });
+                    return false;
+                }
+            }
+            PeerCmd::GetData { mut hashes } => {
+                cur = coalesce_pending_getdata(&mut hashes, cmd_rx);
+                if write_ibd_getdata(writer, session, wire, &hashes)
+                    .await
+                    .is_err()
+                {
+                    sinks_w.send_body(PeerEvent::Dead {
+                        peer: id,
+                        reason: "write getdata failed".into(),
+                    });
+                    return false;
+                }
+            }
+            PeerCmd::Shutdown => return false,
+        }
+    }
+    true
+}
+
 async fn write_ibd_getdata(
     writer: &mut PeerWriter,
     session: Option<&LivePeer>,
@@ -1287,42 +1354,19 @@ pub async fn write_ibd_peer(
                 }
             }
             cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(PeerCmd::GetHeaders { locator }) => {
-                        let locator = if locator.len() > rbitcoin_net::codec::MAX_LOCATOR_SZ {
-                            locator[..rbitcoin_net::codec::MAX_LOCATOR_SZ].to_vec()
-                        } else {
-                            locator
-                        };
-                        let gh = GetHeadersMessage::new(
-                            locator,
-                            BlockHash::from_byte_array([0u8; 32]),
-                        );
-                        if write_ibd_msg(
-                            &mut writer,
-                            session.as_deref(),
-                            NetworkMessage::GetHeaders(gh),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            sinks_w.send_body(PeerEvent::Dead {
-                                peer: id,
-                                reason: "write getheaders failed".into(),
-                            });
-                            break;
-                        }
-                    }
-                    Some(PeerCmd::GetData { hashes }) => {
-                        if write_ibd_getdata(&mut writer, session.as_deref(), &wire, &hashes).await.is_err() {
-                            sinks_w.send_body(PeerEvent::Dead {
-                                peer: id,
-                                reason: "write getdata failed".into(),
-                            });
-                            return;
-                        }
-                    }
-                    Some(PeerCmd::Shutdown) | None => break,
+                let Some(cmd) = cmd else { break };
+                if !handle_ibd_peer_cmd(
+                    id,
+                    cmd,
+                    &mut cmd_rx,
+                    &mut writer,
+                    session.as_deref(),
+                    &wire,
+                    &sinks_w,
+                )
+                .await
+                {
+                    break;
                 }
             }
             msg = out_rx.recv() => {

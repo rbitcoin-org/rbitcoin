@@ -163,15 +163,16 @@ fn write_inventory_stage_ms_sums_the_table() {
         class_c_join_ms: 10,
         drain_join_ms: 11,
         dequeue_ms: 12,
+        drop_reap_ms: 7,
         idx_put_ms: 13,
         ..Default::default()
     };
-    assert_eq!(write.stage_ms(), 84);
+    assert_eq!(write.stage_ms(), 91);
     let s = IbdPerfSample {
         write: write.clone(),
         ..Default::default()
     };
-    assert_eq!(write_stage_ms(&s), 84);
+    assert_eq!(write_stage_ms(&s), 91);
     let s = IbdPerfSample {
         write,
         load_ms: 30,

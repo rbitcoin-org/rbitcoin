@@ -1201,7 +1201,8 @@ fn resolve_wave_emits_a_promoted_height() {
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
-    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
+    let b1_hash = b1.block_hash().to_byte_array();
+    q.block_queue_enqueue(1, b1_hash, 1, &serialize(&b1))
         .unwrap();
     let pres: Arc<[TxPrecompute]> = b1
         .txdata
@@ -1210,7 +1211,8 @@ fn resolve_wave_emits_a_promoted_height() {
         .collect::<Vec<_>>()
         .into();
     let wire = ResolvedWire::new(Arc::new(b1), pres);
-    q.block_queue_promote_wave(vec![(1, wire, 64)]).unwrap();
+    q.block_queue_promote_wave(vec![(1, b1_hash, wire, 64)])
+        .unwrap();
     let wave = resolve_wave(&q, &params, Milestone::NONE, &[1]);
     assert_eq!(
         wave.stats.heights, 1,

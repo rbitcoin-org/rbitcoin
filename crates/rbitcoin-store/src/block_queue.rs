@@ -684,6 +684,23 @@ impl BlockQueue {
         Ok(usize::from(self.dequeue(id)?))
     }
 
+    /// Dequeue the row at `height` only when its hash still matches `hash`.
+    /// Prevents a stale lookup/reject from removing a reorg replacement row.
+    pub fn dequeue_height_if_hash(
+        &mut self,
+        height: u32,
+        hash: &[u8; 32],
+    ) -> Result<usize, StoreError> {
+        let Some(id) = self.height_to_id.get(height) else {
+            return Ok(0);
+        };
+        let matches = self.index.get(id).is_some_and(|e| e.hash == *hash);
+        if !matches {
+            return Ok(0);
+        }
+        Ok(usize::from(self.dequeue(id)?))
+    }
+
     /// Drop every queued height above `keep`, including the unknown height.
     /// One walk of the window, then one removal per dropped height.
     pub fn dequeue_above(&mut self, keep: u32) -> Result<usize, StoreError> {
@@ -876,6 +893,22 @@ impl BlockQueue {
         )
     }
 
+    /// Another handle on the still-raw frame, together with its hash and stamp
+    /// metadata under one lock. Promoted / missing → `None`.
+    pub fn raw_entry(&self, height: u32) -> Option<RawQueueEntry> {
+        let e = self.entry_for_height(height)?;
+        match &e.body {
+            QueuedBody::Raw(v) => Some(RawQueueEntry {
+                hash: e.hash,
+                header_fk: e.header_fk,
+                n_inputs: e.n_inputs,
+                sender: e.sender,
+                payload: Arc::clone(v),
+            }),
+            QueuedBody::Promoted { .. } => None,
+        }
+    }
+
     /// Another handle on the still-raw frame. Promoted / missing → `None`.
     ///
     /// Clones the `Arc`, not the bytes.
@@ -904,15 +937,25 @@ impl BlockQueue {
         out
     }
 
-    /// Replace raw with a decoded charge for each height. Returns how many
-    /// were still raw. Already-promoted rows keep their charge. One pass.
-    pub fn promote_wave(&mut self, items: &[(u32, u64)]) -> Result<usize, StoreError> {
-        let mut n = 0usize;
-        for &(height, charge) in items {
+    /// Promote each `(height, hash, charge)` whose queue row still matches
+    /// `hash`. Returns how many rows were promoted plus any `(height, hash)`
+    /// pairs whose row was absent or replaced by a different branch hash.
+    pub fn promote_wave(
+        &mut self,
+        items: &[(u32, [u8; 32], u64)],
+    ) -> Result<PromoteWaveResult, StoreError> {
+        let mut promoted = 0usize;
+        let mut stale = Vec::new();
+        for &(height, hash, charge) in items {
             let old = {
                 let Ok(e) = self.entry_mut_for_height(height) else {
+                    stale.push((height, hash));
                     continue;
                 };
+                if e.hash != hash {
+                    stale.push((height, hash));
+                    continue;
+                }
                 if matches!(e.body, QueuedBody::Promoted { .. }) {
                     continue;
                 }
@@ -922,12 +965,32 @@ impl BlockQueue {
             };
             self.bytes = self.bytes.saturating_sub(old).saturating_add(charge);
             self.promoted = self.promoted.saturating_add(1);
-            n += 1;
+            promoted += 1;
         }
-        Ok(n)
+        Ok(PromoteWaveResult { promoted, stale })
     }
 
     pub fn promoted_count(&self) -> usize {
         self.promoted
     }
+}
+
+/// Raw row snapshot returned by [`BlockQueue::raw_entry`] under one lock.
+#[derive(Debug, Clone)]
+pub struct RawQueueEntry {
+    pub hash: [u8; 32],
+    pub header_fk: u64,
+    pub n_inputs: u32,
+    pub sender: Option<u64>,
+    pub payload: Arc<Vec<u8>>,
+}
+
+/// Result of [`BlockQueue::promote_wave`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PromoteWaveResult {
+    /// Count of raw rows newly marked promoted.
+    pub promoted: usize,
+    /// `(height, hash)` pairs whose queue entry was absent or replaced by
+    /// another branch hash before promotion.
+    pub stale: Vec<(u32, [u8; 32])>,
 }

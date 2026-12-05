@@ -699,7 +699,7 @@ pub struct Query {
     /// Accepts redownload on restart and peak RAM of soft densify depth.
     pub block_queue: Mutex<rbitcoin_store::BlockQueue>,
     /// Lookup's decoded wires. Getdata enqueue and `has_hash` never lock this.
-    pub bq_resolved: Mutex<HashMap<u32, ResolvedWire>>,
+    pub bq_resolved: Mutex<HashMap<(u32, [u8; 32]), ResolvedWire>>,
     /// Last soft-assign restricted flag (over free-byte floor). Debug builds only.
     #[cfg(debug_assertions)]
     pub block_queue_pressure: AtomicBool,
@@ -3768,14 +3768,37 @@ impl Query {
     /// Remove RAM queue entry after combined confirm-write (or permanent drop).
     pub fn block_queue_dequeue_height(&self, height: u32) -> Result<usize, QueryError> {
         let n = self.block_queue.lock().unwrap().dequeue_height(height)?;
-        self.bq_resolved.lock().unwrap().remove(&height);
+        self.bq_resolved
+            .lock()
+            .unwrap()
+            .retain(|&(h, _), _| h != height);
+        Ok(n)
+    }
+
+    /// Remove RAM queue entry at `height` only if its hash still equals `hash`.
+    pub fn block_queue_dequeue_if_hash(
+        &self,
+        height: u32,
+        hash: [u8; 32],
+    ) -> Result<usize, QueryError> {
+        let n = self
+            .block_queue
+            .lock()
+            .unwrap()
+            .dequeue_height_if_hash(height, &hash)?;
+        if n > 0 {
+            self.bq_resolved.lock().unwrap().remove(&(height, hash));
+        }
         Ok(n)
     }
 
     /// Drop every queued body above `keep`, and the decoded stash at those heights.
     pub fn block_queue_dequeue_above(&self, keep: u32) -> Result<usize, QueryError> {
         let n = self.block_queue.lock().unwrap().dequeue_above(keep)?;
-        self.bq_resolved.lock().unwrap().retain(|&h, _| h <= keep);
+        self.bq_resolved
+            .lock()
+            .unwrap()
+            .retain(|&(h, _), _| h <= keep);
         Ok(n)
     }
 
@@ -3841,6 +3864,15 @@ impl Query {
             .map(|q| q.payload))
     }
 
+    /// Raw frame, hash, and stamp metadata under one queue lock. `None` when
+    /// missing or promoted.
+    pub(crate) fn block_queue_raw_entry(
+        &self,
+        height: u32,
+    ) -> Option<rbitcoin_store::block_queue::RawQueueEntry> {
+        self.block_queue.lock().unwrap().raw_entry(height)
+    }
+
     /// Raw frame only. `None` when missing or already promoted.
     pub fn block_queue_raw_payload(
         &self,
@@ -3887,7 +3919,7 @@ impl Query {
             .bq_resolved
             .lock()
             .unwrap()
-            .get(&height)
+            .get(&(height, *hash))
             .map(|w| serialize(w.block.as_ref())))
     }
 
@@ -3908,8 +3940,8 @@ impl Query {
     /// Take raw payload and remove the BQ row (lookup consume).
     pub fn block_queue_take_raw(&self, height: u32) -> Option<rbitcoin_store::TakenRaw> {
         let taken = self.block_queue.lock().unwrap().take_raw(height);
-        if taken.is_some() {
-            self.bq_resolved.lock().unwrap().remove(&height);
+        if let Some(ref t) = taken {
+            self.bq_resolved.lock().unwrap().remove(&(height, t.hash));
         }
         taken
     }
@@ -3960,47 +3992,67 @@ impl Query {
                         g.header_fk_at(h).unwrap_or(0),
                         g.sender_at(h),
                     ));
-                } else if g.contains_height(h) {
-                    promoted.push(h);
+                } else if let Some(hash) = g.hash_at_height(h) {
+                    promoted.push((h, hash));
                 }
             }
         }
         if !promoted.is_empty() {
             let stash = self.bq_resolved.lock().unwrap();
-            for h in promoted {
-                if let Some(wire) = stash.get(&h) {
-                    out.resolved.push((h, wire.clone()));
+            for (h, hash) in promoted {
+                if let Some(wire) = stash.get(&(h, hash)) {
+                    out.resolved.push((h, hash, wire.clone()));
                 }
             }
         }
         out
     }
 
-    /// Drop raw and insert decoded, charging `max(payload, decoded)`.
+    /// Drop raw and insert decoded, charging `max(payload, decoded)`, only for
+    /// rows whose queued hash still matches.
     ///
-    /// Decoded stash first, then the row lock, so a promoted row always has
-    /// a stash entry. The two locks are not held together.
+    /// Decoded stash first (keyed by `(height, hash)` so a stale branch cannot
+    /// overwrite a replacement branch), then the row lock, then evict any stale
+    /// entries. The two locks are not held together.
     pub fn block_queue_promote_wave(
         &self,
-        items: Vec<(u32, ResolvedWire, u64)>,
+        items: Vec<(u32, [u8; 32], ResolvedWire, u64)>,
     ) -> Result<usize, QueryError> {
         {
             let mut stash = self.bq_resolved.lock().unwrap();
-            for (height, wire, _) in &items {
-                stash.insert(*height, wire.clone());
+            for (height, hash, wire, _) in &items {
+                stash.insert((*height, *hash), wire.clone());
             }
         }
-        let charges: Vec<(u32, u64)> = items.iter().map(|(h, _, c)| (*h, *c)).collect();
-        self.block_queue.lock().unwrap().promote_wave(&charges)
+        let charges: Vec<(u32, [u8; 32], u64)> = items
+            .iter()
+            .map(|(h, hash, _, c)| (*h, *hash, *c))
+            .collect();
+        let out = self.block_queue.lock().unwrap().promote_wave(&charges)?;
+        if !out.stale.is_empty() {
+            let mut stash = self.bq_resolved.lock().unwrap();
+            for key in out.stale {
+                stash.remove(&key);
+            }
+        }
+        Ok(out.promoted)
     }
 
     pub fn block_queue_resolved(&self, height: u32) -> Option<ResolvedWire> {
-        self.bq_resolved.lock().unwrap().get(&height).cloned()
+        let hash = self.block_queue_hash_at_height(height)?;
+        self.bq_resolved
+            .lock()
+            .unwrap()
+            .get(&(height, hash))
+            .cloned()
     }
 
     /// Disconnect: drop decoded stash at `height` and above.
     pub fn block_queue_drop_resolved_from(&self, height: u32) {
-        self.bq_resolved.lock().unwrap().retain(|&h, _| h < height);
+        self.bq_resolved
+            .lock()
+            .unwrap()
+            .retain(|&(h, _), _| h < height);
     }
 
     pub fn block_queue_promoted_count(&self) -> usize {

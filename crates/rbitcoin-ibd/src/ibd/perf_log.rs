@@ -114,6 +114,9 @@ pub struct WriteStageSample {
     /// Body-queue dequeue after confirm (`dequeue=`)
     pub dequeue_ms: u64,
     pub dequeue_ns: u64,
+    /// Write-thread handoff wait into `BatchDropReaper` (`drop_reap=`)
+    pub drop_reap_ms: u64,
+    pub drop_reap_ns: u64,
     /// Live filter and tweak put (`idx_put=`)
     pub idx_put_ms: u64,
     pub idx_put_ns: u64,
@@ -162,6 +165,7 @@ impl WriteStageSample {
         ),
         ("drain_join", |s| s.drain_join_ms, |s| s.drain_join_ns),
         ("dequeue", |s| s.dequeue_ms, |s| s.dequeue_ns),
+        ("drop_reap", |s| s.drop_reap_ms, |s| s.drop_reap_ns),
         ("idx_put", |s| s.idx_put_ms, |s| s.idx_put_ns),
     ];
 }
@@ -904,6 +908,7 @@ pub fn sample(
     let drain_join_ns = w.write_drain_join_ns;
     let tip_flush_wait_ns = w.write_tip_flush_wait_ns;
     let dequeue_ns = w.write_dequeue_ns;
+    let drop_reap_ns = w.write_drop_reap_ns;
     let pins_take_ns = w.write_plan_take_ns;
     let pins_map_ns = w.write_create_map_ns;
     let head_sub_ns = w.write_head_sub_ns;
@@ -1001,6 +1006,8 @@ pub fn sample(
             drain_join_ns,
             dequeue_ms: ns_ms(dequeue_ns),
             dequeue_ns,
+            drop_reap_ms: ns_ms(drop_reap_ns),
+            drop_reap_ns,
             idx_put_ms: ns_ms(idx_put_ns),
             idx_put_ns,
         },

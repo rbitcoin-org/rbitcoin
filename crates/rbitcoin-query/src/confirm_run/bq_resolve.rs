@@ -461,6 +461,182 @@ pub fn push_resolve_keys<S: BuildHasher>(
     spends
 }
 
+/// Max raw blocks decoded together in one parallel lookup micro-batch.
+const DECODE_PAR_BATCH: usize = 8;
+const DECODE_PAR_WORKERS: usize = 8;
+
+type RawDecodeItem = (u32, rbitcoin_store::block_queue::RawQueueEntry, bool);
+type DecodedBlock = Option<(bitcoin::block::Block, Vec<TxPrecompute>, u64, u64)>;
+
+fn decode_one_raw_item(item: &RawDecodeItem) -> DecodedBlock {
+    let (_, entry, sighash) = item;
+    let t = Instant::now();
+    let (block, pres, pre_ns) = crate::decode_block_precomputes(&entry.payload[..], *sighash)?;
+    let total_ns = t.elapsed().as_nanos() as u64;
+    Some((block, pres, total_ns.saturating_sub(pre_ns), pre_ns))
+}
+
+fn decode_raw_batch(raw_batch: &[RawDecodeItem]) -> Vec<DecodedBlock> {
+    if raw_batch.len() < 2 {
+        return raw_batch.iter().map(decode_one_raw_item).collect();
+    }
+    let workers = rbitcoin_primitives::aux_pool::effective_worker_count()
+        .saturating_add(1)
+        .clamp(1, DECODE_PAR_WORKERS)
+        .min(raw_batch.len());
+    if workers <= 1 {
+        return raw_batch.iter().map(decode_one_raw_item).collect();
+    }
+    let step = raw_batch.len().div_ceil(workers);
+    let active = raw_batch.len().div_ceil(step);
+    let slots: Vec<std::sync::Mutex<Option<Vec<DecodedBlock>>>> =
+        (0..active).map(|_| std::sync::Mutex::new(None)).collect();
+    rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+        let lo = c * step;
+        let hi = (lo + step).min(raw_batch.len());
+        let part: Vec<DecodedBlock> = raw_batch[lo..hi].iter().map(decode_one_raw_item).collect();
+        *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(part);
+    });
+    let mut flat = Vec::with_capacity(raw_batch.len());
+    for slot in slots {
+        let mut part = slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("bq_resolve decode chunk populated");
+        flat.append(&mut part);
+    }
+    flat
+}
+
+enum RawBatchOutcome {
+    Continue,
+    Stopped,
+    Undecodable(u32, [u8; 32]),
+}
+
+struct RawBatchMeta<'a> {
+    raw_h: &'a HashSet<u32>,
+    resolved_by_h: &'a HashMap<u32, ([u8; 32], ResolvedWire)>,
+}
+
+struct WaveBuildState<'a, S: BuildHasher> {
+    undrained: &'a mut UndrainedCreates<S>,
+    keys: &'a mut WaveKeys,
+    wires: &'a mut Vec<(u32, [u8; 32], ResolvedWire)>,
+    done: &'a mut Vec<u32>,
+    stats: &'a mut BqResolveWaveStats,
+}
+
+fn collect_raw_decode_batch(
+    query: &Query,
+    milestone: Milestone,
+    selected: &[u32],
+    pos: &mut usize,
+    meta: &RawBatchMeta<'_>,
+) -> Vec<RawDecodeItem> {
+    let mut raw_batch: Vec<RawDecodeItem> = Vec::with_capacity(DECODE_PAR_BATCH);
+    while *pos < selected.len() && raw_batch.len() < DECODE_PAR_BATCH {
+        let rh = selected[*pos];
+        if meta.resolved_by_h.contains_key(&rh) {
+            break;
+        }
+        *pos += 1;
+        if !meta.raw_h.contains(&rh) {
+            continue;
+        }
+        let Some(entry) = query.block_queue_raw_entry(rh) else {
+            continue;
+        };
+        let sighash = !crate::milestone_gate::skips_on_query(milestone, query, rh, &entry.hash);
+        raw_batch.push((rh, entry, sighash));
+    }
+    raw_batch
+}
+
+fn decode_and_promote_raw_batch<S: BuildHasher>(
+    query: &Query,
+    params: &ChainParams,
+    raw_batch: Vec<RawDecodeItem>,
+    state: &mut WaveBuildState<'_, S>,
+) -> Result<RawBatchOutcome, ConfirmError> {
+    let t_dec_batch = Instant::now();
+    let decoded_batch = decode_raw_batch(&raw_batch);
+    let batch_wall = t_dec_batch.elapsed().as_nanos() as u64;
+    let mut to_promote: Vec<(u32, [u8; 32], ResolvedWire, u64)> =
+        Vec::with_capacity(raw_batch.len());
+    let mut batch_dec_sum = 0u64;
+    let mut batch_pre_sum = 0u64;
+    let mut outcome = RawBatchOutcome::Continue;
+    for ((rh, entry, _sighash), decoded) in raw_batch.into_iter().zip(decoded_batch) {
+        if stop_for_key_cap(state.keys.need.len(), state.done.len()) {
+            outcome = RawBatchOutcome::Stopped;
+            break;
+        }
+        let hash = entry.hash;
+        let Some((block, pres_vec, dec_ns, pre_ns)) = decoded else {
+            // A row that never decodes would hold this height in hand
+            // forever: drop it only if the queue row still names this hash so
+            // a concurrent reorg replacement at `rh` is not deleted.
+            if query.block_queue_dequeue_if_hash(rh, hash)? > 0 {
+                outcome = RawBatchOutcome::Undecodable(rh, hash);
+            } else {
+                outcome = RawBatchOutcome::Stopped;
+            }
+            break;
+        };
+        batch_dec_sum = batch_dec_sum.saturating_add(dec_ns);
+        batch_pre_sum = batch_pre_sum.saturating_add(pre_ns);
+        let pres = Arc::<[TxPrecompute]>::from(pres_vec);
+        let block = Arc::new(block);
+        let n_in = entry.n_inputs;
+        let mut w = ResolvedWire::stamped(
+            Arc::clone(&block),
+            Arc::clone(&pres),
+            n_in,
+            entry.header_fk,
+            entry.sender,
+        );
+        let t_col = Instant::now();
+        state.undrained.note_block(rh, pres.iter().map(|p| p.txid));
+        let spends = push_resolve_keys(
+            params,
+            rh,
+            block.as_ref(),
+            pres.as_ref(),
+            state.undrained,
+            state.keys,
+            n_in,
+        );
+        state.stats.collect_ns = state
+            .stats
+            .collect_ns
+            .saturating_add(t_col.elapsed().as_nanos() as u64);
+        w.spend_keys = Arc::from(spends);
+        let charge = crate::block_wire_len_from_pres(w.block.txdata.len(), w.pres.as_ref()) as u64;
+        to_promote.push((rh, hash, w.clone(), charge));
+        state.wires.push((rh, hash, w));
+        state.done.push(rh);
+    }
+    let work_sum = batch_dec_sum.saturating_add(batch_pre_sum);
+    let (dec_wall, pre_wall) = if work_sum == 0 {
+        (batch_wall, 0)
+    } else {
+        let pre_wall =
+            ((u128::from(batch_wall) * u128::from(batch_pre_sum)) / u128::from(work_sum)) as u64;
+        (batch_wall.saturating_sub(pre_wall), pre_wall)
+    };
+    state.stats.decode_ns = state.stats.decode_ns.saturating_add(dec_wall);
+    state.stats.precompute_ns = state.stats.precompute_ns.saturating_add(pre_wall);
+    if !to_promote.is_empty() {
+        // The raw rows are dead once decoded. Promote now so their bytes do
+        // not wait on the TipOnly read below.
+        query
+            .block_queue_promote_wave(to_promote)
+            .map_err(ConfirmError::from)?;
+    }
+    Ok(outcome)
+}
+
 /// TipOnly-resolve external parents for `heights` still on the BQ.
 ///
 /// Skips missing / already-complete heights. Stops at the first raw row
@@ -494,24 +670,18 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
 
     let intake = query.block_queue_wave_intake(heights);
     let mut n_inputs_at: U32Map<u32> = U32Map::default();
-    let mut header_fk_at: U32Map<u64> = U32Map::default();
-    let mut sender_at: U32Map<u64> = U32Map::default();
     let raw_h: HashSet<u32> = intake
         .raw
         .into_iter()
-        .map(|(h, n, fk, sender)| {
+        .map(|(h, n, _fk, _sender)| {
             n_inputs_at.insert(h, n);
-            header_fk_at.insert(h, fk);
-            if let Some(s) = sender {
-                sender_at.insert(h, s);
-            }
             h
         })
         .collect();
-    let mut resolved_by_h: HashMap<u32, ResolvedWire> = HashMap::new();
-    for (h, wire) in intake.resolved {
+    let mut resolved_by_h: HashMap<u32, ([u8; 32], ResolvedWire)> = HashMap::new();
+    for (h, hash, wire) in intake.resolved {
         n_inputs_at.insert(h, wire.n_inputs);
-        resolved_by_h.insert(h, wire);
+        resolved_by_h.insert(h, (hash, wire));
     }
 
     let mut selected: Vec<u32> = Vec::new();
@@ -566,75 +736,69 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
     }
 
     let mut undecodable = None;
-    for &h in &selected {
+    let mut pos = 0usize;
+    while pos < selected.len() {
         if stop_for_key_cap(keys.need.len(), done.len()) {
             break;
         }
-        let hash = query.block_queue_hash_at_height(h).unwrap_or([0u8; 32]);
-        let (block, pres) = if let Some(wire) = resolved_by_h.remove(&h) {
-            wires.push((h, hash, wire.clone()));
-            (Arc::clone(&wire.block), Arc::clone(&wire.pres))
-        } else if raw_h.contains(&h) {
-            let Ok(Some(payload)) = query.block_queue_raw_payload(h) else {
-                continue;
-            };
-            let t_dec = Instant::now();
-            let decoded = crate::decode_block_precomputes(
-                &payload[..],
-                !crate::milestone_gate::skips_on_query(milestone, query, h, &hash),
-            );
-            let wall = t_dec.elapsed().as_nanos() as u64;
-            let Some((block, pres_vec, pre_ns)) = decoded else {
-                // A row that never decodes would hold this height in hand
-                // forever: drop it so the hash is fetched again.
-                stats.decode_ns = stats.decode_ns.saturating_add(wall);
-                query.block_queue_dequeue_height(h)?;
-                undecodable = Some((h, hash));
-                break;
-            };
-            stats.decode_ns = stats.decode_ns.saturating_add(wall.saturating_sub(pre_ns));
-            stats.precompute_ns = stats.precompute_ns.saturating_add(pre_ns);
-            let pres = Arc::<[TxPrecompute]>::from(pres_vec);
-            let block = Arc::new(block);
-            wires.push((
+        let h = selected[pos];
+        if let Some((hash, wire)) = resolved_by_h.remove(&h) {
+            pos += 1;
+            let block = Arc::clone(&wire.block);
+            let pres = Arc::clone(&wire.pres);
+            wires.push((h, hash, wire));
+            let t_col = Instant::now();
+            undrained.note_block(h, pres.iter().map(|p| p.txid));
+            let spends = push_resolve_keys(
+                params,
                 h,
-                hash,
-                ResolvedWire::stamped(
-                    Arc::clone(&block),
-                    Arc::clone(&pres),
-                    n_inputs_at.get(&h).copied().unwrap_or(0),
-                    header_fk_at.get(&h).copied().unwrap_or(0),
-                    sender_at.get(&h).copied(),
-                ),
-            ));
-            (block, pres)
-        } else {
+                block.as_ref(),
+                pres.as_ref(),
+                undrained,
+                &mut keys,
+                n_inputs_at.get(&h).copied().unwrap_or(0),
+            );
+            stats.collect_ns = stats
+                .collect_ns
+                .saturating_add(t_col.elapsed().as_nanos() as u64);
+            if let Some((_, _, w)) = wires.last_mut() {
+                w.spend_keys = Arc::from(spends);
+                let charge =
+                    crate::block_wire_len_from_pres(w.block.txdata.len(), w.pres.as_ref()) as u64;
+                query
+                    .block_queue_promote_wave(vec![(h, hash, w.clone(), charge)])
+                    .map_err(ConfirmError::from)?;
+            }
+            done.push(h);
             continue;
-        };
-        let t_col = Instant::now();
-        undrained.note_block(h, pres.iter().map(|p| p.txid));
-        let spends = push_resolve_keys(
-            params,
-            h,
-            block.as_ref(),
-            pres.as_ref(),
-            undrained,
-            &mut keys,
-            n_inputs_at.get(&h).copied().unwrap_or(0),
-        );
-        stats.collect_ns = stats
-            .collect_ns
-            .saturating_add(t_col.elapsed().as_nanos() as u64);
-        if let Some((_, _, w)) = wires.last_mut() {
-            w.spend_keys = Arc::from(spends);
-            // The raw row is dead once decoded. Promote now so its bytes do
-            // not wait on the TipOnly read below.
-            let charge = w.block.total_size() as u64;
-            query
-                .block_queue_promote_wave(vec![(h, w.clone(), charge)])
-                .map_err(ConfirmError::from)?;
         }
-        done.push(h);
+        if !raw_h.contains(&h) {
+            pos += 1;
+            continue;
+        }
+        let meta = RawBatchMeta {
+            raw_h: &raw_h,
+            resolved_by_h: &resolved_by_h,
+        };
+        let raw_batch = collect_raw_decode_batch(query, milestone, &selected, &mut pos, &meta);
+        if raw_batch.is_empty() {
+            continue;
+        }
+        let mut state = WaveBuildState {
+            undrained,
+            keys: &mut keys,
+            wires: &mut wires,
+            done: &mut done,
+            stats: &mut stats,
+        };
+        match decode_and_promote_raw_batch(query, params, raw_batch, &mut state)? {
+            RawBatchOutcome::Continue => {}
+            RawBatchOutcome::Stopped => break,
+            RawBatchOutcome::Undecodable(rh, hash) => {
+                undecodable = Some((rh, hash));
+                break;
+            }
+        }
     }
 
     let t_settle = Instant::now();
@@ -716,9 +880,9 @@ pub fn take_wave_items_for_load(
     if !query.advance_lookup_taken_hi(gen, last) {
         return Ok(false);
     }
-    for (h, _, _) in items {
+    for (h, hash, _) in items {
         query
-            .block_queue_dequeue_height(*h)
+            .block_queue_dequeue_if_hash(*h, *hash)
             .map_err(ConfirmError::from)?;
     }
     Ok(true)

@@ -562,30 +562,59 @@ pub fn assign_densify(
 
     let ranked = rank_peers_by_speed(&st.slots, alive, &HashSet::new());
     let mut densify_q = densify;
+    let estimate = block_len_estimate(st);
     'peers: for &pid in &ranked {
         if densify_q.is_empty() {
             break;
         }
         let cap = caps.get(&pid).copied().unwrap_or(1);
+        let Some(idx) = st.slots.iter().position(|s| s.id == pid && s.alive) else {
+            continue;
+        };
+        let mut peer_batch: Vec<BlockHash> = Vec::new();
+        let mut projected_room = room;
+        let mut projected_inflight = st.inflight.len();
+        let mut break_peers = false;
         while !densify_q.is_empty() {
-            if !peer_has_slot(st, pid, cap) {
+            let in_flight_after = st.slots[idx].in_flight.len() + peer_batch.len();
+            if !peer_has_block_room(in_flight_after, cap, estimate) {
                 break;
             }
             let Some(h) = pop_need(&mut densify_q, st, hub) else {
                 break;
             };
-            if st.inflight.get(&h).is_some_and(|req| req.holds(pid)) {
+            if st.slots[idx].in_flight.contains(&h)
+                || peer_batch.contains(&h)
+                || st.inflight.get(&h).is_some_and(|req| req.holds(pid))
+            {
                 densify_q.push_front(h);
                 break;
             }
-            if !densify_issue_allowed(room, st.inflight.get(&h)) {
+            if !densify_issue_allowed(projected_room, st.inflight.get(&h)) {
                 densify_q.push_front(h);
-                break 'peers;
+                break_peers = true;
+                break;
             }
-            if !issue_one(st, pid, h, &mut room, &mut issued) {
+            if !super::header_walk::may_serve(st, pid, &h) {
                 densify_q.push_front(h);
                 break;
             }
+            if !st.inflight.contains_key(&h) {
+                let next_inflight = projected_inflight.saturating_add(1);
+                if !intake_reserve_fits(st, next_inflight) {
+                    densify_q.push_front(h);
+                    break;
+                }
+                projected_inflight = next_inflight;
+                projected_room = projected_room.saturating_sub(1);
+            }
+            peer_batch.push(h);
+        }
+        if !peer_batch.is_empty() {
+            let _ = issue_batch(st, pid, peer_batch, &mut room, &mut issued);
+        }
+        if break_peers {
+            break 'peers;
         }
     }
 
