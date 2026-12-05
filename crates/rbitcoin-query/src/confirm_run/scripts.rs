@@ -2,7 +2,7 @@
 
 use super::index::{self, IndexJob};
 use super::*;
-use rbitcoin_consensus::block::{verify_one_script_job, ScriptCheckJob};
+use rbitcoin_consensus::block::{verify_one_script_job, verify_script_job_range, ScriptCheckJob};
 use rbitcoin_consensus::script_pool::{
     fg_has_unclaimed, publish_owned, set_script_publisher, start_for_each_owned,
     start_for_each_owned_held, start_for_each_owned_keep, start_for_each_pooled, OwnedWave,
@@ -19,27 +19,71 @@ use std::time::Instant;
 #[doc(hidden)]
 pub const SCRIPT_WAVES_MAX: usize = 4;
 
+/// Max inputs verified serially inside a single script work item. Larger
+/// multi-input transactions split into parallel slices sharing one `Arc`.
+pub const SCRIPT_INPUT_SLICE: u32 = 4;
+
+/// One unit of parallel script work on `rbtc-scripts-*`.
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant)] // 99%+ of items are Whole; boxing adds a heap alloc per tx
+pub enum ScriptWorkItem {
+    Whole(ScriptCheckJob),
+    Slice {
+        job: Arc<ScriptCheckJob>,
+        tap_spent: Arc<rbitcoin_consensus::script::crypto::TapSpentHashes>,
+        start: u32,
+        end: u32,
+    },
+}
+
 #[doc(hidden)]
 pub fn take_script_jobs(
     prepared: &mut [Prepared],
     preverified: &ScriptPreverified,
     stats: &crate::ConfirmStats,
-) -> (Vec<ScriptCheckJob>, Vec<u32>) {
+) -> (Vec<ScriptWorkItem>, Vec<u32>) {
     let mut jobs = Vec::new();
     let mut heights = Vec::new();
     let mut n_skip = 0u64;
+    let mut n_jobs = 0u64;
     for p in prepared {
-        if !p.check_scripts {
-            p.jobs.clear();
-            p.jobs.shrink_to_fit();
-            continue;
-        }
         let height = p.height.0;
         for job in p.jobs.drain(..) {
+            // BIP325 signet block challenges always run regardless of milestones
+            // or mempool preverification.
+            if job.is_signet_challenge() {
+                n_jobs = n_jobs.saturating_add(1);
+                jobs.push(ScriptWorkItem::Whole(job));
+                heights.push(height);
+                continue;
+            }
+            if !p.check_scripts {
+                continue;
+            }
             if preverified.contains(&job.txid) {
                 n_skip = n_skip.saturating_add(1);
+                continue;
+            }
+            n_jobs = n_jobs.saturating_add(1);
+            let n_in = job.tx.input.len() as u32;
+            if n_in > SCRIPT_INPUT_SLICE {
+                let shared = Arc::new(job);
+                let tap_spent =
+                    Arc::new(rbitcoin_consensus::script::crypto::TapSpentHashes::default());
+                let mut start = 0u32;
+                while start < n_in {
+                    let end = start.saturating_add(SCRIPT_INPUT_SLICE).min(n_in);
+                    jobs.push(ScriptWorkItem::Slice {
+                        job: Arc::clone(&shared),
+                        tap_spent: Arc::clone(&tap_spent),
+                        start,
+                        end,
+                    });
+                    heights.push(height);
+                    start = end;
+                }
             } else {
-                jobs.push(job);
+                jobs.push(ScriptWorkItem::Whole(job));
                 heights.push(height);
             }
         }
@@ -48,7 +92,7 @@ pub fn take_script_jobs(
     if n_skip > 0 {
         crate::note_confirm(&stats.script_skip_mempool, n_skip);
     }
-    crate::note_confirm(&stats.script_jobs, jobs.len() as u64);
+    crate::note_confirm(&stats.script_jobs, n_jobs);
     (jobs, heights)
 }
 
@@ -88,8 +132,16 @@ pub fn outcome_from(
 }
 
 #[doc(hidden)]
-pub fn apply_script(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
-    verify_one_script_job(job)
+pub fn apply_script(item: &ScriptWorkItem) -> Result<(), ConsensusError> {
+    match item {
+        ScriptWorkItem::Whole(job) => verify_one_script_job(job),
+        ScriptWorkItem::Slice {
+            job,
+            tap_spent,
+            start,
+            end,
+        } => verify_script_job_range(job, *start, *end, tap_spent),
+    }
 }
 
 #[doc(hidden)]
@@ -97,7 +149,7 @@ pub struct Inflight {
     pub batch: LoadedBatch,
     pub t0: Instant,
     /// Older wave. Workers claim it before the index wave.
-    pub script_wave: Option<OwnedWave<ScriptCheckJob>>,
+    pub script_wave: Option<OwnedWave<ScriptWorkItem>>,
     pub index_wave: Option<OwnedWave<IndexJob>>,
     /// Prepared index jobs held back until scripts pass (tip path).
     pending_index: Option<index::IndexJobs>,

@@ -197,12 +197,22 @@ pub fn assemble_run(
             params.segwit_active_at(height.0),
         )?;
 
-        // BIP325: full signet challenge on tip confirm only.
-        if height.0 > 0 {
+        // BIP325: parse signet solution here using already-precomputed txids
+        // and verify its challenge script on the parallel script pool (never
+        // skipped by milestones).
+        let signet_job = if height.0 > 0 {
             if let Some(challenge) = params.signet_challenge.as_ref() {
-                rbitcoin_consensus::validate_signet_block_solution(block, challenge.as_script())?;
+                rbitcoin_consensus::build_signet_challenge_job(
+                    block,
+                    challenge.as_script(),
+                    Some(&meta.txids),
+                )?
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
         let bip16_active = rbitcoin_consensus::block::bip16_active_from_prev_mtp(
             params,
@@ -214,7 +224,7 @@ pub fn assemble_run(
         let t_connect = Instant::now();
         let build_script_jobs =
             !crate::milestone_gate::skips_on_query(milestone, query, height.0, &block_hash);
-        let (script_jobs, spends, fees, block_fees, meters) = assemble_block_prevouts(
+        let (mut script_jobs, spends, fees, block_fees, meters) = assemble_block_prevouts(
             block.as_ref(),
             &ctx,
             Some(&meta.tx_fks),
@@ -232,6 +242,9 @@ pub fn assemble_run(
             build_script_jobs,
             preverified,
         )?;
+        if let Some(job) = signet_job {
+            script_jobs.push(job);
+        }
         meters.acc.flush(query.confirm_stats());
         crate::note_confirm(&query.confirm_stats().asm_prevout_ns, meters.prev_ns);
         crate::note_confirm(&query.confirm_stats().asm_job_ns, meters.job_ns);

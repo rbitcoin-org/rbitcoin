@@ -27,6 +27,83 @@ use crate::error::ConsensusError;
 /// [`verify_p2sh_legacy`] (legacy multisig multi-push, etc.).
 ///
 /// When `!job.witness_active`, always `None` (pre-segwit: redeem is ordinary Base script).
+/// Direct zero-allocation fast path for canonical P2SH-P2WPKH (`0x16 0x00 0x14 <20B>`)
+/// and P2SH-P2WSH (`0x22 0x00 0x20 <32B>`) inputs when `job.witness_active` is set.
+///
+/// Both encodings are single minimal `OP_PUSHBYTES_n` pushes, so scriptSig eval and
+/// `is_push_only()` are statically satisfied; returns `None` for any other scriptSig
+/// so the general P2SH path handles all non-canonical, unknown-version, and legacy cases.
+#[allow(clippy::too_many_arguments)]
+pub fn try_p2sh_nested_segwit_direct(
+    job: &ScriptCheckJob,
+    input_index: crate::block::InputIndex,
+    tx: &Transaction,
+    pre: &crate::TxScriptPrecompute,
+    amount: Amount,
+    outer: &[u8],
+) -> Option<Result<(), ConsensusError>> {
+    if !job.witness_active {
+        return None;
+    }
+    let ss = tx.input[input_index.get()].script_sig.as_bytes();
+    let (redeem, program) = if ss.len() == 23 && ss[0] == 22 && ss[1] == 0x00 && ss[2] == 0x14 {
+        (&ss[1..23], &ss[3..23])
+    } else if ss.len() == 35 && ss[0] == 34 && ss[1] == 0x00 && ss[2] == 0x20 {
+        (&ss[1..35], &ss[3..35])
+    } else {
+        return None;
+    };
+    Some(dispatch_p2sh_nested_witness(
+        job,
+        input_index,
+        tx,
+        pre,
+        0,
+        program,
+        redeem,
+        amount,
+        outer,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_p2sh_nested_witness(
+    job: &ScriptCheckJob,
+    input_index: crate::block::InputIndex,
+    tx: &Transaction,
+    pre: &crate::TxScriptPrecompute,
+    version: u8,
+    program: &[u8],
+    redeem: &[u8],
+    amount: Amount,
+    outer: &[u8],
+) -> Result<(), ConsensusError> {
+    check_p2sh_redeem_hash(outer, redeem)?;
+    if !bitcoin::script::read_scriptbool(program) {
+        return Err(ConsensusError::Script("EVAL_FALSE".into()));
+    }
+    match (version, classify::program_len(program)) {
+        (0, classify::ProgramLen::N20(keyhash)) if super::needs_interpreted_ecdsa(job) => {
+            p2wpkh::verify_interpreted(job, input_index, tx, keyhash, amount)
+        }
+        (0, classify::ProgramLen::N20(keyhash)) => {
+            p2wpkh::verify_with_keyhash(job, input_index, tx, keyhash, redeem, pre, amount)
+        }
+        (0, classify::ProgramLen::N32(scripthash)) => {
+            p2wsh::verify_with_scripthash(job, input_index, tx, scripthash, amount)
+        }
+        (0, classify::ProgramLen::Other(_)) => Err(ConsensusError::Script(
+            "WITNESS_PROGRAM_WRONG_LENGTH".into(),
+        )),
+        // v1..=16 in P2SH: Core VerifyWitnessProgram else-branch (no Taproot,
+        // no anchor when `is_p2sh`) → success unless discouraged.
+        _ if job.discourage_upgradable_witness => Err(ConsensusError::Script(
+            "DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // spent output is passed in; verify does not resolve it again
 pub fn try_p2sh_nested_segwit(
     job: &ScriptCheckJob,
@@ -53,33 +130,17 @@ pub fn try_p2sh_nested_segwit(
         return Some(Err(ConsensusError::Script("WITNESS_MALLEATED_P2SH".into())));
     }
 
-    if let Err(e) = check_p2sh_redeem_hash(outer, redeem) {
-        return Some(Err(e));
-    }
-    if !bitcoin::script::read_scriptbool(program) {
-        return Some(Err(ConsensusError::Script("EVAL_FALSE".into())));
-    }
-
-    Some(match (version, classify::program_len(program)) {
-        (0, classify::ProgramLen::N20(keyhash)) if super::needs_interpreted_ecdsa(job) => {
-            p2wpkh::verify_interpreted(job, input_index, tx, keyhash, amount)
-        }
-        (0, classify::ProgramLen::N20(keyhash)) => {
-            p2wpkh::verify_with_keyhash(job, input_index, tx, keyhash, redeem, pre, amount)
-        }
-        (0, classify::ProgramLen::N32(scripthash)) => {
-            p2wsh::verify_with_scripthash(job, input_index, tx, scripthash, amount)
-        }
-        (0, classify::ProgramLen::Other(_)) => Err(ConsensusError::Script(
-            "WITNESS_PROGRAM_WRONG_LENGTH".into(),
-        )),
-        // v1..=16 in P2SH: Core VerifyWitnessProgram else-branch (no Taproot,
-        // no anchor when `is_p2sh`) → success unless discouraged.
-        _ if job.discourage_upgradable_witness => Err(ConsensusError::Script(
-            "DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM".into(),
-        )),
-        _ => Ok(()),
-    })
+    Some(dispatch_p2sh_nested_witness(
+        job,
+        input_index,
+        tx,
+        pre,
+        version,
+        program,
+        redeem,
+        amount,
+        outer,
+    ))
 }
 
 /// Legacy P2SH: scriptSig is `<…data pushes…> <redeemScript>`; evaluate redeem.

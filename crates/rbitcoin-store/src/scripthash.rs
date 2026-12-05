@@ -29,7 +29,6 @@ use crate::scripthash_slabs::{
     slab_class_for_packed_len, SH_MEGAKEY_MIN_FKS,
 };
 use crate::scripthash_sorted_head::SortedHead;
-use bitcoin_hashes::{sha256, Hash};
 use rbitcoin_primitives::{le_u64, uleb128_len, Fk, TableKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -486,8 +485,9 @@ pub fn is_p2tr(spk: &[u8]) -> bool {
 }
 
 /// Electrum scripthash = SHA256(scriptPubKey) (binary; API often reverses for hex).
+#[inline]
 pub fn script_hash(script: &[u8]) -> [u8; 32] {
-    sha256::Hash::hash(script).to_byte_array()
+    rbitcoin_primitives::sha256::sha256(script)
 }
 
 /// Store / index create pointer for a scripthash.

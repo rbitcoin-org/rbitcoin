@@ -7,13 +7,13 @@
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::{serialize, Encodable};
-use bitcoin::hashes::{sha256d, Hash};
+use bitcoin::hashes::Hash;
 use bitcoin::script::{Script, ScriptBuf};
 use bitcoin::{Amount, Block, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
 
 use crate::block::ScriptCheckJob;
 use crate::error::ConsensusError;
-use rbitcoin_primitives::bytes;
+use rbitcoin_primitives::{bytes, merkle_root_from_txids, sha256::sha256d};
 
 /// BIP325 magic prefix inside the witness commitment push.
 #[doc(hidden)]
@@ -35,7 +35,7 @@ pub fn default_signet_challenge() -> ScriptBuf {
 /// its CompactSize length prefix, and uses the first four digest bytes.
 pub fn signet_magic(challenge: &Script) -> [u8; 4] {
     let encoded = serialize(&challenge.as_bytes().to_vec());
-    let digest = sha256d::Hash::hash(&encoded).to_byte_array();
+    let digest = sha256d(&encoded);
     bytes!(digest, 0, 4)
 }
 
@@ -44,26 +44,56 @@ pub fn validate_signet_block_solution(
     block: &Block,
     challenge: &Script,
 ) -> Result<(), ConsensusError> {
-    if block.header.prev_blockhash.to_byte_array() == [0u8; 32] {
+    let Some(job) = build_signet_challenge_job(block, challenge, None)? else {
         return Ok(());
-    }
-
-    let (to_spend, to_sign) = match signet_challenge_transactions(block, challenge) {
-        Ok(pair) => pair,
-        Err(e) => {
-            // Parse faults are warn-and-apply. `soften_at` keeps the hard
-            // errors (`signet encode`) and returns them when no collector is open.
-            crate::trust::soften_at(None, e)?;
-            return Ok(());
-        }
     };
-    verify_challenge_spend(&to_spend, &to_sign, challenge)
+    match verify_challenge_job(&job) {
+        Ok(()) => Ok(()),
+        Err(e) => crate::trust::soften(e),
+    }
+}
+
+/// Build the BIP325 challenge [`ScriptCheckJob`] for `block` so callers can
+/// verify it on the parallel script pool (reusing precomputed block `txids`
+/// when available instead of re-hashing every transaction).
+///
+/// Returns `Ok(None)` for genesis (`prev_blockhash == 0`) or when `--trust-peer`
+/// softens a parse fault.
+pub fn build_signet_challenge_job(
+    block: &Block,
+    challenge: &Script,
+    txids: Option<&[[u8; 32]]>,
+) -> Result<Option<ScriptCheckJob>, ConsensusError> {
+    if block.header.prev_blockhash.to_byte_array() == [0u8; 32] {
+        return Ok(None);
+    }
+    let (to_spend, to_sign) =
+        match signet_challenge_transactions_with_txids(block, challenge, txids) {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Parse faults are warn-and-apply. `soften_at` keeps the hard
+                // errors (`signet encode`) and returns them when no collector is open.
+                crate::trust::soften_at(None, e)?;
+                return Ok(None);
+            }
+        };
+    Ok(Some(build_challenge_job_from_pair(
+        &to_spend, &to_sign, challenge,
+    )?))
 }
 
 /// BIP325 `to_spend` / `to_sign` pair. The challenge script is `to_sign`'s prevout.
 pub fn signet_challenge_transactions(
     block: &Block,
     challenge: &Script,
+) -> Result<(Transaction, Transaction), ConsensusError> {
+    signet_challenge_transactions_with_txids(block, challenge, None)
+}
+
+fn signet_challenge_transactions_with_txids(
+    block: &Block,
+    challenge: &Script,
+    precomputed_txids: Option<&[[u8; 32]]>,
 ) -> Result<(Transaction, Transaction), ConsensusError> {
     if block.txdata.is_empty() {
         return Err(ConsensusError::BadBlock("signet: no coinbase"));
@@ -84,9 +114,9 @@ pub fn signet_challenge_transactions(
             None => (ScriptBuf::new(), Witness::new()),
         };
 
-    let signet_merkle = modified_merkle_root(&modified_cb, block)?;
+    let signet_merkle = modified_merkle_root_with_txids(&modified_cb, block, precomputed_txids)?;
 
-    let mut block_data = Vec::new();
+    let mut block_data = Vec::with_capacity(72);
     block
         .header
         .version
@@ -125,7 +155,8 @@ pub fn signet_challenge_transactions(
             script_pubkey: ScriptBuf::from_bytes(challenge.as_bytes().to_vec()),
         }],
     };
-    let to_spend_txid = to_spend.compute_txid();
+    let to_spend_txid =
+        bitcoin::Txid::from_byte_array(crate::TxPrecompute::from_tx(&to_spend).txid);
 
     let to_sign = Transaction {
         version: bitcoin::transaction::Version::non_standard(0),
@@ -306,48 +337,61 @@ pub fn read_witness_stack(rdr: &mut &[u8]) -> Result<Witness, ConsensusError> {
     Ok(Witness::from_slice(&refs))
 }
 
-/// Leaves with an odd count. The level fold duplicates the last one; an even
-/// count is left alone.
-struct OddLeafCount<'a>(&'a [[u8; 32]]);
-
-impl<'a> OddLeafCount<'a> {
-    fn new(leaves: &'a [[u8; 32]]) -> Option<Self> {
-        if leaves.len() % 2 == 1 {
-            Some(Self(leaves))
-        } else {
-            None
-        }
-    }
-
-    fn last(self) -> [u8; 32] {
-        self.0[self.0.len() - 1]
-    }
-}
-
 #[doc(hidden)]
 pub fn modified_merkle_root(
     modified_cb: &Transaction,
     block: &Block,
 ) -> Result<bitcoin::TxMerkleNode, ConsensusError> {
+    modified_merkle_root_with_txids(modified_cb, block, None)
+}
+
+fn modified_merkle_root_with_txids(
+    modified_cb: &Transaction,
+    block: &Block,
+    precomputed_txids: Option<&[[u8; 32]]>,
+) -> Result<bitcoin::TxMerkleNode, ConsensusError> {
     let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(block.txdata.len());
-    leaves.push(modified_cb.compute_txid().to_byte_array());
-    for tx in block.txdata.iter().skip(1) {
-        leaves.push(tx.compute_txid().to_byte_array());
-    }
-    while leaves.len() > 1 {
-        if let Some(odd) = OddLeafCount::new(&leaves) {
-            leaves.push(odd.last());
+    leaves.push(crate::TxPrecompute::from_tx(modified_cb).txid);
+    if let Some(txids) = precomputed_txids.filter(|t| t.len() == block.txdata.len()) {
+        leaves.extend_from_slice(&txids[1..]);
+    } else {
+        for tx in block.txdata.iter().skip(1) {
+            leaves.push(crate::TxPrecompute::from_tx(tx).txid);
         }
-        let mut next = Vec::with_capacity(leaves.len() / 2);
-        for pair in leaves.chunks(2) {
-            let mut buf = [0u8; 64];
-            buf[..32].copy_from_slice(&pair[0]);
-            buf[32..].copy_from_slice(&pair[1]);
-            next.push(*sha256d::Hash::hash(&buf).as_byte_array());
-        }
-        leaves = next;
     }
-    Ok(bitcoin::TxMerkleNode::from_byte_array(leaves[0]))
+    Ok(bitcoin::TxMerkleNode::from_byte_array(
+        merkle_root_from_txids(&leaves),
+    ))
+}
+
+fn build_challenge_job_from_pair(
+    to_spend: &Transaction,
+    to_sign: &Transaction,
+    challenge: &Script,
+) -> Result<ScriptCheckJob, ConsensusError> {
+    let prevout = TxOut {
+        value: to_spend.output[0].value,
+        script_pubkey: ScriptBuf::from_bytes(challenge.as_bytes().to_vec()),
+    };
+    let txid = crate::TxPrecompute::from_tx(to_sign).txid;
+    let mut job = ScriptCheckJob::try_with_txid(
+        txid,
+        vec![prevout],
+        to_sign.clone(),
+        crate::block::ScriptVerifyFlags::buried(false, false, true, true, false),
+    )?;
+    job.null_dummy = true;
+    job.witness_active = true;
+    job.mark_signet_challenge();
+    Ok(job)
+}
+
+#[doc(hidden)]
+pub fn verify_challenge_job(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
+    match crate::script::verify_job_all_inputs(job) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(ConsensusError::BadBlock("signet solution invalid")),
+    }
 }
 
 #[doc(hidden)]
@@ -356,19 +400,9 @@ pub fn verify_challenge_spend(
     to_sign: &Transaction,
     challenge: &Script,
 ) -> Result<(), ConsensusError> {
-    let prevout = TxOut {
-        value: to_spend.output[0].value,
-        script_pubkey: ScriptBuf::from_bytes(challenge.as_bytes().to_vec()),
-    };
-    let mut job = ScriptCheckJob::try_new(
-        vec![prevout],
-        to_sign.clone(),
-        crate::block::ScriptVerifyFlags::buried(false, false, true, true, false),
-    )?;
-    job.null_dummy = true;
-    job.witness_active = true;
-    match crate::script::verify_job_all_inputs(&job) {
+    let job = build_challenge_job_from_pair(to_spend, to_sign, challenge)?;
+    match verify_challenge_job(&job) {
         Ok(()) => Ok(()),
-        Err(_) => crate::trust::soften(ConsensusError::BadBlock("signet solution invalid")),
+        Err(e) => crate::trust::soften(e),
     }
 }

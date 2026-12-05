@@ -4,7 +4,7 @@
 //! some level held two equal hashes in one pair before odd padding, so a
 //! shorter tx list has the same root.
 
-use bitcoin_hashes::{sha256, Hash, HashEngine};
+use crate::sha256::sha256d_64;
 
 /// Bitcoin block merkle root from leaf txids (internal byte order).
 pub fn merkle_root_from_txids(leaves: &[[u8; 32]]) -> [u8; 32] {
@@ -75,11 +75,8 @@ pub fn merkle_parent_level(mut level: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
 
 #[doc(hidden)]
 pub fn hash256_concat(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
-    let mut eng = sha256::HashEngine::default();
-    eng.input(a);
-    eng.input(b);
-    let mid = sha256::Hash::from_engine(eng);
-    let mut eng2 = sha256::HashEngine::default();
-    eng2.input(mid.as_byte_array());
-    sha256::Hash::from_engine(eng2).to_byte_array()
+    let mut pair = [0u8; 64];
+    pair[..32].copy_from_slice(a);
+    pair[32..].copy_from_slice(b);
+    sha256d_64(&pair)
 }

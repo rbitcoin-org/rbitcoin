@@ -89,6 +89,91 @@ fn signet_challenge_applies_above_genesis() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+/// Confirmation-level BIP325 check: a block containing a valid non-coinbase
+/// spend and a structurally parsed but failing Signet challenge must be
+/// rejected on the script worker with `bad-signet-blksig` and leave tip intact.
+#[test]
+fn signet_invalid_challenge_with_non_coinbase_tx_rejects_and_keeps_tip() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::transaction::Version;
+    use bitcoin::{Amount, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    let (path, q) = tiny();
+    let mut params = ChainParams::regtest();
+    let genesis = constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+
+    // Connect 100 regtest blocks so height 1's OP_TRUE coinbase matures.
+    let mut prev_hash = genesis.block_hash();
+    let mut prev_time = genesis.header.time;
+    let mut b1_coinbase_txid = None;
+    for h in 1u32..=100 {
+        prev_time += 600;
+        let blk = rbitcoin_consensus::mine_op_true_signet_paying(
+            &params,
+            prev_hash,
+            prev_time,
+            h,
+            CompactTarget::from_consensus(0x207f_ffff),
+            ScriptBuf::from_bytes(vec![0x51]),
+            Vec::new(),
+        );
+        if h == 1 {
+            b1_coinbase_txid = Some(blk.txdata[0].compute_txid());
+        }
+        prev_hash = blk.block_hash();
+        accept_and_connect_block(&q, &params, Height(h), &blk, Milestone::NONE).unwrap();
+    }
+    assert_eq!(q.tip_height(), Some(Height(100)));
+
+    // Build height 101 with a valid non-coinbase spend of block 1's coinbase,
+    // plus a parsed Signet commitment, then enforce an OP_FALSE challenge so
+    // the Signet challenge worker job runs and rejects the block.
+    let spend = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(b1_coinbase_txid.unwrap(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(4_999_999_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let bad_blk = rbitcoin_consensus::mine_op_true_signet_paying(
+        &params,
+        prev_hash,
+        prev_time + 600,
+        101,
+        CompactTarget::from_consensus(0x207f_ffff),
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![spend],
+    );
+    params.signet_challenge = Some(ScriptBuf::from_bytes(vec![0x00])); // OP_FALSE
+
+    let err = accept_and_connect_block(&q, &params, Height(101), &bad_blk, Milestone::NONE)
+        .expect_err("parsed invalid signet challenge must reject at confirmation");
+    match err {
+        rbitcoin_query::ConfirmError::Rules(ce) => {
+            assert_eq!(
+                rbitcoin_consensus::block_reject_reason(&ce),
+                "bad-signet-blksig",
+                "{ce}"
+            );
+        }
+        other => panic!("expected Rules(bad-signet-blksig), got {other:?}"),
+    }
+    assert_eq!(
+        q.tip_height(),
+        Some(Height(100)),
+        "rejected signet block must leave confirmed tip unchanged"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}
+
 fn prepared_at(height: u32, hash: [u8; 32]) -> Prepared {
     Prepared {
         height: Height(height),
