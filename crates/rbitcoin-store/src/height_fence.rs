@@ -132,8 +132,9 @@ impl HeightFence {
     #[inline]
     pub fn height_of(&self, fk: Fk) -> Option<u32> {
         let id = fk.get()?;
-        if self.runs.is_empty() {
-            return None;
+        let last = *self.runs.last()?;
+        if id >= last.first_fk {
+            return last.contains(id).then_some(last.height);
         }
         let i = self.runs.partition_point(|r| r.first_fk <= id);
         if i == 0 {

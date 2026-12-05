@@ -56,6 +56,7 @@ pub static PENDING_HITS: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static LAST_MISS_ON: Cell<u64> = const { Cell::new(0) };
     static LAST_MISS_CANDS: Cell<u64> = const { Cell::new(0) };
+    static LAST_BATCH_BODY_LOOKUPS: Cell<u64> = const { Cell::new(0) };
 }
 
 #[doc(hidden)]
@@ -103,6 +104,18 @@ pub fn take_leftover_miss() -> Option<(LeftoverMissOn, u64)> {
     let code = LAST_MISS_ON.with(|a| a.replace(0));
     let cands = LAST_MISS_CANDS.with(|a| a.replace(0));
     miss_on_from_code(code).map(|on| (on, cands))
+}
+
+/// Record `txid.body` lookups performed by the most recent resolve batch on this thread.
+#[doc(hidden)]
+pub fn note_last_batch_body_lookups(n: u64) {
+    LAST_BATCH_BODY_LOOKUPS.with(|c| c.set(n));
+}
+
+/// `txid.body` lookups performed by the most recent resolve batch on this thread.
+#[doc(hidden)]
+pub fn last_batch_body_lookups() -> u64 {
+    LAST_BATCH_BODY_LOOKUPS.with(Cell::get)
 }
 
 /// One hop cand on the leftover-miss dump (shipped resolve path).

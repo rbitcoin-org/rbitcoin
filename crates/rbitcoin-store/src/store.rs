@@ -1691,6 +1691,24 @@ impl Store {
         self.get_fk_by_txid_batch_mode(txids, TxidResolveMode::TipOnly)
     }
 
+    /// TipOnly batch head resolve returning only connected `create_fk`s (skips
+    /// `create.loc`). Used by BIP30 duplicate checks.
+    pub fn get_fk_only_by_txid_batch(
+        &self,
+        txids: &[[u8; 32]],
+    ) -> Result<Vec<crate::head_resolve_denserels::TxidFk>, StoreError> {
+        let t_fence = std::time::Instant::now();
+        let fence = self.fence().clone();
+        crate::head_resolve_stats::add_probe(t_fence.elapsed().as_nanos() as u64);
+        crate::head_resolve_denserels::resolve_fk_only_batch_cancellable(
+            &self.txs,
+            txids,
+            Some(&fence),
+            true,
+            &|| false,
+        )
+    }
+
     /// Batch resolve with explicit mode (RPC may use [`TxidResolveMode::TipThenAny`]).
     ///
     /// Uses the same open-then-sealed machine as [`TxTable::get_fk_by_txid_batch`]:

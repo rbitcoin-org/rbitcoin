@@ -2657,27 +2657,57 @@ impl TxTable {
         let body_ns = t_body.elapsed().as_nanos() as u64;
         let secret = self.store_secret();
         let t_dec = Instant::now();
-        let mut out = Vec::with_capacity(jobs.len());
-        for (job, (_fk, _range, known_txid, n_out, need)) in jobs.into_iter().zip(items.iter()) {
-            if !job.ok || job.body.is_empty() {
-                out.push(None);
-                continue;
-            }
-            match decode_packed_tx_need_outs_with_spender_rels_secret(
-                &job.body,
-                *n_out,
-                need,
-                Some(secret),
-            ) {
-                Ok((mut tx, live, sparse)) => {
-                    tx.txid = *known_txid;
-                    // input_count stays 0. Full get overlays n_in from input.loc.
-                    out.push(Some((tx, live, sparse)));
+        let decode_slice = |jobs_slice: &[IdxBodyJob], items_slice: &[OutsByRangeJob]| {
+            let mut part = Vec::with_capacity(jobs_slice.len());
+            for (job, (_fk, _range, known_txid, n_out, need)) in
+                jobs_slice.iter().zip(items_slice.iter())
+            {
+                if !job.ok || job.body.is_empty() {
+                    part.push(None);
+                    continue;
                 }
-                Err(StoreError::NotFound) | Err(StoreError::Corrupt(_)) => out.push(None),
-                Err(e) => return Err(e),
+                match decode_packed_tx_need_outs_with_spender_rels_secret(
+                    &job.body,
+                    *n_out,
+                    need,
+                    Some(secret),
+                ) {
+                    Ok((mut tx, live, sparse)) => {
+                        tx.txid = *known_txid;
+                        // input_count stays 0. Full get overlays n_in from input.loc.
+                        part.push(Some((tx, live, sparse)));
+                    }
+                    Err(StoreError::NotFound) | Err(StoreError::Corrupt(_)) => part.push(None),
+                    Err(e) => return Err(e),
+                }
             }
-        }
+            Ok(part)
+        };
+        const OUTS_DECODE_PAR_THRESHOLD: usize = 128;
+        let par_slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
+        let out = if jobs.len() >= OUTS_DECODE_PAR_THRESHOLD && par_slots > 1 {
+            let step = jobs.len().div_ceil(par_slots);
+            let active = jobs.len().div_ceil(step);
+            let slots: Vec<std::sync::Mutex<Option<Result<Vec<_>, StoreError>>>> =
+                (0..active).map(|_| std::sync::Mutex::new(None)).collect();
+            rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+                let lo = c * step;
+                let hi = (lo + step).min(jobs.len());
+                let res = decode_slice(&jobs[lo..hi], &items[lo..hi]);
+                *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            });
+            let mut out = Vec::with_capacity(jobs.len());
+            for slot in slots {
+                let mut part = slot
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect("cold outs decode chunk populated")?;
+                out.append(&mut part);
+            }
+            out
+        } else {
+            decode_slice(&jobs, items)?
+        };
         let decode_ns = t_dec.elapsed().as_nanos() as u64;
         Ok((out, body_ns, decode_ns, io))
     }

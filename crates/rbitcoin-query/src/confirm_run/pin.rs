@@ -191,10 +191,11 @@ pub fn apply_plan_pins(
     batch_parents: &mut crate::BatchParents,
     still_need: &mut U64Map<Vec<u32>>,
 ) -> u64 {
+    let check_covered = !batch_parents.is_empty();
     let mut n_plan_pin = 0u64;
     for (id, need) in parent_vouts {
         let fk = rbitcoin_primitives::Fk(*id);
-        if !need.is_empty() && batch_parents.pin_covered(fk, need) {
+        if check_covered && !need.is_empty() && batch_parents.pin_covered(fk, need) {
             if let Some(pin) = plan_by_id.get(id) {
                 let tx = pin.tx();
                 let cb = coinbase_flag(tx.input_count);

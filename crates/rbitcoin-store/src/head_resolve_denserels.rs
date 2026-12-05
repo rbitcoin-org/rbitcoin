@@ -227,6 +227,7 @@ pub fn resolve_fk_and_range_batch_cancellable(
 ) -> Result<Vec<crate::tx_table::TxidFkRange>, StoreError> {
     if txids.is_empty() {
         crate::head_resolve_stats::clear_leftover_miss();
+        crate::head_resolve_stats::note_last_batch_body_lookups(0);
         return Ok(Vec::new());
     }
     match io_backend::read_io_backend() {
@@ -238,6 +239,38 @@ pub fn resolve_fk_and_range_batch_cancellable(
             resolve_fk_and_range_pread(table, txids, heights, tip_only, cancelled)
         }
     }
+}
+
+/// Single `(txid, Option<create_fk>)` row returned by [`resolve_fk_only_batch_cancellable`].
+pub type TxidFk = ([u8; 32], Option<Fk>);
+
+/// Resolve `txids -> Option<Fk>` without reading `create.loc` (for callers like
+/// BIP30 that only need the connected `create_fk`, not its body range).
+pub fn resolve_fk_only_batch_cancellable(
+    table: &TxTable,
+    txids: &[[u8; 32]],
+    heights: Option<&HeightFence>,
+    tip_only: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<TxidFk>, StoreError> {
+    if txids.is_empty() {
+        crate::head_resolve_stats::clear_leftover_miss();
+        crate::head_resolve_stats::note_last_batch_body_lookups(0);
+        return Ok(Vec::new());
+    }
+    let ident = match io_backend::read_io_backend() {
+        ReadIoBackend::Uring => map_uring_resolve(
+            uring_session::with_thread_local(uring_session::DEFAULT_ENTRIES, |session| {
+                resolve_identity_core(table, txids, heights, tip_only, Some(session), cancelled)
+            })
+            .and_then(|r| r),
+            || resolve_identity_core(table, txids, heights, tip_only, None, cancelled),
+        )?,
+        ReadIoBackend::Pread => {
+            resolve_identity_core(table, txids, heights, tip_only, None, cancelled)?
+        }
+    };
+    Ok(txids.iter().copied().zip(ident.picked).collect())
 }
 
 /// Fallback to pread only when the ring cannot be opened. Harvest invariants
@@ -278,6 +311,75 @@ pub struct IdentityHits {
     pub picked: Vec<Option<Fk>>,
 }
 
+fn retain_fence_cands(cands: &mut Vec<(usize, Vec<Fk>)>, fence: Option<&HeightFence>) {
+    let Some(fence) = fence else {
+        return;
+    };
+    for (_, list) in cands.iter_mut() {
+        list.retain(|&fk| fence.height_of(fk).is_some());
+    }
+    cands.retain(|(_, list)| !list.is_empty());
+}
+
+fn has_fenced_match(
+    table: &TxTable,
+    txid: &[u8; 32],
+    mixed_key: &[u8; 32],
+    fence: &HeightFence,
+    ctx: &mut crate::IoCtx<'_>,
+    body_lookups: &mut u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, StoreError> {
+    if cancelled() {
+        return Err(StoreError::Cancelled("txid batch"));
+    }
+    let side = table.txid_sidefile();
+    let check_cands = |cands: Vec<Fk>, body_lookups: &mut u64| -> Result<bool, StoreError> {
+        for fk in cands {
+            if fence.height_of(fk).is_some() {
+                continue;
+            }
+            if cancelled() {
+                return Err(StoreError::Cancelled("txid batch"));
+            }
+            *body_lookups = body_lookups.saturating_add(1);
+            match side.get_read_at(fk) {
+                Ok(g) if g == *txid => return Ok(true),
+                Ok(_) | Err(StoreError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    };
+    let mut open = table.head.probe_candidates_batch_wave(
+        std::slice::from_ref(mixed_key),
+        HeadProbeWave::Open,
+        None,
+        ctx,
+    )?;
+    if let Some(cands) = open.pop() {
+        if check_cands(cands, body_lookups)? {
+            return Ok(true);
+        }
+    }
+    let n_segs = table.head.segment_count();
+    let mixed_slice = std::slice::from_ref(mixed_key);
+    for si in (0..n_segs).rev() {
+        if cancelled() {
+            return Err(StoreError::Cancelled("txid batch"));
+        }
+        let cands = table
+            .head
+            .probe_sealed_segment(mixed_slice, si, &[0], ctx)?;
+        for (_, list) in cands {
+            if check_cands(list, body_lookups)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[doc(hidden)]
 pub fn resolve_identity_core(
     table: &TxTable,
@@ -287,6 +389,14 @@ pub fn resolve_identity_core(
     session: Option<&mut UringSession>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<IdentityHits, StoreError> {
+    if txids.is_empty() {
+        crate::head_resolve_stats::clear_leftover_miss();
+        crate::head_resolve_stats::note_last_batch_body_lookups(0);
+        return Ok(IdentityHits { picked: Vec::new() });
+    }
+    if cancelled() {
+        return Err(StoreError::Cancelled("txid batch"));
+    }
     crate::head_resolve_stats::add_keys(txids.len() as u64);
 
     let mixed: Vec<[u8; 32]> = txids.iter().map(|t| table.secret.mix_txid(t)).collect();
@@ -311,29 +421,36 @@ pub fn resolve_identity_core(
             .head
             .probe_candidates_batch_wave(&mixed, HeadProbeWave::Open, None, &mut ctx)?;
     probe_ns = probe_ns.saturating_add(t_probe.elapsed().as_nanos() as u64);
-    let open: Vec<(usize, Vec<Fk>)> = open
+    let mut open: Vec<(usize, Vec<Fk>)> = open
         .into_iter()
         .enumerate()
         .filter(|(_, c)| !c.is_empty())
         .collect();
     cands_total = cands_total.saturating_add(add_wave_cands(&mut n_cands, &open));
-    id_idx_wave(
-        txids,
-        &open,
-        side,
-        &mut picked,
-        &mut connected,
-        heights,
-        &mut body_lookups,
-        &mut miss_peeks,
-        &mut hit_ranks,
-        &mut id_ns,
-        &first_fks,
-        &mut local_age,
-        &mut ctx,
-        &mut had_id,
-        cancelled,
-    )?;
+    let fence_filter = if tip_only { heights } else { None };
+    retain_fence_cands(&mut open, fence_filter);
+    if open.is_empty() && cancelled() {
+        return Err(StoreError::Cancelled("txid batch"));
+    }
+    if !open.is_empty() {
+        id_idx_wave(
+            txids,
+            &open,
+            side,
+            &mut picked,
+            &mut connected,
+            heights,
+            &mut body_lookups,
+            &mut miss_peeks,
+            &mut hit_ranks,
+            &mut id_ns,
+            &first_fks,
+            &mut local_age,
+            &mut ctx,
+            &mut had_id,
+            cancelled,
+        )?;
+    }
 
     let mut active: Vec<usize> = (0..txids.len())
         .filter(|&i| !key_finished(i, &picked, &connected, heights))
@@ -348,7 +465,7 @@ pub fn resolve_identity_core(
                 break;
             }
             let t_probe = Instant::now();
-            let cands = table
+            let mut cands = table
                 .head
                 .probe_sealed_segment(&mixed, si, &active, &mut ctx)?;
             probe_ns = probe_ns.saturating_add(t_probe.elapsed().as_nanos() as u64);
@@ -356,6 +473,13 @@ pub fn resolve_identity_core(
                 continue;
             }
             cands_total = cands_total.saturating_add(add_wave_cands(&mut n_cands, &cands));
+            retain_fence_cands(&mut cands, fence_filter);
+            if cands.is_empty() {
+                if cancelled() {
+                    return Err(StoreError::Cancelled("txid batch"));
+                }
+                continue;
+            }
             id_idx_wave(
                 txids,
                 &cands,
@@ -377,10 +501,28 @@ pub fn resolve_identity_core(
         }
     }
 
-    if tip_only && heights.is_some() {
+    if let Some(fence) = fence_filter {
         for (i, w) in picked.iter_mut().enumerate() {
             if !connected[i] {
                 *w = None;
+            }
+        }
+        // Unconnected candidates were filtered out before `txid.body` preads.
+        // Classify the single first missed key so `LeftoverMissOn::Fence` stays exact.
+        if let Some(first_miss) = picked.iter().position(|w| w.is_none()) {
+            if n_cands[first_miss] > 0
+                && !had_id[first_miss]
+                && has_fenced_match(
+                    table,
+                    &txids[first_miss],
+                    &mixed[first_miss],
+                    fence,
+                    &mut ctx,
+                    &mut body_lookups,
+                    cancelled,
+                )?
+            {
+                had_id[first_miss] = true;
             }
         }
     }
@@ -390,6 +532,7 @@ pub fn resolve_identity_core(
     crate::head_resolve_stats::add_cands(cands_total);
     crate::head_resolve_stats::add_body(id_ns);
     crate::head_resolve_stats::add_body_lookups(body_lookups);
+    crate::head_resolve_stats::note_last_batch_body_lookups(body_lookups);
     crate::head_resolve_stats::add_miss_peeks(miss_peeks);
     crate::head_resolve_stats::add_hit_ranks(&hit_ranks);
     crate::head_resolve_stats::add_hit_ages(&local_age);
@@ -537,10 +680,9 @@ pub fn id_idx_wave(
         }
         if !need.is_empty() {
             let t_id = Instant::now();
-            let (more, _pages) = side.get_many_page_grouped_ctx(&need, ctx)?;
+            let (read_n, _pages) = side.fill_many_page_grouped_ctx(&need, ctx, &mut id_map)?;
             *id_ns = id_ns.saturating_add(t_id.elapsed().as_nanos() as u64);
-            *body_lookups = body_lookups.saturating_add(more.len() as u64);
-            id_map.extend(more);
+            *body_lookups = body_lookups.saturating_add(read_n);
         }
         for (j, (_, cands)) in cands_by_key.iter().enumerate() {
             if skip[j] {

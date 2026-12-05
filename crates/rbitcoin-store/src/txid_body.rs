@@ -139,11 +139,7 @@ impl TxidBody {
             return Err(StoreError::Corrupt("txid.body count mismatch on append"));
         }
         let start = TXID_BODY_HEADER + base_count * TXID_ENTRY_LEN;
-        let mut blob = Vec::with_capacity(txids.len() * 32);
-        for t in txids {
-            blob.extend_from_slice(t);
-        }
-        self.file.write_at_pwrite(start, &blob)?;
+        self.file.write_at_pwrite(start, txids.as_flattened())?;
         let new = base_count + txids.len() as u64;
         self.count.store(new, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -264,101 +260,131 @@ impl TxidBody {
         self.get_many_page_grouped_inner(fks, ctx)
     }
 
+    /// Page-grouped identity fill directly into a caller-provided [`crate::int_map::U64Map`].
+    ///
+    /// Returns `(entries_read, pages_read)`.
+    pub fn fill_many_page_grouped_ctx(
+        &self,
+        fks: &[Fk],
+        ctx: &mut crate::IoCtx<'_>,
+        out: &mut crate::int_map::U64Map<[u8; 32]>,
+    ) -> Result<(u64, u64), StoreError> {
+        let mut entries = 0u64;
+        let pages = self.read_many_page_grouped(fks, ctx, |id, tid| {
+            out.insert(id, tid);
+            entries += 1;
+        })?;
+        Ok((entries, pages))
+    }
+
     #[doc(hidden)]
     pub fn get_many_page_grouped_inner(
         &self,
         fks: &[Fk],
         ctx: &mut crate::IoCtx<'_>,
     ) -> Result<(HashMap<u64, [u8; 32]>, u64), StoreError> {
+        let mut out: HashMap<u64, [u8; 32]> = HashMap::with_capacity(fks.len());
+        let pages = self.read_many_page_grouped(fks, ctx, |id, tid| {
+            out.insert(id, tid);
+        })?;
+        Ok((out, pages))
+    }
+
+    fn read_many_page_grouped(
+        &self,
+        fks: &[Fk],
+        ctx: &mut crate::IoCtx<'_>,
+        mut emit: impl FnMut(u64, [u8; 32]),
+    ) -> Result<u64, StoreError> {
         let n = self.count();
         let mut unique: Vec<u64> = Vec::with_capacity(fks.len());
-        {
-            let mut seen = std::collections::HashSet::with_capacity(fks.len());
-            for fk in fks {
-                let Some(id) = fk.get() else {
-                    continue;
-                };
-                if id == 0 || id > n {
-                    continue;
-                }
-                if seen.insert(id) {
-                    unique.push(id);
-                }
+        for fk in fks {
+            let Some(id) = fk.get() else {
+                continue;
+            };
+            if id > 0 && id <= n {
+                unique.push(id);
             }
         }
         if unique.is_empty() {
-            return Ok((HashMap::new(), 0));
+            return Ok(0);
         }
         unique.sort_unstable();
+        unique.dedup();
 
-        let mut groups: Vec<(u64, Vec<u64>)> = Vec::new();
-        for id in unique {
-            let page = Self::entry_page(id)?;
-            match groups.last_mut() {
-                Some((p, v)) if *p == page => v.push(id),
-                _ => groups.push((page, vec![id])),
+        // Each span is `(first_id, unique_lo, unique_hi, buf_len)` covering one OS page.
+        let mut spans: Vec<(u64, usize, usize, usize)> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut lo = 0usize;
+        while lo < unique.len() {
+            let first = unique[lo];
+            let page = Self::entry_page(first)?;
+            let mut hi = lo + 1;
+            while hi < unique.len() && Self::entry_page(unique[hi])? == page {
+                hi += 1;
             }
-        }
-
-        let mut jobs: Vec<(u64, Vec<u8>, Vec<u64>)> = Vec::with_capacity(groups.len());
-        for (_page, group) in groups {
+            let last = unique[hi - 1];
             debug_assert!(
-                (group.last().unwrap() - group.first().unwrap() + 1) <= TXID_ENTRIES_PER_PAGE,
+                (last - first + 1) <= TXID_ENTRIES_PER_PAGE,
                 "page group wider than entries-per-page geometry"
             );
-            let first = *group.first().unwrap();
-            let last = *group.last().unwrap();
             let bytes = ((last - first + 1) as usize) * (TXID_ENTRY_LEN as usize);
-            jobs.push((first, vec![0u8; bytes], group));
+            spans.push((first, lo, hi, bytes));
+            total_bytes += bytes;
+            lo = hi;
         }
 
+        let mut flat = vec![0u8; total_bytes];
         let fd = self.file.read_fd();
-        let pages_read = jobs.len() as u64;
+        let pages_read = spans.len() as u64;
 
         // Prefer held-session bulk pread; else libc pread (never nested TLS).
         let mut used_session = false;
         if ctx.session().is_some() {
             use crate::bulk_io::ReadOp;
-            let mut ops: Vec<ReadOp<'_>> = Vec::with_capacity(jobs.len());
-            for (first, blob, _) in jobs.iter_mut() {
-                let off = Self::entry_offset(*first)?;
-                let ptr = blob.as_mut_ptr();
-                let len = blob.len();
-                // SAFETY: `ptr`/`len` are this job's `Vec`, live until `pread_batch_on_ctx` returns.
-                let slice = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+            let mut ops: Vec<ReadOp<'_>> = Vec::with_capacity(spans.len());
+            let mut rest = flat.as_mut_slice();
+            for &(first, _, _, bytes) in &spans {
+                let (slice, tail) = rest.split_at_mut(bytes);
+                rest = tail;
                 ops.push(ReadOp {
                     fd,
-                    offset: off,
+                    offset: Self::entry_offset(first)?,
                     buf: slice,
                     result: i32::MIN,
                 });
             }
             used_session = crate::bulk_io::pread_batch_on_ctx(ctx, &mut ops)?;
             if used_session {
-                for (op, (first, blob, _)) in ops.iter().zip(jobs.iter_mut()) {
-                    if op.result < 0 || (op.result as usize) != blob.len() {
-                        self.file.pread_at(Self::entry_offset(*first)?, blob)?;
+                for (op, &(first, _, _, bytes)) in ops.iter_mut().zip(&spans) {
+                    if op.result < 0 || (op.result as usize) != bytes {
+                        self.file.pread_at(Self::entry_offset(first)?, op.buf)?;
                     }
                 }
             }
         }
         if !used_session {
-            for (first, blob, _) in jobs.iter_mut() {
-                let off = Self::entry_offset(*first)?;
-                self.file.pread_at(off, blob)?;
+            let mut off_buf = 0usize;
+            for &(first, _, _, bytes) in &spans {
+                let off = Self::entry_offset(first)?;
+                self.file
+                    .pread_at(off, &mut flat[off_buf..off_buf + bytes])?;
+                off_buf += bytes;
             }
         }
 
-        let mut out: HashMap<u64, [u8; 32]> = HashMap::with_capacity(fks.len());
-        for (first, blob, group) in jobs {
-            for id in group {
+        let mut off_buf = 0usize;
+        for &(first, lo, hi, bytes) in &spans {
+            let blob = &flat[off_buf..off_buf + bytes];
+            for &id in &unique[lo..hi] {
                 let rel = ((id - first) as usize) * (TXID_ENTRY_LEN as usize);
                 let mut tid = [0u8; 32];
                 tid.copy_from_slice(&blob[rel..rel + 32]);
-                out.insert(id, tid);
+                emit(id, tid);
             }
+            off_buf += bytes;
         }
-        Ok((out, pages_read))
+        Ok(pages_read)
     }
 
     /// Serial per-fk `get` map for the same keys (A/B / golden). Not page-grouped.

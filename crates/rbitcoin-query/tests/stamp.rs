@@ -372,3 +372,167 @@ fn fill_missing_parent_ranges_fills_a_body_hole() {
     assert!(got.body.is_some(), "body hole must be filled from loc");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inflight_hit_with_complete_pin_loc_keeps_pin_loc_without_overwriting_from_skeleton() {
+    let (dir, q) = tmp_store();
+    let p = pin(42);
+    let pair = rbitcoin_store::create_loc::CreateLocPair {
+        txout: (100, 200),
+        spent: (300, 400),
+        n_out: 2,
+    };
+    p.set_loc(pair);
+    let mut inflight = InFlight::new();
+    inflight.note_pins([(Fk(42), &p)], Some(1));
+    let txid = p.tx().txid;
+    let mut ids = IdMap::default();
+    ids.insert(txid, (Fk(42), (10, 20)));
+    let mut spent = U64Map::default();
+    spent.insert(42, (30, 40));
+    let mut n_out = U64Map::default();
+    n_out.insert(42, 1);
+    let skel = BatchParentIds {
+        ids: Arc::new(ids),
+        spent: Arc::new(spent),
+        n_out: Arc::new(n_out),
+    };
+    let st = stamp_external_parents(
+        q.store(),
+        &[txid],
+        &inflight,
+        Some(&skel),
+        q.confirm_stats(),
+    )
+    .unwrap();
+    let ident = st.idents.get(&42).expect("ident");
+    assert_eq!(ident.body, Some(pair.txout));
+    assert_eq!(ident.spent, Some(pair.spent));
+    assert_eq!(ident.n_out, Some(pair.n_out));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn build_parallel_stamp_fixture() -> (InFlight, BatchParentIds, Vec<[u8; 32]>) {
+    let mut inflight = InFlight::new();
+    let mut ids = IdMap::default();
+    let mut spent = U64Map::default();
+    let mut n_out = U64Map::default();
+    let mut need = Vec::with_capacity(1_400);
+
+    // 1..=200: in-flight with complete pin loc (must prefer pin loc over skeleton).
+    for id in 1u64..=200 {
+        let p = pin(id);
+        let txid = p.tx().txid;
+        p.set_loc(rbitcoin_store::create_loc::CreateLocPair {
+            txout: (id * 10, id * 10 + 5),
+            spent: (id * 20, id * 20 + 4),
+            n_out: 2,
+        });
+        inflight.note_pins([(Fk(id), &p)], Some(1));
+        ids.insert(txid, (Fk(id), (999, 1000)));
+        need.push(txid);
+    }
+    // 201..=400: in-flight without pin loc, adopting skeleton loc.
+    for id in 201u64..=400 {
+        let p = pin(id);
+        let txid = p.tx().txid;
+        inflight.note_pins([(Fk(id), &p)], Some(1));
+        ids.insert(txid, (Fk(id), (id * 3, id * 3 + 2)));
+        spent.insert(id, (id * 4, id * 4 + 1));
+        n_out.insert(id, 1);
+        need.push(txid);
+    }
+    // 401..=600: in-flight without loc and not in skeleton.
+    for id in 401u64..=600 {
+        let p = pin(id);
+        let txid = p.tx().txid;
+        inflight.note_pins([(Fk(id), &p)], Some(1));
+        need.push(txid);
+    }
+    // Null txids interleaved.
+    need.resize(need.len() + 20, [0u8; 32]);
+    // 601..=1250: skeleton-only hits (triggers parallel skeleton probe too).
+    for id in 601u64..=1250 {
+        let mut txid = [0u8; 32];
+        txid[..8].copy_from_slice(&id.to_le_bytes());
+        txid[31] = 0x77;
+        ids.insert(txid, (Fk(id), (id * 5, id * 5 + 9)));
+        spent.insert(id, (id * 6, id * 6 + 3));
+        n_out.insert(id, 3);
+        need.push(txid);
+    }
+
+    let skel = BatchParentIds {
+        ids: Arc::new(ids),
+        spent: Arc::new(spent),
+        n_out: Arc::new(n_out),
+    };
+    (inflight, skel, need)
+}
+
+fn assert_ident_loc(
+    st: &ExternalParentStamp,
+    id: u64,
+    has_pin: bool,
+    body: Option<(u64, u64)>,
+    spent: Option<(u64, u64)>,
+    n_out: Option<u32>,
+) {
+    let ident = st.idents.get(&id).expect("stamped ident");
+    assert_eq!(ident.pin.is_some(), has_pin);
+    assert_eq!(ident.body, body);
+    assert_eq!(ident.spent, spent);
+    assert_eq!(ident.n_out, n_out);
+}
+
+#[test]
+fn stamp_external_parents_parallel_inflight_and_skeleton_parity() {
+    assert_eq!(stamp_parallel_chunks(0, 5), 1);
+    assert_eq!(stamp_parallel_chunks(511, 5), 1);
+    assert_eq!(stamp_parallel_chunks(512, 5), 2);
+    assert_eq!(stamp_parallel_chunks(2048, 5), 5);
+    assert_eq!(stamp_parallel_chunks(2048, 1), 1);
+
+    let (dir, q) = tmp_store();
+    let (inflight, skel, need) = build_parallel_stamp_fixture();
+    let st = stamp_external_parents(q.store(), &need, &inflight, Some(&skel), q.confirm_stats())
+        .expect("parallel stamp");
+
+    assert_eq!(st.head_need_n, 0);
+    assert_eq!(st.resolved.len(), 1_250);
+    assert_eq!(st.pin_txid_n, 650);
+    for id in 1u64..=200 {
+        assert_ident_loc(
+            &st,
+            id,
+            true,
+            Some((id * 10, id * 10 + 5)),
+            Some((id * 20, id * 20 + 4)),
+            Some(2),
+        );
+    }
+    for id in 201u64..=400 {
+        assert_ident_loc(
+            &st,
+            id,
+            true,
+            Some((id * 3, id * 3 + 2)),
+            Some((id * 4, id * 4 + 1)),
+            Some(1),
+        );
+    }
+    for id in 401u64..=600 {
+        assert_ident_loc(&st, id, true, None, None, None);
+    }
+    for id in 601u64..=1250 {
+        assert_ident_loc(
+            &st,
+            id,
+            false,
+            Some((id * 5, id * 5 + 9)),
+            Some((id * 6, id * 6 + 3)),
+            Some(3),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

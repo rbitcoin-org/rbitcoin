@@ -1248,7 +1248,7 @@ fn assemble_rejects_empty_and_fk_mismatch() {
     let thin = SpendEdges::default();
     let mut spent = OutPointSet::default();
     let mut creates = PendingCreates::default();
-    let mut spent_txids = rbitcoin_consensus::TxidSet::default();
+    let mut spent_txids = rbitcoin_query::block_pipeline::SpentTxidFilter::default();
     let zero = [0u8; 32];
     let err = assemble_block_prevouts(
         &empty,
@@ -1346,7 +1346,7 @@ fn assemble_pending_creates_is_txid_map_and_meters_flush() {
     let thin = SpendEdges::default();
     let mut spent = OutPointSet::default();
     let mut creates = PendingCreates::default();
-    let mut spent_txids = rbitcoin_consensus::TxidSet::default();
+    let mut spent_txids = rbitcoin_query::block_pipeline::SpentTxidFilter::default();
     let b = block_with(vec![coinbase(1)]);
     let tids: Vec<[u8; 32]> = b
         .txdata
@@ -1396,7 +1396,7 @@ fn release_repeated_outputs_only_for_a_repeated_txid() {
     let thin = SpendEdges::default();
     let mut spent = OutPointSet::default();
     let mut creates = PendingCreates::default();
-    let mut spent_txids = rbitcoin_consensus::TxidSet::default();
+    let mut spent_txids = rbitcoin_query::block_pipeline::SpentTxidFilter::default();
     let first = block_with(vec![coinbase(1)]);
     let first_txid = first.txdata[0].compute_txid().to_byte_array();
     let mut unique_cb = coinbase(1);
@@ -1411,7 +1411,7 @@ fn release_repeated_outputs_only_for_a_repeated_txid() {
                fk: Fk,
                spent: &mut OutPointSet,
                creates: &mut PendingCreates,
-               spent_txids: &mut rbitcoin_consensus::TxidSet| {
+               spent_txids: &mut rbitcoin_query::block_pipeline::SpentTxidFilter| {
         let tids: Vec<[u8; 32]> = block
             .txdata
             .iter()
@@ -1453,7 +1453,7 @@ fn release_repeated_outputs_only_for_a_repeated_txid() {
     // and the new copy is the first time this txid enters `pending_creates`.
     let mut prior_spent = OutPointSet::default();
     let mut prior_creates = PendingCreates::default();
-    let mut prior_ids = rbitcoin_consensus::TxidSet::default();
+    let mut prior_ids = rbitcoin_query::block_pipeline::SpentTxidFilter::default();
     assert!(prior_spent.insert((first_txid, 0)));
     prior_ids.insert(first_txid);
     run(
@@ -1555,7 +1555,7 @@ fn script_job_shares_prevout_script() {
     );
     let mut spent = OutPointSet::default();
     let mut creates = PendingCreates::default();
-    let mut spent_txids = rbitcoin_consensus::TxidSet::default();
+    let mut spent_txids = rbitcoin_query::block_pipeline::SpentTxidFilter::default();
     let (jobs, _, _, _, _) = assemble_block_prevouts(
         &wire,
         &ctx,
@@ -1650,7 +1650,7 @@ fn optimistic_assemble_unstamped_parent_is_invariant() {
     let thin = SpendEdges::default();
     let mut spent = OutPointSet::default();
     let mut creates = PendingCreates::default();
-    let mut spent_txids = rbitcoin_consensus::TxidSet::default();
+    let mut spent_txids = rbitcoin_query::block_pipeline::SpentTxidFilter::default();
     let create_txids: Vec<[u8; 32]> = block
         .txdata
         .iter()
@@ -2290,7 +2290,7 @@ fn assemble_milestone_pin_still_rejects_bad_blk_sigops() {
     );
     let mut spent = OutPointSet::default();
     let mut creates = PendingCreates::default();
-    let mut spent_txids = rbitcoin_consensus::TxidSet::default();
+    let mut spent_txids = rbitcoin_query::block_pipeline::SpentTxidFilter::default();
     let tids: Vec<[u8; 32]> = b
         .txdata
         .iter()
@@ -2399,7 +2399,7 @@ fn signet_low_work_fork_runs_scripts(q: &rbitcoin_query::Query) {
     let run = |q: &rbitcoin_query::Query| {
         let mut spent = OutPointSet::default();
         let mut creates = PendingCreates::default();
-        let mut spent_txids = rbitcoin_consensus::TxidSet::default();
+        let mut spent_txids = rbitcoin_query::block_pipeline::SpentTxidFilter::default();
         assemble_block_prevouts(
             &b,
             &ctx,
@@ -3520,4 +3520,80 @@ fn max_block_tx_count_matches_weight_over_ten_byte_tx() {
     assert_eq!(MIN_TX_WEIGHT, 40, "10-byte tx at witness scale 4");
     assert_eq!(MAX_BLOCK_TX_COUNT, 100_000);
     assert_eq!(MAX_BLOCK_TX_COUNT as u64 * MIN_TX_WEIGHT, MAX_BLOCK_WEIGHT);
+}
+
+#[test]
+fn block_txid_index_and_spent_txid_filter_have_zero_false_negatives() {
+    use rbitcoin_query::block_pipeline::{BlockTxidIndex, SpentTxidFilter};
+
+    let txids: Vec<[u8; 32]> = (0u32..4_000)
+        .map(|i| rbitcoin_primitives::sha256::sha256d(&i.to_le_bytes()))
+        .collect();
+    let mut idx = BlockTxidIndex::new(&txids);
+    // Unseen keys stay None; every inserted key resolves to its exact index.
+    let miss_key = rbitcoin_primitives::sha256::sha256d(b"never-in-block");
+    assert_eq!(idx.get(&miss_key), None);
+    for (i, id) in txids.iter().enumerate() {
+        assert_eq!(idx.get(id), Some(i), "missing same-block txid at {i}");
+    }
+
+    let mut filter = SpentTxidFilter::default();
+    assert!(!filter.contains(&miss_key));
+    for id in &txids {
+        filter.insert(*id);
+    }
+    for (i, id) in txids.iter().enumerate() {
+        assert!(
+            filter.contains(id),
+            "false negative in SpentTxidFilter at {i}"
+        );
+    }
+}
+
+#[test]
+fn validate_block_structure_parallel_preserves_order_and_results() {
+    use rbitcoin_primitives::Height;
+    use rbitcoin_query::confirm_run::lookup::{validate_block_structure_parallel, WireBlockIn};
+    use std::sync::Arc;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("par-struct");
+    let params = ChainParams::regtest();
+    let b1 = Arc::new(block_with(vec![coinbase(1)]));
+    let b2 = Arc::new(block_with(vec![coinbase(2)]));
+    let mut bad_merkle = block_with(vec![coinbase(3)]);
+    bad_merkle.header.merkle_root = bitcoin::TxMerkleNode::all_zeros();
+    let b3_bad = Arc::new(bad_merkle);
+    let b4_empty = Arc::new(block_with(vec![]));
+
+    let good_batch: Vec<WireBlockIn> = vec![
+        (Height(1), Arc::clone(&b1), None),
+        (Height(2), Arc::clone(&b2), None),
+    ];
+    let ok_out = validate_block_structure_parallel(
+        &good_batch,
+        &params,
+        Milestone::NONE,
+        query.confirm_stats(),
+    );
+    assert_eq!(ok_out.len(), 2);
+    let (_, txids1) = ok_out[0].as_ref().expect("block 1 valid");
+    let (_, txids2) = ok_out[1].as_ref().expect("block 2 valid");
+    assert_eq!(txids1, &[b1.txdata[0].compute_txid().to_byte_array()]);
+    assert_eq!(txids2, &[b2.txdata[0].compute_txid().to_byte_array()]);
+
+    let mixed_batch: Vec<WireBlockIn> = vec![
+        (Height(1), Arc::clone(&b1), None),
+        (Height(2), Arc::clone(&b3_bad), None),
+        (Height(3), Arc::clone(&b4_empty), None),
+    ];
+    let mixed = validate_block_structure_parallel(
+        &mixed_batch,
+        &params,
+        Milestone::NONE,
+        query.confirm_stats(),
+    );
+    let mut mixed_iter = mixed.into_iter();
+    assert!(mixed_iter.next().unwrap().is_ok());
+    assert_bad_block(rule_err(mixed_iter.next().unwrap().unwrap_err()), "merkle");
+    assert!(mixed_iter.next().unwrap().is_err());
 }

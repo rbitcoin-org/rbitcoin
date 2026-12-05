@@ -899,3 +899,115 @@ fn poisoned_session_batch_false_does_not_disable_uring() {
     assert_eq!(got, payload);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pread_batch_parallel_uring_chunks_and_large_wave_parity() {
+    assert_eq!(parallel_uring_chunks(0, 5), 1);
+    assert_eq!(parallel_uring_chunks(511, 5), 1);
+    assert_eq!(parallel_uring_chunks(512, 5), 2);
+    assert_eq!(parallel_uring_chunks(1024, 5), 4);
+    assert_eq!(parallel_uring_chunks(2048, 5), 5);
+    assert_eq!(parallel_uring_chunks(2048, 1), 1);
+    assert_eq!(parallel_uring_chunks(2048, 0), 1);
+
+    let dir = rbitcoin_store::testutil::TempDir::labeled("bulk-par-uring").unwrap();
+    let path = dir.join("blob");
+    let data: Vec<u8> = (0..65_536usize)
+        .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
+        .collect();
+    {
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&data).unwrap();
+        f.flush().unwrap();
+    }
+    let f = std::fs::File::open(&path).unwrap();
+    let fd = IoHandle::from_file(&f);
+
+    const N: usize = 2_048;
+    let specs: Vec<(u64, usize)> = (0..N)
+        .map(|i| {
+            if i % 97 == 0 {
+                (0, 0)
+            } else {
+                let len = 1 + (i % 31);
+                let off = ((i.wrapping_mul(997)) % (data.len() - len)) as u64;
+                (off, len)
+            }
+        })
+        .collect();
+
+    let mut bufs_uring: Vec<Vec<u8>> = specs.iter().map(|&(_, len)| vec![0u8; len]).collect();
+    let mut bufs_fb: Vec<Vec<u8>> = specs.iter().map(|&(_, len)| vec![0u8; len]).collect();
+    let mut res_uring = Vec::with_capacity(N);
+    let mut res_fb = Vec::with_capacity(N);
+
+    {
+        let mut ops: Vec<ReadOp<'_>> = specs
+            .iter()
+            .zip(bufs_uring.iter_mut())
+            .map(|(&(offset, _), buf)| ReadOp {
+                fd,
+                offset,
+                buf: buf.as_mut_slice(),
+                result: i32::MIN,
+            })
+            .collect();
+        pread_batch(&mut ops);
+        res_uring.extend(ops.iter().map(|o| o.result));
+    }
+    {
+        let mut ops: Vec<ReadOp<'_>> = specs
+            .iter()
+            .zip(bufs_fb.iter_mut())
+            .map(|(&(offset, _), buf)| ReadOp {
+                fd,
+                offset,
+                buf: buf.as_mut_slice(),
+                result: i32::MIN,
+            })
+            .collect();
+        pread_batch_fallback(&mut ops);
+        res_fb.extend(ops.iter().map(|o| o.result));
+    }
+
+    assert_eq!(res_uring, res_fb);
+    for (i, (&(off, len), (u, fb))) in specs
+        .iter()
+        .zip(bufs_uring.iter().zip(bufs_fb.iter()))
+        .enumerate()
+    {
+        assert_eq!(u, fb, "op {i} mismatch vs fallback");
+        assert_eq!(
+            u.as_slice(),
+            &data[off as usize..off as usize + len],
+            "op {i} mismatch vs source bytes"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn try_with_bulk_session_preserves_uring_mode_on_helper_setup_error() {
+    if !io_uring_enabled() {
+        return;
+    }
+    let (first, second) = std::thread::spawn(|| {
+        rbitcoin_store::uring_session::arm_fail_tl_open_once();
+        let first = try_with_bulk_session(|_| 7u32);
+        let second = try_with_bulk_session(|_| 7u32);
+        (first, second)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(first, None, "injected setup failure must return None");
+    assert_eq!(
+        second,
+        Some(7),
+        "subsequent call on the same thread must recover after setup error"
+    );
+    assert!(
+        io_uring_enabled(),
+        "helper ring setup failure must leave global io_uring_enabled() on"
+    );
+    assert_eq!(try_with_bulk_session(|_| 7u32), Some(7));
+}

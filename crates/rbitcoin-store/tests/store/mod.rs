@@ -1846,6 +1846,47 @@ fn tiponly_unconnected_identity_miss_on_fence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// TipOnly resolves filter unconnected candidates against the RAM height fence
+/// before issuing `txid.body` preads, while still classifying the first miss
+/// as `LeftoverMissOn::Fence`.
+#[test]
+fn tiponly_unconnected_candidates_skip_txid_body_reads() {
+    use rbitcoin_store::tx_table::OutputRecord;
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let mut txids = Vec::new();
+    let mut rows = Vec::new();
+    for i in 1u8..=32 {
+        let mut txid = [0u8; 32];
+        txid[0] = i;
+        txid[1] = 0x5A;
+        txids.push(txid);
+        rows.push((
+            TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 0,
+                output_count: 1,
+            },
+            vec![],
+            vec![OutputRecord::unspent(1, vec![0x51])],
+        ));
+    }
+    s.put_tx_full_batch_indexed(&rows, true).unwrap();
+    let hits = s.get_fk_by_txid_batch(&txids).unwrap();
+    assert!(hits.iter().all(|(_, row)| row.is_none()));
+    assert_eq!(
+        rbitcoin_store::head_resolve_stats::last_batch_body_lookups(),
+        1,
+        "unconnected open-tail candidates must only run the single diagnostic LeftoverMissOn::Fence pread"
+    );
+    let (on, cands) = rbitcoin_store::head_resolve_stats::take_leftover_miss().expect("classified");
+    assert_eq!(on, LeftoverMissOn::Fence);
+    assert!(cands >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Same-page foreigner: leftover TipOnly miss is `body`, and the shipped
 /// miss path records a hop dump (A's fk, no body match, empty stop).
 #[test]
@@ -3432,4 +3473,165 @@ fn store_fence_and_seqsigwit_cells() {
     keys.sort();
     let hits = s.connected_in_unsynced_head(1, &keys, || false).unwrap();
     assert_eq!(hits.len(), 2);
+}
+
+/// TipOnly lookup must check cancellation even when fence filtering empties
+/// open candidates, reset `last_batch_body_lookups` on empty batches, and
+/// propagate non-`NotFound` `txid.body` errors during `has_fenced_match`.
+#[cfg(debug_assertions)]
+#[test]
+fn tiponly_empty_batch_cancelled_filter_and_fenced_pread_error() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let txid = [0x6B; 32];
+    let rec = TxRecord {
+        txid,
+        version: 1,
+        locktime: 0,
+        input_count: 0,
+        output_count: 1,
+    };
+    s.put_tx_full_batch_indexed(
+        &[(rec, vec![], vec![OutputRecord::unspent(1, vec![0x51])])],
+        true,
+    )
+    .unwrap();
+
+    // 1. Cancelled callback must fire after fence filtering empties open candidates
+    // (return false on the entry check so execution reaches the post-filter check).
+    let fence = s.height_fence_snapshot();
+    let calls = std::cell::Cell::new(0usize);
+    let cancel_after_entry = || {
+        let n = calls.get() + 1;
+        calls.set(n);
+        n >= 2
+    };
+    let err = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[txid],
+        Some(&fence),
+        true,
+        &cancel_after_entry,
+    )
+    .expect_err("cancelled TipOnly lookup with filtered open candidates must return Cancelled");
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err:?}");
+    assert_eq!(
+        calls.get(),
+        2,
+        "cancellation must fire at the post-filter empty-wave check"
+    );
+
+    // 2. Diagnostic `has_fenced_match` must propagate I/O error on `txid.body` pread.
+    let side_h = s.txs.txid_sidefile().file.io_handle();
+    rbitcoin_store::io_handle::arm_fail_preads(side_h, 1);
+    let err = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[txid],
+        Some(&fence),
+        true,
+        &|| false,
+    );
+    rbitcoin_store::io_handle::arm_fail_preads(side_h, 0);
+    assert!(
+        matches!(err, Err(StoreError::Io { .. })),
+        "has_fenced_match must propagate txid.body pread I/O errors: {err:?}"
+    );
+
+    // 3. Normal miss records diagnostic pread (> 0), then an empty batch resets it to 0.
+    let _ = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[txid],
+        Some(&fence),
+        true,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(
+        rbitcoin_store::head_resolve_stats::last_batch_body_lookups(),
+        1,
+        "diagnostic has_fenced_match pread must be counted in last_batch_body_lookups"
+    );
+    let empty = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[],
+        Some(&fence),
+        true,
+        &|| false,
+    )
+    .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(
+        rbitcoin_store::head_resolve_stats::last_batch_body_lookups(),
+        0,
+        "empty batch must reset last_batch_body_lookups to 0"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If the final sealed segment returns candidates that the height fence excludes
+/// and an earlier key in the batch had no candidates (skipping `has_fenced_match`),
+/// TipOnly must still observe cancellation before returning.
+#[test]
+fn tiponly_sealed_empty_wave_checks_cancellation() {
+    let dir = tmp();
+    let layout = rbitcoin_store::address_head::HeadLayout::new(8).unwrap();
+    let s = Store::create_layout_with_head(StoreLayout::tiny(&dir), layout).unwrap();
+    let sealed_txid = [0x6Cu8; 32];
+    let missing_txid = [0x6Du8; 32];
+    let mut items = Vec::with_capacity(220);
+    items.push((
+        TxRecord {
+            txid: sealed_txid,
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 1,
+        },
+        vec![],
+        vec![OutputRecord::unspent(1, vec![0x51])],
+    ));
+    for i in 1u32..220 {
+        let mut dummy = [0u8; 32];
+        dummy[0..4].copy_from_slice(&i.to_le_bytes());
+        dummy[15] = 0xCC;
+        items.push((
+            TxRecord {
+                txid: dummy,
+                version: 1,
+                locktime: i,
+                input_count: 0,
+                output_count: 1,
+            },
+            vec![],
+            vec![OutputRecord::unspent(1, vec![0x51])],
+        ));
+    }
+    s.put_tx_full_batch_indexed(&items, true).unwrap();
+    s.txs.flush_head().unwrap();
+    assert!(
+        s.txs.head.sealed_segment_count() >= 1,
+        "must have at least one sealed segment"
+    );
+
+    let fence = s.height_fence_snapshot();
+    // Call 1 = entry, Call 2 = open empty wave, Calls 3..=2+n_segs = sealed loop
+    // entries; next call fires only at the post-fence empty sealed wave check.
+    let cancel_at = 2 + s.txs.head.segment_count() + 1;
+    let calls = std::cell::Cell::new(0usize);
+    let cancel_after_sealed_filter = || {
+        let n = calls.get() + 1;
+        calls.set(n);
+        n >= cancel_at
+    };
+    let err = rbitcoin_store::head_resolve_denserels::resolve_fk_and_range_batch_cancellable(
+        &s.txs,
+        &[missing_txid, sealed_txid],
+        Some(&fence),
+        true,
+        &cancel_after_sealed_filter,
+    )
+    .expect_err("cancellation after fence-filtered sealed wave must return Cancelled");
+    assert!(matches!(err, StoreError::Cancelled(_)), "{err:?}");
+    assert_eq!(calls.get(), cancel_at);
+    let _ = std::fs::remove_dir_all(&dir);
 }
