@@ -148,8 +148,8 @@ pub use regtest_pad::{
 };
 pub use script_pool::unpark_script_publisher;
 pub use signet::{
-    default_signet_challenge, signet_challenge_transactions, signet_magic,
-    validate_signet_block_solution,
+    build_signet_challenge_job, default_signet_challenge, signet_challenge_transactions,
+    signet_magic, validate_signet_block_solution,
 };
 pub use silent_payments::{taproot_matches_scan, tweak_from_tx, TaprootOut, TxTweak};
 pub use trust::{

@@ -104,6 +104,11 @@ impl TipFlushHold {
         }
     }
 
+    /// `true` while the hold flag is armed.
+    pub fn is_held(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
     #[doc(hidden)]
     pub fn wait_while_set(&self) {
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());

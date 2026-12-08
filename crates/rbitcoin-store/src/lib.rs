@@ -163,7 +163,7 @@ pub use height_fence::HeightFence;
 pub use idx_body_pipeline::run_idx_body_pipeline;
 pub use idx_body_pipeline::{BodyMode as IdxBodyMode, IdxBodyJob, SpendSlotRun};
 pub use index_build_uring::{read_index_window, IndexBlock, IndexHeight, IndexWindow};
-pub use input::InputEdge;
+pub use input::{FlatInputEdges, InputEdge};
 pub use int_map::{
     FkMap, FkSet, SlotMap, SlotSet, StrideHasher, U32Map, U64IdentityHasher, U64Map, U64Set,
 };

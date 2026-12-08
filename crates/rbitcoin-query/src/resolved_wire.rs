@@ -96,5 +96,5 @@ impl ResolvedWire {
 #[derive(Clone, Debug, Default)]
 pub struct BlockQueueWaveIntake {
     pub raw: Vec<(u32, u32, u64, Option<u64>)>,
-    pub resolved: Vec<(u32, ResolvedWire)>,
+    pub resolved: Vec<(u32, [u8; 32], ResolvedWire)>,
 }

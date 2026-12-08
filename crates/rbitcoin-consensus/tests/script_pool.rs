@@ -1284,4 +1284,34 @@ mod pair_tests {
             "the republished wave must be removed before releasing the test gate"
         );
     }
+
+    /// Once a large published wave finishes all chunks, `aux_pool` busy
+    /// throttling must clear immediately without waiting for `unpublish_fg`.
+    #[test]
+    fn completing_large_wave_clears_aux_script_busy_before_unpublish() {
+        let _gate = steal_test_gate();
+        let idle = rbitcoin_primitives::aux_pool::worker_count();
+        if idle <= 2 {
+            return;
+        }
+        let wave = test_wave(STEAL_CHUNK * 4);
+        let unpublish = UnpublishWave(&wave);
+        publish_wave(&wave);
+        wave.wait_done();
+        // Wave is complete, still published (`unpublish` has not dropped yet).
+        // `wait_done()` can return as soon as `is_complete()` turns true before
+        // the last worker finishes `notify_if_complete()`, so allow a brief bound.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while rbitcoin_primitives::aux_pool::effective_worker_count() != idle
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            rbitcoin_primitives::aux_pool::effective_worker_count(),
+            idle,
+            "aux_pool busy cap must clear as soon as the published wave completes"
+        );
+        drop(unpublish);
+    }
 }

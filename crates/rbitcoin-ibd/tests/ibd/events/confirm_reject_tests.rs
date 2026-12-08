@@ -4401,6 +4401,7 @@ fn ibd_flag_zero_tx_block_is_consensus_invalid() {
                 parent: _,
             }) => break (height, hash, class, err, batch_len),
             Ok(ConfirmEvent::Accepted { .. }) => panic!("a block with an empty tx connected"),
+            Ok(ConfirmEvent::TipFlushFailed { err }) => panic!("tip flush failed: {err}"),
             Err(RecvTimeoutError::Timeout) => {
                 assert!(Instant::now() < deadline, "no confirm reject")
             }
@@ -4531,6 +4532,7 @@ fn a_block_too_far_ahead_waits_and_then_connects() {
                 assert!(st.halt.is_none(), "a block too far ahead does not halt IBD");
             }
             Ok(ConfirmEvent::Accepted { .. }) => break true,
+            Ok(ConfirmEvent::TipFlushFailed { err }) => panic!("tip flush failed: {err}"),
             Err(RecvTimeoutError::Timeout) => {
                 if hub.tip_hash() == Some(hash) {
                     break true;

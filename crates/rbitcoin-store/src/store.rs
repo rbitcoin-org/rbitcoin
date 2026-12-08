@@ -1463,7 +1463,7 @@ impl Store {
     /// Append Class A rows from shared pin Arc + inputs (no outs reclone).
     ///
     /// `pin` is `(TxRecord, outs)`.
-    pub fn put_tx_full_batch_from_pins<P: crate::tx_table::PackedCreate>(
+    pub fn put_tx_full_batch_from_pins<P: crate::tx_table::PackedCreate + Sync>(
         &self,
         items: &[(P, Vec<crate::InputRecord>)],
         index: bool,
@@ -1472,17 +1472,17 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)] // same wave as append_stems_one_wave
-    /// Class A append. `input_edges[i]` is one [`crate::InputEdge`] per vin.
+    /// Class A append. `input_edges` holds flattened [`crate::InputEdge`] rows.
     /// `encode_in` writes `seqsigwit` for that row.
-    pub fn put_tx_pins_encoded<P: crate::tx_table::PackedCreate>(
+    pub fn put_tx_pins_encoded<P: crate::tx_table::PackedCreate + Sync>(
         &self,
         pins: &[&P],
         index: bool,
         txstat: &[crate::txstat::TxStatRow],
         header_ranges: &[(Fk, Fk, u32)],
-        input_edges: &[Vec<crate::input::InputEdge>],
+        input_edges: &crate::input::FlatInputEdges,
         est_seqsigwit: usize,
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
+        encode_in: impl Fn(usize, &mut Vec<u8>) + Sync,
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         self.txs.put_pins_encoded(
             pins,
@@ -1689,6 +1689,24 @@ impl Store {
         txids: &[[u8; 32]],
     ) -> Result<Vec<crate::tx_table::TxidFkRange>, StoreError> {
         self.get_fk_by_txid_batch_mode(txids, TxidResolveMode::TipOnly)
+    }
+
+    /// TipOnly batch head resolve returning only connected `create_fk`s (skips
+    /// `create.loc`). Used by BIP30 duplicate checks.
+    pub fn get_fk_only_by_txid_batch(
+        &self,
+        txids: &[[u8; 32]],
+    ) -> Result<Vec<crate::head_resolve_denserels::TxidFk>, StoreError> {
+        let t_fence = std::time::Instant::now();
+        let fence = self.fence().clone();
+        crate::head_resolve_stats::add_probe(t_fence.elapsed().as_nanos() as u64);
+        crate::head_resolve_denserels::resolve_fk_only_batch_cancellable(
+            &self.txs,
+            txids,
+            Some(&fence),
+            true,
+            &|| false,
+        )
     }
 
     /// Batch resolve with explicit mode (RPC may use [`TxidResolveMode::TipThenAny`]).
@@ -2779,6 +2797,38 @@ impl Store {
         crate::spend_durable::SpendDurable::new(annotated, durable).store(self.path())
     }
 
+    /// True when every Class C array table is backed by the RAM tier (no fd-only
+    /// spills). Used by IBD tip-flush pacing: only RAM-tier Class C writes stay
+    /// off disk until `flush_class_c_tip`.
+    pub fn class_c_all_in_ram(&self) -> bool {
+        !self.confirmed.arr.is_fd_only()
+            && !self.header_txs.first.is_fd_only()
+            && !self.header_txs.count.is_fd_only()
+    }
+
+    fn flush_class_c_tip_inner(&self) -> Result<(Option<Height>, bool), StoreError> {
+        self.txs.sync_class_a_data()?;
+        let need_header_fk = self
+            .confirmed
+            .max_header_fk()
+            .max(self.header_txs.first.len())
+            .min(self.headers.count());
+        self.headers.flush_through(need_header_fk)?;
+        // One mark for the four Class C files, then tip_seal. Confirmed is
+        // last in the persist order so a kill cannot advance tip first.
+        {
+            let _write = self.header_txs.write_guard();
+            flush_class_c_tables(&[
+                &self.strong_tx.table,
+                &self.header_txs.first,
+                &self.header_txs.count,
+                &self.confirmed.arr,
+            ])?;
+        }
+        let published = self.publish_tip_seal()?;
+        Ok((self.confirmed.tip_height(), published))
+    }
+
     /// Full Class C **connect** barrier: Class A `sync_data`, the pre-tip
     /// tables, then `confirmed[]` last, then the soft
     /// [`crate::integrity::TIP_SEAL_NAME`].
@@ -2796,24 +2846,12 @@ impl Store {
     /// every uncommitted in-memory body, including `loadq` and the
     /// process-local body queue; restart re-downloads them.
     ///
-    /// The tip this call sealed, `None` for an empty chain. After a failed
-    /// Class A write or sync, the latch fails this call.
+    /// The tip this call sealed, `None` for an empty chain or when the tip
+    /// header could not be read to publish `tip_seal`. After a failed Class A
+    /// write or sync, the latch fails this call.
     pub fn flush_class_c_tip(&self) -> Result<Option<Height>, StoreError> {
-        self.txs.sync_class_a_data()?;
-        self.headers.flush()?;
-        // One mark for the four Class C files, then tip_seal. Confirmed is
-        // last in the persist order so a kill cannot advance tip first.
-        {
-            let _write = self.header_txs.write_guard();
-            flush_class_c_tables(&[
-                &self.strong_tx.table,
-                &self.header_txs.first,
-                &self.header_txs.count,
-                &self.confirmed.arr,
-            ])?;
-        }
-        self.publish_tip_seal()?;
-        Ok(self.confirmed.tip_height())
+        let (tip, published) = self.flush_class_c_tip_inner()?;
+        Ok(if published { tip } else { None })
     }
 
     /// Flush only `confirmed[]` (tip length / tip header map).
@@ -2866,7 +2904,7 @@ impl Store {
     /// 4. One dense snapshot of the open `tx.head` tail. Not [`Self::flush`],
     ///    which fsyncs every Class A body. Without it open rebuilds that tail
     ///    from `txid.body`, so its error is logged and not returned.
-    pub fn flush_for_shutdown(&self, seal_tip: bool) -> Result<(), StoreError> {
+    pub fn flush_for_shutdown(&self, seal_tip: bool) -> ShutdownFlush {
         let t0 = std::time::Instant::now();
         let mut first = None;
         let mut step = |what: &str, done: Result<(), StoreError>| match done {
@@ -2883,14 +2921,36 @@ impl Store {
         let headers = self.headers.flush();
         let headers_synced = headers.is_ok();
         step("headers", headers);
-        if seal_tip && headers_synced {
-            step("tip seal", self.flush_class_c_tip().map(|_| ()));
+        let tip_seal = if seal_tip && headers_synced {
+            match self.flush_class_c_tip_inner() {
+                Ok((landed, true)) => {
+                    step("tip seal", Ok(()));
+                    ShutdownTipSeal::Landed(landed)
+                }
+                Ok((Some(tip), false)) => {
+                    rbitcoin_log::warn!(
+                        "store: shutdown flush — tip seal unpublished for height {} \
+                         (tip header unreadable); the next start resumes from the previous seal",
+                        tip.0
+                    );
+                    ShutdownTipSeal::Skipped
+                }
+                Ok((None, false)) => {
+                    step("tip seal", Ok(()));
+                    ShutdownTipSeal::Landed(None)
+                }
+                Err(e) => {
+                    step("tip seal", Err(e));
+                    ShutdownTipSeal::Failed
+                }
+            }
         } else {
             rbitcoin_log::warn!(
                 "store: shutdown flush — tip seal skipped; the next start resumes \
                  from the last seal"
             );
-        }
+            ShutdownTipSeal::Skipped
+        };
         let spenders = self.spenders.flush_async();
         step("Class A writeback", self.txs.flush_async().and(spenders));
         // Open rebuilds the tail from `txid.body`, so a failure is only logged.
@@ -2901,8 +2961,29 @@ impl Store {
             ),
             Err(e) => rbitcoin_log::warn!("store: shutdown flush — tx.head snapshot failed: {e}"),
         }
-        first.map_or(Ok(()), Err)
+        ShutdownFlush {
+            tip_seal,
+            result: first.map_or(Ok(()), Err),
+        }
     }
+}
+
+/// Outcome of the Class C tip-seal step in [`Store::flush_for_shutdown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownTipSeal {
+    /// Tip sealing was skipped (unsealable caller state or failed `headers.flush()`).
+    Skipped,
+    /// `flush_class_c_tip()` succeeded and landed `Option<Height>` on disk.
+    Landed(Option<Height>),
+    /// `flush_class_c_tip()` ran and returned an error.
+    Failed,
+}
+
+/// Outcome of [`Store::flush_for_shutdown`]: the tip-seal state plus the first
+/// error across all shutdown steps.
+pub struct ShutdownFlush {
+    pub tip_seal: ShutdownTipSeal,
+    pub result: Result<(), StoreError>,
 }
 
 /// Highest create any durable `header_txs` range names (`0` for none).

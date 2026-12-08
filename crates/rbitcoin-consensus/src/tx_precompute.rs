@@ -6,9 +6,10 @@
 //! when prevouts exist.
 
 use bitcoin::consensus::encode::{Encodable, VarInt};
-use bitcoin::hashes::{sha256, sha256d, Hash, HashEngine};
-use bitcoin::{Script, Transaction, TxOut};
+use bitcoin::hashes::Hash as _;
+use bitcoin::{Transaction, TxOut};
 use rbitcoin_primitives::script_sigop_count;
+use rbitcoin_primitives::sha256::{sha256_32, sha256d, Sha256Engine};
 use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -153,26 +154,22 @@ fn pack_precompute(connect: TxConnectPrecompute, mids: Option<[[u8; 32]; 3]>) ->
 }
 
 struct MidEngines {
-    prev: sha256::HashEngine,
-    seq: sha256::HashEngine,
-    out: sha256::HashEngine,
+    prev: Sha256Engine,
+    seq: Sha256Engine,
+    out: Sha256Engine,
 }
 
 impl MidEngines {
     fn new() -> Self {
         Self {
-            prev: sha256::Hash::engine(),
-            seq: sha256::Hash::engine(),
-            out: sha256::Hash::engine(),
+            prev: Sha256Engine::new(),
+            seq: Sha256Engine::new(),
+            out: Sha256Engine::new(),
         }
     }
 
     fn finish(self) -> [[u8; 32]; 3] {
-        [
-            sha256::Hash::from_engine(self.prev).to_byte_array(),
-            sha256::Hash::from_engine(self.seq).to_byte_array(),
-            sha256::Hash::from_engine(self.out).to_byte_array(),
-        ]
+        [self.prev.finish(), self.seq.finish(), self.out.finish()]
     }
 }
 
@@ -196,7 +193,7 @@ impl TxPrecompute {
     pub fn from_tx_wire(tx: &Transaction, wire: &[u8], sighash: bool) -> Option<Self> {
         let has_witness = uses_segwit_serialization(tx);
         let sighash = sighash && has_witness && !tx.is_coinbase();
-        let wtxid = sha256d::Hash::hash(wire).to_byte_array();
+        let wtxid = sha256d(wire);
         let (txid, base_size, mids) = if has_witness && !flag_zero_tx(tx, wire) {
             let spans = witness_wire(tx, wire)?;
             if sighash {
@@ -238,44 +235,48 @@ impl TxPrecompute {
             return Self::from_tx_legacy_one_engine(tx);
         }
 
-        let mut txid_eng = sha256d::Hash::engine();
-        let mut wtxid_eng = sha256d::Hash::engine();
+        let mut txid_eng = Sha256Engine::new();
+        let mut wtxid_eng = Sha256Engine::new();
         let mut mids = sighash.then(MidEngines::new);
         let mut base_size = 0usize;
         let mut total_size = 0usize;
         let mut sigops = 0u64;
         let mut out_sum = 0u64;
 
-        base_size += enc(&mut txid_eng, &tx.version);
-        total_size += enc(&mut wtxid_eng, &tx.version);
-        total_size += enc(&mut wtxid_eng, &0u8);
-        total_size += enc(&mut wtxid_eng, &1u8);
+        base_size += enc_sha(&mut txid_eng, &tx.version);
+        total_size += enc_sha(&mut wtxid_eng, &tx.version);
+        total_size += enc_sha(&mut wtxid_eng, &0u8);
+        total_size += enc_sha(&mut wtxid_eng, &1u8);
 
         let n_in = VarInt(tx.input.len() as u64);
-        base_size += enc(&mut txid_eng, &n_in);
-        total_size += enc(&mut wtxid_eng, &n_in);
+        base_size += enc_sha(&mut txid_eng, &n_in);
+        total_size += enc_sha(&mut wtxid_eng, &n_in);
         for txin in &tx.input {
-            base_size += enc(&mut txid_eng, &txin.previous_output);
-            total_size += enc(&mut wtxid_eng, &txin.previous_output);
-            base_size += enc(&mut txid_eng, &txin.script_sig);
-            total_size += enc(&mut wtxid_eng, &txin.script_sig);
+            base_size += enc_sha(&mut txid_eng, &txin.previous_output);
+            total_size += enc_sha(&mut wtxid_eng, &txin.previous_output);
+            base_size += enc_sha(&mut txid_eng, &txin.script_sig);
+            total_size += enc_sha(&mut wtxid_eng, &txin.script_sig);
             sigops = sigops.saturating_add(script_sigop_count(txin.script_sig.as_bytes(), false));
-            base_size += enc(&mut txid_eng, &txin.sequence);
-            total_size += enc(&mut wtxid_eng, &txin.sequence);
+            base_size += enc_sha(&mut txid_eng, &txin.sequence);
+            total_size += enc_sha(&mut wtxid_eng, &txin.sequence);
             if let Some(e) = mids.as_mut() {
-                let _ = txin.previous_output.consensus_encode(&mut e.prev);
-                let _ = txin.sequence.consensus_encode(&mut e.seq);
+                e.prev.input(txin.previous_output.txid.as_byte_array());
+                e.prev.input(&txin.previous_output.vout.to_le_bytes());
+                e.seq.input(&txin.sequence.to_consensus_u32().to_le_bytes());
             }
         }
 
         let n_out = VarInt(tx.output.len() as u64);
-        base_size += enc(&mut txid_eng, &n_out);
-        total_size += enc(&mut wtxid_eng, &n_out);
+        base_size += enc_sha(&mut txid_eng, &n_out);
+        total_size += enc_sha(&mut wtxid_eng, &n_out);
         for txout in &tx.output {
-            base_size += enc(&mut txid_eng, txout);
-            total_size += enc(&mut wtxid_eng, txout);
+            base_size += enc_sha(&mut txid_eng, txout);
+            total_size += enc_sha(&mut wtxid_eng, txout);
             if let Some(e) = mids.as_mut() {
-                let _ = txout.consensus_encode(&mut e.out);
+                let spk = txout.script_pubkey.as_bytes();
+                e.out.input(&txout.value.to_sat().to_le_bytes());
+                e.out.input_compact_size(spk.len() as u64);
+                e.out.input(spk);
             }
             sigops =
                 sigops.saturating_add(script_sigop_count(txout.script_pubkey.as_bytes(), false));
@@ -284,16 +285,16 @@ impl TxPrecompute {
         }
 
         for txin in &tx.input {
-            total_size += enc(&mut wtxid_eng, &txin.witness);
+            total_size += enc_sha(&mut wtxid_eng, &txin.witness);
         }
 
-        base_size += enc(&mut txid_eng, &tx.lock_time);
-        total_size += enc(&mut wtxid_eng, &tx.lock_time);
+        base_size += enc_sha(&mut txid_eng, &tx.lock_time);
+        total_size += enc_sha(&mut wtxid_eng, &tx.lock_time);
 
         pack_precompute(
             TxConnectPrecompute {
-                txid: sha256d::Hash::from_engine(txid_eng).to_byte_array(),
-                wtxid: sha256d::Hash::from_engine(wtxid_eng).to_byte_array(),
+                txid: txid_eng.finish_double(),
+                wtxid: wtxid_eng.finish_double(),
                 base_size,
                 total_size,
                 sigops,
@@ -307,30 +308,30 @@ impl TxPrecompute {
     /// Non-witness tx: stripped == wire, so one SHA256d engine (wtxid = txid).
     #[doc(hidden)]
     pub fn from_tx_legacy_one_engine(tx: &Transaction) -> Self {
-        let mut eng = sha256d::Hash::engine();
+        let mut eng = Sha256Engine::new();
         let mut base_size = 0usize;
         let mut sigops = 0u64;
         let mut out_sum = 0u64;
 
-        base_size += enc(&mut eng, &tx.version);
+        base_size += enc_sha(&mut eng, &tx.version);
         let n_in = VarInt(tx.input.len() as u64);
-        base_size += enc(&mut eng, &n_in);
+        base_size += enc_sha(&mut eng, &n_in);
         for txin in &tx.input {
-            base_size += enc(&mut eng, &txin.previous_output);
-            base_size += enc(&mut eng, &txin.script_sig);
+            base_size += enc_sha(&mut eng, &txin.previous_output);
+            base_size += enc_sha(&mut eng, &txin.script_sig);
             sigops = sigops.saturating_add(script_sigop_count(txin.script_sig.as_bytes(), false));
-            base_size += enc(&mut eng, &txin.sequence);
+            base_size += enc_sha(&mut eng, &txin.sequence);
         }
         let n_out = VarInt(tx.output.len() as u64);
-        base_size += enc(&mut eng, &n_out);
+        base_size += enc_sha(&mut eng, &n_out);
         for txout in &tx.output {
-            base_size += enc(&mut eng, txout);
+            base_size += enc_sha(&mut eng, txout);
             sigops =
                 sigops.saturating_add(script_sigop_count(txout.script_pubkey.as_bytes(), false));
             out_sum = out_sum.saturating_add(txout.value.to_sat());
         }
-        base_size += enc(&mut eng, &tx.lock_time);
-        let txid = sha256d::Hash::from_engine(eng).to_byte_array();
+        base_size += enc_sha(&mut eng, &tx.lock_time);
+        let txid = eng.finish_double();
         pack_precompute(
             TxConnectPrecompute {
                 txid,
@@ -408,20 +409,31 @@ impl TxScriptPrecompute {
     pub fn finish_spent_parts<'a>(
         &mut self,
         inputs: impl IntoIterator<Item = crate::block::InputIndex>,
-        mut parts: impl FnMut(crate::block::InputIndex) -> Option<(i64, &'a [u8])>,
+        parts: impl FnMut(crate::block::InputIndex) -> Option<(i64, &'a [u8])>,
     ) -> bool {
-        let mut enc_amt = sha256::Hash::engine();
-        let mut enc_spk = sha256::Hash::engine();
-        for i in inputs {
-            let Some((value, script)) = parts(i) else {
-                return false;
-            };
-            let _ = (value as u64).consensus_encode(&mut enc_amt);
-            let _ = Script::from_bytes(script).consensus_encode(&mut enc_spk);
-        }
-        self.sha_amounts = Some(sha256::Hash::from_engine(enc_amt).to_byte_array());
-        self.sha_scriptpubkeys = Some(sha256::Hash::from_engine(enc_spk).to_byte_array());
+        let Some([amounts, scripts]) = Self::hash_spent_parts(inputs, parts) else {
+            return false;
+        };
+        self.sha_amounts = Some(amounts);
+        self.sha_scriptpubkeys = Some(scripts);
         true
+    }
+
+    /// Compute `[sha_amounts, sha_scriptpubkeys]` directly without mutating or cloning `self`.
+    #[doc(hidden)]
+    pub fn hash_spent_parts<'a>(
+        inputs: impl IntoIterator<Item = crate::block::InputIndex>,
+        mut parts: impl FnMut(crate::block::InputIndex) -> Option<(i64, &'a [u8])>,
+    ) -> Option<[[u8; 32]; 2]> {
+        let mut enc_amt = Sha256Engine::new();
+        let mut enc_spk = Sha256Engine::new();
+        for i in inputs {
+            let (value, script) = parts(i)?;
+            enc_amt.input(&(value as u64).to_le_bytes());
+            enc_spk.input_compact_size(script.len() as u64);
+            enc_spk.input(script);
+        }
+        Some([enc_amt.finish(), enc_spk.finish()])
     }
 }
 
@@ -522,12 +534,12 @@ pub fn witness_wire<'a>(tx: &Transaction, wire: &'a [u8]) -> Option<WitnessWire<
 
 #[doc(hidden)]
 pub fn hash_witness_txid(spans: &WitnessWire<'_>) -> [u8; 32] {
-    let mut eng = sha256d::Hash::engine();
+    let mut eng = Sha256Engine::new();
     eng.input(spans.version);
     eng.input(spans.vin);
     eng.input(spans.vout);
     eng.input(spans.locktime);
-    sha256d::Hash::from_engine(eng).to_byte_array()
+    eng.finish_double()
 }
 
 /// Legacy layout: `version || vin || vout || locktime` covering all of `wire`.
@@ -575,10 +587,10 @@ pub fn hash_wire_sighash(
     tx: &Transaction,
     spans: &WitnessWire<'_>,
 ) -> Option<([u8; 32], SighashMidstates)> {
-    let mut txid_eng = sha256d::Hash::engine();
-    let mut sha_prev = sha256::Hash::engine();
-    let mut sha_seq = sha256::Hash::engine();
-    let mut sha_out = sha256::Hash::engine();
+    let mut txid_eng = Sha256Engine::new();
+    let mut sha_prev = Sha256Engine::new();
+    let mut sha_seq = Sha256Engine::new();
+    let mut sha_out = Sha256Engine::new();
     txid_eng.input(spans.version);
     let n_in = VarInt(tx.input.len() as u64).size();
     txid_eng.input(spans.vin.get(..n_in)?);
@@ -601,12 +613,8 @@ pub fn hash_wire_sighash(
     sha_out.input(outs);
     txid_eng.input(spans.locktime);
     Some((
-        sha256d::Hash::from_engine(txid_eng).to_byte_array(),
-        [
-            sha256::Hash::from_engine(sha_prev).to_byte_array(),
-            sha256::Hash::from_engine(sha_seq).to_byte_array(),
-            sha256::Hash::from_engine(sha_out).to_byte_array(),
-        ],
+        txid_eng.finish_double(),
+        [sha_prev.finish(), sha_seq.finish(), sha_out.finish()],
     ))
 }
 
@@ -622,21 +630,21 @@ pub fn sigops_and_out_sum(tx: &Transaction) -> (u64, u64) {
 
 #[doc(hidden)]
 pub fn sighash_midstates(tx: &Transaction) -> [[u8; 32]; 3] {
-    let mut sha_prev = sha256::Hash::engine();
-    let mut sha_seq = sha256::Hash::engine();
-    let mut sha_out = sha256::Hash::engine();
+    let mut sha_prev = Sha256Engine::new();
+    let mut sha_seq = Sha256Engine::new();
+    let mut sha_out = Sha256Engine::new();
     for txin in &tx.input {
-        let _ = txin.previous_output.consensus_encode(&mut sha_prev);
-        let _ = txin.sequence.consensus_encode(&mut sha_seq);
+        sha_prev.input(txin.previous_output.txid.as_byte_array());
+        sha_prev.input(&txin.previous_output.vout.to_le_bytes());
+        sha_seq.input(&txin.sequence.to_consensus_u32().to_le_bytes());
     }
     for txout in &tx.output {
-        let _ = txout.consensus_encode(&mut sha_out);
+        let spk = txout.script_pubkey.as_bytes();
+        sha_out.input(&txout.value.to_sat().to_le_bytes());
+        sha_out.input_compact_size(spk.len() as u64);
+        sha_out.input(spk);
     }
-    [
-        sha256::Hash::from_engine(sha_prev).to_byte_array(),
-        sha256::Hash::from_engine(sha_seq).to_byte_array(),
-        sha256::Hash::from_engine(sha_out).to_byte_array(),
-    ]
+    [sha_prev.finish(), sha_seq.finish(), sha_out.finish()]
 }
 
 /// A consensus-serialized tx is at least 10 bytes (version, two compact sizes, locktime).
@@ -722,11 +730,16 @@ pub fn enc(w: &mut impl bitcoin::io::Write, v: &impl Encodable) -> usize {
     v.consensus_encode(w).expect("hash engines do not error")
 }
 
+#[inline]
+fn enc_sha(eng: &mut Sha256Engine, v: &impl Encodable) -> usize {
+    v.consensus_encode(&mut bitcoin::io::FromStd::new(eng))
+        .expect("hash engines do not error")
+}
+
 #[doc(hidden)]
+#[inline]
 pub fn sha256_again(single: &[u8; 32]) -> [u8; 32] {
-    sha256::Hash::from_byte_array(*single)
-        .hash_again()
-        .to_byte_array()
+    sha256_32(single)
 }
 
 /// BIP143/341 common midstates are used only by a non-coinbase segwit transaction.

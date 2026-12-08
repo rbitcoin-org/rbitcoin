@@ -1089,6 +1089,18 @@ pub fn require_full_cqe(res: i32, want: usize, path: &Path) -> Result<(), StoreE
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static FAIL_TL_OPEN_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Force the next thread-local ring open on this thread to fail once (tests).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_fail_tl_open_once() {
+    FAIL_TL_OPEN_ONCE.with(|f| f.set(true));
+}
+
 /// Run `f` with this **OS thread's** long-lived io_uring session.
 ///
 /// - Opens once on first use; reopens only if `min_entries` exceeds the current
@@ -1147,6 +1159,10 @@ pub fn with_thread_local<R>(
                         drop(old);
                     }
                     let open_n = min_entries.max(DEFAULT_ENTRIES);
+                    #[cfg(debug_assertions)]
+                    if FAIL_TL_OPEN_ONCE.with(|f| f.replace(false)) {
+                        return Err(StoreError::Unavailable);
+                    }
                     *slot = Some(UringSession::try_open(open_n)?);
                 }
                 let session = slot.as_mut().expect("session just ensured");

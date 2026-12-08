@@ -1361,7 +1361,7 @@ fn a_failed_shutdown_step_still_syncs_a_dirty_scripthash_index() {
             arm(pick(&s), 1);
         }
         rbitcoin_log::capture_logs(true);
-        let flushed = s.flush_for_shutdown(seal);
+        let flushed = s.flush_for_shutdown(seal).result;
         let lines = rbitcoin_log::take_logs();
         rbitcoin_log::capture_logs(false);
         assert_eq!(flushed.is_err(), seal, "{name}: only a failed step errs");
@@ -2103,4 +2103,35 @@ fn tip_revalidate_report_is_clean_cells() {
         ..TipRevalidateReport::default()
     };
     assert!(!bodies.is_clean());
+}
+
+/// If the tip header cannot be read during `flush_for_shutdown`, `publish_tip_seal`
+/// leaves the prior on-disk `tip_seal` intact, so `flush_for_shutdown` must not
+/// report `ShutdownTipSeal::Landed(Some(tip))` for the unpublished height.
+#[test]
+fn flush_for_shutdown_does_not_report_landed_when_tip_seal_unpublished() {
+    let dir = tmp();
+    let s = Store::create_tiny(&dir).unwrap();
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let g = hdr(Fk::NULL, [0u8; 32], 0);
+    let g_fk = s.put_header(&g).unwrap();
+    s.confirmed.set(&write, Height(0), g_fk).unwrap();
+    assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
+    assert_eq!(TipSeal::load(s.path()).unwrap().unwrap().tip_height, 0);
+
+    // Advance confirmed[] to a missing header FK so `publish_tip_seal` skips writing.
+    s.confirmed.set(&write, Height(1), Fk(999)).unwrap();
+    let flushed = s.flush_for_shutdown(true);
+    flushed.result.unwrap();
+    assert_eq!(
+        flushed.tip_seal,
+        rbitcoin_store::store::ShutdownTipSeal::Skipped,
+        "unpublished tip seal must not be reported as ShutdownTipSeal::Landed"
+    );
+    assert_eq!(
+        TipSeal::load(s.path()).unwrap().unwrap().tip_height,
+        0,
+        "on-disk tip_seal must still name height 0"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

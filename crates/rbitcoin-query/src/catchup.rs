@@ -119,6 +119,7 @@ impl Query {
     pub fn enter_direct_index_mode_sh(&self, shindex: bool) -> Result<(), QueryError> {
         self.set_sh_index_enabled(shindex);
         self.set_index_mode(IndexMode::Direct);
+        self.reset_ibd_tip_flush_pace();
         self.set_spend_index(true);
         self.set_tx_index(true);
         self.drop_legacy_catchup_artifacts()?;
@@ -144,6 +145,7 @@ impl Query {
     /// use Class A + spends only.
     pub fn enter_tip_index_mode(&self) {
         self.set_index_mode(IndexMode::Tip);
+        self.reset_ibd_tip_flush_pace();
         self.set_spend_index(true);
         self.set_tx_index(true);
     }

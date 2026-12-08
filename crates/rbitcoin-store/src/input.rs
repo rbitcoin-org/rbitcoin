@@ -86,6 +86,46 @@ pub struct Input {
     pub body_end: AtomicU64,
 }
 
+/// Flattened per-tx [`InputEdge`] batch (two buffers per batch instead of one
+/// `Vec<InputEdge>` allocation per transaction).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlatInputEdges {
+    pub counts: Vec<u16>,
+    pub edges: Vec<InputEdge>,
+}
+
+impl FlatInputEdges {
+    pub fn with_capacity(txs: usize, edges: usize) -> Self {
+        Self {
+            counts: Vec::with_capacity(txs),
+            edges: Vec::with_capacity(edges),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    /// Validate that `edges.len()` matches `counts.iter().sum()` and every edge
+    /// satisfies its packed bit-width invariants.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        let expected_edges: usize = self.counts.iter().map(|&n| usize::from(n)).sum();
+        if expected_edges != self.edges.len() {
+            return Err(StoreError::Corrupt("input edge flat batch length"));
+        }
+        for &edge in &self.edges {
+            edge.pack()?;
+        }
+        Ok(())
+    }
+}
+
 impl Input {
     pub fn flush(&self) -> Result<(), StoreError> {
         self.loc.flush()?;
@@ -278,6 +318,11 @@ impl Input {
         self.write_rows(txs, true)
     }
 
+    /// Append flattened per-tx input edge rows without per-tx `Vec` allocations.
+    pub fn append_flat(&self, batch: &FlatInputEdges) -> Result<(), StoreError> {
+        self.write_packed(&batch.counts, &batch.edges, true)
+    }
+
     /// [`Self::append`] that moves only the RAM lengths. Readers see the rows.
     /// The headers keep their durable lengths until [`Self::publish_staged`].
     ///
@@ -307,6 +352,82 @@ impl Input {
     }
 
     fn write_rows(&self, txs: &[Vec<InputEdge>], publish: bool) -> Result<(), StoreError> {
+        if txs.is_empty() {
+            return Ok(());
+        }
+        let total: usize = txs.iter().map(Vec::len).sum();
+        let mut counts = Vec::with_capacity(txs.len());
+        let mut edges = Vec::with_capacity(total);
+        for row in txs {
+            let n = u16::try_from(row.len()).map_err(|_| StoreError::Corrupt("input n_in"))?;
+            counts.push(n);
+            edges.extend_from_slice(row);
+        }
+        self.write_packed(&counts, &edges, publish)
+    }
+
+    fn pack_edges_bytes(edges: &[InputEdge]) -> Result<Vec<u8>, StoreError> {
+        const PAR_EDGE_THRESHOLD: usize = 8192;
+        let total_body_bytes = edges.len() * REC_LEN as usize;
+        let par_slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
+        if edges.len() < PAR_EDGE_THRESHOLD || par_slots <= 1 {
+            let mut body_bytes = Vec::with_capacity(total_body_bytes);
+            for edge in edges {
+                body_bytes.extend_from_slice(&edge.pack()?);
+            }
+            return Ok(body_bytes);
+        }
+        let step = edges.len().div_ceil(par_slots);
+        let active = edges.len().div_ceil(step);
+        let mut body_bytes = vec![0u8; total_body_bytes];
+        let mut rest = body_bytes.as_mut_slice();
+        let mut dst_slices: Vec<std::sync::Mutex<Option<&mut [u8]>>> = Vec::with_capacity(active);
+        let mut errs: Vec<std::sync::Mutex<Option<StoreError>>> = Vec::with_capacity(active);
+        for c in 0..active {
+            let lo = c * step;
+            let n_c = (lo + step).min(edges.len()) - lo;
+            let (head, tail) = rest.split_at_mut(n_c * REC_LEN as usize);
+            dst_slices.push(std::sync::Mutex::new(Some(head)));
+            errs.push(std::sync::Mutex::new(None));
+            rest = tail;
+        }
+        rbitcoin_primitives::aux_pool::for_each_index(active, |c| {
+            let lo = c * step;
+            let hi = (lo + step).min(edges.len());
+            let Some(dst) = dst_slices[c]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            else {
+                return;
+            };
+            for (local_i, edge) in edges[lo..hi].iter().enumerate() {
+                match edge.pack() {
+                    Ok(packed) => {
+                        let off = local_i * REC_LEN as usize;
+                        dst[off..off + REC_LEN as usize].copy_from_slice(&packed);
+                    }
+                    Err(e) => {
+                        *errs[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                        return;
+                    }
+                }
+            }
+        });
+        for err in errs {
+            if let Some(e) = err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(e);
+            }
+        }
+        Ok(body_bytes)
+    }
+
+    fn write_packed(
+        &self,
+        counts: &[u16],
+        edges: &[InputEdge],
+        publish: bool,
+    ) -> Result<(), StoreError> {
         let put = |file: &TableFile, at: u64, bytes: &[u8]| -> Result<(), StoreError> {
             if publish {
                 return file.write_at(at, bytes);
@@ -316,29 +437,26 @@ impl Input {
             let _ = file.publish_end(at + bytes.len() as u64, false);
             Ok(())
         };
-        if txs.is_empty() {
+        let expected_edges: usize = counts.iter().map(|&n| usize::from(n)).sum();
+        if expected_edges != edges.len() {
+            return Err(StoreError::Corrupt("input edge flat batch length"));
+        }
+        if counts.is_empty() {
             return Ok(());
         }
         let base = self.count.load(Ordering::Acquire);
-        let mut loc_bytes = Vec::with_capacity(txs.len() * 2);
-        let mut body_bytes = Vec::new();
+        let mut loc_bytes = Vec::with_capacity(counts.len() * 2);
         let mut new_offs: Vec<(u64, u64)> = Vec::new();
         let mut body_at = self.body_end.load(Ordering::Acquire);
-        for (i, edges) in txs.iter().enumerate() {
-            if edges.len() > usize::from(u16::MAX) {
-                return Err(StoreError::Corrupt("input n_in"));
-            }
-            let n_in = edges.len() as u16;
+        for (i, &n_in) in counts.iter().enumerate() {
             let fk = base + 1 + i as u64;
             loc_bytes.extend_from_slice(&n_in.to_le_bytes());
-            for edge in edges {
-                body_bytes.extend_from_slice(&edge.pack()?);
-            }
             body_at = body_at.saturating_add(u64::from(n_in) * REC_LEN);
             if fk.is_multiple_of(LOC_WINDOW) {
                 new_offs.push((fk / LOC_WINDOW - 1, body_at));
             }
         }
+        let body_bytes = Self::pack_edges_bytes(edges)?;
         let loc_at = FILE_HEADER_LEN as u64 + base * LOC_SLOT;
         // Body before the locator. A failed body write leaves the previous
         // prefix. Open cuts a body that ran ahead of a short locator.
@@ -369,7 +487,8 @@ impl Input {
             }
         }
         self.body_end.store(body_at, Ordering::Release);
-        self.count.store(base + txs.len() as u64, Ordering::Release);
+        self.count
+            .store(base + counts.len() as u64, Ordering::Release);
         Ok(())
     }
 

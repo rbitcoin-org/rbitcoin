@@ -1527,6 +1527,9 @@ pub fn take_confirm_events(
                     deferred.push(item);
                 }
             }
+            super::confirm::ConfirmEvent::TipFlushFailed { err } => {
+                st.halt = Some(err);
+            }
         }
     }
     let quiesce = std::mem::replace(&mut st.confirm_quiesce, super::state::ConfirmQuiesce::Live);
@@ -1803,7 +1806,7 @@ fn apply_soft_wire_reject(
     }
     clear_hash_inflight(&mut st.slots, &mut st.inflight, hash);
     if let Some(q) = query {
-        let _ = q.block_queue_dequeue_height(height);
+        let _ = q.block_queue_dequeue_if_hash(height, hash.to_byte_array());
     }
     let item = DeferredArchivedClear {
         height,
@@ -2228,7 +2231,7 @@ pub fn apply_consensus_invalid_reject(
     hub: Option<&rbitcoin_net::chain::ChainHub>,
 ) {
     if let Some(q) = query {
-        let _ = q.block_queue_dequeue_height(height);
+        let _ = q.block_queue_dequeue_if_hash(height, hash.to_byte_array());
     }
     st.body.mark_rejected(hash);
     st.reorg.invalid.mark(hash.to_byte_array());

@@ -2,8 +2,7 @@ use crate::error::StoreError;
 use crate::file::{self, TableFile, FILE_HEADER_LEN};
 use crate::hashhead::{initial_slots_for, HashHead, HeadScale};
 use crate::page_guard;
-use bitcoin_hashes::{sha256, Hash, HashEngine};
-use rbitcoin_primitives::{bytes, le_i32, le_u32, le_u64, Fk, TableKind};
+use rbitcoin_primitives::{bytes, le_i32, le_u32, le_u64, sha256, Fk, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
@@ -27,6 +26,10 @@ mod flush_hold {
             return;
         };
         hold.wait_while_set();
+    }
+
+    pub(super) fn is_armed() -> bool {
+        HOLD.with(|slot| slot.borrow().is_some())
     }
 }
 
@@ -126,12 +129,7 @@ pub fn block_header_hash(
     ser[68..72].copy_from_slice(&timestamp.to_le_bytes());
     ser[72..76].copy_from_slice(&bits.to_le_bytes());
     ser[76..80].copy_from_slice(&nonce.to_le_bytes());
-    let mut eng = sha256::HashEngine::default();
-    eng.input(&ser);
-    let mid = sha256::Hash::from_engine(eng);
-    let mut eng2 = sha256::HashEngine::default();
-    eng2.input(mid.as_byte_array());
-    sha256::Hash::from_engine(eng2).to_byte_array()
+    sha256::sha256d(&ser)
 }
 
 /// `header.head` plus overflow gens `header.head.g1`, `header.head.g2`, …
@@ -297,6 +295,8 @@ pub struct HeaderTable {
     pub body: TableFile,
     pub head: HeaderHead,
     pub count: std::sync::atomic::AtomicU64,
+    /// Highest header fk whose body + head are already synced on disk.
+    durable_count: std::sync::atomic::AtomicU64,
     /// Serializes check-then-put so two threads cannot both miss and both append
     /// the same full hash (I1 + I4).
     pub put_lock: Mutex<()>,
@@ -318,6 +318,7 @@ impl HeaderTable {
             body,
             head,
             count: std::sync::atomic::AtomicU64::new(0),
+            durable_count: std::sync::atomic::AtomicU64::new(0),
             put_lock: Mutex::new(()),
         })
     }
@@ -350,12 +351,16 @@ impl HeaderTable {
             body,
             head,
             count: std::sync::atomic::AtomicU64::new(count),
+            durable_count: std::sync::atomic::AtomicU64::new(0),
             put_lock: Mutex::new(()),
         };
         table.index_unindexed_tail()?;
         if body_marked {
             page_guard::clear_store_flag(dir, page_guard::HEADER_BODY_MARK)?;
         }
+        table
+            .durable_count
+            .store(count, std::sync::atomic::Ordering::Release);
         Ok(table)
     }
 
@@ -484,15 +489,16 @@ impl HeaderTable {
         self.body.refuse_if_poisoned()?;
         let mut out = Vec::with_capacity(recs.len());
         let mut fresh: Vec<(Fk, HeaderRecord)> = Vec::new();
-        let mut seen: Vec<([u8; 32], Fk)> = Vec::new();
+        let mut seen: std::collections::HashMap<[u8; 32], Fk> =
+            std::collections::HashMap::with_capacity(recs.len());
         let mut next = self.count.load(Ordering::Acquire);
         for rec in recs {
-            if let Some((_, fk)) = seen.iter().rev().find(|(h, _)| *h == rec.hash) {
-                out.push(*fk);
+            if let Some(&fk) = seen.get(&rec.hash) {
+                out.push(fk);
                 continue;
             }
             if let Some((fk, _)) = self.get_by_hash_unlocked(&rec.hash)? {
-                seen.push((rec.hash, fk));
+                seen.insert(rec.hash, fk);
                 out.push(fk);
                 continue;
             }
@@ -505,7 +511,7 @@ impl HeaderTable {
             let mut stored = rec.clone();
             stored.prev_fk = rec.prev_fk;
             fresh.push((fk, stored));
-            seen.push((rec.hash, fk));
+            seen.insert(rec.hash, fk);
             out.push(fk);
         }
         for chunk in fresh.chunks(TAIL_CHUNK as usize) {
@@ -552,8 +558,8 @@ impl HeaderTable {
             length_order: 0,
         }]);
         appended?;
-        self.count
-            .store(base.saturating_add(fresh.len() as u64), Ordering::Release);
+        let new_count = base.saturating_add(fresh.len() as u64);
+        self.count.store(new_count, Ordering::Release);
         if let Err(e) = self.head.insert_many(&head_entries) {
             self.body.poison();
             return Err(e);
@@ -561,6 +567,7 @@ impl HeaderTable {
         if first {
             page_guard::clear_store_flag(dir, page_guard::HEADER_BODY_MARK)?;
         }
+        self.durable_count.store(new_count, Ordering::Release);
         Ok(())
     }
 
@@ -570,6 +577,11 @@ impl HeaderTable {
         prev_fk: Fk,
         fresh: &[(Fk, HeaderRecord)],
     ) -> Result<HeaderRecord, StoreError> {
+        if let Some((fk, rec)) = fresh.last() {
+            if *fk == prev_fk {
+                return Ok(rec.clone());
+            }
+        }
         if let Some((_, rec)) = fresh.iter().rev().find(|(fk, _)| *fk == prev_fk) {
             return Ok(rec.clone());
         }
@@ -670,10 +682,51 @@ impl HeaderTable {
         self.count.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Highest header fk whose `header.body` and `header.head` are durable on disk.
+    pub fn durable_count(&self) -> u64 {
+        self.durable_count
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Ensure headers `1..=min_fk` are durable without blocking on `put_lock`
+    /// behind a concurrent future `ensure_batch` when those rows are already
+    /// synced by `append_chunk`.
+    pub fn flush_through(&self, min_fk: u64) -> Result<(), StoreError> {
+        #[cfg(debug_assertions)]
+        let hold_armed = flush_hold::is_armed();
+        #[cfg(not(debug_assertions))]
+        let hold_armed = false;
+        if !hold_armed
+            && !self.body.poisoned()
+            && min_fk
+                <= self
+                    .durable_count
+                    .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.flush()?;
+        self.body.refuse_if_poisoned()?;
+        if min_fk
+            > self
+                .durable_count
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     pub fn flush(&self) -> Result<(), StoreError> {
         let _g = self.put_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.body.flush()?;
         self.head.flush()?;
+        if !self.body.poisoned() {
+            self.durable_count.store(
+                self.count.load(std::sync::atomic::Ordering::Acquire),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         #[cfg(debug_assertions)]
         flush_hold::wait();
         Ok(())

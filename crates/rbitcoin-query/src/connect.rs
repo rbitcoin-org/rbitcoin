@@ -304,7 +304,7 @@ impl Query {
     /// then join an IBD tip flush that is still running.
     pub fn lock_tip_commit(&self) -> Result<std::sync::MutexGuard<'_, ()>, QueryError> {
         let commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
-        self.join_tip_flush()?;
+        self.join_inflight_tip_flush()?;
         Ok(commit)
     }
 
@@ -324,15 +324,15 @@ impl Query {
         if running {
             return None;
         }
-        if self.join_tip_flush().is_err() {
+        if self.join_inflight_tip_flush().is_err() {
             return None;
         }
         Some(commit)
     }
 
-    /// Wait for the IBD tip barrier. Its failure sticks: a failed `fsync` is
-    /// not retried, so every later commit fails until restart.
-    pub fn join_tip_flush(&self) -> Result<(), QueryError> {
+    /// Wait for an in-flight `rbtc-tip-flush` job (without sealing a deferred
+    /// paced tip). Its failure sticks: a failed `fsync` is not retried.
+    pub(crate) fn join_inflight_tip_flush(&self) -> Result<(), QueryError> {
         let mut state = self.tip_flush.lock().unwrap_or_else(|e| e.into_inner());
         let joined = match std::mem::take(&mut *state) {
             TipFlush::Idle => return Ok(()),
@@ -357,7 +357,10 @@ impl Query {
                         self.sealed_tip.landed(h);
                         Ok(())
                     }
-                    Ok(None) => Ok(()),
+                    Ok(None) if self.tip_height().is_none() => Ok(()),
+                    Ok(None) => Err(StoreError::Corrupt(
+                        "IBD tip seal unpublished: tip header unreadable",
+                    )),
                     Err(e) => Err(e),
                 }
             }
@@ -368,19 +371,134 @@ impl Query {
         joined
     }
 
+    /// Seal any paced-deferred Direct-IBD tip while the caller holds `tip_commit`.
+    fn seal_deferred_tip_in_commit(&self) -> Result<(), QueryError> {
+        self.join_inflight_tip_flush()?;
+        if !self.tip_flush_deferred.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.require_pruned_keep_spills()?;
+        let mut state = self.tip_flush.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(&*state, TipFlush::Failed) {
+            return Err(StoreError::io(
+                self.store.path(),
+                std::io::Error::other("an earlier IBD tip flush failed; restart the node"),
+            ));
+        }
+        match self.store.flush_class_c_tip() {
+            Ok(Some(h)) => {
+                self.tip_flush_deferred.store(false, Ordering::Release);
+                self.sealed_tip.landed(h);
+                *self
+                    .last_ibd_tip_flush
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                Ok(())
+            }
+            Ok(None) if self.tip_height().is_none() => {
+                self.tip_flush_deferred.store(false, Ordering::Release);
+                Ok(())
+            }
+            Ok(None) => Err(StoreError::Corrupt(
+                "deferred tip seal unpublished: tip header unreadable",
+            )),
+            Err(e) => {
+                *state = TipFlush::Failed;
+                Err(e)
+            }
+        }
+    }
+
+    /// True when Direct-IBD pacing deferred a Class C tip seal.
+    pub fn tip_flush_deferred(&self) -> bool {
+        self.tip_flush_deferred.load(Ordering::Acquire)
+    }
+
+    /// Clear the Direct-IBD seal pacing timer so the next barrier runs at once.
+    pub(crate) fn reset_ibd_tip_flush_pace(&self) {
+        *self
+            .last_ibd_tip_flush
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Latch the IBD tip flush slot as permanently failed until restart so
+    /// neither `join_tip_flush` nor `Drop` retries a failed deferred seal.
+    pub(crate) fn latch_tip_flush_failed(&self) {
+        *self.tip_flush.lock().unwrap_or_else(|e| e.into_inner()) = TipFlush::Failed;
+    }
+
+    /// Wait for the IBD tip barrier and seal any paced-deferred Direct-IBD tip.
+    /// Its failure sticks: a failed `fsync` is not retried, so every later
+    /// commit fails until restart.
+    pub fn join_tip_flush(&self) -> Result<(), QueryError> {
+        self.join_inflight_tip_flush()?;
+        if self.tip_flush_deferred.load(Ordering::Acquire) {
+            let _commit = self.tip_commit.lock().unwrap_or_else(|e| e.into_inner());
+            self.seal_deferred_tip_in_commit()?;
+        }
+        Ok(())
+    }
+
+    /// Minimum wall interval between background Class C tip seals in Direct IBD
+    /// when all Class C tables live in RAM. Bounds crash re-download to ~2 s
+    /// while avoiding frequent full Class A + Class C fsync waves during IBD.
+    pub const IBD_TIP_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn should_defer_ibd_tip_flush(&self) -> bool {
+        if !self.confirm_write_attached() || !self.store.class_c_all_in_ram() {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        if self.tip_flush_hold.is_held() || self.tip_flush_spawn_fail.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.prune_seqsigwit() {
+            let Some(sealed) = self.sealed_tip.get() else {
+                return false;
+            };
+            let keep_half = (self.seqsigwit_keep_heights() / 2).max(1);
+            if let Some(tip) = self.tip_height() {
+                if tip.0.saturating_sub(sealed.0) >= keep_half {
+                    return false;
+                }
+            }
+        }
+        let last = *self
+            .last_ibd_tip_flush
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        matches!(last, Some(at) if at.elapsed() < Self::IBD_TIP_FLUSH_INTERVAL)
+    }
+
     /// L2 write-behind barrier: the complete-or-fail Class C image to disk.
-    /// Tip mode returns after it. IBD returns before it and may dequeue the
-    /// RAM body queue: a kill then loses at most one more batch to download
-    /// again. Returns the last sealed tip. IBD returns that height while
-    /// this batch's flush is still running. Seqsigwit prune keeps its window
-    /// below that tip.
+    /// Tip mode returns after it. IBD paces background barriers when all Class C
+    /// tables live in RAM (at most every [`Self::IBD_TIP_FLUSH_INTERVAL`]),
+    /// returning the last sealed tip while newer batches accumulate in RAM.
+    /// Seqsigwit prune keeps its window below that sealed tip.
     #[doc(hidden)]
     pub fn flush_tip(&self, before: Option<Height>) -> Result<Option<Height>, QueryError> {
+        let is_tip = self.index_mode()?.is_tip();
+        if !is_tip && self.should_defer_ibd_tip_flush() {
+            self.tip_flush_deferred.store(true, Ordering::Release);
+            return Ok(self.sealed_tip.for_prune(before, None));
+        }
         self.require_pruned_keep_spills()?;
-        if self.index_mode()?.is_tip() {
+        if is_tip {
             let landed = self.store.flush_class_c_tip()?;
+            if landed.is_none() && self.tip_height().is_some() {
+                return Err(StoreError::Corrupt(
+                    "tip seal unpublished: tip header unreadable",
+                ));
+            }
+            self.tip_flush_deferred.store(false, Ordering::Release);
             return Ok(self.sealed_tip.for_prune(before, landed));
         }
+        self.tip_flush_deferred.store(false, Ordering::Release);
+        *self
+            .last_ibd_tip_flush
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         self.spawn_tip_flush()?;
         Ok(self.sealed_tip.for_prune(before, None))
     }
@@ -427,7 +545,13 @@ impl Query {
                 self.sealed_tip.landed(h);
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(None) if self.tip_height().is_none() => Ok(()),
+            Ok(None) => {
+                *state = TipFlush::Failed;
+                Err(StoreError::Corrupt(
+                    "IBD tip seal unpublished: tip header unreadable",
+                ))
+            }
             Err(e) => {
                 *state = TipFlush::Failed;
                 Err(e)
@@ -1621,6 +1745,10 @@ impl Query {
 
     #[doc(hidden)]
     pub fn disconnect_tip_body(&self, drop_pending: bool) -> Result<(), QueryError> {
+        // Seal any paced-deferred Direct-IBD tip before `flush_confirmed_only`
+        // writes `confirmed[]`, so disk `confirmed[]` never outruns durable
+        // Class A, `header_txs`, or `strong_tx`.
+        self.seal_deferred_tip_in_commit()?;
         let _utxo_view = self.store.hold_utxo_view();
         let height = self
             .tip_height()
@@ -1681,6 +1809,7 @@ impl Query {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.sealed_tip.shrunk_to(self.tip_height());
+        self.reset_ibd_tip_flush_pace();
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
                 self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));

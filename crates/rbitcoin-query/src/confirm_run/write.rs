@@ -254,6 +254,9 @@ pub fn apply_archive_plan(
             .archive_commit_plan_defer_head_parents(plan)
             .map_err(ConfirmError::from)?
     };
+    if committed {
+        query.store.txs.hint_class_a_writeback();
+    }
     ns.header_ranges = header_ranges;
     ns.class_a_ns = t_ca.elapsed().as_nanos() as u64;
     if !committed {
@@ -1005,7 +1008,7 @@ pub fn fill_planned_create_layout_after_commit(
     packed: &[crate::CreatePin],
     prepared: &[Prepared],
 ) -> Result<(), ConfirmError> {
-    let mut need: U64Map<Vec<u32>> = U64Map::default();
+    let mut need_pairs: Vec<(u64, u32)> = Vec::new();
     for p in prepared {
         for &(_txid, vout, sfk, cfk, _vin) in &p.spends {
             if sfk.is_null() || cfk.is_null() {
@@ -1015,61 +1018,100 @@ pub fn fill_planned_create_layout_after_commit(
                 continue;
             }
             if let Some(id) = cfk.get() {
-                need.entry(id).or_default().push(vout);
+                need_pairs.push((id, vout));
             }
         }
     }
-    if need.is_empty() {
+    if need_pairs.is_empty() {
         return Ok(());
     }
-    if !planned_fks.is_empty() {
-        if loc.len() != planned_fks.len() || packed.len() != planned_fks.len() {
-            return Err(ConfirmError::Store(StoreError::Corrupt(
-                "invariant: append loc length",
-            )));
+    need_pairs.sort_unstable();
+    need_pairs.dedup();
+    if !planned_fks.is_empty()
+        && (loc.len() != planned_fks.len() || packed.len() != planned_fks.len())
+    {
+        return Err(ConfirmError::Store(StoreError::Corrupt(
+            "invariant: append loc length",
+        )));
+    }
+    let planned_base = planned_fks.first().and_then(|fk| fk.get());
+    let planned_contig = planned_base.is_some_and(|first| {
+        planned_fks
+            .last()
+            .and_then(|fk| fk.get())
+            .is_some_and(|last| {
+                last.checked_sub(first)
+                    .is_some_and(|d| d == (planned_fks.len() - 1) as u64)
+            })
+            && planned_fks
+                .iter()
+                .enumerate()
+                .all(|(i, fk)| fk.get() == Some(first + i as u64))
+    });
+    let planned_map: Option<U64Map<usize>> = if !planned_fks.is_empty() && !planned_contig {
+        let mut m = U64Map::with_capacity_and_hasher(planned_fks.len(), Default::default());
+        for (i, fk) in planned_fks.iter().enumerate() {
+            if let Some(id) = fk.get() {
+                m.insert(id, i);
+            }
         }
-        for (fk, (pair, pin)) in planned_fks.iter().zip(loc.iter().zip(packed.iter())) {
-            let Some(id) = fk.get() else { continue };
-            let Some(vouts) = need.get(&id) else { continue };
+        Some(m)
+    } else {
+        None
+    };
+
+    let mut i = 0usize;
+    while i < need_pairs.len() {
+        let id = need_pairs[i].0;
+        let mut j = i + 1;
+        while j < need_pairs.len() && need_pairs[j].0 == id {
+            j += 1;
+        }
+        let fk = rbitcoin_primitives::Fk(id);
+        let planned_idx = if let Some(first) = planned_base.filter(|_| planned_contig) {
+            id.checked_sub(first)
+                .and_then(|off| usize::try_from(off).ok())
+                .filter(|&idx| idx < planned_fks.len())
+        } else if let Some(m) = planned_map.as_ref() {
+            m.get(&id).copied()
+        } else {
+            None
+        };
+        if let Some(idx) = planned_idx {
+            let pair = &loc[idx];
+            let pin = &packed[idx];
             if pair.n_out != pin.n_out() as u32 {
                 return Err(ConfirmError::Store(StoreError::Corrupt(
                     "invariant: append loc length",
                 )));
             }
-            if batch_parents.contains(*fk) {
-                batch_parents.set_body_range_only(*fk, pair.txout);
-                batch_parents.set_spent_range_only(*fk, pair.spent);
-                continue;
-            }
-            let mut checked = vouts.clone();
-            checked.sort_unstable();
-            checked.dedup();
-            let cb = if pin.tx().input_count > 1 {
-                Some(false)
+            if batch_parents.contains(fk) {
+                batch_parents.set_body_range_only(fk, pair.txout);
+                batch_parents.set_spent_range_only(fk, pair.spent);
             } else {
-                None
-            };
-            batch_parents.insert_create_pin(
-                *fk,
-                std::sync::Arc::clone(pin),
-                checked,
-                cb,
-                Some(pair.txout),
-                Vec::new(),
-            );
-            batch_parents.set_spent_range_only(*fk, pair.spent);
+                let checked: Vec<u32> = need_pairs[i..j].iter().map(|&(_, v)| v).collect();
+                let cb = if pin.tx().input_count > 1 {
+                    Some(false)
+                } else {
+                    None
+                };
+                batch_parents.insert_create_pin(
+                    fk,
+                    std::sync::Arc::clone(pin),
+                    checked,
+                    cb,
+                    Some(pair.txout),
+                    Vec::new(),
+                );
+                batch_parents.set_spent_range_only(fk, pair.spent);
+            }
+        } else if batch_parents.contains(fk) && !batch_parents.has_abs_layout(fk) {
+            if let Some(pair) = query.write_create_loc(fk) {
+                batch_parents.set_body_range_only(fk, pair.txout);
+                batch_parents.set_spent_range_only(fk, pair.spent);
+            }
         }
-    }
-    for id in need.keys() {
-        let fk = rbitcoin_primitives::Fk(*id);
-        if !batch_parents.contains(fk) || batch_parents.has_abs_layout(fk) {
-            continue;
-        }
-        let Some(pair) = query.write_create_loc(fk) else {
-            continue;
-        };
-        batch_parents.set_body_range_only(fk, pair.txout);
-        batch_parents.set_spent_range_only(fk, pair.spent);
+        i = j;
     }
     Ok(())
 }

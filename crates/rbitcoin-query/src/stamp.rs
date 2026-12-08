@@ -124,6 +124,94 @@ impl ExternalParentStamp {
     }
 }
 
+const STAMP_PAR_MIN_KEYS: usize = 512;
+const STAMP_PAR_MIN_CHUNK: usize = 256;
+
+/// Parallel probe chunk count for `stamp_inflight_hits` / `stamp_skeleton_hits`.
+#[doc(hidden)]
+#[inline]
+pub fn stamp_parallel_chunks(len: usize, slots: usize) -> usize {
+    if len < STAMP_PAR_MIN_KEYS || slots <= 1 {
+        return 1;
+    }
+    slots.min(len / STAMP_PAR_MIN_CHUNK).max(1)
+}
+
+#[allow(clippy::type_complexity)] // packed probe tuple stays internal to stamp
+fn probe_inflight_slice<'a>(
+    slice: &'a [[u8; 32]],
+    in_flight: &InFlight,
+    skeleton: Option<&BatchParentIds>,
+) -> (
+    Vec<([u8; 32], Fk, Option<(u64, ParentIdent)>)>,
+    Vec<&'a [u8; 32]>,
+) {
+    let mut hits = Vec::new();
+    let mut misses = Vec::new();
+    for t in slice {
+        if *t == [0u8; 32] {
+            continue;
+        }
+        if let Some(fk) = in_flight.get_create_fk(t) {
+            let ident = fk.get().map(|id| {
+                let mut e = ParentIdent::new(*t);
+                let mut have_loc = false;
+                if let Some(pin) = in_flight.get_out(id) {
+                    e.pin = Some(std::sync::Arc::clone(pin));
+                    if let Some(pair) = pin.loc() {
+                        e.body = Some(pair.txout);
+                        e.spent = Some(pair.spent);
+                        e.n_out = Some(pair.n_out);
+                        have_loc = true;
+                    }
+                }
+                if !have_loc {
+                    if let Some(skel) = skeleton {
+                        if let Some((sk_fk, range, spent, n_out)) = skel.get(t) {
+                            if sk_fk == fk {
+                                e.body = Some(range);
+                                if let Some(sr) = spent {
+                                    e.spent = Some(sr);
+                                }
+                                e.n_out = n_out;
+                            }
+                        }
+                    }
+                }
+                (id, e)
+            });
+            hits.push((*t, fk, ident));
+        } else {
+            misses.push(t);
+        }
+    }
+    (hits, misses)
+}
+
+fn apply_inflight_hit(
+    stamp: &mut ExternalParentStamp,
+    txid: [u8; 32],
+    fk: Fk,
+    ident: Option<(u64, ParentIdent)>,
+) {
+    stamp.resolved.insert(txid, fk);
+    if let Some((id, hit)) = ident {
+        let e = stamp.bind(id, txid);
+        if let Some(pin) = hit.pin {
+            e.pin = Some(pin);
+        }
+        if let Some(body) = hit.body {
+            e.body = Some(body);
+        }
+        if let Some(spent) = hit.spent {
+            e.spent = Some(spent);
+        }
+        if let Some(n_out) = hit.n_out {
+            e.n_out = Some(n_out);
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn stamp_inflight_hits<'a>(
     stamp: &mut ExternalParentStamp,
@@ -132,45 +220,115 @@ pub fn stamp_inflight_hits<'a>(
     skeleton: Option<&BatchParentIds>,
     still_need: &mut Vec<&'a [u8; 32]>,
 ) {
-    for t in need {
-        if *t == [0u8; 32] {
-            continue;
-        }
-        if let Some(fk) = in_flight.get_create_fk(t) {
-            stamp.resolved.insert(*t, fk);
-            if let Some(id) = fk.get() {
-                let e = stamp.bind(id, *t);
-                if let Some(pin) = in_flight.get_out(id) {
-                    e.pin = Some(std::sync::Arc::clone(pin));
-                    if let Some(pair) = pin.loc() {
-                        e.body = Some(pair.txout);
-                        e.spent = Some(pair.spent);
-                        e.n_out = Some(pair.n_out);
-                    }
+    let slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
+    let active = stamp_parallel_chunks(need.len(), slots);
+    if active > 1 {
+        let chunk_len = need.len().div_ceil(active);
+        let chunks: Vec<&'a [[u8; 32]]> = need.chunks(chunk_len).collect();
+        let out: Vec<std::sync::Mutex<Option<_>>> = (0..chunks.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        rbitcoin_primitives::aux_pool::for_each_index(chunks.len(), |c| {
+            let res = probe_inflight_slice(chunks[c], in_flight, skeleton);
+            *out[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        });
+        for slot in out {
+            if let Some((hits, misses)) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                for (txid, fk, ident) in hits {
+                    apply_inflight_hit(stamp, txid, fk, ident);
                 }
-                if let Some(skel) = skeleton {
-                    if let Some((sk_fk, range, spent, n_out)) = skel.get(t) {
-                        if sk_fk == fk {
-                            e.body = Some(range);
-                            if let Some(sr) = spent {
-                                e.spent = Some(sr);
-                            }
-                            e.n_out = n_out;
-                        }
-                    }
-                }
+                still_need.extend(misses);
             }
+        }
+        return;
+    }
+    let (hits, misses) = probe_inflight_slice(need, in_flight, skeleton);
+    for (txid, fk, ident) in hits {
+        apply_inflight_hit(stamp, txid, fk, ident);
+    }
+    still_need.extend(misses);
+}
+
+#[allow(clippy::type_complexity)] // packed skeleton probe tuple stays internal to stamp
+fn probe_skeleton_slice<'a>(
+    slice: &[&'a [u8; 32]],
+    skel: &BatchParentIds,
+) -> (
+    Vec<([u8; 32], Fk, (u64, u64), Option<(u64, u64)>, Option<u32>)>,
+    Vec<&'a [u8; 32]>,
+) {
+    let mut hits = Vec::new();
+    let mut misses = Vec::new();
+    for &t in slice {
+        if let Some((fk, range, spent, n_out)) = skel.get(t) {
+            hits.push((*t, fk, range, spent, n_out));
         } else {
-            still_need.push(t);
+            misses.push(t);
         }
     }
+    (hits, misses)
+}
+
+fn apply_skeleton_hit(
+    stamp: &mut ExternalParentStamp,
+    txid: [u8; 32],
+    fk: Fk,
+    range: (u64, u64),
+    spent: Option<(u64, u64)>,
+    n_out: Option<u32>,
+) {
+    stamp.resolved.insert(txid, fk);
+    if let Some(id) = fk.get() {
+        let e = stamp.bind(id, txid);
+        e.body = Some(range);
+        if let Some(sr) = spent {
+            e.spent = Some(sr);
+        }
+        e.n_out = n_out;
+    }
+    stamp.pin_txid_n = stamp.pin_txid_n.saturating_add(1);
+}
+
+fn stamp_skeleton_hits<'a>(
+    stamp: &mut ExternalParentStamp,
+    still_need: &[&'a [u8; 32]],
+    skel: &BatchParentIds,
+    after_skel: &mut Vec<&'a [u8; 32]>,
+) {
+    let slots = rbitcoin_primitives::aux_pool::effective_worker_count().saturating_add(1);
+    let active = stamp_parallel_chunks(still_need.len(), slots);
+    if active > 1 {
+        let chunk_len = still_need.len().div_ceil(active);
+        let chunks: Vec<&[&'a [u8; 32]]> = still_need.chunks(chunk_len).collect();
+        let out: Vec<std::sync::Mutex<Option<_>>> = (0..chunks.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        rbitcoin_primitives::aux_pool::for_each_index(chunks.len(), |c| {
+            let res = probe_skeleton_slice(chunks[c], skel);
+            *out[c].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        });
+        for slot in out {
+            if let Some((hits, misses)) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                for (txid, fk, range, spent, n_out) in hits {
+                    apply_skeleton_hit(stamp, txid, fk, range, spent, n_out);
+                }
+                after_skel.extend(misses);
+            }
+        }
+        return;
+    }
+    let (hits, misses) = probe_skeleton_slice(still_need, skel);
+    for (txid, fk, range, spent, n_out) in hits {
+        apply_skeleton_hit(stamp, txid, fk, range, spent, n_out);
+    }
+    after_skel.extend(misses);
 }
 
 // Capacity is not an observable result: empty maps insert the same keys.
 #[doc(hidden)]
 pub fn external_parent_stamp(need_len: usize) -> ExternalParentStamp {
     ExternalParentStamp {
-        resolved: TxidFkMap::with_capacity_and_hasher(need_len / 2, Default::default()),
+        resolved: TxidFkMap::with_capacity_and_hasher(need_len, Default::default()),
         idents: U64Map::with_capacity_and_hasher(need_len, Default::default()),
         ..ExternalParentStamp::default()
     }
@@ -199,29 +357,14 @@ pub fn stamp_external_parents(
     let mut stamp = external_parent_stamp(need.len());
 
     let t_inflight = Instant::now();
-    let mut still_need: Vec<&[u8; 32]> = Vec::new();
+    let mut still_need: Vec<&[u8; 32]> = Vec::with_capacity(need.len());
     stamp_inflight_hits(&mut stamp, need, in_flight, skeleton, &mut still_need);
     stamp.inflight_ns = t_inflight.elapsed().as_nanos() as u64;
 
     let t_pin_txid = Instant::now();
     let mut after_skel: Vec<&[u8; 32]> = Vec::new();
     if let Some(skel) = skeleton {
-        for t in still_need {
-            if let Some((fk, range, spent, n_out)) = skel.get(t) {
-                stamp.resolved.insert(*t, fk);
-                if let Some(id) = fk.get() {
-                    let e = stamp.bind(id, *t);
-                    e.body = Some(range);
-                    if let Some(sr) = spent {
-                        e.spent = Some(sr);
-                    }
-                    e.n_out = n_out;
-                }
-                stamp.pin_txid_n = stamp.pin_txid_n.saturating_add(1);
-                continue;
-            }
-            after_skel.push(t);
-        }
+        stamp_skeleton_hits(&mut stamp, &still_need, skel, &mut after_skel);
         stamp.pin_txid_ns = t_pin_txid.elapsed().as_nanos() as u64;
         if !after_skel.is_empty() {
             bind_left_out_from_head(store, &mut stamp, &after_skel)?;

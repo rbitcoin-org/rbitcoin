@@ -114,12 +114,24 @@ fn zero_pages(path: &std::path::Path, pages: &[u64]) {
     file.sync_all().unwrap();
 }
 
-/// Zero the 4 KiB blocks the write covers, computed from the keys, not the sidecar.
+fn slot_pages(slot: u64) -> Vec<u64> {
+    let off = HashHead::slot_file_off(slot);
+    let len = SLOT_SIZE as u64;
+    let first = off & !4095;
+    let last = (off + len - 1) & !4095;
+    let mut pages = vec![first];
+    if last != first {
+        pages.push(last);
+    }
+    pages
+}
+
+/// Zero the 4 KiB blocks the slot write covers, computed from the keys, not the sidecar.
 fn zero_ahead_blocks(path: &std::path::Path, keys: &[[u8; 32]], slots: u64) {
     let mut pages = Vec::new();
     for key in keys {
-        let chunk = HashHead::hash_slot(&head_key_prefix(key), slots) / SLOTS_PER_CHUNK;
-        for page in chunk_pages(chunk, slots) {
+        let slot = HashHead::hash_slot(&head_key_prefix(key), slots);
+        for page in slot_pages(slot) {
             if !pages.contains(&page) {
                 pages.push(page);
             }
@@ -881,4 +893,99 @@ fn flush_and_flush_async_run_the_table_persists() {
         "MultiList::flush_async must persist the header"
     );
     cleanup_hh(&path);
+}
+
+#[test]
+fn insert_many_2000_headers_fits_single_slot_cache_wave() {
+    const {
+        assert!(
+            rbitcoin_store::hashhead::CHUNK_CACHE_MAX >= 2_000,
+            "2000-header batch should fit inside one SlotPageCache wave"
+        );
+    }
+    let path = tmp_path();
+    let h = HashHead::create_with_slots(&path, 16_384).unwrap();
+    let mut seed = [0u8; 32];
+    seed[0] = 0xAA;
+    h.insert(&seed, Fk(1)).unwrap();
+
+    let mut batch = Vec::with_capacity(2_000);
+    for i in 0..2_000u32 {
+        let mut key = [0u8; 32];
+        let v = (i.wrapping_mul(2_654_435_761)) ^ 0x5A5A_5A5A;
+        key[0..4].copy_from_slice(&v.to_le_bytes());
+        key[4..8].copy_from_slice(&i.to_le_bytes());
+        batch.push((key, Fk(u64::from(i) + 2)));
+    }
+    h.insert_many(&batch).unwrap();
+    drop(h);
+
+    let reopened = HashHead::open(&path).unwrap();
+    assert_eq!(reopened.get(&seed).unwrap(), Some(Fk(1)));
+    for &(key, fk) in &batch {
+        assert_eq!(reopened.get(&key).unwrap(), Some(fk));
+    }
+    cleanup_hh(&path);
+}
+
+#[test]
+fn slot_page_cache_dirty_slots_arm_only_touched_pages() {
+    let path = tmp_path();
+    let h = HashHead::create_with_slots(&path, 16_384).unwrap();
+    let mut cache = rbitcoin_store::hashhead::SlotPageCache::new(&h, 16_384);
+    // Pick a chunk whose 3 KiB span crosses a 4 KiB page boundary (chunk 1:
+    // slots 128..256 → offsets 3104..6176, crossing page 4096).
+    let slot_lo = 130u64; // offset 3152..3176 (strictly inside page 0)
+    let key = [0x11u8; 16];
+    cache.write_slot(slot_lo, &key, 42).unwrap();
+    let chunk = cache
+        .chunks
+        .get(&(slot_lo / rbitcoin_store::hashhead::SLOTS_PER_CHUNK))
+        .unwrap();
+    assert_eq!(
+        chunk.dirty_slot_pages(),
+        vec![0],
+        "touching one slot inside page 0 must not arm page 4096 of the same 3 KiB chunk"
+    );
+    #[cfg(debug_assertions)]
+    {
+        // Observe the actual guard mark armed by production `SlotPageCache::flush`.
+        fail_next_hash_head_flush_after_ahead(&path);
+        assert!(
+            cache.flush().is_err(),
+            "failpoint must stop after arming guard/header.head"
+        );
+        let mark_path = path.parent().unwrap().join("guard/header.head");
+        let mark = std::fs::read(&mark_path).expect("guard/header.head must be armed");
+        let count = u32::from_le_bytes(mark[8..12].try_into().unwrap());
+        assert_eq!(
+            count, 1,
+            "production SlotPageCache::flush must arm only 1 page (page 0), not page 4096"
+        );
+        let name_len = u16::from_le_bytes(mark[12..14].try_into().unwrap()) as usize;
+        let off_start = 14 + name_len;
+        let armed_off = u64::from_le_bytes(mark[off_start..off_start + 8].try_into().unwrap());
+        assert_eq!(
+            armed_off, 0,
+            "armed guard page offset must be 0, got {armed_off}"
+        );
+        // Clean up the halted mark via reopen + fresh flush.
+        drop(cache);
+        drop(h);
+        let reopened = HashHead::open(&path).unwrap();
+        let mut full = [0u8; 32];
+        full[..16].copy_from_slice(&key);
+        assert_eq!(reopened.get(&full).unwrap(), None);
+        cleanup_hh(&path);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        cache.flush().unwrap();
+        drop(h);
+        let reopened = HashHead::open(&path).unwrap();
+        let mut full = [0u8; 32];
+        full[..16].copy_from_slice(&key);
+        assert_eq!(reopened.get(&full).unwrap(), None); // key was placed at slot_lo directly
+        cleanup_hh(&path);
+    }
 }

@@ -266,7 +266,8 @@ fn block_queue_promote_marks_resolve_and_omits_missing() {
         txdata: vec![],
     };
     let wire = ResolvedWire::new(Arc::new(block), Arc::from(Vec::new()));
-    q.block_queue_promote_wave(vec![(7, wire, 64)]).unwrap();
+    q.block_queue_promote_wave(vec![(7, [7u8; 32], wire, 64)])
+        .unwrap();
     q.block_queue_mark_resolve_complete(7).unwrap();
     assert!(q.block_queue_is_resolve_complete(7));
     assert!(q.block_queue_resolved(7).is_some());
@@ -441,7 +442,7 @@ fn block_queue_promote_wave_keeps_resolved_drops_raw() {
     let intake = q.block_queue_wave_intake(&[7, 8]);
     assert_eq!(intake.raw.len(), 2);
     assert!(intake.resolved.is_empty());
-    q.block_queue_promote_wave(vec![(7, wire.clone(), 64)])
+    q.block_queue_promote_wave(vec![(7, [7u8; 32], wire.clone(), 64)])
         .unwrap();
     assert!(q.block_queue_raw_payload(7).unwrap().is_none());
     assert!(q.block_queue_payload(7).unwrap().unwrap().is_empty());
@@ -460,6 +461,62 @@ fn block_queue_promote_wave_keeps_resolved_drops_raw() {
     assert!(q.block_queue_resolved(7).is_none());
     assert_eq!(q.block_queue_dequeue_height(8).unwrap(), 1);
     assert!(q.block_queue_resolved(8).is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Reorg replacement at the same height must not be clobbered by a stale-branch
+/// `block_queue_promote_wave` or deleted by a stale-branch `block_queue_dequeue_if_hash`.
+#[test]
+fn stale_branch_promote_and_dequeue_leave_reorg_replacement_intact() {
+    use bitcoin::block::{Header, Version};
+    use bitcoin::hashes::Hash;
+    use bitcoin::{Block, BlockHash, CompactTarget, TxMerkleNode};
+    use rbitcoin_query::ResolvedWire;
+    use std::sync::Arc;
+
+    let (dir, q) = temp_query();
+    let old_hash = [0x11u8; 32];
+    let new_hash = [0x22u8; 32];
+    // Reorg already replaced height 7 with new_hash's raw payload.
+    q.block_queue_enqueue(7, new_hash, 2, b"replacement-wire")
+        .unwrap();
+
+    let stale_block = Block {
+        header: Header {
+            version: Version::ONE,
+            prev_blockhash: BlockHash::from_byte_array([0; 32]),
+            merkle_root: TxMerkleNode::from_byte_array([0; 32]),
+            time: 99,
+            bits: CompactTarget::from_consensus(0x207fffff),
+            nonce: 0,
+        },
+        txdata: vec![],
+    };
+    let stale_wire = ResolvedWire::new(Arc::new(stale_block), Arc::from(Vec::new()));
+
+    let promoted = q
+        .block_queue_promote_wave(vec![(7, old_hash, stale_wire, 64)])
+        .unwrap();
+    assert_eq!(promoted, 0, "stale hash must not promote replacement row");
+    assert_eq!(
+        q.block_queue_raw_payload(7).unwrap().unwrap().as_slice(),
+        b"replacement-wire",
+        "replacement raw payload must remain intact"
+    );
+    assert!(
+        q.block_queue_resolved(7).is_none(),
+        "stale wire must not be visible under replacement height"
+    );
+    assert!(
+        q.bq_resolved.lock().unwrap().is_empty(),
+        "stale decoded stash entry must be evicted"
+    );
+
+    let removed = q.block_queue_dequeue_if_hash(7, old_hash).unwrap();
+    assert_eq!(removed, 0, "stale hash must not dequeue replacement row");
+    assert_eq!(q.block_queue_hash_at_height(7), Some(new_hash));
+    assert_eq!(q.block_queue_dequeue_if_hash(7, new_hash).unwrap(), 1);
+    assert!(!q.block_queue_has_height(7));
     let _ = std::fs::remove_dir_all(dir);
 }
 

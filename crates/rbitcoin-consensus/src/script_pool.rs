@@ -162,6 +162,7 @@ impl Wave {
         if !self.is_complete() {
             return;
         }
+        refresh_aux_script_busy(&waves_snap().load());
         *self.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
         self.done_cv.notify_all();
         unpark_script_publisher();
@@ -315,9 +316,17 @@ pub fn waves_snap() -> &'static ArcSwap<Vec<Arc<Wave>>> {
     WAVES_SNAP.get_or_init(|| ArcSwap::from_pointee(Vec::new()))
 }
 
+fn refresh_aux_script_busy(waves: &[Arc<Wave>]) {
+    let busy = waves
+        .iter()
+        .any(|w| w.n >= STEAL_CHUNK.saturating_mul(4) && !w.is_complete());
+    rbitcoin_primitives::aux_pool::set_script_pool_busy(busy);
+}
+
 #[doc(hidden)]
 pub fn publish_waves(waves: &[Arc<Wave>]) {
     waves_snap().store(Arc::new(waves.to_vec()));
+    refresh_aux_script_busy(waves);
     #[cfg(debug_assertions)]
     note_script_progress();
 }

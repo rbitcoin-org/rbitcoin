@@ -3754,3 +3754,120 @@ fn confirm_spend_meta_reads_delta_records_in_one_bulk() {
     );
     reset_delta_record_io();
 }
+
+/// Appending many page records in one checkpoint coalesces contiguous spans
+/// into one segment write per segment, including across a segment roll, and
+/// every record reads back identically after reopen.
+#[test]
+fn checkpoint_coalesces_segment_record_writes_across_pages_and_roll() {
+    let (_guard, d) = CleanDir::new();
+    const PAGE_BYTES: u64 = 4096;
+    // 24 pages × 20 bytes/record = 480 bytes; cap at 256 so one checkpoint
+    // rolls mid-plan across two segments.
+    let policy = Policy {
+        segment_cap: 256,
+        ..Policy::DEFAULT
+    };
+    let mut body = MemBody::new((32 * PAGE_BYTES) as usize);
+    let mut expected = Vec::new();
+    {
+        let log = SpendPageLog::create_with(&d, policy).unwrap();
+        for p in 0..24u64 {
+            let abs = (p + 1) * PAGE_BYTES + 16;
+            let meta = spent_meta(0x5000 + p);
+            expected.push((abs, meta));
+        }
+        log.note_slots(&expected).unwrap();
+        let report = reporting_commit(&log, 10, |_| Ok(true), &mut body, Some(10)).unwrap();
+        assert_eq!(report.sealed_pages, 24);
+        assert!(
+            report.seg_writes <= 2,
+            "expected <= 2 coalesced segment writes across 2 segments, got {}",
+            report.seg_writes
+        );
+        for &(abs, meta) in &expected {
+            assert_eq!(log.slot(abs).unwrap(), Some(meta), "in-process abs={abs}");
+        }
+    }
+    let reopened = SpendPageLog::load_with(&d, &mut body, policy).unwrap();
+    for &(abs, meta) in &expected {
+        assert_eq!(
+            reopened.slot(abs).unwrap(),
+            Some(meta),
+            "reopened abs={abs}"
+        );
+    }
+}
+
+#[test]
+fn slots_at_parallel_batch_matches_open_sealed_and_zero() {
+    let (_guard, d) = CleanDir::new();
+    const PAGE_BYTES: u64 = 4096;
+    let policy = Policy::DEFAULT;
+    let mut body = MemBody::new((64 * PAGE_BYTES) as usize);
+    let log = SpendPageLog::create_with(&d, policy).unwrap();
+    let mut sealed_notes = Vec::new();
+    for i in 0..400u64 {
+        let abs = (1 + i / 20) * PAGE_BYTES + (i % 20) * 8;
+        sealed_notes.push((abs, spent_meta(0x10_0000 + i)));
+    }
+    log.note_slots(&sealed_notes).unwrap();
+    reporting_commit(&log, 10, |_| Ok(true), &mut body, Some(10)).unwrap();
+
+    let mut open_notes = Vec::new();
+    for i in 0..400u64 {
+        let abs = (25 + i / 20) * PAGE_BYTES + (i % 20) * 8;
+        open_notes.push((abs, spent_meta(0x20_0000 + i)));
+    }
+    log.note_slots(&open_notes).unwrap();
+
+    let mut queries = Vec::with_capacity(1_200);
+    let mut expect = Vec::with_capacity(1_200);
+    for &(abs, meta) in &sealed_notes {
+        queries.push(abs);
+        expect.push(Some(meta));
+    }
+    for &(abs, meta) in &open_notes {
+        queries.push(abs);
+        expect.push(Some(meta));
+    }
+    for i in 0..400u64 {
+        queries.push((50 + i / 20) * PAGE_BYTES + (i % 20) * 8);
+        expect.push(Some([0u8; 8]));
+    }
+    let got = log
+        .slots_at_backend(&queries, rbitcoin_store::io_backend::read_io_backend())
+        .unwrap();
+    assert_eq!(got, expect);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn failed_append_records_does_not_publish_short_segment_end() {
+    let d = dir();
+    let pub_len = 4 * 4096u64;
+    let a = [0x11u8; 8];
+    let b = [0x22u8; 8];
+    let c = [0x33u8; 8];
+    let log = SpendPageLog::create(&d).unwrap();
+    log.note_slots(&[(16, a)]).unwrap();
+    commit(&log, 1, pub_len, |_| Ok(true));
+    log.note_slots(&[(4096 + 16, b)]).unwrap();
+    commit(&log, 5, pub_len, |_| Ok(true));
+
+    // Two single-slot sparse records coalesce into one 40-byte run; fail that
+    // write_uncommitted call so the segment file never reaches the planned end.
+    log.note_slots(&[(2 * 4096 + 16, c), (3 * 4096 + 16, c)])
+        .unwrap();
+    let mut body = MemBody::new(pub_len as usize);
+    rbitcoin_store::io_handle::arm_short_pwrite_len(40, 1);
+    let err = reporting_commit(&log, 6, |_| Ok(true), &mut body, Some(6));
+    rbitcoin_store::io_handle::arm_short_pwrite_len(0, 0);
+    assert!(err.is_err(), "short pwrite must fail append_records");
+
+    // Filtering a generation with no page rewrites publishes the active cursor.
+    // If failed append_records advanced `w.active.end`, reopen rejects the segment as short.
+    log.drop_spends_above(3, |_| Ok(true)).unwrap();
+    let reopened = reload(&d, pub_len).expect("reopen must not see active.end past segment EOF");
+    assert_eq!(reopened.slot(16).unwrap(), Some(a));
+}

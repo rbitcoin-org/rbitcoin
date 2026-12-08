@@ -894,3 +894,44 @@ fn legacy_check_does_not_build_bip143_midstates() {
     assert!(matches!(err, ConsensusError::Script(_)), "{err}");
     assert!(job.pre.get().is_none());
 }
+
+#[test]
+fn tap_spent_hashes_concurrent_init_computes_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let spent = Arc::new(crypto::TapSpentHashes::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n_threads = 8usize;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let expected = [[0x11u8; 32], [0x22u8; 32]];
+
+    let results: Vec<[[u8; 32]; 2]> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let spent = Arc::clone(&spent);
+            let calls = Arc::clone(&calls);
+            let barrier = Arc::clone(&barrier);
+            handles.push(s.spawn(move || {
+                barrier.wait();
+                spent
+                    .get_or_try_init(|| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        Ok(expected)
+                    })
+                    .expect("init succeeds")
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "concurrent Taproot slices must hash spent prevouts only once"
+    );
+    for got in results {
+        assert_eq!(got, expected);
+    }
+}

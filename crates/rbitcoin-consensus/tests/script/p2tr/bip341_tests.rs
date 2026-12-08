@@ -1524,3 +1524,57 @@ fn script_path_rejects_a_witness_shorter_than_script_and_control() {
     .unwrap_err();
     assert!(format!("{err}").contains("script path short"), "{err}");
 }
+
+/// `ScriptCheckJob::prevouts` is publicly mutable; reusing a job after editing
+/// a prevout amount must recompute BIP341 spent-output hashes instead of reusing
+/// stale cached commitments.
+#[test]
+fn reusing_job_after_mutating_prevout_recomputes_taproot_hashes() {
+    let secp = Secp256k1::new();
+    let sk = SecretKey::from_slice(&[7u8; 32]).unwrap();
+    let kp = Keypair::from_secret_key(&secp, &sk);
+    let tweaked: TweakedKeypair = kp.tap_tweak(&secp, None);
+    let output_key = tweaked.to_keypair().x_only_public_key().0;
+    let prevout = TxOut {
+        value: Amount::from_sat(50_000),
+        script_pubkey: p2tr_spk(output_key),
+    };
+    let mut tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::null(),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(49_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let mut cache = SighashCache::new(&tx);
+    let sighash = cache
+        .taproot_key_spend_signature_hash(
+            0,
+            &Prevouts::All(std::slice::from_ref(&prevout)),
+            TapSighashType::Default,
+        )
+        .unwrap();
+    let msg = Message::from_digest(sighash.to_byte_array());
+    let sig = secp.sign_schnorr_no_aux_rand(&msg, &tweaked.to_keypair());
+    tx.input[0].witness = Witness::from_slice(&[sig.as_ref()]);
+
+    let mut job = ScriptCheckJob::new(
+        vec![prevout],
+        tx,
+        rbitcoin_consensus::block::ScriptVerifyFlags::buried(true, true, true, true, true),
+    );
+    script::verify_job_all_inputs(&job).expect("initial Taproot key-path verify succeeds");
+
+    owned_prevout_mut(&mut job).value = Amount::from_sat(49_999);
+    assert!(
+        script::verify_job_all_inputs(&job).is_err(),
+        "mutated prevout amount must invalidate BIP341 signature commitment"
+    );
+}

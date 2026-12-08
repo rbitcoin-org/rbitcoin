@@ -753,6 +753,65 @@ fn resolve_carried_header_hash(
     })
 }
 
+#[allow(clippy::type_complexity)] // precompute slice + extracted txids is the block-structure product
+fn validate_one_block_structure(
+    height: Height,
+    block: &Block,
+    caller_pres: Option<&Arc<[rbitcoin_consensus::TxPrecompute]>>,
+    params: &ChainParams,
+    milestone: Milestone,
+    stats: &crate::ConfirmStats,
+) -> Result<(Arc<[rbitcoin_consensus::TxPrecompute]>, Vec<[u8; 32]>), ConfirmError> {
+    let ctx = ValidationContext::at(params, height, milestone);
+    let mut note = |txid_ns, wtxid_ns, walk_ns| {
+        stats.note_struct_parts(txid_ns, wtxid_ns, walk_ns);
+    };
+    let pres = rbitcoin_consensus::block::validate_block_structure_with_pres(
+        block,
+        &ctx,
+        caller_pres.map(Arc::clone),
+        Some(&mut note),
+    )?;
+    let txids: Vec<[u8; 32]> = pres.iter().map(|p| p.txid).collect();
+    Ok((pres, txids))
+}
+
+/// Validate block structure across `blocks` using `aux_pool`, returning one
+/// result per block in original order so callers surface errors in exact
+/// height order.
+#[allow(clippy::type_complexity)] // per-block structure validation result
+#[doc(hidden)]
+pub fn validate_block_structure_parallel(
+    blocks: &[WireBlockIn],
+    params: &ChainParams,
+    milestone: Milestone,
+    stats: &crate::ConfirmStats,
+) -> Vec<Result<(Arc<[rbitcoin_consensus::TxPrecompute]>, Vec<[u8; 32]>), ConfirmError>> {
+    let slots: Vec<std::sync::Mutex<Option<_>>> = (0..blocks.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    rbitcoin_primitives::aux_pool::for_each_index(blocks.len(), |i| {
+        let (height, block, caller_pres) = &blocks[i];
+        let res = validate_one_block_structure(
+            *height,
+            block.as_ref(),
+            caller_pres.as_ref(),
+            params,
+            milestone,
+            stats,
+        );
+        *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("aux_pool ran every block structure slot")
+        })
+        .collect()
+}
+
 #[doc(hidden)]
 pub fn wire_lookup_phase_impl(
     query: &Query,
@@ -779,23 +838,38 @@ pub fn wire_lookup_phase_impl(
     let mut header_ns = 0u64;
     let mut prepare_ns = 0u64;
 
+    let mut pre_validated = if blocks.len() >= 2
+        && !rbitcoin_consensus::trust::collecting()
+        && rbitcoin_primitives::aux_pool::effective_worker_count() > 0
+    {
+        let t_struct = Instant::now();
+        let out =
+            validate_block_structure_parallel(blocks, params, milestone, query.confirm_stats());
+        struct_ns = t_struct.elapsed().as_nanos() as u64;
+        Some(out.into_iter())
+    } else {
+        None
+    };
+
     for (i, (height, block, caller_pres)) in blocks.iter().enumerate() {
         let block = Arc::clone(block);
-        let ctx = ValidationContext::at(params, *height, milestone);
         rbitcoin_consensus::note_block_height(height.0);
-        let t_struct = Instant::now();
-        let stats = query.confirm_stats();
-        let mut note = |txid_ns, wtxid_ns, walk_ns| {
-            stats.note_struct_parts(txid_ns, wtxid_ns, walk_ns);
+        let (pres, txids) = match pre_validated.as_mut().and_then(Iterator::next) {
+            Some(res) => res?,
+            None => {
+                let t_struct = Instant::now();
+                let res = validate_one_block_structure(
+                    *height,
+                    block.as_ref(),
+                    caller_pres.as_ref(),
+                    params,
+                    milestone,
+                    query.confirm_stats(),
+                )?;
+                struct_ns = struct_ns.saturating_add(t_struct.elapsed().as_nanos() as u64);
+                res
+            }
         };
-        let pres = rbitcoin_consensus::block::validate_block_structure_with_pres(
-            block.as_ref(),
-            &ctx,
-            caller_pres.as_ref().map(Arc::clone),
-            Some(&mut note),
-        )?;
-        let txids: Vec<[u8; 32]> = pres.iter().map(|p| p.txid).collect();
-        struct_ns = struct_ns.saturating_add(t_struct.elapsed().as_nanos() as u64);
         let carried = carried_header_at(pipeline, i);
         let proof = match carried {
             Some(row) => resolve_carried_header_hash(query, i, &block.header, row, &metas)?,
