@@ -1524,6 +1524,15 @@ pub fn take_confirm_events(
             super::state::ConfirmQuiesce::Live => {}
         }
     }
+    // Every batch above the confirmed tip went stale and its bodies come back
+    // to the queue, so the mark goes no higher than the tip. Lower it only
+    // after the epoch moved: lookup can take again between the rewind and
+    // the plan drop, and that batch goes stale too.
+    if quiesce != super::state::ConfirmQuiesce::Live {
+        if let Some(tip) = hub.tip_height() {
+            hub.query.lower_lookup_taken_hi(tip);
+        }
+    }
     deferred
 }
 
