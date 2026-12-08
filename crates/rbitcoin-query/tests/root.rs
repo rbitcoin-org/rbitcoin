@@ -2299,3 +2299,621 @@ fn open_restores_in_window_strong_before_revalidate() {
     );
     drop(dir);
 }
+
+fn valid_coinbase_paying(
+    h: u32,
+    prev: Fk,
+    parent_hash: Option<[u8; 32]>,
+    tag: u8,
+    scripts: &[&[u8]],
+) -> (HeaderRecord, TxApply) {
+    let mut txid = [0u8; 32];
+    txid[0..4].copy_from_slice(&h.to_le_bytes());
+    txid[4] = tag;
+    txid[31] = 0xcb;
+    let version = 1;
+    let timestamp = h + 1;
+    let bits = 0x207fffff;
+    let nonce = h.wrapping_mul(17).wrapping_add(u32::from(tag));
+    let ph = parent_hash.unwrap_or([0u8; 32]);
+    let hash = rbitcoin_store::block_header_hash(version, &ph, &txid, timestamp, bits, nonce);
+    let header = HeaderRecord {
+        prev_fk: prev,
+        version,
+        timestamp,
+        bits,
+        nonce,
+        merkle_root: txid,
+        hash,
+        size: 0,
+        weight: 0,
+    };
+    let outputs: Vec<OutputRecord> = scripts
+        .iter()
+        .map(|s| OutputRecord::unspent(50_0000_0000, s.to_vec()))
+        .collect();
+    let ta = TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: outputs.len() as u32,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![h as u8, tag],
+            witness: vec![],
+        }],
+        outputs,
+    };
+    (header, ta)
+}
+
+struct ShReorgFixture {
+    dir: rbitcoin_query::testutil::TempDir,
+    q: Query,
+    h_a: HeaderRecord,
+    hfk_a: Fk,
+    fk_a: Fk,
+    fk_b: Fk,
+    txid_0: [u8; 32],
+    txid_a: [u8; 32],
+    sh_shared: [u8; 32],
+    sh_a: [u8; 32],
+    sh_b: [u8; 32],
+}
+
+fn setup_sh_reorg_a_b_disconnected(label: &str) -> ShReorgFixture {
+    let (dir, q) = temp_query(label);
+    let shared_spk = [0x51u8, 0x00];
+    let spk_a = [0x51u8, 0xaa];
+    let spk_b = [0x51u8, 0xbb];
+    let sh_shared = script_hash(&shared_spk);
+    let sh_a = script_hash(&spk_a);
+    let sh_b = script_hash(&spk_b);
+
+    let (h0, t0) = valid_coinbase_paying(0, Fk::NULL, None, 0, &[&shared_spk]);
+    let txid_0 = t0.tx.txid;
+    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    q.finalize_sh_runs().unwrap();
+    q.enter_tip_index_mode();
+
+    let (h_a, t_a) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 1, &[&spk_a, &shared_spk]);
+    let txid_a = t_a.tx.txid;
+    q.commit_class_a_only(&h_a, &[t_a]).unwrap();
+    let hfk_a = q.confirm_block(Height(1), &h_a.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+    let fk_a = q.block_tx_fks(Height(1)).unwrap()[0];
+
+    q.disconnect_tip().unwrap();
+    let (h_b, t_b) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 2, &[&spk_b, &shared_spk]);
+    q.commit_class_a_only(&h_b, &[t_b]).unwrap();
+    q.confirm_block(Height(1), &h_b.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+    let fk_b = q.block_tx_fks(Height(1)).unwrap()[0];
+    assert!(fk_b.0 > fk_a.0);
+    assert!(q.store().scripthash.include_hwm() >= fk_b.0);
+
+    q.disconnect_tip().unwrap();
+    ShReorgFixture {
+        dir,
+        q,
+        h_a,
+        hfk_a,
+        fk_a,
+        fk_b,
+        txid_0,
+        txid_a,
+        sh_shared,
+        sh_a,
+        sh_b,
+    }
+}
+
+fn assert_sh_single_tx(q: &Query, sh: &[u8; 32], txid: [u8; 32]) {
+    let hist = q.scripthash_history(sh).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].txid, txid);
+    assert_eq!(q.scripthash_listunspent(sh).unwrap().len(), 1);
+}
+
+/// An A -> B -> A reorg followed by a graceful shutdown before write-behind
+/// applies reconnected archived block A must still recover A's confirmed
+/// outputs on restart and reach `sh_is_tip_ready` once A applies.
+#[test]
+fn sh_reorg_a_b_a_graceful_shutdown_recovers_archived_outputs() {
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let f = setup_sh_reorg_a_b_disconnected("sh-aba-graceful");
+    f.q.confirm_block(Height(1), &f.h_a.hash).unwrap();
+    assert_eq!(f.q.block_tx_fks(Height(1)).unwrap()[0], f.fk_a);
+    assert!(!f.q.pending_sh_create_fks(&f.sh_a).is_empty());
+
+    let q = Arc::new(f.q);
+    let stop = Arc::new(AtomicBool::new(true));
+    spawn_sh_writebehind(Arc::clone(&q), stop, || {})
+        .join()
+        .unwrap();
+    q.flush_for_shutdown().unwrap();
+    assert!(!rbitcoin_store::scripthash::sh_dirty_marked(f.dir.path()));
+    drop(q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert_eq!(q.sh_dirty_refusal(true), None);
+    assert_eq!(q.sh_indexed_through_height(), Some(0));
+    assert!(!q.sh_is_tip_ready());
+    assert_sh_single_tx(&q, &f.sh_a, f.txid_a);
+    assert!(q.scripthash_history(&f.sh_b).unwrap().is_empty());
+    assert_eq!(q.scripthash_history(&f.sh_shared).unwrap().len(), 2);
+
+    q.apply_sh_pending().unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(1));
+    assert!(q.sh_is_tip_ready());
+    assert_sh_single_tx(&q, &f.sh_a, f.txid_a);
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(1));
+    assert!(q.sh_is_tip_ready());
+    assert!(q.sh.pending.lock().unwrap().is_empty());
+    assert_sh_single_tx(&q, &f.sh_a, f.txid_a);
+    assert_eq!(q.scripthash_history(&f.sh_shared).unwrap().len(), 2);
+}
+
+/// Crash-before-apply after an A -> B -> A reorg (including when `scripthash.dirty`
+/// was already cleared after disconnecting B, and with a descendant block C above A)
+/// must recover both archived A and C on reopen; normal tip extension with pending
+/// SH work and disconnect of an unapplied tip keep recovery accurate without
+/// duplicates or rebuilds.
+#[test]
+fn sh_reorg_a_b_a_crash_before_apply_and_normal_extension_recover() {
+    let f = setup_sh_reorg_a_b_disconnected("sh-aba-crash");
+    let spk_0 = [0x51u8, 0x00];
+    let spk_c = [0x51u8, 0xcc];
+    let spk_d = [0x51u8, 0xdd];
+    let sh_c = script_hash(&spk_c);
+    let sh_d = script_hash(&spk_d);
+
+    f.q.flush_for_shutdown().unwrap();
+    assert!(!rbitcoin_store::scripthash::sh_dirty_marked(f.dir.path()));
+    drop(f.q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert_eq!(q.sh_dirty_refusal(true), None);
+    q.confirm_block(Height(1), &f.h_a.hash).unwrap();
+    let (h_c, t_c) = valid_coinbase_paying(2, f.hfk_a, Some(f.h_a.hash), 3, &[&spk_c, &spk_0]);
+    let txid_c = t_c.tx.txid;
+    q.commit_class_a_only(&h_c, &[t_c]).unwrap();
+    let hfk_c = q.confirm_block(Height(2), &h_c.hash).unwrap();
+    q.store().flush_class_c_tip().unwrap();
+    assert!(!rbitcoin_store::scripthash::sh_dirty_marked(f.dir.path()));
+    drop(q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert_eq!(q.sh_dirty_refusal(true), None);
+    assert_eq!(q.sh_indexed_through_height(), Some(0));
+    assert_sh_single_tx(&q, &f.sh_a, f.txid_a);
+    assert_sh_single_tx(&q, &sh_c, txid_c);
+    assert!(q.scripthash_history(&f.sh_b).unwrap().is_empty());
+
+    q.apply_sh_pending().unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(2));
+    assert!(q.sh_is_tip_ready());
+    let hwm_at_c = q.store().scripthash.include_hwm();
+
+    let (h_d, t_d) = valid_coinbase_paying(3, hfk_c, Some(h_c.hash), 4, &[&spk_d]);
+    let txid_d = t_d.tx.txid;
+    q.commit_class_a_only(&h_d, &[t_d]).unwrap();
+    let hfk_d = q.confirm_block(Height(3), &h_d.hash).unwrap();
+    let (h_e, t_e) = valid_coinbase_paying(4, hfk_d, Some(h_d.hash), 5, &[&[0x51, 0xee]]);
+    q.commit_class_a_only(&h_e, &[t_e]).unwrap();
+    q.confirm_block(Height(4), &h_e.hash).unwrap();
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.store().scripthash.include_hwm(), hwm_at_c);
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert!(q.store().scripthash.has_durable_index());
+    assert_eq!(q.sh_indexed_through_height(), Some(2));
+    q.apply_sh_pending().unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(3));
+    assert!(q.sh_is_tip_ready());
+    assert_sh_single_tx(&q, &f.sh_a, f.txid_a);
+    assert_sh_single_tx(&q, &sh_c, txid_c);
+    assert_sh_single_tx(&q, &sh_d, txid_d);
+    assert_eq!(q.scripthash_history(&f.sh_shared).unwrap().len(), 3);
+}
+
+/// If clamping the SH inclusion watermark fails on disconnect — whether on a
+/// write failure after `SEAL` already clamped, or on an unreadable `include_hwm`
+/// or `SEAL` — the disconnect still commits, `scripthash.dirty` stays held
+/// across shutdown, SH marks itself degraded, and a subsequent startup rebuild
+/// restores queries.
+#[test]
+fn sh_disconnect_watermark_clamp_error_holds_dirty_and_degrades() {
+    let (dir, mut q) = temp_query("sh-clamp-err");
+    let spk_0 = [0x51u8, 0x00];
+    let sh_0 = script_hash(&spk_0);
+    let (h0, t0) = valid_coinbase_paying(0, Fk::NULL, None, 0, &[&spk_0]);
+    let txid_0 = t0.tx.txid;
+    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let fk_0 = q.block_tx_fks(Height(0)).unwrap()[0];
+    q.finalize_sh_runs().unwrap();
+    q.enter_tip_index_mode();
+
+    let hwm_path = dir.path().join(rbitcoin_store::INCLUDE_HWM_NAME);
+    let hwm_tmp = dir.path().join("scripthash.include_hwm.tmp");
+    let seal_path = rbitcoin_query::sh_builder::seal_path(&dir.path().join("scripthash.runs"));
+
+    // Case 1: both sidecars readable, SEAL clamp succeeds, include_hwm write fails.
+    let (h1, t1) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 1, &[&[0x51, 0xa1]]);
+    q.commit_class_a_only(&h1, &[t1]).unwrap();
+    q.confirm_block(Height(1), &h1.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+    std::fs::create_dir(&hwm_tmp).unwrap();
+    q.disconnect_tip()
+        .expect("include_hwm clamp write failure must not fail chain disconnect");
+    assert_eq!(q.tip_height(), Some(Height(0)));
+    assert_eq!(q.sh_run.sealed_max_create_fk(), fk_0.0);
+    assert!(q.sh_degraded(), "failed include_hwm write must degrade SH");
+    std::fs::remove_dir(&hwm_tmp).unwrap();
+    q = reopen_and_rebuild_after_clamp_error(dir.path(), q, &sh_0, txid_0);
+
+    // Case 2: unreadable include_hwm (read error must not silently look like 0).
+    let (h2, t2) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 2, &[&[0x51, 0xa2]]);
+    q.commit_class_a_only(&h2, &[t2]).unwrap();
+    q.confirm_block(Height(1), &h2.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+    std::fs::remove_file(&hwm_path).unwrap();
+    std::fs::create_dir(&hwm_path).unwrap();
+    q.disconnect_tip()
+        .expect("include_hwm clamp read error must not fail chain disconnect");
+    assert_eq!(q.tip_height(), Some(Height(0)));
+    assert!(q.sh_degraded(), "unreadable include_hwm must degrade SH");
+    std::fs::remove_dir(&hwm_path).unwrap();
+    q = reopen_and_rebuild_after_clamp_error(dir.path(), q, &sh_0, txid_0);
+
+    // Case 3: unreadable SEAL (read error must not silently look like 0).
+    let (h3, t3) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 3, &[&[0x51, 0xa3]]);
+    q.commit_class_a_only(&h3, &[t3]).unwrap();
+    q.confirm_block(Height(1), &h3.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+    std::fs::remove_file(&seal_path).unwrap();
+    std::fs::create_dir(&seal_path).unwrap();
+    q.disconnect_tip()
+        .expect("SEAL clamp read error must not fail chain disconnect");
+    assert_eq!(q.tip_height(), Some(Height(0)));
+    assert!(q.sh_degraded(), "unreadable SEAL must degrade SH");
+    std::fs::remove_dir(&seal_path).unwrap();
+    let _q = reopen_and_rebuild_after_clamp_error(dir.path(), q, &sh_0, txid_0);
+}
+
+fn reopen_and_rebuild_after_clamp_error(
+    dir: &std::path::Path,
+    q: Query,
+    sh_0: &[u8; 32],
+    txid_0: [u8; 32],
+) -> Query {
+    q.flush_for_shutdown().unwrap();
+    assert!(
+        rbitcoin_store::scripthash::sh_dirty_marked(dir),
+        "held dirty mark must survive clean shutdown until rebuild"
+    );
+    drop(q);
+    let q = Query::open_or_create_tiny(dir).unwrap();
+    assert!(q.startup_sh_rebuild(true).unwrap());
+    q.finalize_sh_runs().unwrap();
+    q.enter_tip_index_mode();
+    assert!(q.sh_is_tip_ready());
+    assert!(!rbitcoin_store::scripthash::sh_dirty_marked(dir));
+    assert_sh_single_tx(&q, sh_0, txid_0);
+    q
+}
+
+/// Open-time clamping repairs stale watermarks above the confirmed fence (crash
+/// before/between clamp writes or pre-fix binary), multi-block fork switches
+/// `[A1, A2] -> [B1, B2] -> [A1, C]` recover archived heights, and disconnecting
+/// genesis (`cap == 0`) zeroes both watermarks so finalize rebuilds cleanly.
+#[test]
+fn sh_open_clamps_stale_watermark_and_recovers_multiblock_and_genesis() {
+    let f = setup_sh_reorg_a_b_disconnected("sh-open-clamp");
+    let fk_0 = f.q.block_tx_fks(Height(0)).unwrap()[0];
+    let stale = f.q.store().txs.count();
+    assert!(stale > fk_0.0);
+
+    // Plant stale watermarks above the fence (as from a pre-fix binary or crash
+    // before the disconnect clamp landed), flush clean, and reopen.
+    f.q.store().scripthash.note_include_hwm(stale).unwrap();
+    f.q.sh_run.publish_seal_watermark(stale).unwrap();
+    f.q.flush_for_shutdown().unwrap();
+    drop(f.q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert_eq!(q.store().scripthash.include_hwm(), fk_0.0);
+    assert_eq!(q.sh_run.sealed_max_create_fk(), fk_0.0);
+
+    // Reconnect A1 + new A2, then switch to [B1, B2] and back to [A1, C] with
+    // a clean stop before write-behind applies [A1, C].
+    let spk_a2 = [0x51u8, 0xa2];
+    let spk_b2 = [0x51u8, 0xb2];
+    let spk_c = [0x51u8, 0xc2];
+    let sh_c = script_hash(&spk_c);
+    q.confirm_block(Height(1), &f.h_a.hash).unwrap();
+    let (h_a2, t_a2) = valid_coinbase_paying(2, f.hfk_a, Some(f.h_a.hash), 10, &[&spk_a2]);
+    q.commit_class_a_only(&h_a2, &[t_a2]).unwrap();
+    q.confirm_block(Height(2), &h_a2.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+
+    q.disconnect_tip().unwrap();
+    q.disconnect_tip().unwrap();
+    let hfk_0 = q.tip_header_fk().unwrap().unwrap();
+    let hash_0 = q.header_at_height(Height(0)).unwrap().unwrap().1.hash;
+    let (h_b1, t_b1) = valid_coinbase_paying(1, hfk_0, Some(hash_0), 11, &[&[0x51, 0xb1]]);
+    q.commit_class_a_only(&h_b1, &[t_b1]).unwrap();
+    let hfk_b1 = q.confirm_block(Height(1), &h_b1.hash).unwrap();
+    let (h_b2, t_b2) = valid_coinbase_paying(2, hfk_b1, Some(h_b1.hash), 12, &[&spk_b2]);
+    q.commit_class_a_only(&h_b2, &[t_b2]).unwrap();
+    q.confirm_block(Height(2), &h_b2.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+
+    q.disconnect_tip().unwrap();
+    q.disconnect_tip().unwrap();
+    q.confirm_block(Height(1), &f.h_a.hash).unwrap();
+    let (h_c, t_c) = valid_coinbase_paying(2, f.hfk_a, Some(f.h_a.hash), 13, &[&spk_c]);
+    let txid_c = t_c.tx.txid;
+    q.commit_class_a_only(&h_c, &[t_c]).unwrap();
+    q.confirm_block(Height(2), &h_c.hash).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(0));
+    assert_sh_single_tx(&q, &f.sh_a, f.txid_a);
+    assert_sh_single_tx(&q, &sh_c, txid_c);
+    q.apply_sh_pending().unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(2));
+    assert!(q.sh_is_tip_ready());
+
+    // Disconnecting all the way through genesis (`cap == 0`) zeroes both SEAL
+    // and include_hwm so reopen + finalize wipes and rebuilds cleanly.
+    q.disconnect_tip().unwrap();
+    q.disconnect_tip().unwrap();
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), None);
+    assert_eq!(q.store().scripthash.include_hwm(), 0);
+    assert_eq!(q.sh_run.sealed_max_create_fk(), 0);
+    q.confirm_block(Height(0), &hash_0).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert!(!q.sh_is_tip_ready());
+    q.finalize_sh_runs().unwrap();
+    assert!(q.sh_is_tip_ready());
+    assert_eq!(q.scripthash_history(&f.sh_shared).unwrap().len(), 1);
+
+    // If SEAL sits past `txs.count()` while `include_hwm` stays within Class A,
+    // open must not trust the head and discard must wipe it for recollect.
+    let past_archive = q.store().txs.count() + 50;
+    q.sh_run.publish_seal_watermark(past_archive).unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert!(!q.sh_is_tip_ready());
+    q.discard_unproven_scripthash_head().unwrap();
+    assert!(!q.store().scripthash.has_durable_index());
+    q.finalize_sh_runs().unwrap();
+    assert!(q.sh_is_tip_ready());
+    assert!(q.sh_run.sealed_max_create_fk() <= q.store().txs.count());
+    assert_eq!(q.scripthash_history(&f.sh_shared).unwrap().len(), 1);
+}
+
+/// If a Class A rebuild retains a higher-FK posting from a disconnected fork
+/// on a shared script, later disconnecting and reconnecting an archived lower-FK
+/// block must still re-insert the lower FK rather than dropping it as <= tail.
+#[test]
+fn sh_reconnected_block_below_materialized_orphan_recovers_shared_script() {
+    let f = setup_sh_reorg_a_b_disconnected("sh-orphan-tail");
+    // Reconnect archived A, then force a Class A materialize so durable SH
+    // indexes both f_A and the disconnected fork's higher f_B on `sh_shared`.
+    f.q.confirm_block(Height(1), &f.h_a.hash).unwrap();
+    f.q.set_sh_force_rebuild(true);
+    f.q.finalize_sh_runs().unwrap();
+    f.q.set_sh_force_rebuild(false);
+    f.q.enter_tip_index_mode();
+
+    // Disconnect A (unlinks f_A while orphan f_B remains at the tail of
+    // `sh_shared`), connect C, disconnect C, then reconnect A and apply.
+    f.q.disconnect_tip().unwrap();
+    let raw_shared = f.q.store().scripthash.create_fks(&f.sh_shared).unwrap();
+    assert!(
+        raw_shared.contains(&f.fk_b) && !raw_shared.contains(&f.fk_a),
+        "durable posting list must keep orphan B above unlinked A: {raw_shared:?}"
+    );
+    let hfk_0 = f.q.tip_header_fk().unwrap().unwrap();
+    let hash_0 = f.q.header_at_height(Height(0)).unwrap().unwrap().1.hash;
+    let (h_c, t_c) = valid_coinbase_paying(1, hfk_0, Some(hash_0), 3, &[&[0x51, 0xcc]]);
+    f.q.commit_class_a_only(&h_c, &[t_c]).unwrap();
+    f.q.confirm_block(Height(1), &h_c.hash).unwrap();
+    f.q.apply_sh_pending().unwrap();
+
+    f.q.disconnect_tip().unwrap();
+    f.q.confirm_block(Height(1), &f.h_a.hash).unwrap();
+    f.q.apply_sh_pending().unwrap();
+    f.q.flush_for_shutdown().unwrap();
+    drop(f.q);
+
+    let q = Query::open_or_create_tiny(f.dir.path()).unwrap();
+    assert!(q.sh_is_tip_ready());
+    assert_sh_single_tx(&q, &f.sh_a, f.txid_a);
+    let shared_txids: Vec<[u8; 32]> = q
+        .scripthash_history(&f.sh_shared)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.txid)
+        .collect();
+    assert_eq!(
+        shared_txids,
+        vec![f.txid_0, f.txid_a],
+        "reconnected A below materialized orphan B must remain on shared script"
+    );
+}
+
+/// Disconnecting a confirmed tip while `--sh-index` is off with a durable SH
+/// head on disk must mark the head for rebuild so re-enabling `--sh-index`
+/// rebuilds from Class A instead of trusting stale postings and watermarks.
+#[test]
+fn sh_index_off_disconnect_marks_rebuild_on_reenable() {
+    let (dir, q) = temp_query("sh-off-disconnect");
+    let spk_0 = [0x51u8, 0x00];
+    let spk_a = [0x51u8, 0xaa];
+    let spk_b = [0x51u8, 0xbb];
+    let sh_0 = script_hash(&spk_0);
+    let sh_a = script_hash(&spk_a);
+    let sh_b = script_hash(&spk_b);
+
+    let (h0, t0) = valid_coinbase_paying(0, Fk::NULL, None, 0, &[&spk_0]);
+    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    q.finalize_sh_runs().unwrap();
+    q.enter_tip_index_mode();
+
+    let (h_a, t_a) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 1, &[&spk_a, &spk_0]);
+    let txid_a = t_a.tx.txid;
+    q.commit_class_a_only(&h_a, &[t_a]).unwrap();
+    q.confirm_block(Height(1), &h_a.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+
+    q.disconnect_tip().unwrap();
+    let (h_b, t_b) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 2, &[&spk_b, &spk_0]);
+    q.commit_class_a_only(&h_b, &[t_b]).unwrap();
+    q.confirm_block(Height(1), &h_b.hash).unwrap();
+    q.apply_sh_pending().unwrap();
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    // Restart with `--sh-index` OFF. First block `scripthash.degraded.tmp` so
+    // the marker write fails: disconnect still commits, falls back to holding
+    // `scripthash.dirty`, and a later disconnect retries persisting the marker.
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    q.enter_direct_index_mode_sh(false).unwrap();
+    let deg_tmp = dir.path().join("scripthash.degraded.tmp");
+    std::fs::create_dir(&deg_tmp).unwrap();
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(0)));
+    assert!(!q.sh_degraded_marker_present());
+    assert!(
+        rbitcoin_store::scripthash::sh_dirty_marked(dir.path()),
+        "failed degraded-marker write must fall back to holding scripthash.dirty"
+    );
+    std::fs::remove_dir(&deg_tmp).unwrap();
+    q.confirm_block(Height(1), &h_b.hash).unwrap();
+    q.disconnect_tip().unwrap();
+    assert!(
+        q.sh_degraded_marker_present(),
+        "subsequent disconnect with shindex off must retry persisting degraded marker"
+    );
+    q.confirm_block(Height(1), &h_a.hash).unwrap();
+    assert!(!q.sh_is_tip_ready());
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+
+    // A chain-only restart keeping `--sh-index` OFF leaves SH files untouched.
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(q.store().scripthash.has_durable_index());
+    assert!(q.sh_degraded_marker_present());
+    assert!(!q.startup_sh_rebuild(false).unwrap());
+    assert!(q.store().scripthash.has_durable_index());
+    drop(q);
+
+    // Re-enable `--sh-index`: startup wipes the stale head and finalize rebuilds.
+    let q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(!q.sh_is_tip_ready());
+    assert_eq!(q.sh_dirty_refusal(true), None);
+    assert!(q.startup_sh_rebuild(true).unwrap());
+    q.finalize_sh_runs().unwrap();
+    assert!(!q.sh_degraded_marker_present());
+    assert!(q.sh_is_tip_ready());
+    assert_sh_single_tx(&q, &sh_a, txid_a);
+    assert!(q.scripthash_history(&sh_b).unwrap().is_empty());
+    assert_eq!(q.scripthash_history(&sh_0).unwrap().len(), 2);
+}
+
+/// A concurrent disconnect during Class A tail backfill must not have its
+/// clamped watermark overwritten by backfill, and a block confirmed right as
+/// finalize finishes must not be marked indexed past the durable floor.
+#[cfg(debug_assertions)]
+#[test]
+fn sh_backfill_does_not_undo_disconnect_clamp_or_skip_new_confirm() {
+    let (dir, q) = temp_query("sh-backfill-race-f33");
+    let spk_0 = [0x51u8, 0x00];
+    let spk_1 = [0x51u8, 0x11];
+    let spk_2 = [0x51u8, 0x22];
+    let sh_2 = script_hash(&spk_2);
+    let (h0, t0) = valid_coinbase_paying(0, Fk::NULL, None, 0, &[&spk_0]);
+    let hfk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    q.finalize_sh_runs().unwrap();
+    let fk_0 = q.block_tx_fks(Height(0)).unwrap()[0];
+
+    // Add height 1 in Direct mode so backfill has work to do, then disconnect
+    // height 1 in the after-sample hook before backfill acquires `sh.appender`.
+    q.enter_direct_index_mode().unwrap();
+    let (h1, t1) = valid_coinbase_paying(1, hfk0, Some(h0.hash), 1, &[&spk_1]);
+    q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    rbitcoin_query::catchup::set_sh_backfill_after_sample_for_test(Some(|q| {
+        q.disconnect_tip().unwrap();
+    }));
+    let res = q.backfill_sh_creates_from_class_a();
+    rbitcoin_query::catchup::set_sh_backfill_after_sample_for_test(None);
+    res.unwrap();
+    assert_eq!(
+        q.store().scripthash.include_hwm(),
+        fk_0.0,
+        "backfill must not raise include_hwm over a concurrent disconnect"
+    );
+    assert_eq!(q.sh_run.sealed_max_create_fk(), fk_0.0);
+
+    // Now confirm height 1 and finalize; in the on-ready hook, enter Tip mode
+    // and commit+confirm height 2 AFTER backfill published floor=fk_1, so
+    // height 2 sits above the durable floor when finalize records
+    // `sh_indexed_through`.
+    q.confirm_block(Height(1), &h1.hash).unwrap();
+    let (h2, t2) = valid_coinbase_paying(
+        2,
+        q.tip_header_fk().unwrap().unwrap(),
+        Some(h1.hash),
+        2,
+        &[&spk_2],
+    );
+    let txid_2 = t2.tx.txid;
+    thread_local! {
+        static LATE_H2: std::cell::RefCell<Option<(HeaderRecord, TxApply)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LATE_H2.with(|c| *c.borrow_mut() = Some((h2, t2)));
+    rbitcoin_query::catchup::set_sh_backfill_on_ready_for_test(Some(|q| {
+        q.enter_tip_index_mode();
+        let (h2, t2) = LATE_H2.with(|c| c.borrow_mut().take()).unwrap();
+        q.commit_class_a_only(&h2, &[t2]).unwrap();
+        q.confirm_block(Height(2), &h2.hash).unwrap();
+    }));
+    let fin = q.finalize_sh_runs();
+    rbitcoin_query::catchup::set_sh_backfill_on_ready_for_test(None);
+    fin.unwrap();
+
+    assert_eq!(
+        q.sh_indexed_through_height(),
+        Some(1),
+        "finalize must not mark an unindexed height confirmed after sh_covers_tip"
+    );
+    q.apply_sh_pending().unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(2));
+    assert!(q.sh_is_tip_ready());
+    assert_sh_single_tx(&q, &sh_2, txid_2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

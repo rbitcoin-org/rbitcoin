@@ -129,12 +129,7 @@ impl Query {
             return Ok(());
         }
         rbitcoin_log::info!("ibd: IndexMode::Direct (shindex on; SH collect only at tip finalize)");
-        self.sh_run.refresh_seal();
-        let seal = self.sh_run.sealed_max_create_fk();
-        let include_hwm = self.store.scripthash.include_hwm();
-        if include_hwm > seal {
-            let _ = self.sh_run.publish_seal_watermark(include_hwm);
-        }
+        let _ = self.sync_sh_seal_from_include_hwm();
         Ok(())
     }
 
@@ -157,15 +152,19 @@ impl Query {
         self.sh_index_enabled() && self.store.scripthash.has_durable_index()
     }
 
-    /// True when durable SH already covers Class A through tip (safe to stay in
+    /// True when durable SH already covers the confirmed tip (safe to stay in
     /// Tip mode on restart — no Direct recollect / bulk materialize).
     ///
     /// Requires a non-empty durable head, no residual on-disk runs, and
-    /// `include_hwm`/SEAL **≥** the settled create count (strict; not
-    /// memtable lag). An append still in flight, or one that failed after
-    /// its bodies published, is not a create the index can name yet.
+    /// `include_hwm`/SEAL **≥** the confirmed chain's max create fk (strict; not
+    /// memtable lag). Comparing against the connected fence rather than
+    /// `settled_count` keeps reconnected archived blocks tip-ready once indexed,
+    /// even when disconnected forks remain higher in Class A.
     pub fn sh_is_tip_ready(&self) -> bool {
-        !self.sh_degraded() && self.sh_covers_tip()
+        !self.sh_degraded()
+            && !self.sh_degraded_marker_present()
+            && !rbitcoin_store::scripthash::sh_rebuild_marked(self.store.path())
+            && self.sh_covers_tip()
     }
 
     /// [`Self::sh_is_tip_ready`] without the degraded gate. The rebuild's own
@@ -174,11 +173,6 @@ impl Query {
     pub fn sh_covers_tip(&self) -> bool {
         use crate::sh_builder::durable_sh_inclusion_floor;
 
-        let tip_max = self.store.txs.settled_count();
-        if tip_max == 0 {
-            // Empty / genesis-only store: not "tip ready" for SH (nothing to serve).
-            return false;
-        }
         if !self.store.scripthash.has_durable_index() {
             return false;
         }
@@ -188,13 +182,22 @@ impl Query {
         self.sh_run.refresh_seal();
         let seal = self.sh_run.sealed_max_create_fk();
         let include_hwm = self.store.scripthash.include_hwm();
+        if include_hwm.max(seal) > self.store.txs.count() {
+            return false;
+        }
         let floor = durable_sh_inclusion_floor(include_hwm, seal);
-        floor >= tip_max
+        let tip_max = self.store.fence_max_connected_fk();
+        tip_max > 0 && floor >= tip_max
     }
 
     /// Sync SEAL up to durable `include_hwm` when the head is ahead of the run
     /// catalog watermark (tip-follow without Direct). Idempotent.
     pub fn sync_sh_seal_from_include_hwm(&self) -> Result<(), QueryError> {
+        let _appender = self.sh.appender.lock().unwrap();
+        self.sync_sh_seal_from_include_hwm_locked()
+    }
+
+    pub(crate) fn sync_sh_seal_from_include_hwm_locked(&self) -> Result<(), QueryError> {
         self.sh_run.refresh_seal();
         let seal = self.sh_run.sealed_max_create_fk();
         let include_hwm = self.store.scripthash.include_hwm();
@@ -257,11 +260,10 @@ impl Query {
         );
         let durable = self.store.scripthash.has_durable_index();
         self.sh_run.refresh_seal();
-        let floor = crate::sh_builder::durable_sh_inclusion_floor(
-            self.store.scripthash.include_hwm(),
-            self.sh_run.sealed_max_create_fk(),
-        );
-        let named = floor.max(collected);
+        let include_hwm = self.store.scripthash.include_hwm();
+        let seal = self.sh_run.sealed_max_create_fk();
+        let floor = crate::sh_builder::durable_sh_inclusion_floor(include_hwm, seal);
+        let named = include_hwm.max(seal).max(collected);
         if named > count {
             rbitcoin_log::warn!(
                 "scripthash index names creates through {named} but the archive \
@@ -326,19 +328,25 @@ impl Query {
                     );
                 }
                 // Legacy head without include_hwm: SEAL is the inclusion floor.
-                self.sh_run.refresh_seal();
-                let seal = self.sh_run.sealed_max_create_fk();
-                if self.store.scripthash.include_hwm() == 0 && seal > 0 {
-                    self.store.scripthash.note_include_hwm(seal)?;
+                {
+                    let _appender = self.sh.appender.lock().unwrap();
+                    self.sh_run.refresh_seal();
+                    let seal = self.sh_run.sealed_max_create_fk();
+                    if self.store.scripthash.include_hwm() == 0 && seal > 0 {
+                        self.store.scripthash.note_include_hwm(seal)?;
+                    }
+                    self.sync_sh_seal_from_include_hwm_locked()?;
                 }
-                self.sync_sh_seal_from_include_hwm()?;
-                if self.sh_covers_tip() {
+                let direct = self.index_mode()?.is_direct();
+                let direct_tail_pending =
+                    direct && self.store.scripthash.include_hwm() < self.store.txs.settled_count();
+                if self.sh_covers_tip() && !direct_tail_pending {
                     rbitcoin_log::info!(
                         "node: scripthash already tip-ready (durable head covers tip) — \
                      skip Class A recollect and bulk materialize"
                     );
-                    self.mark_sh_indexed_through_tip();
-                } else if self.index_mode()?.is_direct() {
+                    self.sync_sh_indexed_through_from_floor()?;
+                } else if direct {
                     rbitcoin_log::info!(
                         "node: scripthash durable head with HWM/SEAL lag while Direct — \
                      Class A tail backfill (write-behind no-ops until Tip)"
@@ -346,7 +354,7 @@ impl Query {
                     self.backfill_until_sh_tip_ready(
                         "scripthash Class A tail backfill left include_hwm short of tip",
                     )?;
-                    self.mark_sh_indexed_through_tip();
+                    self.sync_sh_indexed_through_from_floor()?;
                 } else {
                     rbitcoin_log::info!(
                         "node: scripthash durable head with HWM/SEAL lag — skip collect; \
@@ -400,7 +408,7 @@ impl Query {
                 "scripthash unsorted-shards materialize finished empty while Class A creates remain",
             ));
         }
-        if tip_max > 0 {
+        if self.store.fence_max_connected_fk() > 0 {
             let mut n = n;
             // A create can land after the chase samples readiness and before
             // this check. The watermark is then behind the settled count, so
@@ -408,7 +416,9 @@ impl Query {
             const GAP: &str =
                 "scripthash unsorted-shards create gap remain after materialize drain \
                      (refuse tip-follow / Electrum)";
-            while !self.sh_covers_tip() {
+            while !self.sh_covers_tip()
+                || self.store.scripthash.include_hwm() < self.store.txs.settled_count()
+            {
                 if !self.store.scripthash.has_durable_index()
                     || self.store.scripthash.include_hwm() >= self.store.txs.settled_count()
                 {
@@ -419,7 +429,7 @@ impl Query {
                 );
                 n = n.saturating_add(self.backfill_until_sh_tip_ready(GAP)?);
             }
-            self.mark_sh_indexed_through_tip();
+            self.sync_sh_indexed_through_from_floor()?;
             return Ok(n);
         }
         Ok(n)
@@ -465,35 +475,45 @@ impl Query {
         const CHUNK: u64 = 64_000;
         let mut total = 0u64;
         loop {
+            let gen_before = self.disconnect_gen.load(Ordering::Acquire);
             let last = self.store.txs.settled_count();
             // `include_hwm` names creates through `last`; they reach the device first.
             self.store.txs.sync_class_a_named(last)?;
-            self.sh_run.refresh_seal();
-            let floor = durable_sh_inclusion_floor(
-                self.store.scripthash.include_hwm(),
-                self.sh_run.sealed_max_create_fk(),
-            );
-            let first = if floor == 0 {
-                1
-            } else {
-                floor.saturating_add(1)
-            };
             #[cfg(debug_assertions)]
             if let Some(hook) = sh_backfill_after_sample_hook() {
                 hook(self);
             }
-            if last < first {
-                if self.store.txs.settled_count() <= last {
-                    return Ok(total);
-                }
-                continue;
-            }
-            rbitcoin_log::info!("node: scripthash Class A tail backfill first={first} last={last}");
-            let mut lo = first;
             {
-                // Same exclusion as rbtc-sh-wb. A forced rebuild is already Tip.
-                // Dropped before flush so a sync does not stall that thread.
+                // Hold `sh.appender` from floor sample through flush and
+                // watermark publication so a concurrent disconnect cannot
+                // unlink and clamp between append and publish.
                 let _appender = self.sh.appender.lock().unwrap();
+                if self.disconnect_gen.load(Ordering::Acquire) != gen_before {
+                    if self.sh_covers_tip() {
+                        return Ok(total);
+                    }
+                    continue;
+                }
+                self.sh_run.refresh_seal();
+                let floor = durable_sh_inclusion_floor(
+                    self.store.scripthash.include_hwm(),
+                    self.sh_run.sealed_max_create_fk(),
+                );
+                let first = if floor == 0 {
+                    1
+                } else {
+                    floor.saturating_add(1)
+                };
+                if last < first {
+                    if self.store.txs.settled_count() <= last {
+                        return Ok(total);
+                    }
+                    continue;
+                }
+                rbitcoin_log::info!(
+                    "node: scripthash Class A tail backfill first={first} last={last}"
+                );
+                let mut lo = first;
                 while lo <= last {
                     let hi = lo.saturating_add(CHUNK.saturating_sub(1)).min(last);
                     let mut recs = Vec::new();
@@ -509,21 +529,21 @@ impl Query {
                     }
                     lo = hi.saturating_add(1);
                 }
+                self.store.scripthash.flush()?;
+                self.store.scripthash.note_include_hwm(last)?;
+                self.sh_run.publish_seal_watermark(last)?;
             }
-            self.store.scripthash.flush()?;
-            self.store.scripthash.note_include_hwm(last)?;
-            self.sh_run.publish_seal_watermark(last)?;
             if self.store.txs.settled_count() <= last {
                 return Ok(total);
             }
         }
     }
 
-    #[doc(hidden)]
-    pub fn mark_sh_indexed_through_tip(&self) {
-        if let Some(tip) = self.tip_height() {
-            self.set_sh_indexed_through_height(Some(tip.0));
-        }
+    fn sync_sh_indexed_through_from_floor(&self) -> Result<(), QueryError> {
+        let _appender = self.sh.appender.lock().unwrap();
+        let recovered = self.recover_sh_indexed_through()?;
+        self.set_sh_indexed_through_height(recovered);
+        Ok(())
     }
 
     /// On-disk scripthash sorted-run count (Direct IBD cache).

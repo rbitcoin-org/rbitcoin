@@ -7,7 +7,6 @@
 
 use super::run_builder_core::{clear_runs_dir, on_disk_run_count, runs_dir_io, RunControl};
 use rbitcoin_log::info;
-use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::{materialize_sh_unsorted_from_class_a, ColdProgress, Store, StoreError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,18 +31,24 @@ pub fn seal_path(runs_dir: &Path) -> PathBuf {
     runs_dir.join("SEAL")
 }
 
-/// Load sealed max create_fk (0 if missing/corrupt).
-pub fn load_seal(runs_dir: &Path) -> u64 {
+fn try_load_seal(runs_dir: &Path) -> Result<u64, StoreError> {
     let path = seal_path(runs_dir);
-    let Ok(buf) = std::fs::read(&path) else {
-        return 0;
+    let buf = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(StoreError::io(&path, e)),
     };
     if buf.len() < 8 {
-        return 0;
+        return Ok(0);
     }
     let mut word = [0u8; 8];
     word.copy_from_slice(&buf[..8]);
-    u64::from_le_bytes(word)
+    Ok(u64::from_le_bytes(word))
+}
+
+/// Load sealed max create_fk (0 if missing/corrupt).
+pub fn load_seal(runs_dir: &Path) -> u64 {
+    try_load_seal(runs_dir).unwrap_or(0)
 }
 
 /// Write SEAL (max create_fk) — catch-up clamp / force rebuild / tests.
@@ -51,16 +56,7 @@ pub fn store_seal(runs_dir: &Path, max_fk: u64) -> Result<(), StoreError> {
     let path = seal_path(runs_dir);
     let tmp = runs_dir.join("SEAL.tmp");
     std::fs::create_dir_all(runs_dir).map_err(|e| StoreError::io(runs_dir, e))?;
-    std::fs::write(&tmp, max_fk.to_le_bytes()).map_err(|e| StoreError::io(&tmp, e))?;
-    {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .map_err(|e| StoreError::io(&tmp, e))?;
-        f.durable_sync_all().map_err(|e| StoreError::io(&tmp, e))?;
-    }
-    std::fs::rename(&tmp, &path).map_err(|e| StoreError::io(&path, e))?;
-    Ok(())
+    rbitcoin_store::file::write_synced_tmp_rename_at(&tmp, &path, &max_fk.to_le_bytes())
 }
 
 #[doc(hidden)]
@@ -155,6 +151,24 @@ impl ShRunBuilder {
         }
         store_seal(&self.runs_dir, seal)?;
         self.sealed_fk.store(seal, Ordering::Release);
+        Ok(())
+    }
+
+    /// Reload SEAL from disk into process cache, propagating I/O errors.
+    pub(crate) fn try_seal_watermark(&self) -> Result<u64, StoreError> {
+        let cur = try_load_seal(&self.runs_dir)?;
+        self.sealed_fk.store(cur, Ordering::Release);
+        Ok(cur)
+    }
+
+    /// Lower SEAL watermark to `max_fk` after disconnecting above it.
+    pub(crate) fn clamp_seal_watermark(&self, max_fk: u64) -> Result<(), StoreError> {
+        let cur = self.try_seal_watermark()?;
+        if cur <= max_fk {
+            return Ok(());
+        }
+        store_seal(&self.runs_dir, max_fk)?;
+        self.sealed_fk.store(max_fk, Ordering::Release);
         Ok(())
     }
 

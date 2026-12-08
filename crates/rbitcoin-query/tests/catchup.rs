@@ -462,6 +462,70 @@ fn finalize_chases_a_create_that_lands_after_the_ready_sample() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn next_coinbase_block(q: &Query) -> (HeaderRecord, rbitcoin_query::TxApply) {
+    let h = q.tip_height().unwrap().0 + 1;
+    let prev = q.store.confirmed.get(Height(h - 1)).unwrap().unwrap();
+    let parent = q.get_header(prev).unwrap().hash;
+    coinbase_block(h, prev, Some(parent))
+}
+
+fn archive_next_unconfirmed(q: &Query) {
+    let (header, ta) = next_coinbase_block(q);
+    q.commit_class_a_only(&header, &[ta]).unwrap();
+}
+
+/// A block archived into Class A before `finalize_sh_unsorted_cancellable`'s
+/// final check (or before Direct-mode `finalize_sh_runs`) must still be
+/// backfilled so confirming it before `enter_tip_index_mode` cannot drop its
+/// outputs permanently once a later Tip block advances `include_hwm`.
+#[test]
+fn finalize_indexes_a_block_archived_before_the_final_check() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("q-sh-handoff-gap");
+    seed_direct_chain(&q, 3);
+    let _ = q.finalize_sh_runs().unwrap();
+    extend_direct_chain(&q, 1);
+    assert!(!q.sh_is_tip_ready());
+    set_sh_backfill_on_ready_for_test(Some(archive_next_unconfirmed));
+    let result = q.finalize_sh_unsorted_cancellable(None);
+    set_sh_backfill_on_ready_for_test(None);
+    result.expect("finalize");
+    let (h_b, _) = next_coinbase_block(&q);
+    assert_eq!(q.tip_height(), Some(Height(3)));
+    q.confirm_block(Height(4), &h_b.hash).unwrap();
+    q.enter_tip_index_mode();
+    extend_direct_chain(&q, 1);
+    assert_eq!(q.tip_height(), Some(Height(5)));
+    q.apply_sh_pending().unwrap();
+    let sh_b = rbitcoin_store::script_hash(&[0x51, 4]);
+    assert!(
+        !q.scripthash_history(&sh_b).unwrap().is_empty(),
+        "block B confirmed across the handoff is missing from history"
+    );
+    q.flush_for_shutdown().unwrap();
+    drop(q);
+    let q = Query::open_or_create_tiny(&dir).unwrap();
+    assert!(
+        !q.scripthash_history(&sh_b).unwrap().is_empty(),
+        "block B is missing from history after reopen"
+    );
+
+    // Same gap through Direct-mode `finalize_sh_runs` with a durable head.
+    q.enter_direct_index_mode().unwrap();
+    archive_next_unconfirmed(&q);
+    let (h_c, _) = next_coinbase_block(&q);
+    q.finalize_sh_runs().unwrap();
+    q.confirm_block(Height(6), &h_c.hash).unwrap();
+    q.enter_tip_index_mode();
+    extend_direct_chain(&q, 1);
+    q.apply_sh_pending().unwrap();
+    let sh_c = rbitcoin_store::script_hash(&[0x51, 6]);
+    assert!(
+        !q.scripthash_history(&sh_c).unwrap().is_empty(),
+        "Direct-mode finalize must backfill already-archived unconfirmed block"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The tail backfill syncs the Class A creates it scans before
 /// `include_hwm` names them. A failed sync leaves the watermark where it was
 /// (and latches until restart).

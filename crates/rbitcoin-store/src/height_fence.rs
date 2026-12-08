@@ -46,7 +46,11 @@ impl HeightFence {
         }
     }
 
-    /// Sort by `first_fk` and drop empty counts.
+    /// Sort disjoint runs by `first_fk` and drop empty counts.
+    ///
+    /// Callers must pass non-overlapping Class A ranges (every committed block
+    /// allocates a disjoint monotonic FK span); [`Self::max_connected_fk`] relies
+    /// on the last sorted run holding the highest FK.
     pub fn from_runs(mut runs: Vec<FenceRun>) -> Self {
         runs.retain(|r| r.count > 0 && r.first_fk > 0);
         runs.sort_unstable_by_key(|r| r.first_fk);
@@ -227,17 +231,17 @@ impl HeightFence {
     /// Highest create_fk in any connected run (`0` if empty).
     ///
     /// Not `last_tip_fk` as a connectedness test — holes after reorg sit
-    /// numerically between runs. Use [`Self::height_of`] per fk; this is
-    /// only a prune HWM (min with `tx.head` occupied).
+    /// numerically between runs. Use [`Self::height_of`] per fk; this serves
+    /// as the prune HWM (min with `tx.head` occupied) and the scripthash
+    /// inclusion cap on disconnect and readiness checks.
     pub fn max_connected_fk(&self) -> u64 {
         self.runs
-            .iter()
+            .last()
             .map(|r| {
                 r.first_fk
                     .saturating_add(u64::from(r.count))
                     .saturating_sub(1)
             })
-            .max()
             .unwrap_or(0)
     }
 }

@@ -452,18 +452,24 @@ pub fn release_staged_commit() {
     gate.cv.notify_all();
 }
 
-/// Load durable inclusion HWM (`0` if missing/corrupt).
-pub fn load_include_hwm(store_dir: &Path) -> u64 {
+fn try_load_include_hwm(store_dir: &Path) -> Result<u64, StoreError> {
     let p = store_dir.join(INCLUDE_HWM_NAME);
-    let Ok(buf) = std::fs::read(&p) else {
-        return 0;
+    let buf = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(StoreError::io(&p, e)),
     };
     if buf.len() < 8 {
-        return 0;
+        return Ok(0);
     }
     let mut word = [0u8; 8];
     word.copy_from_slice(&buf[..8]);
-    u64::from_le_bytes(word)
+    Ok(u64::from_le_bytes(word))
+}
+
+/// Load durable inclusion HWM (`0` if missing/corrupt).
+pub fn load_include_hwm(store_dir: &Path) -> u64 {
+    try_load_include_hwm(store_dir).unwrap_or(0)
 }
 
 /// Store durable inclusion HWM (monotonic: never decreases).
@@ -473,6 +479,15 @@ pub fn store_include_hwm(store_dir: &Path, max_create_fk: u64) -> Result<(), Sto
     }
     let cur = load_include_hwm(store_dir);
     if max_create_fk <= cur {
+        return Ok(());
+    }
+    let p = store_dir.join(INCLUDE_HWM_NAME);
+    crate::file::write_synced_tmp_rename(&p, &max_create_fk.to_le_bytes())
+}
+
+fn clamp_include_hwm(store_dir: &Path, max_create_fk: u64) -> Result<(), StoreError> {
+    let cur = try_load_include_hwm(store_dir)?;
+    if cur <= max_create_fk {
         return Ok(());
     }
     let p = store_dir.join(INCLUDE_HWM_NAME);
@@ -584,6 +599,15 @@ struct IngestBatch<'a> {
     alloc_moved: bool,
     /// Those bodies, as they were before this batch's first change.
     snaps: Vec<AllocSnap<'a>>,
+}
+
+enum KeyCreateWork {
+    Append(Vec<Fk>),
+    Rewrite {
+        merged: Vec<Fk>,
+        added: usize,
+        old_frees: Vec<(u8, u64)>,
+    },
 }
 
 /// Body slab allocator state (persisted in alloc header).
@@ -1823,9 +1847,19 @@ impl ScriptHashTable {
         load_include_hwm(self.store_dir())
     }
 
+    /// Fallible [`Self::include_hwm`] (`Ok(0)` when missing or short; I/O errors propagate).
+    pub fn try_include_hwm(&self) -> Result<u64, StoreError> {
+        try_load_include_hwm(self.store_dir())
+    }
+
     /// Advance inclusion HWM after successful cold/warm materialize.
     pub fn note_include_hwm(&self, max_create_fk: u64) -> Result<(), StoreError> {
         store_include_hwm(self.store_dir(), max_create_fk)
+    }
+
+    /// Lower inclusion HWM to `max_create_fk` after disconnecting above it.
+    pub fn clamp_include_hwm(&self, max_create_fk: u64) -> Result<(), StoreError> {
+        clamp_include_hwm(self.store_dir(), max_create_fk)
     }
 
     /// True when every main shard's pack mark is durable.
@@ -2138,10 +2172,12 @@ impl ScriptHashTable {
 
     /// Forward-append creates. Each call locates heads from disk.
     ///
-    /// Per scripthash key: sort create_tx_fks ascending, skip every `fk ≤` durable
-    /// max (last page only), append the rest. **No full page-chain walk** on
-    /// insert. Callers must apply SH batches in non-decreasing block/batch time
-    /// order so skipped re-queues do not leave permanent holes.
+    /// Per scripthash key: sort create_tx_fks ascending. Normal forward batches
+    /// (`min_fk >= durable max`) check only the last page and append `fk > max`.
+    /// When a reconnected lower FK sits below the stored tail (e.g. archived
+    /// block replayed under a materialized orphan), reads the key, skips fks
+    /// already present, and copy-on-write rewrites the sorted list if any
+    /// lower FK is missing.
     ///
     /// Head upserts: existing sorted-main / sealed-ovf keys update in place;
     /// new keys go to ingest OA (seal → `SHSR` ovf at ~0.80).
@@ -2280,8 +2316,8 @@ impl ScriptHashTable {
         Ok(heads)
     }
 
-    /// Pack one key's creates past its durable max into its body's stage.
-    /// Nothing is written to the body here.
+    /// Pack one key's creates into its body's stage. Nothing is written to the
+    /// body here.
     fn stage_key_creates<'a>(
         &'a self,
         batch: &mut IngestBatch<'a>,
@@ -2293,17 +2329,14 @@ impl ScriptHashTable {
         fk_vals.sort_unstable();
         fk_vals.dedup();
         let body = self.body_for(&key, kh);
-        let max = self.last_create_fk_on(body, cur)?;
-        let max_u = max.map(|f| f.0).unwrap_or(0);
-        let add: Vec<Fk> = fk_vals
-            .into_iter()
-            .filter(|&fk| max.is_none() || fk > max_u)
-            .map(Fk)
-            .collect();
-        if add.is_empty() {
+        let Some(work) = self.plan_key_creates(body, cur, fk_vals)? else {
             return Ok(());
-        }
-        batch.written += add.len();
+        };
+        let added_count = match &work {
+            KeyCreateWork::Append(add) => add.len(),
+            KeyCreateWork::Rewrite { added, .. } => *added,
+        };
+        batch.written += added_count;
         let alloc_mu = self.alloc_for(&key, kh);
         let stage = batch
             .stages
@@ -2319,7 +2352,25 @@ impl ScriptHashTable {
         let free_before = alloc.free_head;
         let bump_before = alloc.bump;
         let live_before = alloc.live_count;
-        let staged = self.append_sorted_creates(body, &mut alloc, cur, &add, &mut stage.slabs);
+        let staged = match work {
+            KeyCreateWork::Append(add) => {
+                self.append_sorted_creates(body, &mut alloc, cur, &add, &mut stage.slabs)
+            }
+            KeyCreateWork::Rewrite {
+                merged,
+                added,
+                old_frees,
+            } => {
+                alloc.live_count = alloc.live_count.saturating_add(added as u64);
+                let res = self.pack_entries(body, &mut alloc, &merged, true, &mut stage.slabs);
+                if res.is_ok() {
+                    for (class, off) in old_frees {
+                        stage.slabs.free(class, off);
+                    }
+                }
+                res
+            }
+        };
         if alloc.bump != bump_before
             || alloc.live_count != live_before
             || alloc.free_head != free_before
@@ -2331,6 +2382,68 @@ impl ScriptHashTable {
         drop(alloc);
         batch.head_final.push((key, new_val, kh));
         Ok(())
+    }
+
+    fn plan_key_creates(
+        &self,
+        body: &TableFile,
+        cur: &ShHeadValue,
+        fk_vals: Vec<u64>,
+    ) -> Result<Option<KeyCreateWork>, StoreError> {
+        let max = self.last_create_fk_on(body, cur)?;
+        let max_u = max.map(|f| f.0).unwrap_or(0);
+        if max.is_some() && fk_vals[0] < max_u {
+            let existing = self.collect_entries_from(body, cur)?;
+            let mut missing_below = Vec::new();
+            let mut above = Vec::new();
+            for fk in fk_vals {
+                if fk > max_u {
+                    above.push(Fk(fk));
+                } else if fk < max_u && existing.binary_search_by_key(&fk, |e| e.0).is_err() {
+                    missing_below.push(Fk(fk));
+                }
+            }
+            if missing_below.is_empty() {
+                return Ok((!above.is_empty()).then_some(KeyCreateWork::Append(above)));
+            }
+            let added = missing_below.len() + above.len();
+            let mut merged = Vec::with_capacity(existing.len() + added);
+            merged.extend_from_slice(&existing);
+            merged.extend_from_slice(&missing_below);
+            merged.extend_from_slice(&above);
+            merged.sort_unstable_by_key(|fk| fk.0);
+            let old_frees = Self::collect_old_slabs(body, cur)?;
+            return Ok(Some(KeyCreateWork::Rewrite {
+                merged,
+                added,
+                old_frees,
+            }));
+        }
+        let add: Vec<Fk> = fk_vals
+            .into_iter()
+            .filter(|&fk| max.is_none() || fk > max_u)
+            .map(Fk)
+            .collect();
+        Ok((!add.is_empty()).then_some(KeyCreateWork::Append(add)))
+    }
+
+    fn collect_old_slabs(
+        body: &TableFile,
+        old: &ShHeadValue,
+    ) -> Result<Vec<(u8, u64)>, StoreError> {
+        let mut out = Vec::new();
+        match old {
+            ShHeadValue::Slab { class, off, .. } => out.push((*class, *off)),
+            ShHeadValue::Extent { last_page } => {
+                let first = paged_first_from_last(body, *last_page)?;
+                follow_page_chain(body, first, SH_PAGE_CHAIN_MAX, |_, off| {
+                    out.push((SH_PAGE_SLAB_CLASS, off));
+                    Ok(())
+                })?;
+            }
+            ShHeadValue::Empty | ShHeadValue::Inline { .. } => {}
+        }
+        Ok(out)
     }
 
     /// Land a packed batch: payloads, alloc headers, heads, then the frees.
