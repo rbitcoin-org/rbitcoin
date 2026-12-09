@@ -524,3 +524,23 @@ fn prune_and_drop_shrink_oversized_creates_and_out_window() {
         "drop_from_height must shrink oversized tables: peak={second_peak} after={after_drop}"
     );
 }
+
+/// Two creates 100k ids apart: the out window spans the gap while the creates
+/// map stays tiny, so only the window's own shrink can meet the bound.
+#[test]
+fn prune_and_drop_shrink_a_sparse_out_window() {
+    for prune in [true, false] {
+        let mut m = InFlight::new();
+        m.note_pins([(Fk(1), &pin(1))], Some(1));
+        m.note_pins([(Fk(100_000), &pin(100_000))], Some(2));
+        let peak = m.map_bytes();
+        if prune {
+            m.prune_below_height(Some(2));
+        } else {
+            m.drop_from_height(2);
+        }
+        assert_eq!(m.entry_count(), 1);
+        let after = m.map_bytes();
+        assert!(after < peak / 4, "prune={prune} peak={peak} after={after}");
+    }
+}
