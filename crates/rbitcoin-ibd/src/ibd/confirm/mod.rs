@@ -29,6 +29,8 @@ pub struct LoadAheadState {
     pub disconnect_gen_seen: u64,
     /// Blocks kept below the drain+fence snapshot around a 1 GiB accounted heap.
     pub retain: InflightRetain,
+    /// Shared retain window published by load for subsequent lookup waves.
+    pub retain_extra: Arc<AtomicU32>,
     /// Where load publishes the in-flight pins for the perf line.
     pub pins: &'static rbitcoin_query::process_mem_stats::PinMeter,
 }
@@ -43,6 +45,7 @@ impl LoadAheadState {
             last_loaded: None,
             disconnect_gen_seen: 0,
             retain: InflightRetain::default(),
+            retain_extra: Arc::new(AtomicU32::new(0)),
             pins: &rbitcoin_query::process_mem_stats::PINS,
         }
     }
@@ -64,8 +67,9 @@ impl LoadAheadState {
             .note(est, self.in_flight.map_bytes_past_estimate());
     }
 
-    /// Drop packs below the lookup wave's drain+fence snapshot, after that
-    /// batch's in-flight read. [`InflightRetain`] may keep a band under it.
+    /// Drop packs below the lookup wave's monotone prune floor, after that
+    /// batch's in-flight read, and publish the stepped [`InflightRetain`]
+    /// window for subsequent lookup waves.
     #[doc(hidden)]
     pub fn drop_inflight_below(
         &mut self,
@@ -80,12 +84,10 @@ impl LoadAheadState {
             .saturating_add(pipe.write_wire_bytes as u64);
         let accounted =
             AccountedHeap::from_hub(hub, inflight_bytes, wire, pipe.undrained_bytes as u64).bytes();
-        let would_drop = self
-            .in_flight
-            .has_tagged_below(inflight_prune_height(hi, self.retain.extra()));
+        let would_drop = self.in_flight.has_tagged_below(hi);
         let extra = self.retain.observe(accounted, inflight_bytes, would_drop);
-        self.in_flight
-            .prune_below_height(inflight_prune_height(hi, extra));
+        self.retain_extra.store(extra, Ordering::Release);
+        self.in_flight.prune_below_height(hi);
         self.publish_pins();
     }
 
@@ -1567,18 +1569,16 @@ impl InflightRetain {
     }
 }
 
-/// Drain+fence snapshot lowered by `extra` blocks. `None` still keeps every pack.
-pub fn inflight_prune_height(drain_hi: Option<u32>, extra: u32) -> Option<u32> {
-    drain_hi.map(|h| h.saturating_sub(extra))
-}
+pub use rbitcoin_query::inflight_prune_height;
 
 /// One load-sized run produced by lookup (decoded wire + pres, height-ordered).
 pub struct LoadBatch {
     pub items: Vec<(u32, [u8; 32], rbitcoin_query::ResolvedWire)>,
     pub parent_ids: Option<rbitcoin_query::BatchParentIds>,
-    /// Drain+fence height snapshotted before this lookup wave's TipOnly.
-    /// `Some` only on the last sent batch of the wave; load drops in-flight
-    /// layers with `max_height` below this after the in-flight read.
+    /// Monotone prune floor snapshotted before this lookup wave's TipOnly
+    /// (`drain_and_fence_hi` lowered by the published retain window). `Some`
+    /// only on the last sent batch of the wave; load drops in-flight layers
+    /// with `max_height` below this after the in-flight read.
     pub drop_inflight_below: Option<u32>,
     /// [`ConfirmFeed::epoch`] when lookup built this batch.
     pub epoch: u64,
@@ -2962,6 +2962,8 @@ pub fn spawn_confirm_engine(
     let loop_stats_load = Arc::clone(&loop_stats);
     let queues_load = Arc::clone(&queues);
     let load_ahead_reset_load = Arc::clone(&load_ahead_reset);
+    let retain_extra = Arc::new(AtomicU32::new(0));
+    let retain_extra_load = Arc::clone(&retain_extra);
     let load_join = std::thread::Builder::new()
         .name("ibd-confirm-load".into())
         .spawn(
@@ -2971,6 +2973,7 @@ pub fn spawn_confirm_engine(
                 "ibd: confirm load on dedicated OS thread (claim resolve-complete → stamp+pin)"
             );
             let mut lookup_ahead = LoadAheadState::new(&hub_load);
+            lookup_ahead.retain_extra = retain_extra_load;
             let mut stamped_gen: Option<u32> = None;
             let stats = hub_load.query.confirm_stats_arc();
             loop {
@@ -3502,6 +3505,7 @@ pub fn spawn_confirm_engine(
                 let mut did = false;
                 if !wave_h.is_empty() {
                     let t_wave = Instant::now();
+                    undrained.set_retain_extra(retain_extra.load(Ordering::Acquire));
                     let wave = lookup_bulk_wave(
                         &hub.query,
                         &hub.params,

@@ -298,6 +298,49 @@ fn load_publishes_the_pins_after_a_prune_and_a_clear() {
     assert_eq!(METER.load(), (0, 0));
 }
 
+/// Load prunes strictly at the lookup wave's floor (never above it when
+/// `InflightRetain` shrinks) and publishes the updated retain window for
+/// subsequent lookup waves.
+#[test]
+fn drop_inflight_below_prunes_at_wave_floor_and_publishes_next_retain_extra() {
+    use rbitcoin_ibd::ibd::confirm::{ConfirmQueueDepths, LoadAheadState};
+    use std::sync::atomic::Ordering;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("retain-publish");
+    hub.ensure_genesis().unwrap();
+    let mut st = LoadAheadState::new(&hub);
+    for (id, h) in [(10u64, 10u32), (50, 50), (90, 90), (120, 120)] {
+        let p = test_pin(id);
+        st.in_flight.note_pins([(Fk(id), &p)], Some(h));
+    }
+
+    st.drop_inflight_below(Some(60), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(10).is_none());
+    assert!(st.in_flight.get_out(50).is_none());
+    assert!(st.in_flight.get_out(90).is_some());
+    assert!(st.in_flight.get_out(120).is_some());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP,
+        "load publishes the stepped retain window for subsequent waves"
+    );
+
+    // Even when the governor shrinks `extra`, a wave already carrying floor 80
+    // keeps every pack >= 80 so queued waves stay matched to in-flight.
+    st.retain.extra = INFLIGHT_RETAIN_STEP * 2;
+    st.retain_extra
+        .store(INFLIGHT_RETAIN_STEP * 2, Ordering::Release);
+    st.in_flight.approx_bytes = INFLIGHT_RETAIN_OWNED_LIMIT + 1;
+    st.drop_inflight_below(Some(80), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(90).is_some());
+    assert!(st.in_flight.get_out(120).is_some());
+    assert_eq!(
+        st.retain_extra.load(Ordering::Acquire),
+        INFLIGHT_RETAIN_STEP,
+        "governor steps down for later waves without breaking queued waves"
+    );
+}
+
 /// Drain can lead fence; tip prune must still keep the unconfirmed height.
 #[test]
 fn prune_inflight_keeps_unconfirmed_after_occupied_jumps() {

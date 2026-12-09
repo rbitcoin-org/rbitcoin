@@ -467,6 +467,63 @@ fn a_height_the_snapshot_has_reached_is_not_held() {
     );
 }
 
+/// The prune floor passed from lookup to load never moves backward within a
+/// re-arm generation, and resets when the generation changes.
+#[test]
+fn advance_floor_is_monotone_and_resets_on_rearm() {
+    let mut undrained = UndrainedCreates::default();
+    undrained.rearm(1);
+    assert_eq!(undrained.advance_floor(Some(100)), Some(100));
+    assert_eq!(undrained.advance_floor(Some(60)), Some(100));
+    assert_eq!(undrained.advance_floor(None), Some(100));
+    assert_eq!(undrained.advance_floor(Some(120)), Some(120));
+
+    undrained.rearm(2);
+    assert_eq!(undrained.advance_floor(Some(60)), Some(60));
+}
+
+/// When load keeps a retained band below drain+fence, lookup keeps those
+/// heights live in `UndrainedCreates` and emits the lowered floor. Dropping
+/// `retain_extra` advances the floor and re-admits them to TipOnly; growing
+/// `retain_extra` again clamps monotonically and does not move the floor back.
+#[test]
+fn retained_band_below_drain_fence_stays_undrained_and_floor_is_monotone() {
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let (b1, parent) = queue_parent_and_child(&q, &params);
+    let mut undrained = UndrainedCreates::default();
+    undrained.set_retain_extra(64);
+
+    let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
+    take_emitted(&q, &first);
+    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
+    assert_eq!(q.drain_and_fence_hi(), Some(1));
+
+    let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(second.drain_fence_hi, Some(0));
+    assert_eq!(second.stats.keys, 0, "block 1 is inside the retained band");
+    assert_eq!(second.stats.undrained_skip, 1);
+    assert!(second.parent_ids.get(&parent).is_none());
+
+    undrained.set_retain_extra(0);
+    let third = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(third.drain_fence_hi, Some(1));
+    assert_eq!(third.stats.keys, 1);
+    assert_eq!(third.stats.hits, 1);
+    assert_eq!(third.stats.undrained_skip, 0);
+    assert!(third.parent_ids.get(&parent).is_some());
+
+    undrained.set_retain_extra(64);
+    let fourth = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(
+        fourth.drain_fence_hi,
+        Some(1),
+        "floor must not retreat below a height already handed to load"
+    );
+    assert_eq!(fourth.stats.keys, 1);
+    assert_eq!(fourth.stats.undrained_skip, 0);
+}
+
 /// The skip and the load bind together. Wave 1 decodes block 1 and load
 /// plans it, which puts its create in in-flight. Wave 2 decodes block 2,
 /// which spends that create, and leaves the parent out of its read. Load

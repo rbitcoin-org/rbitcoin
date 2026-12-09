@@ -159,17 +159,19 @@ Equality (`pack height == snapshot`) keeps the row. Disconnect drops
 packs at/above the leaving **pack** height **before** the next bind.
 
 Lookup keeps the txids of the blocks it has decoded above its last
-drain+fence snapshot (`UndrainedCreates`, one set on the lookup thread). A
+monotone prune floor (`drain_and_fence_hi` lowered by load's published
+retain window; `UndrainedCreates`, one set on the lookup thread). A
 prev txid in that set is left out of the wave's TipOnly need. The set is
 not a `txid → create_fk` cache and it binds nothing. Load binds the parent
-from in-flight, which holds every pack at or above the same snapshot. The
-wave marks the heights its own snapshot has reached dead before it reads,
-so a create load may have dropped is always read. Every re-arm changes the
-generation. Load clears in-flight on that change and the set empties on
-it. A height decoded again replaces itself and every height above it. The
-set is a fixed table of 40-bit txid tags, hashed under a random key of its
-own, so two txids can share a slot: a prev that does is left out though
-lookup recorded no create of it.
+from in-flight, which holds every pack at or above the same prune floor
+passed on the wave's last load batch and steps the retain window for
+subsequent waves. The wave marks the heights its own floor has reached dead
+before it reads, so a create load may have dropped is always read. Every
+re-arm changes the generation. Load clears in-flight on that change and the
+set empties and resets its floor on it. A height decoded again replaces
+itself and every height above it. The set is a fixed table of 40-bit txid
+tags, hashed under a random key of its own, so two txids can share a slot:
+a prev that does is left out though lookup recorded no create of it.
 
 A key lookup left out binds from in-flight, to the create load itself
 planned for that txid. If in-flight does not hold it, load reads that key
