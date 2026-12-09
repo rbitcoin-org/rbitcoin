@@ -222,7 +222,15 @@ generation, its `.mlt`, and their directory are synced at create, before any
 mark can arm over them: the first insert keeps the length, so its mark does
 not image page 0, and a restore recreates a lost name from the images alone.
 `spent.ovf` appends past its durable length and publishes the length only at
-a spend checkpoint or flush, after the nodes are synced. A scripthash write, including an
+a spend checkpoint or flush, after the nodes are synced. Its header and
+directory entry are synced at create, before store `meta`. A `spent.ovf`
+whose header reads zero (cut before that sync, by an older build) is created
+again at open when no `spend_durable` marker exists: `spent.body` names a
+spender only through a checkpoint commit, which flushes `spent.ovf` first.
+With a marker, open refuses. A scripthash body is created with its alloc
+page synced, then its length synced; a body whose length is the bare header
+(cut between the two) is set up empty at open, unless `scripthash.dirty`
+is present, where open leaves it to the rebuild. A scripthash write, including an
 in-place slab and a head word, takes no mark: it runs under
 `scripthash.dirty`, and after a crash inside it a start with the index on
 refuses until the index is rebuilt. A `txstat` stamp
@@ -426,13 +434,13 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
   back and writes `scripthash.dirty`, so a start with the index on refuses and the operator chooses the rebuild. When
   `scripthash.dirty` is present and the index open fails with `Corrupt` or a bad magic, a crash cut a write and the
   index is untrusted anyway: open writes `scripthash.rebuild`, and the index open then discards the SH files before
-  it decodes them, so that start rebuilds from Class A. Without `scripthash.dirty`
-  or such a request, damage that makes the index open fail (a truncated
+  it decodes them, so that start rebuilds from Class A. `RBITCOIN_SH_FORCE_REBUILD` is such a request:
+  the node writes `scripthash.rebuild` before the store opens, with or without `--sh-index`. Without
+  `scripthash.dirty` or a request, damage that makes the index open fail (a truncated
   `scripthash.head/NN.val`, a torn undo record, or an alloc header whose bump or free head is out of range)
   is decoded before the degraded marker is read, so such a store does not start, with or without
-  `RBITCOIN_SH_AUTO_REBUILD` and `RBITCOIN_SH_FORCE_REBUILD`, and the fix is to stop the node, remove
-  `scripthash*` (the marker included) from the store directory and start again; tip entry then builds the index
-  cold from Class A.
+  `RBITCOIN_SH_AUTO_REBUILD`. The fix is to start once with `RBITCOIN_SH_FORCE_REBUILD=1`; tip entry then
+  builds the index cold from Class A.
 
 ## Flush
 
