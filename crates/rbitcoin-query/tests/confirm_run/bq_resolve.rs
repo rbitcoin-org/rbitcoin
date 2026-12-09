@@ -524,6 +524,41 @@ fn retained_band_below_drain_fence_stays_undrained_and_floor_is_monotone() {
     assert_eq!(fourth.stats.undrained_skip, 0);
 }
 
+/// Already-archived heights enter load's in-flight map as creates-only (no
+/// `CreatePin`). Forgetting those heights keeps surrounding heights intact
+/// while ensuring later waves spending them still probe `tx.head` for their
+/// `create.loc` range even inside the retained band.
+#[test]
+fn forget_heights_drops_only_archived_heights_so_retained_spends_probe_head() {
+    let mut set = UndrainedCreates::default();
+    set.note_block(10, std::iter::once(numbered_txid(10)));
+    set.note_block(11, std::iter::once(numbered_txid(11)));
+    set.note_block(12, std::iter::once(numbered_txid(12)));
+    set.forget_heights(&[11]);
+    assert!(set.holds(&numbered_txid(10)));
+    assert!(!set.holds(&numbered_txid(11)));
+    assert!(set.holds(&numbered_txid(12)));
+
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let (b1, parent) = queue_parent_and_child(&q, &params);
+    let mut undrained = UndrainedCreates::default();
+    undrained.set_retain_extra(64);
+
+    let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
+    undrained.forget_heights(&[1]);
+    take_emitted(&q, &first);
+    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
+    assert_eq!(q.drain_and_fence_hi(), Some(1));
+
+    let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(second.drain_fence_hi, Some(0));
+    assert_eq!(second.stats.keys, 1);
+    assert_eq!(second.stats.hits, 1);
+    assert_eq!(second.stats.undrained_skip, 0);
+    assert!(second.parent_ids.get(&parent).is_some());
+}
+
 /// The skip and the load bind together. Wave 1 decodes block 1 and load
 /// plans it, which puts its create in in-flight. Wave 2 decodes block 2,
 /// which spends that create, and leaves the parent out of its read. Load

@@ -302,6 +302,37 @@ impl<S: BuildHasher> UndrainedCreates<S> {
         }
         self.top = from - 1;
     }
+
+    /// Forget every height in `heights` in one pass over the table.
+    ///
+    /// Already-archived blocks (`header_has_class_a_body`) enter load's
+    /// in-flight map as creates-only (no `CreatePin`), so a later wave spending
+    /// them must still read their `create.loc` range from `tx.head` even while
+    /// load retains those heights below `drain_and_fence_hi`.
+    #[doc(hidden)]
+    pub fn forget_heights(&mut self, heights: &[u32]) {
+        if heights.is_empty() || self.table.is_empty() {
+            return;
+        }
+        let mut levels: Vec<u32> = heights
+            .iter()
+            .filter_map(|&h| level(h))
+            .filter(|&lv| lv > self.dead_through && lv <= self.top)
+            .collect();
+        if levels.is_empty() {
+            return;
+        }
+        levels.sort_unstable();
+        levels.dedup();
+        for bucket in self.table.iter_mut() {
+            for slot in bucket.0.iter_mut() {
+                let lv = slot_level(*slot);
+                if lv > self.dead_through && levels.binary_search(&lv).is_ok() {
+                    *slot = 0;
+                }
+            }
+        }
+    }
 }
 
 /// One wave's TipOnly need and the prevs left out of it.

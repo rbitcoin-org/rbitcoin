@@ -166,7 +166,11 @@ not a `txid → create_fk` cache and it binds nothing. Load binds the parent
 from in-flight, which holds every pack at or above the same prune floor
 passed on the wave's last load batch and steps the retain window for
 subsequent waves. The wave marks the heights its own floor has reached dead
-before it reads, so a create load may have dropped is always read. Every
+before it reads, so a create load may have dropped is always read. Heights
+already archived on disk (`header_has_class_a_body`) are forgotten from the
+set after the wave's kind probe so later spends still read their `create.loc`
+range from `tx.head` (load keeps archived packs creates-only, with no
+`CreatePin`). Every
 re-arm changes the generation. Load clears in-flight on that change and the
 set empties and resets its floor on it. A height decoded again replaces
 itself and every height above it. The set is a fixed table of 40-bit txid

@@ -84,10 +84,15 @@ impl LoadAheadState {
             .saturating_add(pipe.write_wire_bytes as u64);
         let accounted =
             AccountedHeap::from_hub(hub, inflight_bytes, wire, pipe.undrained_bytes as u64).bytes();
+        let prev_extra = self.retain.extra();
         let would_drop = self.in_flight.has_tagged_below(hi);
         let extra = self.retain.observe(accounted, inflight_bytes, would_drop);
         self.retain_extra.store(extra, Ordering::Release);
-        self.in_flight.prune_below_height(hi);
+        // When retain grows, keep the newly covered packs immediately (<= hi);
+        // when retain shrinks, never prune above `hi` so queued waves stay
+        // matched to in-flight.
+        let prune_at = inflight_prune_height(hi, extra.saturating_sub(prev_extra));
+        self.in_flight.prune_below_height(prune_at);
         self.publish_pins();
     }
 
@@ -3573,6 +3578,15 @@ pub fn spawn_confirm_engine(
                                 }
                             };
                             confirm_thr_stats::add_lookup_other(&stats, t_kind.elapsed());
+                            if kinds.iter().any(|&has_body| has_body) {
+                                let archived: Vec<u32> = wave
+                                    .items
+                                    .iter()
+                                    .zip(kinds.iter())
+                                    .filter_map(|(&(h, _, _), &has_body)| has_body.then_some(h))
+                                    .collect();
+                                undrained.forget_heights(&archived);
+                            }
                             let parts = split_wave_into_load_batches_kind(
                                 &counts,
                                 &kinds,

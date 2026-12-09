@@ -298,9 +298,9 @@ fn load_publishes_the_pins_after_a_prune_and_a_clear() {
     assert_eq!(METER.load(), (0, 0));
 }
 
-/// Load prunes strictly at the lookup wave's floor (never above it when
-/// `InflightRetain` shrinks) and publishes the updated retain window for
-/// subsequent lookup waves.
+/// Load keeps packs inside a newly grown retain window (`<= hi`), never prunes
+/// above the lookup wave's floor when `InflightRetain` shrinks, and publishes
+/// the updated retain window for subsequent lookup waves.
 #[test]
 fn drop_inflight_below_prunes_at_wave_floor_and_publishes_next_retain_extra() {
     use rbitcoin_ibd::ibd::confirm::{ConfirmQueueDepths, LoadAheadState};
@@ -314,9 +314,11 @@ fn drop_inflight_below_prunes_at_wave_floor_and_publishes_next_retain_extra() {
         st.in_flight.note_pins([(Fk(id), &p)], Some(h));
     }
 
-    st.drop_inflight_below(Some(60), &hub, &ConfirmQueueDepths::new());
+    // Retain grows 0 -> 64 at floor 100, so packs >= 36 stay instead of being
+    // evicted prematurely while height 10 (< 36) is pruned.
+    st.drop_inflight_below(Some(100), &hub, &ConfirmQueueDepths::new());
     assert!(st.in_flight.get_out(10).is_none());
-    assert!(st.in_flight.get_out(50).is_none());
+    assert!(st.in_flight.get_out(50).is_some());
     assert!(st.in_flight.get_out(90).is_some());
     assert!(st.in_flight.get_out(120).is_some());
     assert_eq!(
@@ -332,6 +334,7 @@ fn drop_inflight_below_prunes_at_wave_floor_and_publishes_next_retain_extra() {
         .store(INFLIGHT_RETAIN_STEP * 2, Ordering::Release);
     st.in_flight.approx_bytes = INFLIGHT_RETAIN_OWNED_LIMIT + 1;
     st.drop_inflight_below(Some(80), &hub, &ConfirmQueueDepths::new());
+    assert!(st.in_flight.get_out(50).is_none());
     assert!(st.in_flight.get_out(90).is_some());
     assert!(st.in_flight.get_out(120).is_some());
     assert_eq!(
