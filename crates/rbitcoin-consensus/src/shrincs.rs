@@ -28,7 +28,8 @@ const PUBKEY_SIZE: usize = 3 * N;
 const CHAIN_LAST: u32 = 15;
 const CONTEXT_MAX: usize = 255;
 
-const STATELESS_INDICATOR: u8 = 255;
+/// The indicator byte of a stateless signature; any other is stateful.
+pub(crate) const STATELESS_INDICATOR: u8 = 255;
 const FXMSS_HEIGHT: usize = 255;
 const FXMSS_INDEX_BITS: usize = 64;
 const WOTS_C_CHAIN_COUNT: usize = 32;

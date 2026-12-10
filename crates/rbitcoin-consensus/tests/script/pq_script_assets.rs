@@ -17,7 +17,7 @@ use rbitcoin_consensus::error::ConsensusError;
 use serde_json::Value;
 
 /// The deployments this tree and its reference branch implement.
-const IMPLEMENTED: &[&str] = &["P2MR"];
+const IMPLEMENTED: &[&str] = &["P2MR", "CHECKSHRINCS"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
 /// this tree runs can expect.
@@ -47,6 +47,25 @@ const ERRORS: &[(&str, &str)] = &[
         "cleanstack",
     ),
     ("Witness program hash mismatch", "WITNESS_PROGRAM_MISMATCH"),
+    ("Empty public key in tapscript", "tapscript empty pubkey"),
+    (
+        "Invalid SHRINCS signature hash type",
+        "SHRINCS_SIG_HASHTYPE",
+    ),
+    ("Invalid SHRINCS signature size", "SHRINCS_SIG_SIZE"),
+    ("Invalid SHRINCS signature", "SHRINCS_SIG"),
+    (
+        "Script failed an OP_CHECKSHRINCSVERIFY operation",
+        "CHECKSHRINCSVERIFY",
+    ),
+    (
+        "Stack element over 520 bytes produced or left as the result",
+        "LARGE_ELEMENT",
+    ),
+    (
+        "Too much signature validation relative to witness weight",
+        "tapscript validation weight",
+    ),
 ];
 
 fn hex(s: &str) -> Vec<u8> {
@@ -67,6 +86,7 @@ fn flags(names: &str) -> ScriptVerifyFlags {
             "NULLDUMMY" => f.null_dummy = true,
             "TAPROOT" => f.taproot_active = true,
             "P2MR" => f.p2mr_active = true,
+            "CHECKSHRINCS" => f.checkshrincs_active = true,
             n => panic!("unknown flag {n}"),
         }
     }
