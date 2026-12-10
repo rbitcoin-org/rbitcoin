@@ -1,8 +1,10 @@
 //! SHRINCS signature verification, as specified by the draft BIP in
 //! `SHRINCS/shrincs-bip` at `820831a` (`SHRINCS.md`, `impl/shrincs.py`).
-//! Later commits up to `5a6878a`, the pin of the OP_CHECKSHRINCS draft,
-//! change only how signers grind; the vectors of Core's reference branch
-//! check the verifier against that pin.
+//! Later commits up to `5a6878a` change only how signers grind; the
+//! vectors of Core's reference branch check the verifier against it. The
+//! SHRINCS BIP as submitted (bitcoin/bips#2407, version 0.2.0, commit
+//! `7bfbd44`), the pin of the OP_CHECKSHRINCS draft, keeps the same
+//! `shrincs_verify` and adds only signer checks.
 //!
 //! A 48-byte public key `pk_seed ‖ sl_root ‖ sf_root` commits to two signers.
 //! `sf_root` is a stateful FXMSS tree of WOTS+C leaves. `sl_root` is a
