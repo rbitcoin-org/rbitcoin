@@ -167,6 +167,7 @@ fn pretaproot_v1_witness_program_anyone_can_spend() {
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
             taproot_active: false,
             p2mr_active: false,
+            checkshrincs_active: false,
             ..flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -733,6 +734,7 @@ fn cltv_in_scriptsig_with_op_true_spk_enforced() {
             bip16_active: false,
             taproot_active: false,
             p2mr_active: false,
+            checkshrincs_active: false,
             witness_active: false,
             ..flags()
         };

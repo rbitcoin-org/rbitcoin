@@ -1,0 +1,14 @@
+Added
+
+- **OP_CHECKSHRINCS (bip-checkshrincs draft) on regtest.** In tapscript,
+  0xd2–0xd4 check SHRINCS signatures under 48-byte SHRINCS keys, with key
+  version 3 and the context `bitcoin/tapscript`. A non-empty signature costs
+  75 validation weight, or 750 when its indicator byte is 255 (stateless).
+  As in OP_CHECKSIG*, an empty key fails the script and a key of any other
+  size is an unknown type that a non-empty signature passes, here at no
+  validation weight. A tapscript
+  that holds one may start with stack elements over 520 bytes; copy opcodes
+  fail on them, and the result must not be one. It activates with P2MR, as one deployment: Confirm enforces it
+  from regtest height 1, moved by `test_activation_height=p2mr@H`; other
+  networks never activate it. The mempool applies it on every network,
+  which only tightens what it admits.

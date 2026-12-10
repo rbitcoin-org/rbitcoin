@@ -638,7 +638,8 @@ impl ChainParams {
         }
     }
 
-    /// BIP 360 P2MR (draft) active?
+    /// BIP 360 P2MR (draft) active? bip-checkshrincs activates with it: one
+    /// deployment, `p2mr`, in the reference branch of Core.
     #[inline]
     pub fn p2mr_active_at(&self, height: u32) -> bool {
         height >= self.p2mr_height()
