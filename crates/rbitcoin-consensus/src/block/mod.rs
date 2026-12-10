@@ -29,6 +29,10 @@ pub struct ValidationContext<'a> {
     /// commitment, and weight still run here either way. Commitment is
     /// checked before weight so witness padding is not the block hash's fault.
     pub enforce_height_gates: bool,
+    /// bip-tripwire (draft): the key lengths tripped for this block by its
+    /// ancestors, as `TRIPPED_*` bits. Chain state the caller reads; 0 when
+    /// nothing is tripped.
+    pub tripwire_tripped: u8,
 }
 
 impl<'a> ValidationContext<'a> {
@@ -39,6 +43,7 @@ impl<'a> ValidationContext<'a> {
             height,
             milestone,
             enforce_height_gates: true,
+            tripwire_tripped: 0,
         }
     }
 
@@ -49,6 +54,7 @@ impl<'a> ValidationContext<'a> {
             height: Height::GENESIS,
             milestone: Milestone::NONE,
             enforce_height_gates: false,
+            tripwire_tripped: 0,
         }
     }
 }
@@ -1032,8 +1038,7 @@ impl ScriptVerifyFlags {
             checkshrincs_active: ctx.params.checkshrincs_active(),
             bkcurves_active: ctx.params.bkcurves_active(),
             tripwire_active: ctx.params.tripwire_active(),
-            // Not tracked yet: rbitcoin keeps no record of trips (bip-tripwire draft).
-            tripwire_tripped: 0,
+            tripwire_tripped: ctx.tripwire_tripped,
             minimal_if: false,
             nullfail: false,
             low_s: false,

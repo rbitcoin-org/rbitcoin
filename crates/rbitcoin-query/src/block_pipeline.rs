@@ -68,6 +68,9 @@ pub struct AsmPrevoutAcc {
     pub cold_not_pin_n: u64,
     pub cold_txid_mismatch_n: u64,
     pub cold_vout_miss_n: u64,
+    /// bip-tripwire: the key lengths this block's spends trip. Not a meter:
+    /// the confirm run records it.
+    pub trips: u8,
 }
 
 impl AsmPrevoutAcc {
@@ -437,6 +440,7 @@ pub fn assemble_non_cb_inputs(
         witness: flags.witness_active,
         bip54: params.enforce_bip54,
     };
+    let tripwires = rbitcoin_consensus::tripwire::Tripwires::new(params.network, &flags);
     let mut tx_in_sigops = 0u64;
     let mut tx_bip54_sigops = 0u64;
     for (ii, input) in tx.input.iter().enumerate() {
@@ -476,10 +480,12 @@ pub fn assemble_non_cb_inputs(
             same_block,
             batch_parents,
             sigop_rules,
+            tripwires,
             build_script_jobs,
             wire,
             acc,
         )?;
+        acc.trips |= prev_out.trips;
         let create_fk = prev_out.create_fk;
         tx_in_sigops = tx_in_sigops.saturating_add(prev_out.sigops.block_cost);
         tx_bip54_sigops =
@@ -1469,6 +1475,8 @@ pub struct ResolvedPrevout {
     /// Class A create fk for this prevout (or `NULL` for same-block). Load pin
     /// denserels must carry identity matching wire `prev_txid` for this fk.
     pub create_fk: rbitcoin_primitives::Fk,
+    /// bip-tripwire: the key lengths spending this prevout trips.
+    pub trips: u8,
 }
 
 /// A batch-pinned parent output: its identity matches the wire prevout and it
@@ -1507,6 +1515,7 @@ pub fn resolve_prevout(
     same_block: Option<EarlierIndex>,
     batch_parents: &crate::BatchParents,
     sigop_rules: rbitcoin_consensus::block::SpendSigopRules,
+    tripwires: rbitcoin_consensus::tripwire::Tripwires,
     need_script_buf: bool,
     wire: Option<&Arc<Block>>,
     acc: &mut AsmPrevoutAcc,
@@ -1544,6 +1553,7 @@ pub fn resolve_prevout(
             shared,
             sigops: sigop_rules.count(inp, o.script_pubkey.as_bytes()),
             create_fk: rbitcoin_primitives::Fk::NULL,
+            trips: tripwires.trips(o.script_pubkey.as_bytes()),
         });
     }
 
@@ -1570,16 +1580,17 @@ pub fn resolve_prevout(
                         sigop_rules,
                         acc,
                     )?;
-                    Ok((checked, Some(pinned.into_shared_prevout())))
+                    let trips = tripwires.trips(script);
+                    Ok((checked, trips, Some(pinned.into_shared_prevout())))
                 })
         } else {
             batch_parents.get_parent_txout_parts(prev_fk, op.vout, |value, script, parent_txid| {
                 check_pinned_prevout(value, script, parent_txid, prev_txid, inp, sigop_rules, acc)
-                    .map(|checked| (checked, None))
+                    .map(|checked| (checked, tripwires.trips(script), None))
             })
         };
         if let Some(pinned) = pinned {
-            let ((value, sigops), shared) = pinned?;
+            let ((value, sigops), trips, shared) = pinned?;
             acc.in_n = acc.in_n.saturating_add(1);
             acc.batch_n = acc.batch_n.saturating_add(1);
             #[cfg(debug_assertions)]
@@ -1592,6 +1603,7 @@ pub fn resolve_prevout(
                 shared,
                 sigops,
                 create_fk: prev_fk,
+                trips,
             });
         } else if batch_parents.contains(prev_fk) {
             acc.cold_vout_miss_n = acc.cold_vout_miss_n.saturating_add(1);

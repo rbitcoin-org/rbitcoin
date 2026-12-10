@@ -205,7 +205,7 @@ impl Query {
                 break;
             }
             let prev = (end.height >= dep.period)
-                .then(|| self.ancestor(&end, end.height - dep.period))
+                .then(|| self.ancestor_header(&end, end.height - dep.period))
                 .transpose()?;
             uncached.push((end, median_time_past));
             match prev {
@@ -251,7 +251,7 @@ impl Query {
             .period_end_at_or_below(dep, parent)?
             .ok_or(StoreError::NotFound)?;
         while end.height >= dep.period {
-            let prev = self.ancestor(&end, end.height - dep.period)?;
+            let prev = self.ancestor_header(&end, end.height - dep.period)?;
             if self.state_after(id, dep, Some(&prev))? != current {
                 break;
             }
@@ -298,14 +298,19 @@ impl Query {
         if next < dep.period {
             return Ok(None);
         }
-        self.ancestor(at, next - next % dep.period - 1).map(Some)
+        self.ancestor_header(at, next - next % dep.period - 1)
+            .map(Some)
     }
 
     /// `from`'s ancestor at `height`. Reads `prev_fk` until the walk meets the
     /// active chain, then jumps by height. The jump reads `cur`'s slot and
     /// the target's from one sample of `confirmed`, so the target is on
     /// `cur`'s chain whatever reorgs run between the walk's steps.
-    fn ancestor(&self, from: &ChainHeader, height: u32) -> Result<ChainHeader, QueryError> {
+    pub(crate) fn ancestor_header(
+        &self,
+        from: &ChainHeader,
+        height: u32,
+    ) -> Result<ChainHeader, QueryError> {
         let mut cur = from.clone();
         while cur.height > height {
             if let [Some(at), Some(rec)] =

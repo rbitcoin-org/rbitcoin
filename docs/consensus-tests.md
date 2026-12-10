@@ -45,6 +45,12 @@ refreshing; do not check copies into `tests/fixtures/`.
 | `pq_script_assets.json` (P2MR, bk keys, OP_CHECKSHRINCS, OP_TRIPWIRE drafts) | `tests/fixtures/pq_script_assets/` (rbitcoin-org/bitcoin `rbtc/bk-tapscript`, commit in the fixtures README) | `script::pq_script_assets::pq_script_assets_match_core` | every entry (all three drafts are implemented) accepts or rejects as the file says, with the mapped error; both kinds run. `bcs_harness` (`rbitcoin-test`) sends each through `bcs-harness` under the draft flag names |
 | BIP 54 vectors (`timestamps`, `coinbases`, `txsize`, `sigops`) | `tests/fixtures/bip54/` (bitcoin/bips `bip-0054/test_vectors`; the two large files under zstd) | `block::bip54_vectors::*` | every case accepts or rejects as its `valid` says, with mainnet parameters and `enforce_bip54` set; a reject carries the BIP 54 reason |
 
+The vectors fix the tripped lengths in their flags. Which blocks trip a
+length is chain state, covered by `tripwire_journey` (`rbitcoin-test`): a
+regtest trip with the length-32 secret, the next-block rule, a sibling
+branch, restart, and a `tripwire.trips` record whose hash does not match
+its header.
+
 ### How the harness works
 
 1. Stage JSON from the submodule (not network, not an in-tree copy).

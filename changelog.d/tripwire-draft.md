@@ -1,13 +1,13 @@
 Added
 
-- **OP_TRIPWIRE (bip-tripwire draft) on regtest, without trip tracking.**
-  In tapscript, 0xd5 is OP_TRIPWIRE instead of OP_SUCCESS213. It replaces
-  the top stack element with `0xdead` when that element's length (32, 48,
-  49 or 64 bytes) is tripped. In a script that contains it, every signature
-  opcode treats a 2-byte key as an empty signature and charges no
-  validation weight. rbitcoin does not yet record which blocks spend the
-  tripwire outputs, so no length is ever tripped on its chain. After a trip
-  on regtest it accepts blocks that the reference branch of Bitcoin Core
-  rejects. The shared vectors cover every tripped combination they name.
+- **OP_TRIPWIRE (bip-tripwire draft) on regtest.** In tapscript, 0xd5 is
+  OP_TRIPWIRE instead of OP_SUCCESS213. It replaces the top stack element
+  with `0xdead` when that element's length (32, 48, 49 or 64 bytes) is
+  tripped. In a script that contains it, every signature opcode treats a
+  2-byte key as an empty signature and charges no validation weight.
+- A block that spends a tripwire output trips that key length for its
+  descendants. Confirm records each such block in the new store sidecar
+  `tripwire.trips` (no schema bump). A reorganization needs no undo: a
+  record counts only for the descendants of its block.
 - `bcs-harness` takes the flag names `TRIPWIRE` and `TRIPPED32`,
   `TRIPPED48`, `TRIPPED49`, `TRIPPED64`.
