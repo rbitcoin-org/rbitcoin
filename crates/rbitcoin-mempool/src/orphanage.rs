@@ -538,13 +538,22 @@ impl Orphanage {
         parent: &Txid,
         pooled: impl Fn(&Txid) -> bool,
     ) -> Vec<OrphanSnapshot> {
+        self.take_children_of_except(parent, pooled, &HashSet::new())
+    }
+
+    pub(crate) fn take_children_of_except(
+        &mut self,
+        parent: &Txid,
+        pooled: impl Fn(&Txid) -> bool,
+        skip: &HashSet<Wtxid>,
+    ) -> Vec<OrphanSnapshot> {
         let Some(children) = self.by_parent.remove(parent) else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(children.len());
         let mut stay = HashSet::new();
         for cid in children {
-            if self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid)) {
+            if skip.contains(&cid) || self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid)) {
                 stay.insert(cid);
                 continue;
             }

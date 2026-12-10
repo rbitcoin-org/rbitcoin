@@ -483,7 +483,7 @@ An in-mempool parent outside the remainder still supplies prevouts. When that re
 
 For a package-eval tx they are the remainder's summed modified fees and vsizes, in package order. One unprotected trim runs after the package. A tx that was admitted and then dropped is `mempool full`.
 
-Package-admitted txs use the same relay-age clock as an individual admit. RPC `maxfeerate` / `maxburnamount` / `"version"` pre-checks. A member whose own feerate exceeds `maxfeerate`, including a parent that exists only in the package, is rejected (`max feerate exceeded`) and is not used to rescue the rest.
+Package-admitted txs use the same relay-age clock as an individual admit. RPC `maxburnamount` / `"version"` pre-checks; `maxfeerate` runs in mempool admit (after individual relay-floor pre-checks, and in a package pre-pass before aggregate relay-floor checks). A member whose own feerate exceeds `maxfeerate`, including a parent that exists only in the package, is rejected (`max feerate exceeded`) and is not used to rescue the rest.
 
 An individual admit still lists the transactions it replaced. A member whose txid is already in the mempool is read again after that trim, as Core `AcceptPackage` does: under another witness it is `{txid, other-wtxid}` (the live wtxid, Core `DIFFERENT_WITNESS`) and is not a failure. Gone, it is `mempool full`.
 
