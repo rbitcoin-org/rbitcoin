@@ -16,16 +16,16 @@ use rbitcoin_consensus::block::{ScriptCheckJob, ScriptVerifyFlags};
 use rbitcoin_consensus::error::ConsensusError;
 use serde_json::Value;
 
-/// The deployments this tree implements.
-const IMPLEMENTED: &[&str] = &["P2MR", "CHECKSHRINCS"];
-
-/// The other deployments of the reference branch: their flags are dropped.
-const NOT_IMPLEMENTED: &[&str] = &["BKCURVES"];
+/// The deployments this tree implements: all of the reference branch's.
+const IMPLEMENTED: &[&str] = &["P2MR", "BKCURVES", "CHECKSHRINCS"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
 /// this tree runs can expect.
 const ERRORS: &[(&str, &str)] = &[
     ("Invalid Schnorr signature", "tapscript CHECKSIG failed"),
+    ("Invalid bk signature hash type", "BK_SIG_HASHTYPE"),
+    ("Invalid bk signature size", "BK_SIG_SIZE"),
+    ("Invalid bk signature", "BK_SIG"),
     (
         "Invalid Taproot control block size",
         "TAPROOT_WRONG_CONTROL_SIZE",
@@ -47,6 +47,11 @@ const ERRORS: &[(&str, &str)] = &[
     ("Invalid SHRINCS signature size", "SHRINCS_SIG_SIZE"),
     ("Invalid SHRINCS signature", "SHRINCS_SIG"),
     ("Push value size limit exceeded", "PUSH_SIZE"),
+    ("Stack size limit exceeded", "stack size"),
+    (
+        "Stack size must be exactly one after execution",
+        "cleanstack",
+    ),
     (
         "SHRINCS public key in OP_CHECKSIG",
         "SHRINCS_KEY_IN_CHECKSIG",
@@ -84,7 +89,7 @@ fn flags(names: &str) -> ScriptVerifyFlags {
             "TAPROOT" => f.taproot_active = true,
             "P2MR" => f.p2mr_active = true,
             "CHECKSHRINCS" => f.checkshrincs_active = true,
-            n if NOT_IMPLEMENTED.contains(&n) => {}
+            "BKCURVES" => f.bkcurves_active = true,
             n => panic!("unknown flag {n}"),
         }
     }

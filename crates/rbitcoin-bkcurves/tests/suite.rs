@@ -24,18 +24,33 @@ fn bk_schnorr_vectors_verify_as_the_draft_says() {
             "FALSE" => false,
             other => panic!("verification result {other}"),
         };
-        assert_eq!(verify(&sig, &pubkey, &msg), expected, "{} {}: {}", cols[0], cols[1], cols[8]);
+        assert_eq!(
+            verify(&sig, &pubkey, &msg),
+            expected,
+            "{} {}: {}",
+            cols[0],
+            cols[1],
+            cols[8]
+        );
         rows += 1;
         valid += usize::from(expected);
     }
     assert_eq!(rows, 32);
-    assert!(valid > 0 && valid < rows, "the vectors mix valid and invalid rows");
+    assert!(
+        valid > 0 && valid < rows,
+        "the vectors mix valid and invalid rows"
+    );
 }
 
 #[test]
 fn bk_verify_refuses_mismatched_sizes() {
     let csv = include_str!("fixtures/test-vectors.csv");
-    let row: Vec<&str> = csv.lines().nth(1).expect("first row").splitn(9, ',').collect();
+    let row: Vec<&str> = csv
+        .lines()
+        .nth(1)
+        .expect("first row")
+        .splitn(9, ',')
+        .collect();
     let (pubkey, msg, sig) = (hex(row[3]), hex(row[5]), hex(row[6]));
     assert_eq!(pubkey.len(), BK383_PUBKEY_LEN);
     assert_eq!(sig.len(), BK383_SIG_LEN);

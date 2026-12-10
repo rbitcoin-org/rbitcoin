@@ -644,6 +644,13 @@ impl ChainParams {
         self.network == Network::Regtest
     }
 
+    /// bip-bk-tapscript (draft) active? Deployed like bip-checkshrincs in
+    /// the reference branch of Core: always active on regtest, never
+    /// elsewhere.
+    pub fn bkcurves_active(&self) -> bool {
+        self.network == Network::Regtest
+    }
+
     /// BIP 360 P2MR (draft) active?
     #[inline]
     pub fn p2mr_active_at(&self, height: u32) -> bool {
