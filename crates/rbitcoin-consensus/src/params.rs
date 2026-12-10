@@ -638,6 +638,12 @@ impl ChainParams {
         }
     }
 
+    /// bip-checkshrincs (draft) active? The reference branch of Core deploys
+    /// it with version bits, always active on regtest and never elsewhere.
+    pub fn checkshrincs_active(&self) -> bool {
+        self.network == Network::Regtest
+    }
+
     /// BIP 360 P2MR (draft) active?
     #[inline]
     pub fn p2mr_active_at(&self, height: u32) -> bool {

@@ -721,7 +721,7 @@ pub mod crypto {
         hash_type: bitcoin::sighash::TapSighashType,
         spent: &TapSpentHashes,
         annex_hash: Option<[u8; 32]>,
-        leaf: Option<(bitcoin::TapLeafHash, u32)>,
+        leaf: Option<(bitcoin::TapLeafHash, u32, u8)>,
         single_output_hash: &std::cell::OnceCell<Option<[u8; 32]>>,
         spent_value: u64,
         spent_script: &[u8],
@@ -733,7 +733,6 @@ pub mod crypto {
         const SIGHASH_ALL: u8 = 0x01;
         const SIGHASH_SINGLE: u8 = 0x03;
         const SIGHASH_ANYONECANPAY: u8 = 0x80;
-        const KEY_VERSION: u8 = 0;
 
         let tx = &*job.tx;
         let txin = &tx.input[input_index.get()];
@@ -797,9 +796,9 @@ pub mod crypto {
                 .ok_or_else(|| ConsensusError::Script("tapscript sighash single".into()))?;
             eng.input(&output_hash);
         }
-        if let Some((tapleaf_hash, codeseparator_pos)) = leaf {
+        if let Some((tapleaf_hash, codeseparator_pos, key_version)) = leaf {
             eng.input(tapleaf_hash.as_byte_array());
-            eng.input(&[KEY_VERSION]);
+            eng.input(&[key_version]);
             eng.input(&codeseparator_pos.to_le_bytes());
         }
         Ok(TapSighash::from_engine(eng).to_byte_array())
@@ -852,11 +851,13 @@ pub mod crypto {
         }
 
         /// BIP341 signature message hash with BIP342 extension (Core
-        /// `SignatureHashSchnorr`, `SigVersion::TAPSCRIPT`, key version 0).
+        /// `SignatureHashSchnorr`, `SigVersion::TAPSCRIPT`): key version 0 for
+        /// BIP340 keys, 3 for SHRINCS keys (bip-checkshrincs).
         pub fn signature_hash(
             &self,
             hash_type: bitcoin::sighash::TapSighashType,
             codeseparator_pos: u32,
+            key_version: u8,
         ) -> Result<[u8; 32], ConsensusError> {
             tap_signature_hash(
                 self.job,
@@ -864,7 +865,7 @@ pub mod crypto {
                 hash_type,
                 self.spent,
                 self.annex_hash,
-                Some((self.tapleaf_hash, codeseparator_pos)),
+                Some((self.tapleaf_hash, codeseparator_pos, key_version)),
                 &self.single_output_hash,
                 self.spent_value,
                 self.spent_script,

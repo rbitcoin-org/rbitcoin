@@ -17,10 +17,10 @@ use rbitcoin_consensus::error::ConsensusError;
 use serde_json::Value;
 
 /// The deployments this tree implements.
-const IMPLEMENTED: &[&str] = &["P2MR"];
+const IMPLEMENTED: &[&str] = &["P2MR", "CHECKSHRINCS"];
 
 /// The other deployments of the reference branch: their flags are dropped.
-const NOT_IMPLEMENTED: &[&str] = &["BKCURVES", "CHECKSHRINCS"];
+const NOT_IMPLEMENTED: &[&str] = &["BKCURVES"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
 /// this tree runs can expect.
@@ -39,6 +39,30 @@ const ERRORS: &[(&str, &str)] = &[
         "P2MR_CONTROL_BIT",
     ),
     ("Witness program hash mismatch", "WITNESS_PROGRAM_MISMATCH"),
+    ("Invalid SHRINCS public key size", "SHRINCS_PUBKEY_SIZE"),
+    (
+        "Invalid SHRINCS signature hash type",
+        "SHRINCS_SIG_HASHTYPE",
+    ),
+    ("Invalid SHRINCS signature size", "SHRINCS_SIG_SIZE"),
+    ("Invalid SHRINCS signature", "SHRINCS_SIG"),
+    ("Push value size limit exceeded", "PUSH_SIZE"),
+    (
+        "SHRINCS public key in OP_CHECKSIG",
+        "SHRINCS_KEY_IN_CHECKSIG",
+    ),
+    (
+        "Script failed an OP_CHECKSHRINCSVERIFY operation",
+        "CHECKSHRINCSVERIFY",
+    ),
+    (
+        "Stack element over 520 bytes produced or left as the result",
+        "LARGE_ELEMENT",
+    ),
+    (
+        "Too much signature validation relative to witness weight",
+        "tapscript validation weight",
+    ),
 ];
 
 fn hex(s: &str) -> Vec<u8> {
@@ -59,6 +83,7 @@ fn flags(names: &str) -> ScriptVerifyFlags {
             "NULLDUMMY" => f.null_dummy = true,
             "TAPROOT" => f.taproot_active = true,
             "P2MR" => f.p2mr_active = true,
+            "CHECKSHRINCS" => f.checkshrincs_active = true,
             n if NOT_IMPLEMENTED.contains(&n) => {}
             n => panic!("unknown flag {n}"),
         }
