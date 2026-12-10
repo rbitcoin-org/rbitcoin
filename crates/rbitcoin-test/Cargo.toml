@@ -51,6 +51,10 @@ test = false
 name = "suite"
 path = "tests/suite.rs"
 
+[[test]]
+name = "bcs_harness"
+path = "tests/bcs_harness.rs"
+
 [features]
 mutants = []
 # Skip file flushes in `suite` (`cargo test --workspace --features

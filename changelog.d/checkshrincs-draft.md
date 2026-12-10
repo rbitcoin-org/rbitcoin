@@ -12,3 +12,4 @@ Added
   from regtest height 1, moved by `test_activation_height=p2mr@H`; other
   networks never activate it. The mempool applies it on every network,
   which only tightens what it admits.
+- `bcs-harness` takes the flag names `P2MR` and `CHECKSHRINCS`.
