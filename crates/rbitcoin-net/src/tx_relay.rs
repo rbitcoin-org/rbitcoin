@@ -2247,7 +2247,7 @@ impl MempoolHub {
         }
         // Loaded spends were verified under tripped lengths this open does
         // not know; any OP_TRIPWIRE spend leaves when the tip has some.
-        let tripped = hub.chain_tip_ctx().tripwire_tripped;
+        let tripped = hub.tip_tripwire_tripped();
         let _ = hub.lock_write().set_tripwire_tripped(tripped);
         hub.reindex_live_scripthashes();
         hub.publish_fee_floor();
@@ -6504,11 +6504,24 @@ impl MempoolHub {
     /// bip-tripwire (draft): give the pool the tip's tripped lengths, which
     /// evicts every OP_TRIPWIRE spend when they changed.
     pub fn sync_tripwire_tripped(&self) {
-        let tripped = self.chain_tip_ctx().tripwire_tripped;
+        let tripped = self.tip_tripwire_tripped();
         let gone = self.lock_write().set_tripwire_tripped(tripped);
         if !gone.is_empty() {
             self.unindex_evicted(&gone);
             self.publish_fee_floor();
+        }
+    }
+
+    /// The tip's tripped lengths alone: no MTP, so the tip-context cache
+    /// and its meter stay with admission. A read error counts as nothing
+    /// tripped, which only refuses OP_TRIPWIRE spends that need a trip.
+    fn tip_tripwire_tripped(&self) -> u8 {
+        match self.tip_height_and_fk() {
+            (height, Some(fk)) => self
+                .query
+                .tripwire_tripped_after_fk(fk, height)
+                .unwrap_or(0),
+            (_, None) => 0,
         }
     }
 
