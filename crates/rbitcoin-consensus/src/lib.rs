@@ -27,10 +27,10 @@ pub mod signet;
 pub mod silent_payments;
 #[doc(hidden)]
 pub mod sync;
-#[doc(hidden)]
 pub mod tripwire;
 #[doc(hidden)]
 pub mod trust;
+#[doc(hidden)]
 pub mod tx_precompute;
 pub mod versionbits;
 pub mod wire;
