@@ -1004,14 +1004,16 @@ impl ScriptVerifyFlags {
     /// The P2MR, OP_CHECKSHRINCS and bk key drafts are on for every network.
     /// Unknown witness versions, OP_SUCCESSx and unknown key types are
     /// admitted anyway, so this only tightens what the mempool takes; where
-    /// blocks enforce the drafts (regtest), it must.
-    pub const fn unconfirmed() -> Self {
+    /// blocks enforce the drafts (regtest), it must. `tripwire_tripped` is the
+    /// tip's tripped lengths (bip-tripwire), which a child of the tip has.
+    pub const fn unconfirmed(tripwire_tripped: u8) -> Self {
         let mut flags = Self::buried(true, true, true, true, true);
         flags.const_scriptcode = true;
         flags.p2mr_active = true;
         flags.checkshrincs_active = true;
         flags.bkcurves_active = true;
         flags.tripwire_active = true;
+        flags.tripwire_tripped = tripwire_tripped;
         flags
     }
 

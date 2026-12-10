@@ -277,3 +277,80 @@ fn tripwire_scripts_are_never_preverified() {
     assert!(preverified.contains(&plain_tx.compute_txid().to_byte_array()));
     assert!(!preverified.contains(&tripwire_tx.compute_txid().to_byte_array()));
 }
+
+/// The mempool verifies under the tip's tripped lengths, and when a block
+/// changes them it evicts every OP_TRIPWIRE spend.
+#[test]
+fn the_mempool_follows_the_tips_tripped_lengths() {
+    use crate::Admit;
+    use std::sync::Arc;
+
+    let td = TestDatadir::new().unwrap();
+    let params = ChainParams::regtest();
+    let (q, mature) = open_mature_regtest_with_spend(td.store_path(), &params);
+    let q = Arc::new(q);
+    let mut chain = Chain {
+        tip: mature.tip_hash(),
+        time: mature.blocks.last().unwrap().header.time,
+        height: mature.tip_height(),
+    };
+    let secret: Vec<u8> = bitcoin::hex::FromHex::from_hex(SECRET_32).unwrap();
+    let secp = Secp256k1::new();
+    let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&secret).unwrap());
+    let trip_leaf = bitcoin::script::Builder::new()
+        .push_slice(kp.x_only_public_key().0.serialize())
+        .push_opcode(bitcoin::opcodes::all::OP_CHECKSIG)
+        .into_script();
+    // Valid while length 32 is not tripped.
+    let untripped = ScriptBuf::from_bytes(vec![0x76, OP_TRIPWIRE, 0x87]);
+    let cb2 = mature.blocks[2].txdata[0].compute_txid();
+    let mut fund = spend(OutPoint::new(cb2, 0), Witness::new());
+    fund.output = [&trip_leaf, &untripped, &untripped, &probe_leaf()]
+        .iter()
+        .map(|leaf| TxOut {
+            value: Amount::from_sat(100_000_000),
+            script_pubkey: p2mr(leaf),
+        })
+        .collect();
+    let fund_id = fund.compute_txid();
+    assert!(chain.connect(&q, &params, &chain.block(vec![fund.clone()])));
+
+    let hub = rbitcoin_net::MempoolHub::open_with_weight(
+        td.path().join("mempool"),
+        Arc::clone(&q),
+        50_000_000,
+    )
+    .unwrap();
+    hub.set_relay_enabled(true);
+    let untripped_spend = |vout| {
+        let w = Witness::from_slice(&[vec![1u8; 32], untripped.to_bytes(), vec![0xc1]]);
+        spend(OutPoint::new(fund_id, vout), w)
+    };
+    let early = untripped_spend(1);
+    hub.admit(&early).expect("valid while nothing is tripped");
+    let tripped_only = probe_spend(fund_id, 3, 32);
+    assert!(hub.admit(&tripped_only).is_err(), "32 is not tripped yet");
+
+    let mut trip = spend(OutPoint::new(fund_id, 0), Witness::new());
+    let sighash = SighashCache::new(&trip)
+        .taproot_script_spend_signature_hash(
+            0,
+            &Prevouts::All(&[fund.output[0].clone()]),
+            TapLeafHash::from_script(&trip_leaf, LeafVersion::TapScript),
+            TapSighashType::Default,
+        )
+        .unwrap();
+    let sig = secp.sign_schnorr_no_aux_rand(&Message::from_digest(sighash.to_byte_array()), &kp);
+    trip.input[0].witness =
+        Witness::from_slice(&[sig.as_ref().to_vec(), trip_leaf.to_bytes(), vec![0xc1]]);
+    let trip_block = chain.block(vec![trip.clone()]);
+    assert!(chain.connect(&q, &params, &trip_block));
+    hub.remove_for_block(&[trip_block.txdata[0].compute_txid(), trip.compute_txid()]);
+
+    assert!(
+        !hub.contains(&early.compute_txid()),
+        "a trip evicts OP_TRIPWIRE spends"
+    );
+    hub.admit(&tripped_only).expect("valid once 32 is tripped");
+    assert!(hub.admit(&untripped_spend(2)).is_err(), "32 is tripped");
+}

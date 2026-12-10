@@ -9,5 +9,9 @@ Added
   descendants. Confirm records each such block in the new store sidecar
   `tripwire.trips` (no schema bump). A reorganization needs no undo: a
   record counts only for the descendants of its block.
+- The mempool verifies under the tip's tripped lengths and, when a block
+  or reorg changes them, evicts every OP_TRIPWIRE spend. Block connect
+  always runs the scripts of an OP_TRIPWIRE spend, even one the mempool
+  holds.
 - `bcs-harness` takes the flag names `TRIPWIRE` and `TRIPPED32`,
   `TRIPPED48`, `TRIPPED49`, `TRIPPED64`.

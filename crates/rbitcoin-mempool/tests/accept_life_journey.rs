@@ -720,8 +720,7 @@ fn sigop_adjusted_size_budget_and_reopen() {
         chain: LifeChain::default(),
         tip: ChainTipCtx {
             height: 200,
-            mtp: u32::MAX,
-        },
+            mtp: u32::MAX, tripwire_tripped: 0 },
     };
     sigop_adjusted_vsize_boundary(&mut life);
     sigop_min_relay_and_pool_floor(&mut life);
@@ -755,8 +754,7 @@ fn bip54_refuses_what_no_block_can_hold() {
         chain: LifeChain::default(),
         tip: ChainTipCtx {
             height: 200,
-            mtp: u32::MAX,
-        },
+            mtp: u32::MAX, tripwire_tripped: 0 },
     };
     let sized = |life: &mut Life, script_len: usize| {
         let mut tx = spend_tx(life.chain.fund(100_000), 90_000);
@@ -823,8 +821,7 @@ fn orphan_chain_promotes_to_the_cluster_cap() {
         chain: LifeChain::default(),
         tip: ChainTipCtx {
             height: 200,
-            mtp: u32::MAX,
-        },
+            mtp: u32::MAX, tripwire_tripped: 0 },
     };
     let descendants = MAX_CLUSTER_COUNT - 1;
     let mut value = 100_000 + (descendants as u64) * 1_000;
@@ -864,8 +861,7 @@ fn replacement_unconfirmed_inputs_follow_libre_rule() {
         chain: LifeChain::default(),
         tip: ChainTipCtx {
             height: 200,
-            mtp: u32::MAX,
-        },
+            mtp: u32::MAX, tripwire_tripped: 0 },
     };
 
     let coin = life.chain.fund(200_000);
@@ -962,8 +958,7 @@ fn mempool_accept_life() {
         chain: LifeChain::default(),
         tip: ChainTipCtx {
             height: 200,
-            mtp: u32::MAX,
-        },
+            mtp: u32::MAX, tripwire_tripped: 0 },
     };
     orphan_parks_then_promotes(&mut life);
     invalid_or_spent_parent_does_not_park(&mut life);

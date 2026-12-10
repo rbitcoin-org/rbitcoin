@@ -207,7 +207,7 @@ fn pq_script_assets_unconfirmed_flags_enforce_the_drafts() {
         let active: Vec<&str> = names.split(',').collect();
         requires.iter().all(|r| active.contains(r)).then(|| {
             // The tripped lengths are chain state: the mempool takes the tip's.
-            let mut f = ScriptVerifyFlags::unconfirmed();
+            let mut f = ScriptVerifyFlags::unconfirmed(0);
             f.tripwire_tripped = flags(names).tripwire_tripped;
             f
         })

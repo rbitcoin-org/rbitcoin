@@ -21,6 +21,7 @@ fn tmp_dir() -> rbitcoin_store::testutil::TempDir {
 const TIP_OK: ChainTipCtx = ChainTipCtx {
     height: 1_000_000,
     mtp: u32::MAX,
+    tripwire_tripped: 0,
 };
 
 const BLOCK: Removal = Removal::Committed(RemovalReason::Block);
@@ -83,6 +84,7 @@ fn reject_non_final_locktime_height() {
     let tip = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
@@ -91,6 +93,7 @@ fn reject_non_final_locktime_height() {
     let tip2 = ChainTipCtx {
         height: 500,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     mp.accept_tx(&tx, &utxos, tip2).expect("final at tip 500");
 }
@@ -123,6 +126,7 @@ fn reject_immature_coinbase() {
     let tip = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
@@ -130,6 +134,7 @@ fn reject_immature_coinbase() {
     let tip2 = ChainTipCtx {
         height: 149,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     mp.accept_tx(&tx, &utxos, tip2)
         .expect("mature at tip 149 (next=150)");
@@ -154,6 +159,7 @@ fn non_final_tx_is_refused_before_its_parent_is_looked_up() {
     let tip = ChainTipCtx {
         height: 20,
         mtp: 1_000_000,
+        tripwire_tripped: 0,
     };
     let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
     assert!(matches!(err, AcceptError::NotFinal), "got {err}");
@@ -190,6 +196,7 @@ fn bip68_comes_before_coinbase_maturity() {
     let tip = ChainTipCtx {
         height: 20,
         mtp: 1_000_000,
+        tripwire_tripped: 0,
     };
     let err = mp.accept_tx(&tx, &utxos, tip).unwrap_err();
     assert!(matches!(err, AcceptError::NonBip68Final), "got {err}");
@@ -230,6 +237,7 @@ fn bip68_time_lock_uses_coin_create_mtp() {
             ChainTipCtx {
                 height: 20,
                 mtp: 1_001_000,
+                tripwire_tripped: 0,
             },
         )
         .unwrap_err();
@@ -240,6 +248,7 @@ fn bip68_time_lock_uses_coin_create_mtp() {
         ChainTipCtx {
             height: 20,
             mtp: 1_002_000,
+            tripwire_tripped: 0,
         },
     )
     .expect("time lock satisfied");
@@ -293,6 +302,7 @@ fn bip68_one_disabled_sequence_does_not_skip_a_locking_input() {
             ChainTipCtx {
                 height: 20,
                 mtp: 1_001_000,
+                tripwire_tripped: 0,
             },
         )
         .unwrap_err();
@@ -303,6 +313,7 @@ fn bip68_one_disabled_sequence_does_not_skip_a_locking_input() {
         ChainTipCtx {
             height: 20,
             mtp: 1_002_000,
+            tripwire_tripped: 0,
         },
     )
     .expect("the locking input is final at this median");
@@ -2793,6 +2804,7 @@ fn restored_victims_keep_their_trust_across_a_compaction() {
     let tip = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     let (ops, utxos) = chain_coins(&[100_000, 100_000]);
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
@@ -2996,7 +3008,7 @@ fn prepare_waived(
     tip: ChainTipCtx,
 ) -> Result<PreparedAdmit, AcceptError> {
     let mut prep = mp.prepare_admit(tx, utxos, tip, waive_opts())?;
-    if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone()) {
+    if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone(), prep.tripwire_tripped) {
         let reason = e.mempool_reject_reason();
         if !rbitcoin_consensus::reason_is_warn_and_apply(&reason) {
             return Err(e);
@@ -3040,6 +3052,7 @@ fn trust_kept_survives_failed_replacement_and_restart() {
     let tip = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let id = admit_waived(&mut mp, &victim, &utxos, tip)
@@ -3332,6 +3345,7 @@ fn review_trust_restored_mark_survives_restart() {
     let low = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let id = admit_waived(&mut mp, &tx, &utxos, low)
@@ -3363,6 +3377,7 @@ fn review_trust_package_rollback_keeps_warned_victim() {
     let low = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let id = admit_waived(&mut mp, &tx, &utxos, low)
@@ -3401,6 +3416,7 @@ fn review_trust_failed_restore_drops_mark() {
     let low = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let id = admit_waived(&mut mp, &tx, &utxos, low)
@@ -3476,6 +3492,7 @@ fn review_trust_template_skips_marked_chunk() {
     let low = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
     let clean_id = mp.accept_tx(&clean, &utxos, TIP_OK).expect("clean").txid;
@@ -3610,6 +3627,7 @@ fn waived_lock_faults_are_marked(mp: &mut ActiveMempool) -> (OutPoint, MapUtxoPr
     let tip = ChainTipCtx {
         height: 100,
         mtp: u32::MAX,
+        tripwire_tripped: 0,
     };
     rbitcoin_log::capture_logs(true);
     let nf = admit_waived(mp, &nonfinal, &nutxos, tip).expect("nonfinal");
@@ -3674,6 +3692,7 @@ fn waived_lock_faults_are_marked(mp: &mut ActiveMempool) -> (OutPoint, MapUtxoPr
     let btip = ChainTipCtx {
         height: 20,
         mtp: 1_001_000,
+        tripwire_tripped: 0,
     };
     admit_waived(mp, &bip68, &butxos, btip).expect("bip68");
     let b_id = bip68.compute_txid();
@@ -4511,5 +4530,67 @@ fn maybe_compact_counts_slots_when_dead_bytes_are_under_live_bytes() {
     assert!(
         mp.maybe_compact().unwrap().is_some(),
         "dead slots caught up with live slots"
+    );
+}
+
+/// bip-tripwire: a spend verified under tripped lengths that are no longer
+/// the pool's is refused at commit, because the eviction for that change
+/// has already run past it.
+#[test]
+fn tripwire_spend_verified_under_old_tripped_lengths_is_refused_at_commit() {
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::taproot::{LeafVersion, TapLeafHash};
+    // `OP_DUP OP_TRIPWIRE OP_EQUAL`: valid while the element's length is not tripped.
+    let leaf = ScriptBuf::from_bytes(vec![0x76, 0xd5, 0x87]);
+    let mut spk = vec![0x52, 0x20];
+    spk.extend_from_slice(TapLeafHash::from_script(&leaf, LeafVersion::TapScript).as_byte_array());
+    let txout = TxOut {
+        value: Amount::from_sat(100_000),
+        script_pubkey: ScriptBuf::from_bytes(spk),
+    };
+    let op = OutPoint {
+        txid: Txid::from_byte_array([0xcd; 32]),
+        vout: 0,
+    };
+    let utxos = MapUtxoProvider {
+        map: HashMap::from([(op, coin(txout))]),
+    };
+    let tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: op,
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::from_slice(&[vec![1u8; 32], leaf.to_bytes(), vec![0xc1]]),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(90_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let tripped_48 = ChainTipCtx {
+        tripwire_tripped: 2,
+        ..TIP_OK
+    };
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let prep = prepare_waived(&mp, &tx, &utxos, TIP_OK).expect("valid untripped");
+    assert!(mp.set_tripwire_tripped(2).is_empty());
+    let err = mp
+        .commit_after_script(Arc::new(tx.clone()), prep)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("tripwire-tip-changed")),
+        "{err:?}"
+    );
+
+    let prep = prepare_waived(&mp, &tx, &utxos, tripped_48).expect("32 is not tripped");
+    let r = mp.commit_after_script(Arc::new(tx.clone()), prep).unwrap();
+    assert_eq!(mp.set_tripwire_tripped(2), Vec::<Txid>::new(), "unchanged");
+    assert_eq!(
+        mp.set_tripwire_tripped(1),
+        vec![r.txid],
+        "a change evicts it"
     );
 }

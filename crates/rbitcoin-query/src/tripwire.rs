@@ -50,17 +50,36 @@ impl Query {
         parent_hash: &[u8; 32],
         parent_height: u32,
     ) -> Result<u8, QueryError> {
-        let recs: Vec<TripRecord> = self.tripwire_trips_lock().clone();
-        if recs.is_empty() {
+        if self.tripwire_trips_lock().is_empty() {
             return Ok(0);
         }
         let Some((_, rec)) = self.get_header_by_hash(parent_hash)? else {
             return Err(StoreError::Corrupt("invariant: tripwire parent header"));
         };
-        let parent = ChainHeader {
+        self.tripwire_tripped_under(ChainHeader {
             height: parent_height,
             rec,
-        };
+        })
+    }
+
+    /// [`Self::tripwire_tripped_after`] the header stored at `parent_fk`.
+    pub fn tripwire_tripped_after_fk(
+        &self,
+        parent_fk: Fk,
+        parent_height: u32,
+    ) -> Result<u8, QueryError> {
+        if self.tripwire_trips_lock().is_empty() {
+            return Ok(0);
+        }
+        self.tripwire_tripped_under(ChainHeader {
+            height: parent_height,
+            rec: self.get_header(parent_fk)?,
+        })
+    }
+
+    fn tripwire_tripped_under(&self, parent: ChainHeader) -> Result<u8, QueryError> {
+        let recs: Vec<TripRecord> = self.tripwire_trips_lock().clone();
+        let parent_height = parent.height;
         let mut tripped = 0u8;
         for r in recs.iter().filter(|r| r.height <= parent_height) {
             if tripped & r.trips == r.trips {
