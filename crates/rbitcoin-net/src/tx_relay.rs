@@ -3341,15 +3341,17 @@ impl MempoolHub {
             .collect();
         let skip = {
             let g = self.lock_read();
-            connects
-                .iter()
-                .filter(|p| {
+            // The mempool verified under the tip's tripped lengths, which may
+            // not be the block's: an OP_TRIPWIRE spend always runs again.
+            txs.iter()
+                .zip(&connects)
+                .filter(|(tx, p)| {
                     let id = Txid::from_byte_array(p.txid);
                     g.graph.get(&id).is_some_and(|e| {
                         e.wtxid.to_byte_array() == p.wtxid && !g.trust_kept.contains(&id)
-                    })
+                    }) && !rbitcoin_consensus::tripwire::spends_tripwire_script(tx)
                 })
-                .map(|p| p.txid)
+                .map(|(_, p)| p.txid)
                 .collect::<HashSet<_>>()
         };
         let v: Vec<_> = txs

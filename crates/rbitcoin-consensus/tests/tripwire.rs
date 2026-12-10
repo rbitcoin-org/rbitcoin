@@ -5,7 +5,9 @@ use bitcoin::Network;
 use rbitcoin_consensus::block::{ScriptVerifyFlags, ValidationContext};
 use rbitcoin_consensus::params::ChainParams;
 use rbitcoin_consensus::script::interpreter::{TRIPPED_32, TRIPPED_48, TRIPPED_49, TRIPPED_64};
-use rbitcoin_consensus::tripwire::{spk_trips, trippable, tripwire_outputs};
+use rbitcoin_consensus::tripwire::{
+    spends_tripwire_script, spk_trips, trippable, tripwire_outputs,
+};
 use rbitcoin_consensus::Milestone;
 use rbitcoin_primitives::Height;
 
@@ -87,4 +89,43 @@ fn trippable_lengths_follow_the_deployments() {
     assert_eq!(trippable(&flags), TRIPPED_32);
     flags.tripwire_active = false;
     assert_eq!(trippable(&flags), 0);
+}
+
+fn spending(witness: &[&[u8]]) -> bitcoin::Transaction {
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            witness: bitcoin::Witness::from_slice(witness),
+            ..Default::default()
+        }],
+        output: vec![],
+    }
+}
+
+#[test]
+fn spends_tripwire_script_finds_the_leaf_script() {
+    let leaf: &[u8] = &[0x76, 0xd5, 0x87];
+    let elem: &[u8] = &[1; 32];
+    let control: &[u8] = &[0xc1];
+    assert!(spends_tripwire_script(&spending(&[elem, leaf, control])));
+    assert!(
+        spends_tripwire_script(&spending(&[elem, leaf, control, &[0x50, 1]])),
+        "after an annex"
+    );
+    assert!(!spends_tripwire_script(&spending(&[
+        elem,
+        &[0x51],
+        control
+    ])));
+    assert!(
+        !spends_tripwire_script(&spending(&[elem, &[0x01, 0xd5, 0x87], control])),
+        "0xd5 pushed as data"
+    );
+    assert!(
+        !spends_tripwire_script(&spending(&[elem, &[0xd5, 0x50], control])),
+        "an OP_SUCCESSx script succeeds whatever is tripped"
+    );
+    assert!(!spends_tripwire_script(&spending(&[leaf])), "key path");
+    assert!(!spends_tripwire_script(&spending(&[])));
 }

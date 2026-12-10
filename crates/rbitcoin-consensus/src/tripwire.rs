@@ -17,7 +17,8 @@ use bitcoin::Network;
 
 use crate::block::ScriptVerifyFlags;
 use crate::script::interpreter::{
-    OP_CHECKSHRINCS, SHRINCS_TAPSCRIPT_PUBKEY_SIZE, TRIPPED_32, TRIPPED_48, TRIPPED_49, TRIPPED_64,
+    tapscript_scan, TapscriptScan, OP_CHECKSHRINCS, SHRINCS_TAPSCRIPT_PUBKEY_SIZE, TRIPPED_32,
+    TRIPPED_48, TRIPPED_49, TRIPPED_64,
 };
 use crate::script::p2tr::{tapleaf_hash, TAPSCRIPT_LEAF};
 
@@ -140,4 +141,29 @@ impl Tripwires {
         }
         spk_trips(self.network, spk) & self.trippable
     }
+}
+
+/// Whether an input of `tx` spends through a tapscript that contains
+/// OP_TRIPWIRE, so that whether it is valid depends on the tripped lengths
+/// of the block it is in: the second-to-last witness element, after any
+/// annex, as tapscript would run it. Over-approximates: any witness of
+/// that shape counts, whatever its prevout.
+pub fn spends_tripwire_script(tx: &bitcoin::Transaction) -> bool {
+    tx.input.iter().any(|input| {
+        let w = &input.witness;
+        let mut n = w.len();
+        if n >= 2 && w.nth(n - 1).and_then(|a| a.first()) == Some(&0x50) {
+            n -= 1;
+        }
+        let Some(script) = n.checked_sub(2).and_then(|i| w.nth(i)) else {
+            return false;
+        };
+        matches!(
+            tapscript_scan(bitcoin::Script::from_bytes(script), true, true),
+            TapscriptScan::Run {
+                tripwire_script: true,
+                ..
+            }
+        )
+    })
 }

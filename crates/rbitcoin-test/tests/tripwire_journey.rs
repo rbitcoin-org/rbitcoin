@@ -223,3 +223,57 @@ fn a_trip_takes_effect_in_the_next_block_and_survives_restart() {
     assert!(chain.connect(&q, &params, &chain.block(vec![probe_spend(fund_id, 1, 32)])));
     assert_eq!(read_trips(&store_dir).unwrap(), recs);
 }
+
+/// Block connect skips scripts for a transaction the mempool verified. The
+/// mempool verifies under the tip's tripped lengths, which a block's may not
+/// match, so a transaction with an OP_TRIPWIRE script is never preverified.
+#[test]
+fn tripwire_scripts_are_never_preverified() {
+    use crate::Admit;
+    use std::sync::Arc;
+
+    let td = TestDatadir::new().unwrap();
+    let params = ChainParams::regtest();
+    let (q, mature) = open_mature_regtest_with_spend(td.store_path(), &params);
+    let mut chain = Chain {
+        tip: mature.tip_hash(),
+        time: mature.blocks.last().unwrap().header.time,
+        height: mature.tip_height(),
+    };
+    // `OP_DUP OP_TRIPWIRE OP_EQUAL` holds while the element's length is not
+    // tripped; `OP_TRUE` always.
+    let untripped = ScriptBuf::from_bytes(vec![0x76, OP_TRIPWIRE, 0x87]);
+    let plain = ScriptBuf::from_bytes(vec![0x51]);
+    let cb2 = mature.blocks[2].txdata[0].compute_txid();
+    let mut fund = spend(OutPoint::new(cb2, 0), Witness::new());
+    fund.output = [&untripped, &plain]
+        .iter()
+        .map(|leaf| TxOut {
+            value: Amount::from_sat(100_000_000),
+            script_pubkey: p2mr(leaf),
+        })
+        .collect();
+    let fund_id = fund.compute_txid();
+    assert!(chain.connect(&q, &params, &chain.block(vec![fund])));
+
+    let wire = Witness::from_slice(&[vec![1u8; 32], untripped.into_bytes(), vec![0xc1]]);
+    let tripwire_tx = spend(OutPoint::new(fund_id, 0), wire);
+    let plain_tx = spend(
+        OutPoint::new(fund_id, 1),
+        Witness::from_slice(&[plain.into_bytes(), vec![0xc1]]),
+    );
+    let hub = rbitcoin_net::MempoolHub::open_with_weight(
+        td.path().join("mempool"),
+        Arc::new(q),
+        50_000_000,
+    )
+    .unwrap();
+    hub.set_relay_enabled(true);
+    hub.admit(&tripwire_tx)
+        .expect("admit the OP_TRIPWIRE spend");
+    hub.admit(&plain_tx).expect("admit the plain P2MR spend");
+
+    let (_, preverified) = hub.tip_script_pres(&[tripwire_tx.clone(), plain_tx.clone()]);
+    assert!(preverified.contains(&plain_tx.compute_txid().to_byte_array()));
+    assert!(!preverified.contains(&tripwire_tx.compute_txid().to_byte_array()));
+}
