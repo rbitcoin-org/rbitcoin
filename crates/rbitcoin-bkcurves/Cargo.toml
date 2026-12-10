@@ -1,0 +1,26 @@
+[package]
+name = "rbitcoin-bkcurves"
+autotests = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "bk383 and bk511 Schnorr verification (bip-bk-schnorr) from the vendored libbkcurves C library"
+links = "bkcurves"
+build = "build.rs"
+
+[lib]
+test = false
+doctest = false
+
+[build-dependencies]
+# Compiles the vendored C, as secp256k1-sys does for libsecp256k1.
+cc = "1"
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[lints]
+workspace = true

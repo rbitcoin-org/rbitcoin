@@ -5,6 +5,7 @@ members = [
     "crates/rbitcoin-log",
     "crates/rbitcoin-store",
     "crates/rbitcoin-query",
+    "crates/rbitcoin-bkcurves",
     "crates/rbitcoin-consensus",
     "crates/rbitcoin-mempool",
     "crates/rbitcoin-net",
@@ -33,6 +34,7 @@ rbitcoin-primitives = { path = "crates/rbitcoin-primitives" }
 rbitcoin-log = { path = "crates/rbitcoin-log" }
 rbitcoin-store = { path = "crates/rbitcoin-store" }
 rbitcoin-query = { path = "crates/rbitcoin-query" }
+rbitcoin-bkcurves = { path = "crates/rbitcoin-bkcurves" }
 # `default-features = false`: the `corpus` default is only for this
 # package's own suite. A node build does not compile the script assembler.
 rbitcoin-consensus = { path = "crates/rbitcoin-consensus", default-features = false }
