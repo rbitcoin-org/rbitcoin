@@ -354,3 +354,103 @@ fn the_mempool_follows_the_tips_tripped_lengths() {
     hub.admit(&tripped_only).expect("valid once 32 is tripped");
     assert!(hub.admit(&untripped_spend(2)).is_err(), "32 is tripped");
 }
+
+/// A reorg onto a branch without the trip untrips the length: no record
+/// needs undoing, because a record counts only for its block's descendants.
+#[test]
+fn a_reorg_off_the_trip_untrips_the_length() {
+    use rbitcoin_net::{AcceptOutcome, ChainHub};
+    use std::sync::Arc;
+
+    let td = TestDatadir::new().unwrap();
+    let params = ChainParams::regtest();
+    let (q, mature) = open_mature_regtest_with_spend(td.store_path(), &params);
+    let hub = ChainHub::new(q, params, Milestone::NONE);
+    let mut chain = Chain {
+        tip: mature.tip_hash(),
+        time: mature.blocks.last().unwrap().header.time,
+        height: mature.tip_height(),
+    };
+    let secret: Vec<u8> = bitcoin::hex::FromHex::from_hex(SECRET_32).unwrap();
+    let secp = Secp256k1::new();
+    let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&secret).unwrap());
+    let trip_leaf = bitcoin::script::Builder::new()
+        .push_slice(kp.x_only_public_key().0.serialize())
+        .push_opcode(bitcoin::opcodes::all::OP_CHECKSIG)
+        .into_script();
+    let cb2 = mature.blocks[2].txdata[0].compute_txid();
+    let mut fund = spend(OutPoint::new(cb2, 0), Witness::new());
+    fund.output = [&trip_leaf, &probe_leaf()]
+        .iter()
+        .map(|leaf| TxOut {
+            value: Amount::from_sat(100_000_000),
+            script_pubkey: p2mr(leaf),
+        })
+        .collect();
+    let fund_id = fund.compute_txid();
+    let accept = |chain: &mut Chain, b: Block| {
+        let ok = matches!(
+            hub.accept_block(b.clone()),
+            Ok(AcceptOutcome::Accepted { .. })
+        );
+        if ok {
+            chain.tip = b.block_hash();
+            chain.time = b.header.time;
+            chain.height += 1;
+        }
+        ok
+    };
+    let b = chain.block(vec![fund.clone()]);
+    assert!(accept(&mut chain, b));
+    let fork = Chain { ..chain };
+
+    let mut trip = spend(OutPoint::new(fund_id, 0), Witness::new());
+    let sighash = SighashCache::new(&trip)
+        .taproot_script_spend_signature_hash(
+            0,
+            &Prevouts::All(&[fund.output[0].clone()]),
+            TapLeafHash::from_script(&trip_leaf, LeafVersion::TapScript),
+            TapSighashType::Default,
+        )
+        .unwrap();
+    let sig = secp.sign_schnorr_no_aux_rand(&Message::from_digest(sighash.to_byte_array()), &kp);
+    trip.input[0].witness =
+        Witness::from_slice(&[sig.as_ref().to_vec(), trip_leaf.to_bytes(), vec![0xc1]]);
+    let b = chain.block(vec![trip]);
+    assert!(accept(&mut chain, b));
+    let tripped_tip = chain.tip.to_byte_array();
+    assert_eq!(
+        hub.query
+            .tripwire_tripped_after(&tripped_tip, chain.height)
+            .unwrap(),
+        TRIPPED_32
+    );
+
+    // Two empty blocks off the funding block outweigh the trip.
+    let mut side = fork;
+    let mut branch = Vec::new();
+    for _ in 0..2 {
+        let mut b = side.block(vec![]);
+        b.header.time += 1;
+        b.header.merkle_root = b.compute_merkle_root().unwrap();
+        rbitcoin_consensus::grind_regtest_pow(&mut b.header);
+        side.tip = b.block_hash();
+        side.time = b.header.time;
+        side.height += 1;
+        branch.push(Arc::new(b));
+    }
+    assert!(matches!(
+        hub.accept_branch(&branch),
+        Ok(AcceptOutcome::Accepted { .. })
+    ));
+    assert_eq!(hub.tip_hash().unwrap(), side.tip);
+    let b = side.block(vec![probe_spend(fund_id, 1, 32)]);
+    assert!(!accept(&mut side, b), "32 is not tripped on this branch");
+    let b = side.block(vec![]);
+    assert!(accept(&mut side, b));
+    assert_eq!(
+        read_trips(hub.query.store.path()).unwrap().len(),
+        1,
+        "the record stays"
+    );
+}
