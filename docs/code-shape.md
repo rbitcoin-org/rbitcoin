@@ -92,7 +92,7 @@ CI is `cargo clippy --workspace --all-targets -- -D warnings`.
 each crate root (`lib.rs`, and `rbitcoin-cli`'s `main.rs`). A new `unsafe`
 block in those libraries fails the build. Integration tests are separate
 crates and are not covered. Store, net, consensus, primitives, node, query,
-ibd, and sv2 stay open: they call FFI.
+ibd, sv2, and bkcurves stay open: they call FFI.
 
 `unsafe_op_in_unsafe_fn` is workspace deny. An `unsafe fn` wraps each
 unsafe operation in its own block. The four `loc_simd` helpers are a
