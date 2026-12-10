@@ -10,3 +10,4 @@ Added
   Core uses, as libsecp256k1 comes through `secp256k1-sys`. Confirm
   enforces it on regtest; other networks never activate it. The mempool
   applies it on every network, which only tightens what it admits.
+- `bcs-harness` takes the flag names `P2MR`, `BKCURVES` and `CHECKSHRINCS`.
