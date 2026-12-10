@@ -470,15 +470,17 @@ They are at least `mempoolminfee` like `estimatesmartfee`.
 
 These are Electrum **1.7** methods.
 `protocol_max` stays **1.6** until `scriptpubkey.*`.
+The status is the 1.7 dictionary: `{}` when no connected or mempool tx creates the outpoint, else `funder_height`, plus `spender_txhash` and `spender_height` once it is spent.
 Spent = confirmed-strong or mempool.
-A confirmed spend's `height` is the spending block's, so the status changes only when a block touches the outpoint.
-A mempool accept that spends a subscribed outpoint, or frees it by replacing its spender, pushes that outpoint at once.
-If the session's mempool announce channel lags past its buffer, it resubscribes at the current tail and pushes every subscribed outpoint whose pool spender changed.
-Each tip pushes the subscribed outpoints its block creates or spends, and those whose pool spender is no longer the one last pushed.
+A mempool tx's height is 0, or -1 when it spends another mempool tx.
+A confirmed spend's `spender_height` is the spending block's, not the tip's.
+A mempool accept that creates or spends a subscribed outpoint, or replaces its funder or spender, pushes that outpoint at once.
+If the session's mempool announce channel lags past its buffer, it resubscribes at the current tail and pushes every subscribed outpoint whose mempool funder or spender, or either one's height, changed.
+Each tip pushes the subscribed outpoints its block creates or spends, and those whose mempool funder or spender, or either one's height, is no longer the one last pushed.
 A spender that leaves the mempool any other way (eviction, expiry, a block conflict, a package that is rolled back) is reported at the next tip, and so is the spender a rollback puts back.
 That check reads the pool only.
 A reorg, a skipped or missed tip, or a block that cannot be read pushes every subscribed outpoint, and so does the tip after a status that could not be read.
-An unspent answer waits for the pool to settle the same way (`chain view moved`).
+Every answer waits for the pool to settle the same way (`chain view moved`).
 
 ### silentpayments.subscribe / unsubscribe
 

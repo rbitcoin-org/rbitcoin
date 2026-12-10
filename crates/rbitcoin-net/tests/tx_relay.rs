@@ -1198,10 +1198,10 @@ fn scripthash_reopen_drops_parent_then_child() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
-/// The announce names the outpoints an accept spends, and for a replacement
-/// also the ones its victims spent, which it frees.
+/// The announce names the outpoints an accept spends and creates, and for a
+/// replacement also the ones its victims spent, which it frees, and created.
 #[test]
-fn announce_lists_spent_and_freed_outpoints() {
+fn announce_lists_spent_created_and_freed_outpoints() {
     let (_store, q, cbs) = pad_cbs(12);
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     let mp = tmp();
@@ -1234,14 +1234,16 @@ fn announce_lists_spent_and_freed_outpoints() {
     hub.admit(&victim).expect("accept victim");
     let ann = rx.try_recv().expect("victim announce");
     let listed: BTreeSet<OutPoint> = ann.outpoints.iter().copied().collect();
-    assert_eq!(listed, BTreeSet::from([kept, freed]));
+    let victim_out = OutPoint::new(victim.compute_txid(), 0);
+    assert_eq!(listed, BTreeSet::from([kept, freed, victim_out]));
 
     let replacement = spend_true(cbs[4], 20_000, spk);
     let r = hub.admit(&replacement).expect("accept replacement");
     assert_eq!(r.replaced, vec![victim.compute_txid()]);
     let ann = rx.try_recv().expect("replacement announce");
     let listed: BTreeSet<OutPoint> = ann.outpoints.iter().copied().collect();
-    assert_eq!(listed, BTreeSet::from([kept, freed]));
+    let created = OutPoint::new(replacement.compute_txid(), 0);
+    assert_eq!(listed, BTreeSet::from([kept, freed, victim_out, created]));
     let _ = std::fs::remove_dir_all(&mp);
 }
 

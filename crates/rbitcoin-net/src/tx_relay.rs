@@ -1006,8 +1006,9 @@ pub struct MempoolAnnounce {
     pub replaced_scripthashes: Vec<[u8; 32]>,
     /// Output + spent-input scripthashes of the **new** body (Electrum notify filter).
     pub scripthashes: Vec<[u8; 32]>,
-    /// Outpoints whose spend status this accept may have changed: the inputs
-    /// of the new body and of every replaced body, sorted and deduplicated.
+    /// Outpoints whose status this accept may have changed: the inputs and
+    /// outputs of the new body and of every replaced body, sorted and
+    /// deduplicated.
     /// Shared, so each receiver's clone does not copy the list.
     pub outpoints: Arc<[OutPoint]>,
 }
@@ -3308,11 +3309,13 @@ impl MempoolHub {
         r: &AcceptResult,
         scripthashes: Vec<[u8; 32]>,
     ) {
-        let mut outpoints: Vec<OutPoint> = tx
-            .input
-            .iter()
-            .chain(r.replaced_txs.iter().flat_map(|old| old.input.iter()))
-            .map(|i| i.previous_output)
+        let mut outpoints: Vec<OutPoint> = std::iter::once(tx)
+            .chain(r.replaced_txs.iter())
+            .flat_map(|t| {
+                let txid = t.compute_txid();
+                let created = (0..t.output.len() as u32).map(move |vout| OutPoint { txid, vout });
+                t.input.iter().map(|i| i.previous_output).chain(created)
+            })
             .collect();
         outpoints.sort_unstable();
         outpoints.dedup();
@@ -7903,6 +7906,24 @@ impl MempoolHub {
         self.lock_read().graph.conflict_txid(op)
     }
 
+    /// The live tx that creates `op` and the live tx that spends it, with
+    /// their Electrum heights, under one read lock.
+    pub fn outpoint_pool_status(&self, op: &OutPoint) -> PoolOutpoint {
+        let g = self.lock_read();
+        let funder_height = g
+            .get_tx(&op.txid)
+            .filter(|tx| tx.output.len() > op.vout as usize)
+            .map(|tx| electrum_pool_height(&g, tx));
+        let spender = g.graph.conflict_txid(op).and_then(|txid| {
+            g.get_tx(&txid)
+                .map(|tx| (txid, electrum_pool_height(&g, tx)))
+        });
+        PoolOutpoint {
+            funder_height,
+            spender,
+        }
+    }
+
     /// Sequential submitpackage: keep successes, then package-evaluate
     /// min-relay / missing-input remainders (Core `AcceptPackage`).
     ///
@@ -8604,16 +8625,9 @@ impl MempoolHub {
                 continue;
             };
             let Some(tx) = g.get_tx(&txid) else { continue };
-            let mut height = 0i64;
-            for inp in &tx.input {
-                if g.graph.contains(&inp.previous_output.txid) {
-                    height = -1;
-                    break;
-                }
-            }
             out.push(ElectrumMempoolItem {
                 txid: txid.to_byte_array(),
-                height,
+                height: electrum_pool_height(&g, tx),
                 fee: e.fee_sat as i64,
             });
         }
@@ -9107,6 +9121,28 @@ impl MempoolHub {
         self.mark_fee_dirty();
         stats
     }
+}
+
+/// Electrum height of a live tx: -1 when it spends another live tx, else 0.
+fn electrum_pool_height(g: &ActiveMempool, tx: &Transaction) -> i64 {
+    if tx
+        .input
+        .iter()
+        .any(|i| g.graph.contains(&i.previous_output.txid))
+    {
+        return -1;
+    }
+    0
+}
+
+/// The pool side of an Electrum 1.7 outpoint status. A height is 0, or -1
+/// when the tx spends another live tx.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolOutpoint {
+    /// Height of the live tx that creates the outpoint.
+    pub funder_height: Option<i64>,
+    /// The live tx that spends the outpoint, and its height.
+    pub spender: Option<(Txid, i64)>,
 }
 
 /// One Electrum mempool history row.
