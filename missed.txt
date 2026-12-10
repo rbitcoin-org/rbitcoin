@@ -5414,3 +5414,68 @@ MISSED   crates/rbitcoin-mempool/src/accept.rs:332:18: delete ! in trust_script_
 MISSED   crates/rbitcoin-mempool/src/accept.rs:1282:80: replace > with == in ActiveMempool::maybe_compact in 9s build + 67s test
 MISSED   crates/rbitcoin-mempool/src/fee_est.rs:156:19: replace > with >= in first_bucket_above in 8s build + 66s test
 MISSED   crates/rbitcoin-mempool/src/store.rs:334:9: replace Mempool::clear_dirty with () in 93s build + 66s test
+# 48573168174 1 c7b63a964e7068ba208c0cad5718ae1442b925a0
+MISSED   crates/rbitcoin-query/src/connect.rs:334:36: replace && with || in Query::lock_batch_commit in 95s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:460:49: replace < with <= in Query::flush_tip in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:578:9: replace Query::stop_tip_flush_worker with () in 13s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:634:35: replace && with || in Query::wait_tip_flush_published in 13s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:634:38: delete ! in Query::wait_tip_flush_published in 12s build + 70s test
+MISSED   crates/rbitcoin-query/src/connect.rs:663:50: replace + with - in Query::wait_tip_commit_blocked in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:676:35: replace && with || in Query::wait_tip_commit_blocked in 10s build + 70s test
+MISSED   crates/rbitcoin-query/src/connect.rs:676:38: delete ! in Query::wait_tip_commit_blocked in 12s build + 70s test
+MISSED   crates/rbitcoin-query/src/connect.rs:1149:20: replace < with <= in Query::clamp_index_released_before in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:1169:17: replace < with <= in Query::sh_job_released in 12s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:1495:30: replace && with || in Query::requeue_sh_writebehind in 12s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:1740:52: replace && with || in Query::disconnect_tip_body in 12s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:1748:28: replace && with || in Query::disconnect_tip_body in 12s build + 68s test
+MISSED   crates/rbitcoin-query/src/connect.rs:1891:9: replace ShWritebehind::join -> std::thread::Result<()> with Ok(()) in 13s build + 68s test
+MISSED   crates/rbitcoin-query/src/connect.rs:1918:35: replace && with || in ShWritebehind::wait_published in 12s build + 69s test
+MISSED   crates/rbitcoin-query/src/connect.rs:1918:38: delete ! in ShWritebehind::wait_published in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:90:9: replace OutWindow::is_empty -> bool with true in 96s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:151:26: replace < with <= in OutWindow::take in 9s build + 70s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:157:32: replace > with == in OutWindow::take in 9s build + 70s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:157:32: replace > with < in OutWindow::take in 11s build + 70s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:157:32: replace > with >= in OutWindow::take in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:160:37: replace - with + in OutWindow::take in 10s build + 70s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:161:23: replace >= with < in OutWindow::take in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:416:42: replace + with * in InFlight::map_bytes in 10s build + 70s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:418:48: replace * with / in InFlight::map_bytes in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:423:13: replace + with - in InFlight::map_bytes in 9s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:423:13: replace + with * in InFlight::map_bytes in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:422:13: replace + with - in InFlight::map_bytes in 10s build + 70s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:422:13: replace + with * in InFlight::map_bytes in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:421:13: replace + with * in InFlight::map_bytes in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/in_flight.rs:420:13: replace + with - in InFlight::map_bytes in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/reconstruct.rs:472:45: replace == with != in Query::reconstruct_archived_block in 96s build + 70s test
+MISSED   crates/rbitcoin-query/src/reconstruct.rs:692:46: replace || with && in Query::block_tx_summary in 10s build + 70s test
+MISSED   crates/rbitcoin-query/src/reconstruct.rs:783:54: replace && with || in Query::stamp_active_rows in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/reconstruct.rs:941:29: replace || with && in coinbase_commitment in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:21:45: replace + with * in decoded_heap_bytes in 97s build + 70s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:27:17: replace + with - in decoded_heap_bytes in 9s build + 70s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:27:17: replace + with * in decoded_heap_bytes in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:26:17: replace + with - in decoded_heap_bytes in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:26:17: replace + with * in decoded_heap_bytes in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:25:17: replace + with - in decoded_heap_bytes in 9s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:25:17: replace + with * in decoded_heap_bytes in 9s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:24:33: replace * with + in decoded_heap_bytes in 9s build + 70s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:24:33: replace * with / in decoded_heap_bytes in 11s build + 70s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:25:40: replace * with + in decoded_heap_bytes in 10s build + 70s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:25:40: replace * with / in decoded_heap_bytes in 10s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:34:9: replace * with + in decoded_heap_bytes in 10s build + 70s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:34:9: replace * with / in decoded_heap_bytes in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:35:93: replace + with - in decoded_heap_bytes in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:35:93: replace + with * in decoded_heap_bytes in 9s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:35:63: replace + with - in decoded_heap_bytes in 11s build + 69s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:35:63: replace + with * in decoded_heap_bytes in 11s build + 68s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:35:57: replace + with * in decoded_heap_bytes in 10s build + 68s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:35:30: replace * with + in decoded_heap_bytes in 10s build + 68s test
+MISSED   crates/rbitcoin-query/src/resolved_wire.rs:35:30: replace * with / in decoded_heap_bytes in 11s build + 68s test
+MISSED   crates/rbitcoin-net/src/chain.rs:475:28: delete ! in Invalidated::keep_failed in 5s build + 18s test
+MISSED   crates/rbitcoin-net/src/chain.rs:526:9: replace HeaderTips::len -> usize with 0 in 5s build + 18s test
+MISSED   crates/rbitcoin-net/src/chain.rs:526:9: replace HeaderTips::len -> usize with 1 in 4s build + 18s test
+MISSED   crates/rbitcoin-net/src/chain.rs:541:9: replace HeaderTips::evict_one with () in 11s build + 18s test
+MISSED   crates/rbitcoin-net/src/chain.rs:553:9: replace HeaderTips::prevs -> impl Iterator<Item = BlockHash>+'_ with ::std::iter::empty() in 10s build + 18s test
+MISSED   crates/rbitcoin-net/src/chain.rs:772:51: replace * with + in 12s build + 18s test
+MISSED   crates/rbitcoin-net/src/chain.rs:772:46: replace * with + in 5s build + 19s test
+MISSED   crates/rbitcoin-net/src/chain.rs:1319:9: replace ChainHub::block_min_tx_fee_sat_kvb -> u64 with 0 in 4s build + 18s test
+MISSED   crates/rbitcoin-net/src/chain.rs:1319:9: replace ChainHub::block_min_tx_fee_sat_kvb -> u64 with 1 in 5s build + 18s test

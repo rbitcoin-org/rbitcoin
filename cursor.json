@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 10587,
-  "old_index": 7155,
-  "old_name": "crates/rbitcoin-net/src/asmap.rs:318:20: replace != with == in sanity_return",
+  "new_skip": 10879,
+  "old_index": 7474,
+  "old_name": "crates/rbitcoin-net/src/chain.rs:1739:9: replace ChainHub::subscribe_tips -> broadcast::Receiver<TipEvent> with Receiver::new(Default::default())",
   "new_cap_used": true,
-  "run_id": "48297473828",
-  "new_len": 19306,
-  "new_remaining": 8719,
-  "old_len": 24747,
-  "old_remaining": 22248,
-  "completed_new": 0,
-  "completed_old": 2499
+  "run_id": "48573168174",
+  "new_len": 19695,
+  "new_remaining": 8816,
+  "old_len": 24642,
+  "old_remaining": 24322,
+  "completed_new": 292,
+  "completed_old": 320
 }
