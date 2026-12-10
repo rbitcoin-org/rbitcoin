@@ -14,10 +14,11 @@ use bitcoin::hex::FromHex;
 use bitcoin::{ScriptBuf, Transaction, TxOut, Witness};
 use rbitcoin_consensus::block::{ScriptCheckJob, ScriptVerifyFlags};
 use rbitcoin_consensus::error::ConsensusError;
+use rbitcoin_consensus::script::interpreter::{TRIPPED_32, TRIPPED_48, TRIPPED_49, TRIPPED_64};
 use serde_json::Value;
 
 /// The deployments this tree implements: all of the reference branch's.
-const IMPLEMENTED: &[&str] = &["P2MR", "BKCURVES", "CHECKSHRINCS"];
+const IMPLEMENTED: &[&str] = &["P2MR", "BKCURVES", "CHECKSHRINCS", "TRIPWIRE"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
 /// this tree runs can expect.
@@ -68,6 +69,14 @@ const ERRORS: &[(&str, &str)] = &[
         "Too much signature validation relative to witness weight",
         "tapscript validation weight",
     ),
+    (
+        "Script failed an OP_CHECKSIGVERIFY operation",
+        "CHECKSIGVERIFY empty",
+    ),
+    (
+        "Operation not valid with the current stack size",
+        "stack empty",
+    ),
 ];
 
 fn hex(s: &str) -> Vec<u8> {
@@ -90,6 +99,11 @@ fn flags(names: &str) -> ScriptVerifyFlags {
             "P2MR" => f.p2mr_active = true,
             "CHECKSHRINCS" => f.checkshrincs_active = true,
             "BKCURVES" => f.bkcurves_active = true,
+            "TRIPWIRE" => f.tripwire_active = true,
+            "TRIPPED32" => f.tripwire_tripped |= TRIPPED_32,
+            "TRIPPED48" => f.tripwire_tripped |= TRIPPED_48,
+            "TRIPPED49" => f.tripwire_tripped |= TRIPPED_49,
+            "TRIPPED64" => f.tripwire_tripped |= TRIPPED_64,
             n => panic!("unknown flag {n}"),
         }
     }
@@ -191,10 +205,12 @@ fn pq_script_assets_match_core() {
 fn pq_script_assets_unconfirmed_flags_enforce_the_drafts() {
     let outcome = run_entries(|names, requires| {
         let active: Vec<&str> = names.split(',').collect();
-        requires
-            .iter()
-            .all(|r| active.contains(r))
-            .then(ScriptVerifyFlags::unconfirmed)
+        requires.iter().all(|r| active.contains(r)).then(|| {
+            // The tripped lengths are chain state: the mempool takes the tip's.
+            let mut f = ScriptVerifyFlags::unconfirmed();
+            f.tripwire_tripped = flags(names).tripwire_tripped;
+            f
+        })
     });
     assert!(outcome.rejected > 0, "no invalid entry ran");
 }

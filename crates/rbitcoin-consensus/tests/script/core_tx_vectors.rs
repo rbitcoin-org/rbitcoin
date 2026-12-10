@@ -223,6 +223,8 @@ fn flags_to_job(tx: Transaction, prevouts: Vec<TxOut>, flags: &TxFlags) -> Scrip
             p2mr_active: false,
             checkshrincs_active: false,
             bkcurves_active: false,
+            tripwire_active: false,
+            tripwire_tripped: 0,
             minimal_if: flags.minimal_if,
             nullfail: flags.nullfail,
             low_s: flags.low_s,

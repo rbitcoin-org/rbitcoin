@@ -936,6 +936,11 @@ pub struct ScriptVerifyFlags {
     /// bip-bk-tapscript (draft): 48- and 64-byte tapscript keys are bk383
     /// and bk511 Schnorr keys.
     pub bkcurves_active: bool,
+    /// bip-tripwire (draft): OP_TRIPWIRE in tapscript.
+    pub tripwire_active: bool,
+    /// bip-tripwire (draft): the key lengths tripped for this block, as
+    /// `TRIPPED_*` bits. Chain state, not a rule.
+    pub tripwire_tripped: u8,
     pub minimal_if: bool,
     pub nullfail: bool,
     pub low_s: bool,
@@ -969,6 +974,8 @@ impl ScriptVerifyFlags {
             p2mr_active: false,
             checkshrincs_active: false,
             bkcurves_active: false,
+            tripwire_active: false,
+            tripwire_tripped: 0,
             minimal_if: false,
             nullfail: false,
             low_s: false,
@@ -998,6 +1005,7 @@ impl ScriptVerifyFlags {
         flags.p2mr_active = true;
         flags.checkshrincs_active = true;
         flags.bkcurves_active = true;
+        flags.tripwire_active = true;
         flags
     }
 
@@ -1023,6 +1031,9 @@ impl ScriptVerifyFlags {
             p2mr_active: ctx.params.p2mr_active_at(h),
             checkshrincs_active: ctx.params.checkshrincs_active(),
             bkcurves_active: ctx.params.bkcurves_active(),
+            tripwire_active: ctx.params.tripwire_active(),
+            // Not tracked yet: rbitcoin keeps no record of trips (bip-tripwire draft).
+            tripwire_tripped: 0,
             minimal_if: false,
             nullfail: false,
             low_s: false,

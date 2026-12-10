@@ -1,5 +1,6 @@
 //! `bcs-harness` takes the draft deployments' flag names (P2MR, BKCURVES,
-//! CHECKSHRINCS) and gives Core's verdict on every shared vector of the
+//! CHECKSHRINCS, TRIPWIRE, and the tripped lengths TRIPPED32/48/49/64) and
+//! gives Core's verdict on every shared vector of the
 //! reference branch of Core (`rbitcoin-consensus` fixture
 //! `pq_script_assets.json`), so a differential run can cover the drafts.
 

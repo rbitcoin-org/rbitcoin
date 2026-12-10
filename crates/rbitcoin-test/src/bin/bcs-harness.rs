@@ -141,6 +141,8 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
         p2mr_active: false,
         checkshrincs_active: false,
         bkcurves_active: false,
+        tripwire_active: false,
+        tripwire_tripped: 0,
         minimal_if: false,
         nullfail: false,
         low_s: false,
@@ -167,6 +169,12 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
             Some("P2MR") => f.p2mr_active = true,
             Some("BKCURVES") => f.bkcurves_active = true,
             Some("CHECKSHRINCS") => f.checkshrincs_active = true,
+            Some("TRIPWIRE") => f.tripwire_active = true,
+            // Tripped key lengths: chain state the caller supplies.
+            Some("TRIPPED32") => f.tripwire_tripped |= interpreter::TRIPPED_32,
+            Some("TRIPPED48") => f.tripwire_tripped |= interpreter::TRIPPED_48,
+            Some("TRIPPED49") => f.tripwire_tripped |= interpreter::TRIPPED_49,
+            Some("TRIPPED64") => f.tripwire_tripped |= interpreter::TRIPPED_64,
             _ => return Err(bad(format!("unknown flag {name}"))),
         }
     }
