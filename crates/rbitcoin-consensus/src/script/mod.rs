@@ -11,6 +11,8 @@ pub mod interpreter;
 #[doc(hidden)]
 pub mod nested;
 #[doc(hidden)]
+pub mod p2mr;
+#[doc(hidden)]
 pub mod p2pkh;
 #[doc(hidden)]
 pub mod p2tr;
@@ -304,6 +306,9 @@ pub fn verify_native_witness(
             p2tr::verify(job, input_index, tx, tap_spent, amount, output_key, script)
         }
         (1, classify::ProgramLen::N32(_)) => Ok(()),
+        (2, classify::ProgramLen::N32(root)) if job.p2mr_active => {
+            p2mr::verify(job, input_index, tx, tap_spent, amount, root, script)
+        }
         (1, classify::ProgramLen::Other(prog)) if prog == PAY_TO_ANCHOR_PROGRAM => Ok(()),
         _ => {
             if job.discourage_upgradable_witness {

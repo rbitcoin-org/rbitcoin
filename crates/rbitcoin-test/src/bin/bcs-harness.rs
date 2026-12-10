@@ -139,6 +139,7 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
         bip66_active: false,
         bip16_active: false,
         taproot_active: false,
+        p2mr_active: false,
         minimal_if: false,
         nullfail: false,
         low_s: false,
