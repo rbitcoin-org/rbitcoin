@@ -456,3 +456,39 @@ fn testnet4_defaults_full_scripts_with_core_min_chain_work() {
         "000000000000000000000000000000000000000000000e346a558455ade8eca9"
     );
 }
+
+/// The BIP 360 draft is deployed on regtest only, from height 1 as in the
+/// reference branch of Core, and `-testactivationheight=p2mr@H` moves it.
+/// Confirm's script flags follow it.
+#[test]
+fn p2mr_regtest_only_and_overlay_moves_it() {
+    use rbitcoin_consensus::block::ScriptVerifyFlags;
+    use rbitcoin_consensus::{Milestone, ValidationContext};
+    use rbitcoin_primitives::Height;
+
+    let flags_at = |p: &ChainParams, h: u32| {
+        ScriptVerifyFlags::consensus_at(
+            &ValidationContext::at(p, Height(h), Milestone::NONE),
+            &[0; 32],
+            true,
+        )
+        .p2mr_active
+    };
+    for p in [
+        ChainParams::mainnet(),
+        ChainParams::testnet(),
+        ChainParams::signet(),
+        ChainParams::testnet4(),
+    ] {
+        assert_eq!(p.p2mr_height(), u32::MAX);
+        assert!(!flags_at(&p, u32::MAX - 1));
+    }
+    let mut p = ChainParams::regtest();
+    assert_eq!(p.p2mr_height(), 1);
+    assert!(!flags_at(&p, 0));
+    assert!(flags_at(&p, 1));
+    p.apply_test_activation_height("p2mr", 200).unwrap();
+    assert!(!p.p2mr_active_at(199));
+    assert!(!flags_at(&p, 199));
+    assert!(flags_at(&p, 200));
+}
