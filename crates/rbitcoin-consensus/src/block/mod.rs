@@ -983,9 +983,16 @@ impl ScriptVerifyFlags {
     /// Constant scriptCode is on so a legacy `OP_CODESEPARATOR` cannot force
     /// a new sighash per signature. The interpreter also counts legacy sighash
     /// bytes only while this flag is on.
+    ///
+    /// The P2MR and OP_CHECKSHRINCS drafts are on for every network. Unknown
+    /// witness versions and OP_SUCCESSx are admitted anyway, so this only
+    /// tightens what the mempool takes; where blocks enforce the drafts
+    /// (regtest), it must.
     pub const fn unconfirmed() -> Self {
         let mut flags = Self::buried(true, true, true, true, true);
         flags.const_scriptcode = true;
+        flags.p2mr_active = true;
+        flags.checkshrincs_active = true;
         flags
     }
 

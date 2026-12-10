@@ -96,7 +96,9 @@ struct Outcome {
     rejected: usize,
 }
 
-fn run_entries() -> Outcome {
+/// Run each entry whose `requires` we implement under the flags
+/// `flags_for(entry flags, requires)` gives, skipping it on `None`.
+fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -> Outcome {
     let text = include_str!("../fixtures/pq_script_assets/pq_script_assets.json");
     let entries: Vec<Value> = serde_json::from_str(text).expect("fixture json");
     let mut outcome = Outcome {
@@ -113,6 +115,9 @@ fn run_entries() -> Outcome {
         if !requires.iter().all(|r| IMPLEMENTED.contains(r)) {
             continue;
         }
+        let Some(job_flags) = flags_for(entry["flags"].as_str().expect("flags"), &requires) else {
+            continue;
+        };
         let comment = entry["comment"].as_str().expect("comment");
         let mut tx: Transaction =
             deserialize(&hex(entry["tx"].as_str().expect("tx"))).expect("fixture tx");
@@ -145,9 +150,7 @@ fn run_entries() -> Outcome {
                 .map(|w| hex(w.as_str().expect("witness item")))
                 .collect::<Vec<_>>(),
         );
-        let job =
-            ScriptCheckJob::try_new(prevouts, tx, flags(entry["flags"].as_str().expect("flags")))
-                .expect("job");
+        let job = ScriptCheckJob::try_new(prevouts, tx, job_flags).expect("job");
         let got = rbitcoin_consensus::script::verify_job_all_inputs(&job);
         match (expected, got) {
             (None, Ok(())) => {}
@@ -170,7 +173,23 @@ fn run_entries() -> Outcome {
 /// leaves both valid and invalid spends to run.
 #[test]
 fn pq_script_assets_match_core() {
-    let outcome = run_entries();
+    let outcome = run_entries(|names, _| Some(flags(names)));
     assert!(outcome.rejected > 0, "no invalid entry ran");
     assert!(outcome.ran > outcome.rejected, "no valid entry ran");
+}
+
+/// The mempool applies the drafts on every network: rbitcoin relays unknown
+/// witness versions and OP_SUCCESSx, so enforcing them only tightens what
+/// it admits, and on regtest, where blocks enforce them, it must. Each
+/// entry with its deployments active gets the same answer there.
+#[test]
+fn pq_script_assets_unconfirmed_flags_enforce_the_drafts() {
+    let outcome = run_entries(|names, requires| {
+        let active: Vec<&str> = names.split(',').collect();
+        requires
+            .iter()
+            .all(|r| active.contains(r))
+            .then(ScriptVerifyFlags::unconfirmed)
+    });
+    assert!(outcome.rejected > 0, "no invalid entry ran");
 }

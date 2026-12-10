@@ -5,5 +5,6 @@ Added
   control block has no internal key; a 0xc0 leaf runs tapscript at every
   depth. Confirm enforces it from regtest height 1, moved by
   `test_activation_height=p2mr@H`; other networks never activate it. The
-  mempool does not apply it yet. Shared vectors from the reference branch of
+  mempool applies it on every network, which only tightens what it admits,
+  since it already takes unknown witness versions. Shared vectors from the reference branch of
   Core (`tests/fixtures/pq_script_assets/`) pin the spends.
