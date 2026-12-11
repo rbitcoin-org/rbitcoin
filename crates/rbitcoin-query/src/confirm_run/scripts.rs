@@ -2,7 +2,7 @@
 
 use super::index::{self, IndexJob};
 use super::*;
-use rbitcoin_consensus::block::{verify_one_script_job, ScriptCheckJob};
+use rbitcoin_consensus::block::{verify_one_script_job, ScriptCheckJob, SplitScriptJob};
 use rbitcoin_consensus::script_pool::{
     fg_has_unclaimed, publish_owned, set_script_publisher, start_for_each_owned,
     start_for_each_owned_held, start_for_each_owned_keep, start_for_each_pooled, OwnedWave,
@@ -19,15 +19,32 @@ use std::time::Instant;
 #[doc(hidden)]
 pub const SCRIPT_WAVES_MAX: usize = 4;
 
+/// Inputs in one run of a split transaction. A transaction with more inputs
+/// is checked in runs. A script thread claims `STEAL_CHUNK` items at a time,
+/// so a transaction spreads over threads once its runs span several claims.
+const RUN_INPUTS: usize = 4;
+
+/// One item of a script wave.
+#[doc(hidden)]
+#[allow(clippy::large_enum_variant)] // nearly every item is `Tx`, and a box would allocate per transaction
+pub enum ScriptWork {
+    Tx(ScriptCheckJob),
+    /// The run of a split transaction that starts at this input.
+    Run(Arc<SplitScriptJob>, usize),
+}
+
+/// Script work for the batch, with the height of each item. `script_jobs`
+/// counts transactions, not runs.
 #[doc(hidden)]
 pub fn take_script_jobs(
     prepared: &mut [Prepared],
     preverified: &ScriptPreverified,
     stats: &crate::ConfirmStats,
-) -> (Vec<ScriptCheckJob>, Vec<u32>) {
-    let mut jobs = Vec::new();
+) -> (Vec<ScriptWork>, Vec<u32>) {
+    let mut work = Vec::new();
     let mut heights = Vec::new();
     let mut n_skip = 0u64;
+    let mut n_jobs = 0u64;
     for p in prepared {
         if !p.check_scripts {
             p.jobs.clear();
@@ -38,8 +55,18 @@ pub fn take_script_jobs(
         for job in p.jobs.drain(..) {
             if preverified.contains(&job.txid) {
                 n_skip = n_skip.saturating_add(1);
-            } else {
-                jobs.push(job);
+                continue;
+            }
+            n_jobs = n_jobs.saturating_add(1);
+            let n_in = job.tx.input.len();
+            if n_in <= RUN_INPUTS {
+                work.push(ScriptWork::Tx(job));
+                heights.push(height);
+                continue;
+            }
+            let split = Arc::new(SplitScriptJob::new(job));
+            for start in (0..n_in).step_by(RUN_INPUTS) {
+                work.push(ScriptWork::Run(Arc::clone(&split), start));
                 heights.push(height);
             }
         }
@@ -48,8 +75,8 @@ pub fn take_script_jobs(
     if n_skip > 0 {
         crate::note_confirm(&stats.script_skip_mempool, n_skip);
     }
-    crate::note_confirm(&stats.script_jobs, jobs.len() as u64);
-    (jobs, heights)
+    crate::note_confirm(&stats.script_jobs, n_jobs);
+    (work, heights)
 }
 
 #[doc(hidden)]
@@ -88,8 +115,11 @@ pub fn outcome_from(
 }
 
 #[doc(hidden)]
-pub fn apply_script(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
-    verify_one_script_job(job)
+pub fn apply_script(work: &ScriptWork) -> Result<(), ConsensusError> {
+    match work {
+        ScriptWork::Tx(job) => verify_one_script_job(job),
+        ScriptWork::Run(job, start) => job.verify_inputs(*start..start.saturating_add(RUN_INPUTS)),
+    }
 }
 
 #[doc(hidden)]
@@ -97,7 +127,7 @@ pub struct Inflight {
     pub batch: LoadedBatch,
     pub t0: Instant,
     /// Older wave. Workers claim it before the index wave.
-    pub script_wave: Option<OwnedWave<ScriptCheckJob>>,
+    pub script_wave: Option<OwnedWave<ScriptWork>>,
     pub index_wave: Option<OwnedWave<IndexJob>>,
     /// Prepared index jobs held back until scripts pass (tip path).
     pending_index: Option<index::IndexJobs>,
