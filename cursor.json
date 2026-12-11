@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 10879,
-  "old_index": 8028,
-  "old_name": "crates/rbitcoin-net/src/codec.rs:616:9: delete match arm \"verack\" in decode_cmd_payload",
+  "new_skip": 11091,
+  "old_index": 8164,
+  "old_name": "crates/rbitcoin-net/src/error.rs:104:9: replace <impl fmt::Display for NetError>::fmt -> fmt::Result with Ok(Default::default())",
   "new_cap_used": true,
-  "run_id": "48573168174",
-  "new_len": 19695,
-  "new_remaining": 8816,
-  "old_len": 24642,
-  "old_remaining": 24088,
-  "completed_new": 0,
-  "completed_old": 554
+  "run_id": "48818358744",
+  "new_len": 19763,
+  "new_remaining": 8672,
+  "old_len": 24612,
+  "old_remaining": 24461,
+  "completed_new": 212,
+  "completed_old": 151
 }
