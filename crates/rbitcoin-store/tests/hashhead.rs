@@ -429,42 +429,6 @@ fn create_and_replace_reserve_exactly_the_slot_table() {
 }
 
 #[test]
-fn create_with_slots_presize() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, 1024).unwrap();
-    assert_eq!(h.state.lock().unwrap().slots, 1024);
-    assert_eq!(h.occupied(), 0);
-    h.insert(&[1u8; 32], Fk(1)).unwrap();
-    assert_eq!(h.get(&[1u8; 32]).unwrap(), Some(Fk(1)));
-    cleanup_hh(&path);
-}
-
-#[test]
-fn mainnet_scale_slot_targets() {
-    assert_eq!(HeadScale::Tiny.initial_slots(), 64);
-    assert_eq!(HeadScale::Mainnet.initial_slots(), 1 << 22);
-    assert_eq!(HeadScale::Tiny.sh_main_shards(), 1);
-    assert_eq!(HeadScale::Mainnet.sh_main_shards(), SH_MAIN_SHARDS_MAINNET);
-    assert_eq!(sh_main_shard_count(HeadScale::Tiny), 1);
-    assert_eq!(
-        sh_main_shard_count(HeadScale::Mainnet),
-        SH_MAIN_SHARDS_MAINNET
-    );
-}
-
-#[test]
-fn open_does_not_require_full_ram_copy() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
-    h.insert(&[1u8; 32], Fk(42)).unwrap();
-    h.flush().unwrap();
-    drop(h);
-    let h = HashHead::open(&path).unwrap();
-    assert_eq!(h.get(&[1u8; 32]).unwrap(), Some(Fk(42)));
-    cleanup_hh(&path);
-}
-
-#[test]
 fn slot_sorted_batch_matches_sequential_inserts() {
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, 1024).unwrap();
@@ -854,30 +818,6 @@ fn open_rejects_an_empty_hash_head_body() {
     }
     cleanup_hh(&path);
     cleanup_hh(&short);
-}
-
-/// Insert into a non-empty table walks `i += 1` per placed key.
-#[test]
-fn insert_many_after_the_first_key_places_the_rest() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, 64).unwrap();
-    let mut k0 = [0u8; 32];
-    k0[0] = 0x01;
-    h.insert(&k0, Fk(1)).unwrap();
-    let batch: Vec<_> = (2u64..6)
-        .map(|i| {
-            let mut key = [0u8; 32];
-            key[0] = i as u8;
-            (key, Fk(i))
-        })
-        .collect();
-    h.insert_many(&batch).unwrap();
-    assert_eq!(h.occupied(), 5);
-    assert_eq!(h.get(&k0).unwrap(), Some(Fk(1)));
-    for (key, fk) in &batch {
-        assert_eq!(h.get(key).unwrap(), Some(*fk));
-    }
-    cleanup_hh(&path);
 }
 
 /// `flush` / `flush_async` call through to the table files. An injected

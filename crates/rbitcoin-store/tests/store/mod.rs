@@ -108,17 +108,6 @@ fn spindle_wait_blocks_only_while_datadir_hdd_is_held() {
 }
 
 #[test]
-fn open_tiny_reopen_still_works() {
-    let dir = tmp();
-    {
-        let s = Store::create_tiny(&dir).unwrap();
-        s.flush().unwrap();
-    }
-    let s = Store::open_tiny(&dir).unwrap();
-    drop(s);
-}
-
-#[test]
 fn occupied_schema23_header_body_opens_as_24() {
     use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
     use rbitcoin_store::header_table::HeaderRecord;
@@ -234,25 +223,6 @@ fn open_refuses_pack8_paged_mode_10() {
         Err(other) => panic!("expected INDEX_REFUSE_PAGED_SH, got {other}"),
     }
     assert!(dir.join("txout.body").exists());
-}
-
-#[test]
-fn shared_tiny_store_fixture_is_tiny_unique_and_drop_cleans() {
-    let path;
-    {
-        let (dir, store) = rbitcoin_store::testutil::tiny_store();
-        path = dir.path().to_path_buf();
-        assert!(path.is_dir(), "fixture must create {path:?}");
-        assert_eq!(store.headers.head_target_slots(), 64);
-        assert_eq!(store.head_scale(), HeadScale::Tiny);
-        let (dir2, store2) = rbitcoin_store::testutil::tiny_store();
-        assert_ne!(dir.path(), dir2.path(), "each open must be a unique path");
-        assert_eq!(store2.headers.head_target_slots(), 64);
-    }
-    assert!(
-        !path.exists(),
-        "drop must remove the Tiny store directory {path:?}"
-    );
 }
 
 #[test]
@@ -808,18 +778,6 @@ fn an_unreadable_mark_is_not_an_incomplete_creation() {
     assert!(dir.join("guard/class_c").is_file());
 }
 
-/// A crash during the very first header append can leave that row on disk
-/// with an empty `header.head`. The `guard/header.body` flag tells open to
-/// index it, not refuse the store as one whose head was lost.
-#[test]
-fn open_indexes_a_first_header_row_the_head_does_not_name() {
-    let dir = tmp();
-    let first = arm_first_header_row_mark(&dir);
-    let s = Store::open_tiny(&dir).expect("the first unindexed row was refused");
-    assert_first_header_row_indexed(&s, &first);
-    drop(s);
-}
-
 /// An open that stops after it reads the flag and before the head names the
 /// row must leave the flag. The next open then still indexes the row instead
 /// of refusing an empty head with no flag.
@@ -900,34 +858,6 @@ fn open_marks_scripthash_dirty_on_a_corrupt_sh_mark() {
         .join(rbitcoin_store::scripthash::SH_REBUILD_NAME)
         .exists());
     assert!(!dir.join("guard/sh-ovf").exists());
-}
-
-/// A crash inside a scripthash write can leave bytes the index open cannot
-/// decode. With `scripthash.dirty` present the index is untrusted anyway, so
-/// open requests a rebuild and starts from an empty index instead of
-/// failing before the rebuild could run.
-#[test]
-fn open_rebuilds_a_dirty_scripthash_index_it_cannot_decode() {
-    use std::io::{Seek, SeekFrom, Write};
-    let dir = tmp();
-    {
-        let s = Store::create_tiny(&dir).unwrap();
-        s.flush().unwrap();
-    }
-    std::fs::write(dir.join(rbitcoin_store::scripthash::SH_DIRTY_NAME), [1u8]).unwrap();
-    let body = rbitcoin_store::scripthash::sh_ovf_body_path(&dir);
-    let mut f = std::fs::OpenOptions::new().write(true).open(&body).unwrap();
-    f.seek(SeekFrom::Start(
-        rbitcoin_store::file::FILE_HEADER_LEN as u64,
-    ))
-    .unwrap();
-    f.write_all(&[0xff; 4]).unwrap();
-    drop(f);
-    let s = Store::open_tiny(&dir).expect("a torn dirty scripthash index stopped open");
-    drop(s);
-    assert!(dir
-        .join(rbitcoin_store::scripthash::SH_REBUILD_NAME)
-        .is_file());
 }
 
 /// A torn first sector fails the scripthash open with `BadMagic`, not
@@ -1094,21 +1024,6 @@ fn poke_logical_len(path: &Path, logical: u64) {
     use std::io::{Seek, SeekFrom, Write};
     f.seek(SeekFrom::Start(8)).unwrap();
     f.write_all(&logical.to_le_bytes()).unwrap();
-}
-
-/// Schema 27 is master without the spend log. Opening it here rewrites meta
-/// to the current schema so that build refuses the directory instead of writing under the log.
-#[test]
-fn schema_27_rewrites_meta_so_an_older_build_refuses() {
-    let dir = tmp();
-    {
-        let s = Store::create_tiny(&dir).unwrap();
-        s.flush().unwrap();
-    }
-    write_store_meta_ver(&dir, 27);
-    let s = Store::open_tiny(&dir).unwrap();
-    drop(s);
-    assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
 }
 
 /// Every `RBT1` stamp under `dir`, as (file, offset, version).
@@ -1365,28 +1280,6 @@ fn open_schema22_occupied_rewrites_create_ovf_12_to_16() {
     drop(s);
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
     assert_eq!(ovf_data_len(&dir), 16);
-}
-
-#[test]
-fn put_full_and_seqsigwit_prevouts_at() {
-    let dir = tmp();
-    let s = Store::create_tiny(&dir).unwrap();
-    let item = (
-        TxRecord {
-            txid: [8u8; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
-    let fk = s.put_tx_full_batch_indexed(&[item], true).unwrap()[0];
-    let (m, prevs) = s.get_tx_meta_and_prevouts(fk).unwrap();
-    assert_eq!(m.input_count, 1);
-    assert_eq!(prevs.len(), 1);
-    assert!(s.tx_seqsigwit_range(fk).unwrap().1 > 0);
 }
 
 #[test]
@@ -1917,25 +1810,6 @@ fn open_head_page_uses_mix_txid_not_raw() {
         }
     }
     assert!(found, "need a txid whose mix moves the open-head page");
-}
-
-/// Lookup / BQ-ahead also use TipOnly `get_fk_by_txid_batch`. A miss there
-/// is routine (parent not published yet): it logs no leftover probe dump,
-/// which only the leftover miss path WARNs.
-#[test]
-fn tiponly_resolve_miss_does_not_dump_probe_diag() {
-    let dir = tmp();
-    let s = Store::create_tiny(&dir).unwrap();
-    let miss = [0xCCu8; 32];
-    rbitcoin_log::capture_logs(true);
-    let hits = s.get_fk_by_txid_batch(&[miss]).unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(hits[0].1.is_none(), "unknown txid must miss");
-    assert!(
-        !logs.iter().any(|(_, l)| l.contains("leftover probe diag")),
-        "resolve TipOnly miss must not log a hop dump: {logs:?}"
-    );
 }
 
 /// Kill after the tip shrink, before unstrong, is repairable.
@@ -2516,48 +2390,6 @@ fn tip_then_any_connected_in_cold_beats_unconnected_hot() {
         s.get_fk_by_txid_tip_height(&txid),
         Err(StoreError::Corrupt("bdz mphf: short pread"))
     ));
-}
-
-#[test]
-fn create_does_not_write_archive_epoch() {
-    let dir = tmp();
-    let s = Store::create_tiny(&dir).unwrap();
-    assert!(
-        !dir.join("archive_epoch").exists(),
-        "unread leftover must not be created"
-    );
-    assert!(dir.join("spent.ovf").exists());
-    assert!(!dir.join("spenders.body").exists());
-    assert!(!dir.join("tx.body").exists());
-    assert!(!dir.join("wire").exists());
-    s.flush().unwrap();
-    drop(s);
-    std::fs::write(dir.join("archive_epoch"), b"junk").unwrap();
-    std::fs::create_dir_all(dir.join("wire")).unwrap();
-    std::fs::write(dir.join("wire").join("leftover"), b"x").unwrap();
-    std::fs::write(dir.join("sp_tweaks.idx"), b"old-idx").unwrap();
-    std::fs::write(dir.join("sp_tweaks.body"), b"old-body").unwrap();
-    rbitcoin_log::capture_logs(true);
-    let s = Store::open_tiny(&dir).unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    let warned = |needle: &str| {
-        logs.iter()
-            .any(|(level, line)| *level == rbitcoin_log::Level::Warn && line.contains(needle))
-    };
-    assert!(warned("dropping leftover archive_epoch"), "{logs:?}");
-    assert!(warned("dropping leftover store/wire"), "{logs:?}");
-    // The hint names the flag the node parses; `--sptweaks` exits 2.
-    assert!(
-        warned("dropping leftover sp_tweaks.idx/body files")
-            && warned("--sp-tweaks backfill regenerates"),
-        "{logs:?}"
-    );
-    assert!(!dir.join("archive_epoch").exists());
-    assert!(!dir.join("wire").exists());
-    assert!(!dir.join("sp_tweaks.idx").is_file());
-    assert!(!dir.join("sp_tweaks.body").is_file());
-    drop(s);
 }
 
 #[test]

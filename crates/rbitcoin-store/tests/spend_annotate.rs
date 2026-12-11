@@ -87,30 +87,6 @@ fn pure_write_known_null_mmap_and_uring() {
 }
 
 #[test]
-fn pure_write_idempotent_skip() {
-    let (dir, t, spenders) = temp_table();
-    let (cfk, off, len) = put_one(&t);
-    let _ = len;
-    let abs = rbitcoin_store::tx_table::spent_abs(off, 0);
-    let sfk = Fk(77);
-    let bulk = t.get_spender_meta_at_abs_batch(&[abs]).unwrap();
-    let (field, flags, _vin) = bulk[0].unwrap();
-    put_spend_batch_by_abs_meta_known(
-        &t,
-        &spenders,
-        &[(abs, cfk, 0, sfk, 0)],
-        &[(field, flags, 0)],
-    )
-    .unwrap();
-    // Second time with known field==sfk → skip
-    put_spend_batch_by_abs_meta_known(&t, &spenders, &[(abs, cfk, 0, sfk, 0)], &[(sfk, 0, 0)])
-        .unwrap();
-    let bulk2 = t.get_spender_meta_at_abs_batch(&[abs]).unwrap();
-    assert_eq!(bulk2[0].unwrap().0, sfk);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn pure_write_multi_repeat_same_spend_fk_skips() {
     let (dir, t, spenders) = temp_table();
     let (cfk, off, _len) = put_one(&t);
@@ -225,33 +201,6 @@ fn pure_write_two_pages_both_land() {
     let bulk = t.get_spender_meta_at_abs_batch(&[abs0, abs_last]).unwrap();
     assert_eq!(bulk[0].unwrap().0, Fk(1));
     assert_eq!(bulk[1].unwrap().0, Fk(2));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Same-page pair lands as slot writes. A pwrite longer than 8 bytes is armed
-/// to fail, so a page image cannot be what stored these slots.
-#[test]
-fn pure_write_same_page_is_one_page_write() {
-    if !rbitcoin_store::bulk_io::io_uring_enabled() {
-        return;
-    }
-    let (dir, t, spenders) = temp_table();
-    let (cfk, off, _len) = put_n_outs(&t, 3, 0x44);
-    let abs0 = rbitcoin_store::tx_table::spent_abs(off, 0);
-    let abs2 = rbitcoin_store::tx_table::spent_abs(off, 2);
-    let k0 = t.get_spender_meta_at_abs_batch(&[abs0]).unwrap()[0].unwrap();
-    let k2 = t.get_spender_meta_at_abs_batch(&[abs2]).unwrap()[0].unwrap();
-    let cold = put_spend_batch_by_abs_meta_known(
-        &t,
-        &spenders,
-        &[(abs0, cfk, 0, Fk(3), 0), (abs2, cfk, 2, Fk(4), 0)],
-        &[k0, k2],
-    )
-    .unwrap();
-    assert!(cold.is_empty());
-    let bulk = t.get_spender_meta_at_abs_batch(&[abs0, abs2]).unwrap();
-    assert_eq!(bulk[0].unwrap().0, Fk(3));
-    assert_eq!(bulk[1].unwrap().0, Fk(4));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

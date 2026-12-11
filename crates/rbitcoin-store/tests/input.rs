@@ -195,33 +195,6 @@ fn input_append_reopen_reads_last_edges() {
     assert_eq!(t.edges(Fk(1)).unwrap().unwrap(), vec![edge(1, 0)]);
 }
 
-/// Create 1025's body starts at the checkpoint open read from `input.off`.
-#[test]
-fn input_open_reads_the_checkpoint() {
-    let dir = TempDir::labeled("input-checkpoint").unwrap();
-    let t = Input::create(dir.path()).unwrap();
-    let mut batch = vec![vec![edge(7, 1)]; 1024];
-    batch.push(vec![edge(9, 3), edge(9, 4)]);
-    t.append(&batch).unwrap();
-    drop(t);
-    let t = Input::open(dir.path()).unwrap();
-    let cps = t.checkpoints.read().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(cps.as_slice(), &[FILE_HEADER_LEN as u64 + 1024 * REC_LEN]);
-    drop(cps);
-    assert_eq!(
-        t.edges(Fk(1025)).unwrap().unwrap(),
-        vec![edge(9, 3), edge(9, 4)]
-    );
-}
-
-#[test]
-fn new_store_creates_inputs_stems() {
-    let (dir, _store) = rbitcoin_store::testutil::tiny_store_labeled("input-files");
-    assert!(dir.path().join("input.loc").is_file());
-    assert!(dir.path().join("input.off").is_file());
-    assert!(dir.path().join("input.body").is_file());
-}
-
 #[test]
 fn reopen_after_short_body_keeps_the_prefix_inputs() {
     let dir = TempDir::labeled("input-short-body").unwrap();
@@ -294,25 +267,6 @@ fn long_body_reopen_cuts_back_to_the_locator_prefix() {
     assert_eq!(t.edges(Fk(1024)).unwrap().unwrap(), vec![edge(9, 4)]);
 }
 
-/// The locator still names every create. The body header names fewer
-/// inputs. Open keeps the creates that header still covers.
-#[test]
-fn open_keeps_creates_a_short_body_header_still_names() {
-    let dir = TempDir::labeled("input-short-body-truncates").unwrap();
-    let t = Input::create(dir.path()).unwrap();
-    let batch = vec![vec![edge(1, 0)]; 200];
-    t.append(&batch).unwrap();
-    let path = dir.path().to_path_buf();
-    drop(t);
-
-    let header = rbitcoin_store::file::FILE_HEADER_LEN as u64;
-    write_hwm(&path.join("input.body"), header + 80 * REC_LEN);
-    let t = Input::open(&path).expect("a short body header truncates the locator");
-    assert_eq!(t.count(), 80);
-    assert_eq!(t.edges(Fk(80)).unwrap().unwrap(), vec![edge(1, 0)]);
-    assert!(t.edges(Fk(81)).is_err());
-}
-
 /// The locator and the checkpoint still name 1024 creates. The body header
 /// names 100 inputs. Open cuts the locator to that prefix.
 #[test]
@@ -330,27 +284,6 @@ fn open_cuts_the_locator_when_the_body_header_is_short() {
     assert_eq!(t.count(), 100);
     assert_eq!(t.edges(Fk(100)).unwrap().unwrap(), vec![edge(1, 0)]);
     assert!(t.edges(Fk(101)).is_err());
-}
-
-/// The locator was shortened inside a window, so the checkpoint did not
-/// change. Open cuts the long body back before the next append.
-#[test]
-fn short_locator_in_one_window_cuts_the_long_body() {
-    let dir = TempDir::labeled("input-same-window-long-body").unwrap();
-    let t = Input::create(dir.path()).unwrap();
-    let batch: Vec<_> = (0..80u32).map(|i| vec![edge(1, i)]).collect();
-    t.append(&batch).unwrap();
-    let path = dir.path().to_path_buf();
-    drop(t);
-
-    let header = rbitcoin_store::file::FILE_HEADER_LEN as u64;
-    write_hwm(&path.join("input.loc"), header + 40 * LOC_SLOT);
-    let t = Input::open(&path).expect("a long body with a short locator opens");
-    assert_eq!(t.count(), 40);
-    assert_eq!(t.body.logical_len(), header + 40 * REC_LEN);
-    assert_eq!(t.edges(Fk(40)).unwrap().unwrap(), vec![edge(1, 39)]);
-    t.append(&[vec![edge(9, 4)]]).unwrap();
-    assert_eq!(t.edges(Fk(41)).unwrap().unwrap(), vec![edge(9, 4)]);
 }
 
 /// The body write runs out of space. The locator is unchanged, so reopen

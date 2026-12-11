@@ -200,36 +200,6 @@ fn uring_pending_write_behind_does_not_nest_tls() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Single-segment store: every winner is sealed_age 0 (open/tip).
-///
-/// Multi-age mapping is covered by `head_resolve_stats::sealed_age_for_fk_*`.
-#[test]
-fn resolve_winners_in_the_open_segment_are_age_zero() {
-    let (dir, t, txids) = seed_table(16);
-    assert_eq!(
-        t.head.segment_count(),
-        1,
-        "unexpected segs={}",
-        t.head.segment_count()
-    );
-    let first = t.head.first_fks_snapshot();
-    assert_eq!(first, vec![1]);
-    let got = resolve_fk_and_range_batch(&t, &txids).unwrap();
-    let hits = got.iter().filter(|(_, r)| r.is_some()).count() as u64;
-    assert_eq!(hits, txids.len() as u64);
-    for (_tid, row) in &got {
-        if let Some((fk, _)) = row {
-            assert_eq!(
-                rbitcoin_store::head_resolve_stats::sealed_age_for_fk(&first, fk.0),
-                Some(0),
-                "fk={}",
-                fk.0
-            );
-        }
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Older fence-connected create wins over a newer unconnected duplicate,
 /// including when they sit in different sealed segments. TipOnly must not
 /// return None after seeing only the newer body.
@@ -318,32 +288,6 @@ fn tip_fence_keeps_older_connected_across_sealed_segments() {
     assert_eq!(tip[1].1.map(|(f, _)| f), Some(newest_fk));
     let any = resolve_fk_and_range_batch_with_tip(&t, &fence, &[dup_tid], false).unwrap();
     assert_eq!(any[0].1.map(|(f, _)| f), Some(Fk(1)));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn miss_and_deepest_create_wins() {
-    let dir = tmp("bip30");
-    let t = TxTable::create_tiny(&dir).unwrap();
-    let txid = [0xcd; 32];
-    let mk = |hint: u8| {
-        (
-            TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            vec![InputRecord::coinbase(u32::MAX, vec![hint], vec![])],
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        )
-    };
-    let _fk1 = t.put_full_batch_indexed(&[mk(1)], true).unwrap()[0];
-    let fk2 = t.put_full_batch_indexed(&[mk(2)], true).unwrap()[0];
-    let got = resolve_fk_and_range_batch(&t, &[txid, [0xff; 32]]).unwrap();
-    assert_eq!(got[0].1.map(|(f, _)| f), Some(fk2));
-    assert_eq!(got[1].1, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

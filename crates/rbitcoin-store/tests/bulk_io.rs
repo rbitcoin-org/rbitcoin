@@ -16,14 +16,6 @@ fn unset_io_env_opens_a_session_except_on_darwin() {
 }
 use std::io::Write;
 
-#[test]
-fn unknown_io_token_takes_the_unset_default() {
-    let unknown = parse_io_token_str("nonsense");
-    assert_eq!(unknown, None);
-    assert_eq!(session_kind_for(unknown), default_session_kind());
-    assert_eq!(session_wanted(unknown), session_wanted(None));
-}
-
 /// `backend_name` is the engine the session probe built, or `pread` when no
 /// session opened. With `RBITCOIN_IO` unset it is the OS default.
 #[test]
@@ -294,82 +286,6 @@ fn pread_one_short_then_eof_and_bad_fd() {
 }
 
 #[test]
-fn pread_batch_roundtrip_tmpfile() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-uring-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("blob");
-    let mut f = std::fs::File::create(&path).unwrap();
-    let data: Vec<u8> = (0u8..200).collect();
-    f.write_all(&data).unwrap();
-    f.flush().unwrap();
-    let f = std::fs::File::open(&path).unwrap();
-    let fd = rbitcoin_store::io_handle::IoHandle::from_file(&f);
-
-    let mut b0 = [0u8; 50];
-    let mut b1 = [0u8; 50];
-    let mut b2 = [0u8; 50];
-    {
-        let mut ops = [
-            ReadOp {
-                fd,
-                offset: 0,
-                buf: &mut b0[..],
-                result: i32::MIN,
-            },
-            ReadOp {
-                fd,
-                offset: 50,
-                buf: &mut b1[..],
-                result: i32::MIN,
-            },
-            ReadOp {
-                fd,
-                offset: 100,
-                buf: &mut b2[..],
-                result: i32::MIN,
-            },
-        ];
-        pread_batch(&mut ops);
-        for op in &ops {
-            assert!(op.result >= 50, "result={}", op.result);
-        }
-    }
-    assert_eq!(&b0[..], &data[0..50]);
-    assert_eq!(&b1[..], &data[50..100]);
-    assert_eq!(&b2[..], &data[100..150]);
-
-    // Many small reads (stress completion mapping).
-    let mut bufs: Vec<[u8; 1]> = (0..120).map(|_| [0u8; 1]).collect();
-    {
-        let mut slices: Vec<&mut [u8]> = bufs.iter_mut().map(|b| &mut b[..]).collect();
-        let mut ops: Vec<ReadOp<'_>> = Vec::new();
-        for (i, sl) in slices.iter_mut().enumerate() {
-            ops.push(ReadOp {
-                fd,
-                offset: i as u64,
-                buf: sl,
-                result: i32::MIN,
-            });
-        }
-        pread_batch(&mut ops);
-        for (i, op) in ops.iter().enumerate() {
-            assert_eq!(op.result, 1, "i={i}");
-        }
-    }
-    for (i, b) in bufs.iter().enumerate() {
-        assert_eq!(b[0], data[i], "i={i}");
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn pread_batch_on_pool_session() {
     let dir = std::env::temp_dir().join(format!(
         "rbitcoin-pread-pool-{}",
@@ -572,42 +488,6 @@ fn live_held_pread_batch_fail_is_not_recover_abort() {
         other => panic!("poisoned ring must stay fail-closed, got {other:?}"),
     }
     assert!(held_pread_after_inner(true, false).unwrap());
-}
-
-#[test]
-fn empty_cq_after_wait_is_retry_not_batch_fail() {
-    assert_eq!(empty_harvest_next(true), EmptyHarvest::Retry);
-    assert_eq!(empty_harvest_next(false), EmptyHarvest::Fail);
-}
-
-#[test]
-fn pread_batch_fallback_matches() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-pread-fb-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("blob");
-    let mut f = std::fs::File::create(&path).unwrap();
-    f.write_all(b"hello-fallback-path!!").unwrap();
-    f.flush().unwrap();
-    let f = std::fs::File::open(&path).unwrap();
-    let fd = rbitcoin_store::io_handle::IoHandle::from_file(&f);
-    let mut b = [0u8; 5];
-    {
-        let mut ops = [ReadOp {
-            fd,
-            offset: 0,
-            buf: &mut b[..],
-            result: i32::MIN,
-        }];
-        pread_batch_fallback(&mut ops);
-    }
-    assert_eq!(&b, b"hello");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

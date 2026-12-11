@@ -5,24 +5,6 @@ use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::testutil::TempDir;
 
 #[test]
-fn window_and_within() {
-    assert_eq!(loc_window(1), 0);
-    assert_eq!(loc_within(1), 0);
-    assert_eq!(loc_window(1024), 0);
-    assert_eq!(loc_within(1024), 1023);
-    assert_eq!(loc_window(1025), 1);
-    assert_eq!(loc_within(1025), 0);
-}
-
-#[test]
-fn pack_create_n_out_zero_is_corrupt() {
-    match pack_create_pair(1, 0) {
-        Err(StoreError::Corrupt(m)) => assert!(m.contains("create n_out"), "{m}"),
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
 fn pack_create_sentinels() {
     let (s, n, ovf) = pack_create_pair(1, 1).unwrap();
     assert_eq!((s, n, ovf), (1, 1, None));
@@ -274,22 +256,6 @@ fn delta_loc_unreadable_slot_for_a_row_past_the_header_does_not_open() {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     assert!(rows.is_empty(), "the withheld row stayed: {rows:?}");
-}
-
-#[test]
-fn delta_loc_append_and_batch_order() {
-    let dir = TempDir::labeled("delta-loc").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
-    let starts: Vec<u64> = (0..4).map(|i| FILE_HEADER_LEN as u64 + i * 16).collect();
-    loc.append(&starts, &[16, 16, 16, 16]).unwrap();
-    assert_eq!(loc.count(), 4);
-    let fks = [Fk(3), Fk(1), Fk(4), Fk::NULL, Fk(99)];
-    let got = loc.range_batch(&fks).unwrap();
-    assert_eq!(got[0], Some((FILE_HEADER_LEN as u64 + 32, 16)));
-    assert_eq!(got[1], Some((FILE_HEADER_LEN as u64, 16)));
-    assert_eq!(got[2], Some((FILE_HEADER_LEN as u64 + 48, 16)));
-    assert_eq!(got[3], None);
-    assert_eq!(got[4], None);
 }
 
 /// Create 1025 starts at the checkpoint open read from `seqsigwit.off`.

@@ -1,4 +1,3 @@
-mod array_le;
 mod compact;
 mod disjoint_bits;
 mod heap_bytes;

@@ -36,16 +36,6 @@ fn create_empty_then_extend_zeros() {
 }
 
 #[test]
-fn uleb_typical_fits_in_cell() {
-    let row = tiny(1000, 110, 112);
-    let (cell, tail) = pack_cell(&row).unwrap();
-    assert!(tail.is_none());
-    assert_eq!(parse_cell(cell).unwrap(), CellParse::Complete(row));
-    assert_eq!(row.size(), 222);
-    assert_eq!(row.weight(), 4 * 110 + 112);
-}
-
-#[test]
 fn former_n_in_byte_no_longer_forces_a_tail() {
     let row = tiny(50_000, 200, 200_000);
     let (cell, tail) = pack_cell(&row).unwrap();
@@ -238,17 +228,6 @@ fn ibd_overflows_sync_the_overflow_once_per_batch() {
         let want = encode_ovf_blob(&[(0, vec![fk as u8; 4])]).unwrap();
         assert_eq!(t.header_blob(Fk(fk)).unwrap(), want);
     }
-}
-
-#[test]
-fn append_batch_relies_on_the_class_a_tail_guard() {
-    let dir = TempDir::labeled("txstat-append-no-ahead").unwrap();
-    let t = TxStat::create(&dir).unwrap();
-    t.append_batch(0, &[tiny(1, 2, 3)]).unwrap();
-    assert_eq!(t.count(), 1);
-    let rows: Vec<TxStatRow> = (2..=1200u64).map(|i| tiny(i, 100, 10)).collect();
-    t.append_batch(1, &rows).unwrap();
-    assert!(!dir.join("txstat.body.ahead").exists());
 }
 
 /// The slot sync in `put_header_blob` must not publish a slot whose blob

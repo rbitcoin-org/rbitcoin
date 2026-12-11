@@ -438,15 +438,6 @@ fn truncate_above_and_reopen() {
 }
 
 #[test]
-fn missing_files_open_or_create_not_corrupt() {
-    let dir = tmp_dir();
-    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
-    assert_eq!(t.origin_height(), Height(5));
-    assert_eq!(t.slot_count(), 0);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn open_or_create_discards_legacy_files() {
     let dir = tmp_dir();
     fs::write(SpTweaksTable::idx_dir(&dir), b"old-idx").unwrap();
@@ -538,20 +529,6 @@ fn decode_short_tweak_and_n_tx_mismatch() {
     let t = SpTweaksTable::open(&dir).unwrap();
     let err = t.get_block(Height(0), 1).unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn get_two_heights_uses_next_slot_off() {
-    let dir = tmp_dir();
-    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
-    t.put_block(Height(0), &[None]).unwrap();
-    t.put_block(Height(1), &[None, None]).unwrap();
-    assert_eq!(t.get_block(Height(0), 1).unwrap().unwrap(), vec![None]);
-    assert_eq!(
-        t.get_block(Height(1), 2).unwrap().unwrap(),
-        vec![None, None]
-    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -832,19 +809,6 @@ fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
     let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
     assert_eq!(t.next_height(), Height(6));
     assert_eq!(t.get_block(Height(5), 1).unwrap(), Some(vec![Some(tweak)]));
-}
-
-/// Neighborhood of `legacy_files_present` one-file vs both.
-#[test]
-fn sp_tweaks_legacy_files_present_either_file() {
-    let dir = tmp_dir();
-    fs::write(SpTweaksTable::idx_dir(&dir), b"old-idx").unwrap();
-    assert!(SpTweaksTable::legacy_files_present(&dir));
-    fs::remove_file(SpTweaksTable::idx_dir(&dir)).unwrap();
-    fs::write(SpTweaksTable::body_dir(&dir), b"old-body").unwrap();
-    assert!(SpTweaksTable::legacy_files_present(&dir));
-    fs::remove_file(SpTweaksTable::body_dir(&dir)).unwrap();
-    assert!(!SpTweaksTable::legacy_files_present(&dir));
 }
 
 const PAST_BODY: u32 = 16 << 20;

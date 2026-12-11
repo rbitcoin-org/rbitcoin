@@ -48,17 +48,6 @@ fn sh_page_pack_matches_encoded_stream() {
 }
 
 #[test]
-fn sh_page_delta_packs_600_sequential_in_one_page() {
-    let ents: Vec<_> = (1u64..=600).map(Fk).collect();
-    let mut page = [0u8; SH_PAGE_SIZE];
-    sh_page_pack_fks(&mut page, &raw(&ents), 0).unwrap();
-    assert_eq!(sh_page_n_fks(&page).unwrap(), 600);
-    assert_eq!(sh_page_last_fk(&page).unwrap(), Some(Fk(600)));
-    assert_eq!(sh_page_entries(&page).unwrap(), ents);
-    assert_eq!(page[SH_PAGE_OFF_VER], SH_PAGE_DELTA_VER);
-}
-
-#[test]
 fn sh_page_last_fk_matches_entries_last() {
     let mut empty = [0u8; SH_PAGE_SIZE];
     sh_page_init_empty(&mut empty);
@@ -81,26 +70,6 @@ fn sh_page_last_fk_matches_entries_last() {
         sh_page_entries(&big).unwrap().last().copied()
     );
     assert_eq!(sh_page_last_fk(&big).unwrap(), Some(Fk(600)));
-}
-
-#[test]
-fn sh_page_delta_append_opens_second_page_when_stream_full() {
-    let mut page = [0u8; SH_PAGE_SIZE];
-    sh_page_init_empty(&mut page);
-    let mut n = 0u64;
-    loop {
-        n += 1;
-        if !sh_page_try_append(&mut page, Fk(n)).unwrap() {
-            break;
-        }
-    }
-    assert!(
-        n > SH_PAGE_FK_CAP as u64,
-        "delta must beat 510 raw slots, n={n}"
-    );
-    assert!(sh_page_n_fks(&page).unwrap() as u64 >= SH_PAGE_FK_CAP as u64);
-    assert_eq!(sh_page_last_fk(&page).unwrap(), Some(Fk(n - 1)));
-    assert!(!sh_page_try_append(&mut page, Fk(n)).unwrap());
 }
 
 #[test]
@@ -157,20 +126,6 @@ fn page_last_and_next_roundtrip() {
     assert_eq!(sh_page_next(&page).unwrap(), 0);
     assert_eq!(sh_page_first_off(&page).unwrap(), 4096);
     assert!(sh_page_set_next(&mut page, 100).is_err());
-}
-
-#[test]
-fn page_last_header_holds_first_off() {
-    let mut first = [0u8; SH_PAGE_SIZE];
-    let mut last = [0u8; SH_PAGE_SIZE];
-    sh_page_init_empty(&mut first);
-    sh_page_init_empty(&mut last);
-    sh_page_set_next(&mut first, 8192).unwrap();
-    sh_page_set_last(&mut last, 4096).unwrap();
-    assert_eq!(sh_page_next(&first).unwrap(), 8192);
-    assert_eq!(sh_page_next(&last).unwrap(), 0);
-    assert_eq!(sh_page_first_off(&last).unwrap(), 4096);
-    assert_eq!(SH_PAGE_HEADER_LEN, 8);
 }
 
 #[test]

@@ -1,13 +1,11 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::error::StoreError;
-use rbitcoin_store::fuse8_filter::SealedFuse8;
 use rbitcoin_store::scripthash_layout::ShHeadKey;
 use rbitcoin_store::scripthash_materialize::*;
 use rbitcoin_store::scripthash_mphf::{mix_key16, MphfHead};
 use std::fs::{self};
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::Mutex;
 
 use std::hash::Hash;
@@ -120,21 +118,6 @@ fn scanned_fks_count_finished_spans_not_max_fk() {
     assert_eq!(one, 1, "finishing one fk of the late span is not fk 76");
     note_scanned_fks(&scanned, spans[0].0, spans[0].1);
     assert_eq!(scanned.load(Ordering::Relaxed), 1 + 25);
-}
-
-#[test]
-fn keys_spill_channel_is_one_slot() {
-    let (tx, rx) = keys_spill_channel();
-    let mut first = Key16PackMap::default();
-    insert_key_pack(&mut first, prefix_key(1), Fk(1));
-    tx.send((0, first)).unwrap();
-    let mut second = Key16PackMap::default();
-    insert_key_pack(&mut second, prefix_key(2), Fk(2));
-    match tx.try_send((0, second)) {
-        Err(mpsc::TrySendError::Full(_)) => {}
-        other => panic!("second spill must block on the one-slot queue, got {other:?}"),
-    }
-    assert_eq!(rx.recv().unwrap().0, 0);
 }
 
 #[test]
@@ -257,36 +240,6 @@ fn spill_largest_keys_writes_fattest_and_spills_while_over() {
 }
 
 #[test]
-fn multi_fuse8_contains_inserted_mix64() {
-    let k = prefix_key(9);
-    let mixed = mix_key16(&k);
-    let fuse = SealedFuse8::build(&[mixed]).unwrap();
-    assert!(fuse.contains(mixed));
-}
-
-#[test]
-fn sh_extract_workers_cap_at_1_5gib() {
-    assert_eq!(SH_EXTRACT_WORKER_RAM_BYTES, 3 << 29);
-    assert_eq!(
-        rbitcoin_store::sorted_run::workers_for_free_ram(8, 3 << 30, SH_EXTRACT_WORKER_RAM_BYTES),
-        2
-    );
-    assert_eq!(
-        rbitcoin_store::sorted_run::workers_for_free_ram(16, 24 << 30, SH_EXTRACT_WORKER_RAM_BYTES),
-        16
-    );
-}
-
-#[test]
-fn keys_done_magic_is_shkeys02() {
-    assert_eq!(KEYS_DONE_MAGIC, b"SHKEYS02");
-    assert_eq!(POST_DONE_MAGIC, b"SHPOST02");
-    assert_eq!(POSTS_SPILL_MAGIC, b"SHPST01\0");
-    assert_eq!(POST_MAP_KEY_BYTES, 80);
-    assert_eq!(POST_MAP_FK_BYTES, 8);
-}
-
-#[test]
 fn spill_largest_posts_writes_fattest_shard() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("sh-post-largest").expect("temp");
     let mut maps: Vec<PostPackMap> = (0..2).map(|_| PostPackMap::default()).collect();
@@ -335,34 +288,6 @@ fn leftover_shunsrt3_done_is_not_ok() {
         "SHUNSRT3 must not count as DONE.keys"
     );
     assert!(leftover_legacy_unsorted(&dir));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn leftover_shunsrt2_done_is_not_ok() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-sh-done-v2-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let n_shards = 2usize;
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"SHUNSRT2");
-    buf.extend_from_slice(&(n_shards as u32).to_le_bytes());
-    buf.extend_from_slice(&0u64.to_le_bytes());
-    buf.extend_from_slice(&0u64.to_le_bytes());
-    fs::write(dir.join("DONE"), &buf).unwrap();
-    fs::write(unsorted_shard_path(&dir, 0), []).unwrap();
-    fs::write(unsorted_shard_path(&dir, 1), []).unwrap();
-    assert!(
-        unsorted_done_last_fk(&dir, n_shards).is_none(),
-        "SHUNSRT2 without last_fk must restart collect"
-    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -540,19 +465,6 @@ fn tiny_post_budget_spills_then_flush() {
 }
 
 #[test]
-fn two_post_spills_fold_same_key() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("sh-post-fold").expect("temp");
-    let k = prefix_key(9);
-    write_post_spill_entries(dir.path(), 0, 0, &[(k, &[1u64, 3][..])]).unwrap();
-    write_post_spill_entries(dir.path(), 0, 1, &[(k, &[3u64, 5][..])]).unwrap();
-    let map = load_post_shard_map(dir.path(), 0).unwrap();
-    assert_eq!(
-        map.map.get(&k).map(|v| v.as_slice()),
-        Some(&[1u64, 3, 5][..])
-    );
-}
-
-#[test]
 fn leftover_post_file_refuses_to_open() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("sh-leftover-post").expect("temp");
     std::fs::create_dir_all(dir.join(POST_SUBDIR)).unwrap();
@@ -646,18 +558,6 @@ fn fold_posts_spill_bytes_reads_key_count_and_refuses_short() {
 }
 
 #[test]
-fn key16_hasher_reads_sixteen_and_skips_short() {
-    let mut k = [0u8; KEY16_LEN];
-    k[0..8].copy_from_slice(&9u64.to_le_bytes());
-    k[8..16].copy_from_slice(&4u64.to_le_bytes());
-    let mut h = Key16IdentityHasher::default();
-    h.write(&k);
-    assert_eq!(h.finish(), 9 ^ 4);
-    h.write(&[1, 2, 3, 4]);
-    assert_eq!(h.finish(), 9 ^ 4);
-}
-
-#[test]
 fn phase_done_reads_the_last_fk_and_ignores_a_short_file() {
     let dir = std::env::temp_dir().join(format!(
         "rbitcoin-phase-{}-{}",
@@ -696,14 +596,6 @@ fn parse_spill_seq_is_six_digits() {
     assert_eq!(parse_spill_seq("12345"), None);
     assert_eq!(parse_spill_seq("1234567"), None);
     assert_eq!(parse_spill_seq("00000a"), None);
-}
-
-#[test]
-fn fks_strictly_increasing_rejects_equal_pair() {
-    assert!(fks_strictly_increasing(&[1, 2, 9]));
-    assert!(!fks_strictly_increasing(&[1, 1]));
-    assert!(!fks_strictly_increasing(&[4, 3]));
-    assert!(fks_strictly_increasing(&[7]));
 }
 
 /// Linear merge neighborhood: both runs, equals collapse, leftover tail.

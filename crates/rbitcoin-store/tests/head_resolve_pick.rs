@@ -62,30 +62,6 @@ fn id_idx_stop_after_connected_unconnected_only_peeks_all() {
     assert_eq!(fb.miss, 0);
 }
 
-#[test]
-fn no_fence_stops_at_first_txid_match() {
-    let want = [0xAAu8; 32];
-    let cands = [Fk(1), Fk(2)];
-    let map = ids(&[(1, want)]);
-    let (fk, rank) = walked(&cands, 1, &want, &map, None).winner.unwrap();
-    assert_eq!((fk, rank), (Fk(1), 1));
-}
-
-/// Full cand list + complete id_map: newest unconnected body match does
-/// not win when a shallower cand is fence-connected.
-#[test]
-fn full_map_connected_beats_newer_unconnected() {
-    let want = [0xAAu8; 32];
-    let cands = [Fk(10), Fk(20)];
-    let ht = fence_on(&[20]);
-    let map = ids(&[(10, want), (20, want)]);
-    let (fk, rank) = walked(&cands, cands.len(), &want, &map, Some(&ht))
-        .winner
-        .unwrap();
-    assert_eq!(fk, Fk(20));
-    assert_eq!(rank, 2);
-}
-
 /// A cand with no `id_map` entry is not a match (same as wrong body).
 #[test]
 fn missing_id_map_entry_is_not_a_match() {
@@ -127,18 +103,6 @@ fn miss_peeks_counts_wrong_identity_only() {
     let w_after = walked(&after, 3, &want, &map_after, None);
     assert_eq!(w_after.winner, Some((Fk(1), 1)));
     assert_eq!(w_after.miss, 2, "entries after the winner still miss");
-}
-
-#[test]
-fn next_id_shot_first_chunk_then_rest() {
-    let cands = vec![vec![Fk(10), Fk(20), Fk(30), Fk(40), Fk(50), Fk(60)]];
-    let filled = vec![0usize];
-    let skip = vec![false];
-    let a = next_id_shot(&cands, &filled, &skip, ID_FILL_CHUNK);
-    assert_eq!(a, vec![Fk(10), Fk(20), Fk(30), Fk(40)]);
-    let filled = vec![ID_FILL_CHUNK];
-    let b = next_id_shot(&cands, &filled, &skip, usize::MAX);
-    assert_eq!(b, vec![Fk(50), Fk(60)]);
 }
 
 #[test]

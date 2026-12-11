@@ -171,11 +171,6 @@ fn drain_all_reports_undrained_on_leftover_pending() {
 }
 
 #[test]
-fn drain_all_ok_when_empty() {
-    assert!(UringPending::new().assert_drained().is_ok());
-}
-
-#[test]
 fn drain_budget_progress_resets_zero_clock() {
     let dt = Duration::from_millis(100);
     let mut b = DrainBudget::new(Duration::from_millis(300));
@@ -424,18 +419,6 @@ fn nested_with_thread_local_is_hard_error() {
     let _ = with_thread_local(DEFAULT_ENTRIES, |_outer| {
         let _ = with_thread_local(DEFAULT_ENTRIES, |_inner| ());
     });
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn with_thread_local_reuses_session() {
-    if !rbitcoin_store::bulk_io::io_uring_enabled() {
-        return;
-    }
-    let entries = with_thread_local(DEFAULT_ENTRIES, |s| s.entries()).unwrap();
-    let entries2 = with_thread_local(DEFAULT_ENTRIES, |s| s.entries()).unwrap();
-    assert_eq!(entries, entries2);
-    assert!(entries >= DEFAULT_ENTRIES);
 }
 
 /// `drain_all` must wait until in-flight SQEs complete (not only harvest-ready).

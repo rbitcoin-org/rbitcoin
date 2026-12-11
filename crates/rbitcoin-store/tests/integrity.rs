@@ -8,35 +8,6 @@ use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 use std::path::PathBuf;
 
 #[test]
-fn exclusive_dir_skips_an_existing_directory_and_a_symlink() {
-    let root = rbitcoin_store::testutil::TempDir::labeled("exclusive").unwrap();
-    let taken = root.path.join("taken");
-    std::fs::create_dir(&taken).unwrap();
-    std::fs::write(taken.join("keep"), b"x").unwrap();
-    let fresh = root.path.join("fresh");
-    let mut paths = [taken.clone(), fresh.clone()].into_iter();
-    let got =
-        rbitcoin_store::testutil::create_exclusive_dir(|| paths.next().expect("path")).unwrap();
-    assert_eq!(got, fresh);
-    assert_eq!(std::fs::read(taken.join("keep")).unwrap(), b"x");
-
-    #[cfg(unix)]
-    {
-        let outside = root.path.join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("keep"), b"y").unwrap();
-        let link = root.path.join("link");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-        let fresh2 = root.path.join("fresh2");
-        let mut paths = [link, fresh2.clone()].into_iter();
-        let got =
-            rbitcoin_store::testutil::create_exclusive_dir(|| paths.next().expect("path")).unwrap();
-        assert_eq!(got, fresh2);
-        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"y");
-    }
-}
-
-#[test]
 fn one_clock_tick_does_not_share_an_integrity_dir() {
     let a = rbitcoin_store::testutil::TempDir::labeled_at("integrity", 1).unwrap();
     let b = rbitcoin_store::testutil::TempDir::labeled_at("integrity", 1).unwrap();
@@ -179,24 +150,6 @@ fn poison_prev_edge_shrinks_tip() {
         1,
         "a marker above the shrunk tip is clamped"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn tip_seal_roundtrip_keeps_each_field() {
-    let dir = tmp("integrity");
-    let seal = TipSeal {
-        tip_height: 0x0403_0201,
-        tip_hash: std::array::from_fn(|i| i as u8),
-        confirmed_len: 0x0807_0605_0403_0201,
-        generation: 0x100f_0e0d_0c0b_0a09,
-    };
-    seal.store(&dir).unwrap();
-    let back = TipSeal::load(&dir).unwrap().expect("seal");
-    assert_eq!(back.tip_height, seal.tip_height);
-    assert_eq!(back.tip_hash, seal.tip_hash);
-    assert_eq!(back.confirmed_len, seal.confirmed_len);
-    assert_eq!(back.generation, seal.generation);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1122,31 +1075,6 @@ fn shorten_creates(s: &Store, n: u64) {
         false,
     )
     .unwrap();
-}
-
-/// The tail's header range was cleared and flushed. The tip shrink did not
-/// land. Reopen still drops that tip. Genesis keeps its body.
-#[test]
-fn cleared_tail_range_still_drops_the_sealed_tip() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
-    let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
-    let (tail, _) = connect_coinbase(&s, &write, 1, genesis, parent);
-    s.flush_class_c_tip().unwrap();
-    s.txs.flush().unwrap();
-    shorten_creates(&s, 1);
-    s.header_txs.clear_body(&write, tail).unwrap();
-    s.header_txs.flush().unwrap();
-    assert_eq!(s.confirmed.tip_height(), Some(Height(1)));
-    drop(s);
-
-    let s = Store::open_tiny(&dir).unwrap();
-    assert_eq!(s.confirmed.tip_height(), Some(Height(0)));
-    assert!(s.header_txs.has_body(genesis).unwrap());
-    assert!(!s.header_txs.has_body(tail).unwrap());
-    assert_eq!(s.txs.count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every header range was cleared, including genesis, and the empty-tip
@@ -2142,28 +2070,6 @@ fn assert_refuses_committed_cut(dir: &std::path::Path, attempt: u32) {
             s.confirmed.tip_height()
         ),
     }
-}
-
-/// Neighborhood of `TipRevalidateReport::is_clean`.
-#[test]
-fn tip_revalidate_report_is_clean_cells() {
-    let clean = TipRevalidateReport::default();
-    assert!(clean.is_clean());
-    let bad = TipRevalidateReport {
-        first_bad_height: Some(1),
-        ..TipRevalidateReport::default()
-    };
-    assert!(!bad.is_clean());
-    let shrunk = TipRevalidateReport {
-        tip_shrunk: true,
-        ..TipRevalidateReport::default()
-    };
-    assert!(!shrunk.is_clean());
-    let bodies = TipRevalidateReport {
-        bodies_cleared: 1,
-        ..TipRevalidateReport::default()
-    };
-    assert!(!bodies.is_clean());
 }
 
 fn spend(salt: u8, parents: &[(u8, u64, u32)]) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {

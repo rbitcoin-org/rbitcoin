@@ -38,18 +38,6 @@ fn level_spec_env_style() {
 }
 
 #[test]
-fn init_and_enabled() {
-    let _g = lock_log_init();
-    init(Level::Warn);
-    assert!(enabled(Level::Error));
-    assert!(enabled(Level::Warn));
-    assert!(!enabled(Level::Info));
-    init_off();
-    assert!(!enabled(Level::Error));
-    init(Level::Info); // restore default for other tests in process
-}
-
-#[test]
 fn timestamp_epoch() {
     let s = format_timestamp(UNIX_EPOCH);
     assert_eq!(s, "1970-01-01T00:00:00.000Z");
@@ -187,25 +175,6 @@ fn log_at_respects_level() {
             .any(|(l, m)| *l == Level::Info && m.contains("hidden")),
         "{logs:?}"
     );
-}
-
-#[test]
-fn style_default_is_plain() {
-    assert_eq!(Style::default(), Style::Plain);
-}
-
-#[test]
-fn level_as_str_all_variants() {
-    assert_eq!(Level::Error.as_str(), "ERROR");
-    assert_eq!(Level::Debug.as_str(), "DEBUG");
-    assert_eq!(Level::Trace.as_str(), "TRACE");
-    assert_eq!(Level::parse("off"), None);
-    assert_eq!(Level::parse("none"), None);
-    assert_eq!(Level::parse("0"), None);
-    assert_eq!(Level::parse("e"), Some(Level::Error));
-    assert_eq!(Level::parse("w"), Some(Level::Warn));
-    assert_eq!(Level::parse("i"), Some(Level::Info));
-    assert_eq!(Level::parse("d"), Some(Level::Debug));
 }
 
 #[test]

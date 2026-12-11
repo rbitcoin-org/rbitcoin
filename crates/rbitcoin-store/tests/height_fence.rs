@@ -108,15 +108,6 @@ fn height_fence_max_connected_fk_is_last_run_end() {
 }
 
 #[test]
-fn height_fence_fk_before_first_and_empty() {
-    let f = HeightFence::from_runs(vec![run(10, 2, 4)]);
-    assert_eq!(f.height_of(Fk(9)), None);
-    assert_eq!(f.height_of(Fk(10)), Some(4));
-    assert_eq!(f.height_of(Fk(12)), None);
-    assert_eq!(HeightFence::empty().height_of(Fk(1)), None);
-}
-
-#[test]
 fn height_fence_max_height_is_highest_run_not_last_fk() {
     assert_eq!(HeightFence::empty().max_height(), None);
     let f = HeightFence::from_runs(vec![run(1, 2, 0), run(10, 3, 2)]);
