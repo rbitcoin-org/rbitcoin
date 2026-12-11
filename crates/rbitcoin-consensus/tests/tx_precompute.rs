@@ -165,11 +165,6 @@ fn coinbase_witness_nonce() -> Transaction {
 }
 
 #[test]
-fn tx_precompute_matches_legacy() {
-    assert_matches_rust_bitcoin(&legacy_1in());
-}
-
-#[test]
 fn tx_precompute_matches_p2wpkh_witness() {
     assert_matches_rust_bitcoin(&p2wpkh_like());
 }
@@ -244,6 +239,7 @@ fn assert_wire_matches_from_tx(tx: &Transaction) {
 
 #[test]
 fn from_tx_wire_matches_from_tx_on_legacy_and_witness() {
+    assert_matches_rust_bitcoin(&legacy_1in());
     for tx in [
         legacy_1in(),
         p2wpkh_like(),

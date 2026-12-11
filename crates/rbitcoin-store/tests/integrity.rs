@@ -886,35 +886,10 @@ fn failed_header_write_stops_class_a(
 #[test]
 fn failed_locator_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.create_loc.loc.read_fd(), coinbase(1), false);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn failed_create_overflow_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.create_loc.ovf.read_fd(), wide_coinbase(1), true);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn failed_witness_overflow_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.seqsigwit_loc.ovf.read_fd(), fat_witness(1), false);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn failed_txid_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.txids.file.read_fd(), coinbase(1), false);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn failed_input_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.input.loc.read_fd(), coinbase(1), false);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn failed_txstat_header_write_stops_class_a() {
     failed_header_write_stops_class_a(|s| s.txs.txstat.body.read_fd(), coinbase(1), false);
 }
 

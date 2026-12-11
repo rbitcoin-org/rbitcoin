@@ -90,39 +90,23 @@ fn header_only_and_truncated_are_none() {
     let mut p = block(&[coinbase_tx(1)]);
     p.pop();
     assert_eq!(block_wire_input_count(&p), None);
-}
-
-#[test]
-fn empty_tx_vector_and_trailing_bytes() {
     assert_eq!(block_wire_input_count(&block(&[])), Some(0));
-    let mut p = block(&[coinbase_tx(1)]);
-    p.push(0xff);
-    assert_eq!(block_wire_input_count(&p), Some(1));
-}
-
-#[test]
-fn coinbase_and_multi_input() {
+    let mut trailing = block(&[coinbase_tx(1)]);
+    trailing.push(0xff);
+    assert_eq!(block_wire_input_count(&trailing), Some(1));
     assert_eq!(block_wire_input_count(&block(&[coinbase_tx(1)])), Some(1));
     assert_eq!(
         block_wire_input_count(&block(&[coinbase_tx(1), coinbase_tx(3)])),
         Some(4)
     );
-}
-
-#[test]
-fn witness_flag_counts_vin_not_stack() {
     assert_eq!(block_wire_input_count(&block(&[witness_tx(2)])), Some(2));
     assert_eq!(
         block_wire_input_count(&block(&[coinbase_tx(1), witness_tx(2)])),
         Some(3)
     );
-}
-
-#[test]
-fn huge_ntx_compactsize_is_none() {
-    let mut p = header();
-    p.extend_from_slice(&compact(u64::from(u32::MAX)));
-    assert_eq!(block_wire_input_count(&p), None);
+    let mut huge = header();
+    huge.extend_from_slice(&compact(u64::from(u32::MAX)));
+    assert_eq!(block_wire_input_count(&huge), None);
 }
 
 #[test]
@@ -160,12 +144,11 @@ fn strip_witness_drops_marker_flag_and_stacks() {
     let mut want = block(&[coinbase_tx(1), legacy_tx(2), dummy, legacy_tx(1)]);
     want[..HEADER_LEN].copy_from_slice(&[7u8; HEADER_LEN]);
     assert_eq!(block_wire_strip_witness(&p), Some(want));
-}
-
-#[test]
-fn strip_witness_keeps_a_block_without_witness() {
-    let p = block(&[coinbase_tx(1), coinbase_tx(3)]);
-    assert_eq!(block_wire_strip_witness(&p).as_deref(), Some(&p[..]));
+    let no_wit = block(&[coinbase_tx(1), coinbase_tx(3)]);
+    assert_eq!(
+        block_wire_strip_witness(&no_wit).as_deref(),
+        Some(&no_wit[..])
+    );
     assert_eq!(block_wire_strip_witness(&block(&[])), Some(block(&[])));
 }
 

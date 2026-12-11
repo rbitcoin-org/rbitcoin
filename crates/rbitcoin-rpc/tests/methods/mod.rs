@@ -6628,7 +6628,7 @@ fn pruned_seqsigwit_life() {
 
 #[test]
 fn getnetworkinfo_localaddresses_from_externalip() {
-    use rbitcoin_net::PeerHub;
+    use rbitcoin_net::{NetAddr, PeerHub};
 
     let (mut ctx, _dir) = ctx_empty();
     let hub = PeerHub::new();
@@ -6675,13 +6675,8 @@ fn getnetworkinfo_localaddresses_from_externalip() {
     assert_eq!(addrs[0]["port"], 18445);
     assert_eq!(addrs[1]["address"], onion);
     assert_eq!(addrs[1]["port"], 28335);
-}
 
-#[test]
-fn getnetworkinfo_includes_electrum_onion() {
-    use rbitcoin_net::PeerHub;
-
-    let (mut ctx, _dir) = ctx_empty();
+    // Electrum/wallet onion addresses
     let hub = PeerHub::new();
     hub.set_discover(false);
     hub.set_tor_wallet_onion(
@@ -6702,35 +6697,19 @@ fn getnetworkinfo_includes_electrum_onion() {
     );
     assert_eq!(addrs[0]["port"], 50001);
     assert_eq!(addrs[1]["port"], 3000);
-}
 
-#[test]
-fn getnetworkinfo_includes_p2p_onion() {
-    use rbitcoin_net::PeerHub;
-
-    let (mut ctx, _dir) = ctx_empty();
+    // P2P onion address
     let hub = PeerHub::new();
     hub.set_discover(false);
-    hub.set_p2p_onion(
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion".into(),
-        18444,
-    );
+    hub.set_p2p_onion(onion.into(), 18444);
     ctx.peers = Some(hub);
     let info = dispatch(&ctx, "getnetworkinfo", vec![]).unwrap();
     let addrs = info["localaddresses"].as_array().expect("array");
     assert_eq!(addrs.len(), 1, "{info}");
-    assert_eq!(
-        addrs[0]["address"],
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion"
-    );
+    assert_eq!(addrs[0]["address"], onion);
     assert_eq!(addrs[0]["port"], 18444);
-}
 
-#[test]
-fn getnetworkinfo_includes_p2p_i2p() {
-    use rbitcoin_net::{NetAddr, PeerHub};
-
-    let (mut ctx, _dir) = ctx_empty();
+    // P2P I2P address
     let hub = PeerHub::new();
     hub.set_discover(false);
     let i2p = NetAddr::I2p {
@@ -7107,18 +7086,10 @@ fn getpeerinfo_and_getnetworkinfo_timeoffset_from_version() {
         json!(60),
         "getnetworkinfo.timeoffset is outbound median, not inbound"
     );
-}
 
-#[test]
-fn getpeerinfo_timeoffset_when_peer_clock_behind() {
-    use rbitcoin_net::{PeerConnType, PeerHub};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-    let (mut ctx, _dir) = ctx_empty();
+    // Negative signed timeoffset when peer clock is behind.
     let hub = PeerHub::new();
     hub.set_mock_now(1_700_000_000);
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18445);
     hub.register(
         addr,
         bind,

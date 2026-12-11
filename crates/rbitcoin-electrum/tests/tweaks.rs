@@ -665,19 +665,16 @@ fn omit_dust_default_drops_leq_1000_keeps_1001_and_empty_txs() {
     let txid = rbitcoin_primitives::display_hash_hex(rows[0].txid);
     assert_eq!(txs[&txid]["output_pubkeys"].as_object().unwrap().len(), 1);
     assert_eq!(txs[&txid]["output_pubkeys"]["1"][1], 1001);
-}
 
-#[test]
-fn omit_dust_546_drops_546_keeps_547() {
-    let rows = vec![
+    let rows_546 = vec![
         dust_row(1, vec![(0, [0xaa; 32], 546)]),
         dust_row(2, vec![(0, [0xbb; 32], 547)]),
     ];
-    let s = encode_thin_height_json(1, &rows, 546);
+    let s = encode_thin_height_json(1, &rows_546, 546);
     let v: Value = serde_json::from_str(&s).unwrap();
     let txs = v["1"].as_object().unwrap();
     assert_eq!(txs.len(), 1);
-    let txid = rbitcoin_primitives::display_hash_hex(rows[1].txid);
+    let txid = rbitcoin_primitives::display_hash_hex(rows_546[1].txid);
     assert_eq!(txs[&txid]["output_pubkeys"]["0"][1], 547);
 }
 

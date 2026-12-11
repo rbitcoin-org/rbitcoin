@@ -36,23 +36,6 @@ fn pack_rejects_wide_fk_and_vout() {
     ));
 }
 
-/// Neighborhood of `InputEdge::unpack` 24-bit vout cells.
-#[test]
-fn unpack_three_byte_vout() {
-    let e = InputEdge {
-        parent: Fk(0x01_0203_0405),
-        vout: 0x00aa_bbcc,
-    };
-    let packed = e.pack().unwrap();
-    assert_eq!(InputEdge::unpack(packed).unwrap(), e);
-    let mut high = packed;
-    high[7] = 0x01;
-    let got = InputEdge::unpack(high).unwrap();
-    assert_eq!(got.parent, e.parent);
-    // Byte 7 is the top 8 bits of the 24-bit vout, not a fourth vout byte.
-    assert_eq!(got.vout, 0x0001_bbcc);
-}
-
 /// Neighborhood of `truncate_to_count` grow vs equal.
 #[test]
 fn truncate_to_count_equal_and_grow() {
@@ -78,6 +61,19 @@ fn unpack_keeps_each_vout_byte() {
     assert_eq!(edge.parent, Fk(1));
     assert_eq!(edge.vout, 0x01_02_03);
     assert_eq!(edge.pack().unwrap(), b);
+
+    let wide = InputEdge {
+        parent: Fk(0x01_0203_0405),
+        vout: 0x00aa_bbcc,
+    };
+    let packed = wide.pack().unwrap();
+    assert_eq!(InputEdge::unpack(packed).unwrap(), wide);
+    let mut high = packed;
+    high[7] = 0x01;
+    let got = InputEdge::unpack(high).unwrap();
+    assert_eq!(got.parent, wide.parent);
+    // Byte 7 is the top 8 bits of the 24-bit vout, not a fourth vout byte.
+    assert_eq!(got.vout, 0x0001_bbcc);
 }
 
 #[test]

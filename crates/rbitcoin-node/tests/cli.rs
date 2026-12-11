@@ -705,8 +705,11 @@ fn parse_cli_flag_rejects_meta_flags_with_an_equals() {
     }
 }
 
+#[allow(clippy::cognitive_complexity)] // single-knob CLI/conf bounds table
 #[test]
 fn esplora_max_inflight_cli_conf_and_bounds() {
+    use std::time::Duration;
+
     assert_eq!(
         ready_config(["rbitcoin-node"]).esplora_max_inflight,
         rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS
@@ -738,10 +741,8 @@ fn esplora_max_inflight_cli_conf_and_bounds() {
         rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
         "a refused value leaves the default"
     );
-}
 
-#[test]
-fn esplora_min_drain_rate_cli_conf_and_bounds() {
+    // esplora_min_drain_rate
     assert_eq!(
         ready_config(["rbitcoin-node"]).esplora_min_drain_rate,
         rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE
@@ -764,11 +765,8 @@ fn esplora_min_drain_rate_cli_conf_and_bounds() {
         rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
         "a refused value leaves the default"
     );
-}
 
-#[test]
-fn sv2_tp_idle_timeout_argv_default_off() {
-    use std::time::Duration;
+    // sv2_tp_idle_timeout
     assert_eq!(
         ready_config(["rbitcoin-node"]).sv2_tp_idle_timeout,
         Duration::ZERO
@@ -791,10 +789,8 @@ fn sv2_tp_idle_timeout_argv_default_off() {
             "{bad}"
         );
     }
-}
 
-#[test]
-fn sv2_tp_netgroup_sessions_argv() {
+    // sv2_tp_netgroup_sessions
     assert_eq!(ready_config(["rbitcoin-node"]).sv2_tp_netgroup_sessions, 4);
     assert_eq!(
         ready_config(["rbitcoin-node", "--sv2-tp-netgroup-sessions", "8"]).sv2_tp_netgroup_sessions,
@@ -810,10 +806,8 @@ fn sv2_tp_netgroup_sessions_argv() {
             "{bad}"
         );
     }
-}
 
-#[test]
-fn electrum_max_sp_subs_cli_conf_and_bounds() {
+    // electrum_max_sp_subs
     assert_eq!(
         ready_config(["rbitcoin-node"]).electrum_max_sp_subs,
         rbitcoin_electrum::DEFAULT_MAX_SP_SUBS
@@ -837,11 +831,8 @@ fn electrum_max_sp_subs_cli_conf_and_bounds() {
         c.electrum_max_sp_subs, 40,
         "a refused value changes nothing"
     );
-}
 
-#[test]
-fn electrum_idle_timeout_cli_conf_and_bounds() {
-    use std::time::Duration;
+    // electrum_idle_timeout
     assert_eq!(
         ready_config(["rbitcoin-node"]).electrum_idle_timeout,
         Duration::from_secs(600)
@@ -862,10 +853,8 @@ fn electrum_idle_timeout_cli_conf_and_bounds() {
         Duration::from_secs(86_400),
         "a refused value changes nothing"
     );
-}
 
-#[test]
-fn electrum_max_subs_cli_conf_and_bounds() {
+    // electrum_max_subs
     assert_eq!(
         ready_config(["rbitcoin-node"]).electrum_max_subs,
         rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS
@@ -1783,10 +1772,7 @@ fn env_flags_take_one_true_zero_or_false() {
         }
         other => panic!("expected assembled config, got {other:?}"),
     }
-}
 
-#[test]
-fn rpc_tip_waits_for_received_mode_preserves_the_lane_wait() {
     let env = env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", "received")]).unwrap();
     let Ok(OperatorArgs::Ready { config, .. }) = operator_config_from_args(["rbitcoin-node"], &env)
     else {

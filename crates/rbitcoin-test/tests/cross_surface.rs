@@ -4993,12 +4993,9 @@ async fn saved_p2p_key_error_policy(case: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn outgoing_only_i2p_damaged_saved_key_warns_while_incoming_refuses() {
-    saved_p2p_key_error_policy("damaged").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn outgoing_only_i2p_unreadable_saved_key_warns_while_incoming_refuses() {
-    saved_p2p_key_error_policy("unreadable").await;
+    for mode in ["damaged", "unreadable"] {
+        saved_p2p_key_error_policy(mode).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4227,12 +4227,9 @@ fn recent_reject_skips_atmp_on_second_send(via_cidr: bool) {
 
 #[test]
 fn forcerelay_recent_reject_is_not_relayed() {
-    recent_reject_skips_atmp_on_second_send(true);
-}
-
-#[test]
-fn always_relay_recent_reject_is_not_relayed() {
-    recent_reject_skips_atmp_on_second_send(false);
+    for via_cidr in [true, false] {
+        recent_reject_skips_atmp_on_second_send(via_cidr);
+    }
 }
 
 /// Core `ReceivedTx`: a tx whose wtxid is parked is dropped before

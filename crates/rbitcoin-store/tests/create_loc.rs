@@ -407,47 +407,38 @@ fn create_loc_n_out_256_overflow() {
     drop(loc);
     let loc = CreateLoc::open(dir.path()).unwrap();
     assert_eq!(loc.range_batch(&[Fk(1)]).unwrap()[0].unwrap().n_out, 256);
-}
 
-#[test]
-fn create_loc_fat_txout_overflow() {
-    let dir = TempDir::labeled("create-loc-fat").unwrap();
-    let loc = CreateLoc::create(dir.path()).unwrap();
-    loc.append(&chain(&[1], &[2048])).unwrap();
-    let got = loc.range_batch(&[Fk(1)]).unwrap();
-    assert_eq!(got[0].unwrap().txout.1, 2048);
-    assert_eq!(got[0].unwrap().n_out, 1);
-}
-
-#[test]
-fn create_loc_txout_past_u16_strides() {
-    let dir = TempDir::labeled("create-loc-u16-strides").unwrap();
-    let loc = CreateLoc::create(dir.path()).unwrap();
-    let len = 65536 * IDX_STRIDE;
-    loc.append(&chain(&[1], &[len])).unwrap();
-    let got = loc.range_batch(&[Fk(1)]).unwrap();
-    assert_eq!(got[0].unwrap().txout.1, len);
-    assert_eq!(got[0].unwrap().n_out, 1);
-    drop(loc);
-    let loc = CreateLoc::open(dir.path()).unwrap();
-    let got = loc.range_batch(&[Fk(1)]).unwrap();
-    assert_eq!(got[0].unwrap().txout.1, len);
-    assert_eq!(got[0].unwrap().n_out, 1);
-    assert_eq!(ovf_data_len(dir.path()), 16);
-}
-
-#[test]
-fn create_loc_n_out_past_u16() {
-    let dir = TempDir::labeled("create-loc-u16-nout").unwrap();
-    let loc = CreateLoc::create(dir.path()).unwrap();
-    loc.append(&chain(&[65536], &[8])).unwrap();
-    let got = loc.range_batch(&[Fk(1)]).unwrap();
-    assert_eq!(got[0].unwrap().n_out, 65536);
-    assert_eq!(got[0].unwrap().spent.1, 65536 * IDX_STRIDE);
-    drop(loc);
-    let loc = CreateLoc::open(dir.path()).unwrap();
-    assert_eq!(loc.range_batch(&[Fk(1)]).unwrap()[0].unwrap().n_out, 65536);
-    assert_eq!(ovf_data_len(dir.path()), 16);
+    for (label, n_out, txout_len, check_reopen, want_ovf_len) in [
+        ("create-loc-fat", 1u32, 2048u64, false, None),
+        (
+            "create-loc-u16-strides",
+            1,
+            65536 * IDX_STRIDE,
+            true,
+            Some(16u64),
+        ),
+        ("create-loc-u16-nout", 65536, 8, true, Some(16)),
+    ] {
+        let dir = TempDir::labeled(label).unwrap();
+        let loc = CreateLoc::create(dir.path()).unwrap();
+        loc.append(&chain(&[n_out], &[txout_len])).unwrap();
+        let got = loc.range_batch(&[Fk(1)]).unwrap()[0].unwrap();
+        assert_eq!(got.n_out, n_out, "{label}");
+        assert_eq!(got.txout.1, txout_len, "{label}");
+        if n_out == 65536 {
+            assert_eq!(got.spent.1, 65536 * IDX_STRIDE, "{label}");
+        }
+        if check_reopen {
+            drop(loc);
+            let loc = CreateLoc::open(dir.path()).unwrap();
+            let got = loc.range_batch(&[Fk(1)]).unwrap()[0].unwrap();
+            assert_eq!(got.n_out, n_out, "{label} reopen");
+            assert_eq!(got.txout.1, txout_len, "{label} reopen");
+        }
+        if let Some(ovf) = want_ovf_len {
+            assert_eq!(ovf_data_len(dir.path()), ovf, "{label}");
+        }
+    }
 }
 
 #[test]

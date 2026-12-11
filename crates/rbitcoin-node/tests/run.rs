@@ -522,15 +522,12 @@ async fn stale_interval_fires_alongside_faster_perf_tick() {
 }
 
 #[test]
-fn catch_up_ok_genesis_zero_accepts_is_incomplete() {
+fn catch_up_ok_with_blocks_is_complete() {
     assert_eq!(catch_up_after_ok(0, false, 0, false), CatchUp::Incomplete);
     assert_eq!(catch_up_after_ok(3, false, 3, true), CatchUp::Incomplete);
-}
 
-/// IBD that caught up at genesis (a peer whose chain is genesis alone) is
-/// complete with or without `--connect`; cancelled, it is not.
-#[test]
-fn catch_up_ok_caught_up_at_genesis_is_complete() {
+    // IBD that caught up at genesis (a peer whose chain is genesis alone) is
+    // complete with or without `--connect`; cancelled, it is not.
     let done = catch_up_after_ok(0, true, 0, false);
     assert_eq!(
         done,
@@ -541,10 +538,7 @@ fn catch_up_ok_caught_up_at_genesis_is_complete() {
     assert_eq!(catch_up_with_connect(done, false, false, 0), done);
     assert_eq!(catch_up_with_connect(done, true, false, 0), done);
     assert_eq!(catch_up_after_ok(0, true, 0, true), CatchUp::Incomplete);
-}
 
-#[test]
-fn catch_up_ok_with_blocks_is_complete() {
     assert_eq!(
         catch_up_after_ok(3, false, 3, false),
         CatchUp::Complete {
@@ -560,6 +554,25 @@ fn catch_up_ok_with_blocks_is_complete() {
     assert!(CatchUp::complete().is_complete());
     assert!(!CatchUp::complete().dial_failed_all());
     assert!(!CatchUp::Incomplete.is_complete());
+
+    // `--connect` genesis vs non-genesis incomplete handoff.
+    assert_eq!(
+        catch_up_with_connect(CatchUp::Incomplete, true, false, 0),
+        CatchUp::complete_dial_failed()
+    );
+    assert_eq!(
+        catch_up_with_connect(CatchUp::Incomplete, false, false, 0),
+        CatchUp::Incomplete
+    );
+    assert_eq!(
+        catch_up_with_connect(CatchUp::Incomplete, true, true, 0),
+        CatchUp::Incomplete
+    );
+    assert!(catch_up_with_connect(CatchUp::complete(), true, false, 0).is_complete());
+    assert_eq!(
+        catch_up_with_connect(CatchUp::Incomplete, true, false, 50),
+        CatchUp::Incomplete
+    );
 }
 
 #[test]
@@ -636,31 +649,6 @@ fn incomplete_catch_up_exits_non_zero_unless_the_run_is_capped() {
     let capped = Shutdown::new();
     end_incomplete_catch_up(Some(406), Some(60), &capped);
     capped.result().unwrap();
-}
-
-#[test]
-fn connect_genesis_incomplete_enters_tip_follow() {
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, false, 0),
-        CatchUp::complete_dial_failed()
-    );
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, false, false, 0),
-        CatchUp::Incomplete
-    );
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, true, 0),
-        CatchUp::Incomplete
-    );
-    assert!(catch_up_with_connect(CatchUp::complete(), true, false, 0).is_complete());
-}
-
-#[test]
-fn connect_nongenesis_incomplete_stays_in_ibd() {
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, false, 50),
-        CatchUp::Incomplete
-    );
 }
 
 /// Catch-up can leave a full-relay peer connected. When indexing finishes
@@ -3477,10 +3465,7 @@ fn datadir_refuses_a_different_signet_challenge() {
         "{text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
-}
 
-#[test]
-fn datadir_refuses_a_custom_challenge_after_the_default_signet() {
     let dir = scratch_dir("net-default");
     open_and_close(tiny_signet(&dir, None)).expect("default signet opens");
     let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();

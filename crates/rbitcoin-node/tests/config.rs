@@ -27,52 +27,6 @@ fn conf_error_names_the_file_and_line() {
 }
 
 #[test]
-fn check_blocks_apply_kv_zero_is_all() {
-    let mut c = NodeConfig::default();
-    assert_eq!(c.check_blocks, None);
-    assert_eq!(c.check_blocks_window(), rbitcoin_store::VERIFY_TIP_BLOCKS);
-    assert_eq!(c.apply_kv("check_blocks", "6").unwrap(), ConfApply::Applied);
-    assert_eq!(c.check_blocks, Some(6));
-    assert_eq!(c.check_blocks_window(), 6);
-    assert_eq!(c.apply_kv("check-blocks", "0").unwrap(), ConfApply::Applied);
-    assert_eq!(c.check_blocks, Some(0));
-    assert_eq!(c.check_blocks_window(), 0);
-    assert_eq!(
-        c.apply_kv("check_blocks", "-1").unwrap(),
-        ConfApply::Applied
-    );
-    assert_eq!(c.check_blocks, Some(-1));
-    assert_eq!(c.check_blocks_window(), 0);
-    let bad = c.apply_kv("check_blocks", "nope").unwrap_err();
-    assert!(bad.to_string().contains("check-blocks"), "{bad}");
-    assert_eq!(
-        c.apply_kv("checkblocks", "6").unwrap(),
-        ConfApply::Unknown("checkblocks".into())
-    );
-}
-
-#[test]
-fn prefillcompact_cli_conf_default_on() {
-    let mut c = NodeConfig::default();
-    assert!(c.prefill_compact);
-    match c.apply_kv("prefillcompact", "0").unwrap() {
-        ConfApply::Unknown(k) => assert_eq!(k, "prefillcompact"),
-        other => panic!("{other:?}"),
-    }
-    assert!(c.prefill_compact);
-    assert_eq!(
-        c.apply_kv("prefill_compact", "0").unwrap(),
-        ConfApply::Applied
-    );
-    assert!(!c.prefill_compact);
-    assert_eq!(
-        c.apply_kv("prefill_compact", "1").unwrap(),
-        ConfApply::Applied
-    );
-    assert!(c.prefill_compact);
-}
-
-#[test]
 fn tor_control_password_rejects_a_line_break() {
     let mut c = NodeConfig::default();
     let err = c
@@ -179,20 +133,6 @@ fn rpc_socket_moves_the_socket_out_of_the_datadir() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("rpc_socket requires a path"), "{err}");
-}
-
-#[test]
-fn duplicate_listen_is_init_error() {
-    let mut c = NodeConfig::default();
-    assert_eq!(
-        c.apply_kv("listen", "127.0.0.1:18444").unwrap(),
-        ConfApply::Applied
-    );
-    let err = c.apply_kv("listen", "127.0.0.1:18444").unwrap_err();
-    assert!(
-        err.to_string().contains("Duplicate binding configuration"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -1259,6 +1199,68 @@ fn apply_kv_neighborhood_of_operator_knobs() {
     trust.listen.connect.push("192.0.2.1:8333".parse().unwrap());
     let clash = trust.validate().unwrap_err().to_string();
     assert!(clash.contains("trust-peer"), "{clash}");
+
+    // check_blocks: default, positive, 0/-1 -> all, invalid, unknown spelling.
+    let mut cb = NodeConfig::default();
+    assert_eq!(cb.check_blocks, None);
+    assert_eq!(cb.check_blocks_window(), rbitcoin_store::VERIFY_TIP_BLOCKS);
+    assert_eq!(
+        cb.apply_kv("check_blocks", "6").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(cb.check_blocks, Some(6));
+    assert_eq!(cb.check_blocks_window(), 6);
+    assert_eq!(
+        cb.apply_kv("check-blocks", "0").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(cb.check_blocks, Some(0));
+    assert_eq!(cb.check_blocks_window(), 0);
+    assert_eq!(
+        cb.apply_kv("check_blocks", "-1").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(cb.check_blocks, Some(-1));
+    assert_eq!(cb.check_blocks_window(), 0);
+    let bad = cb.apply_kv("check_blocks", "nope").unwrap_err();
+    assert!(bad.to_string().contains("check-blocks"), "{bad}");
+    assert_eq!(
+        cb.apply_kv("checkblocks", "6").unwrap(),
+        ConfApply::Unknown("checkblocks".into())
+    );
+
+    // prefill_compact default on, unknown spelling ignored, toggle off/on.
+    let mut pf = NodeConfig::default();
+    assert!(pf.prefill_compact);
+    match pf.apply_kv("prefillcompact", "0").unwrap() {
+        ConfApply::Unknown(k) => assert_eq!(k, "prefillcompact"),
+        other => panic!("{other:?}"),
+    }
+    assert!(pf.prefill_compact);
+    assert_eq!(
+        pf.apply_kv("prefill_compact", "0").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(!pf.prefill_compact);
+    assert_eq!(
+        pf.apply_kv("prefill_compact", "1").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(pf.prefill_compact);
+
+    // Plain duplicate listen binding is an init error.
+    let mut dup_listen = NodeConfig::default();
+    assert_eq!(
+        dup_listen.apply_kv("listen", "127.0.0.1:18444").unwrap(),
+        ConfApply::Applied
+    );
+    let err = dup_listen
+        .apply_kv("listen", "127.0.0.1:18444")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Duplicate binding configuration"),
+        "{err}"
+    );
 }
 
 /// Core `-vbparams=deployment:start:end[:min_activation_height]`: the last

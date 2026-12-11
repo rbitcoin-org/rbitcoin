@@ -3955,23 +3955,20 @@ fn body_meta_v17_v1_locktime_zero_is_one_byte() {
     assert_eq!(got.locktime, 0);
     assert_eq!(got.input_count, 0);
     assert_eq!(got.output_count, 0);
-}
 
-#[test]
-fn body_meta_v17_v2_locktime_zero() {
-    let rec = rec_meta(2, 0, 1, 2);
-    let mut buf = Vec::new();
-    encode_body_meta_v17(&rec, &mut buf);
+    let rec2 = rec_meta(2, 0, 1, 2);
+    let mut buf2 = Vec::new();
+    encode_body_meta_v17(&rec2, &mut buf2);
     assert_eq!(
-        buf[0],
+        buf2[0],
         0x8A | BODY_META_V17_N_IN_TXSTAT,
         "LAYOUT17|VER_2|LOCKTIME_ZERO|N_IN_TXSTAT"
     );
-    let (got, n) = decode_body_meta_v17(&buf).unwrap();
-    assert_eq!(n, buf.len());
-    assert_eq!(got.version, 2);
-    assert_eq!(got.locktime, 0);
-    assert_eq!(got.output_count, 0);
+    let (got2, n2) = decode_body_meta_v17(&buf2).unwrap();
+    assert_eq!(n2, buf2.len());
+    assert_eq!(got2.version, 2);
+    assert_eq!(got2.locktime, 0);
+    assert_eq!(got2.output_count, 0);
 }
 
 #[test]
@@ -4114,37 +4111,26 @@ fn assert_kind_roundtrip(script: &[u8], kind: u8, classify_payload: &[u8], disk:
 }
 
 #[test]
-fn script_kind_v17_empty() {
-    assert_kind_roundtrip(&[], SCRIPT_KIND_V17_EMPTY, &[], &[]);
-}
-
-#[test]
-fn script_kind_v17_op_true() {
-    assert_kind_roundtrip(&[0x51], SCRIPT_KIND_V17_OP_TRUE, &[], &[]);
-}
-
-#[test]
 fn script_kind_v17_p2pkh() {
-    let h = [0x11u8; 20];
-    assert_kind_roundtrip(&p2pkh_script(h), SCRIPT_KIND_V17_P2PKH, &h, &h);
-}
-
-#[test]
-fn script_kind_v17_p2sh() {
-    let h = [0x22u8; 20];
-    assert_kind_roundtrip(&p2sh_script(h), SCRIPT_KIND_V17_P2SH, &h, &h);
-}
-
-#[test]
-fn script_kind_v17_p2wpkh() {
-    let h = [0x33u8; 20];
-    assert_kind_roundtrip(&p2wpkh_script(h), SCRIPT_KIND_V17_P2WPKH, &h, &h);
-}
-
-#[test]
-fn script_kind_v17_p2wsh() {
-    let h = [0x44u8; 32];
-    assert_kind_roundtrip(&p2wsh_script(h), SCRIPT_KIND_V17_P2WSH, &h, &h);
+    assert_kind_roundtrip(&[], SCRIPT_KIND_V17_EMPTY, &[], &[]);
+    assert_kind_roundtrip(&[0x51], SCRIPT_KIND_V17_OP_TRUE, &[], &[]);
+    let h1 = [0x11u8; 20];
+    assert_kind_roundtrip(&p2pkh_script(h1), SCRIPT_KIND_V17_P2PKH, &h1, &h1);
+    let h2 = [0x22u8; 20];
+    assert_kind_roundtrip(&p2sh_script(h2), SCRIPT_KIND_V17_P2SH, &h2, &h2);
+    let h3 = [0x33u8; 20];
+    assert_kind_roundtrip(&p2wpkh_script(h3), SCRIPT_KIND_V17_P2WPKH, &h3, &h3);
+    let h4 = [0x44u8; 32];
+    assert_kind_roundtrip(&p2wsh_script(h4), SCRIPT_KIND_V17_P2WSH, &h4, &h4);
+    let data = [0xde, 0xad, 0xbe, 0xef];
+    let mut op_ret = vec![0x6a, data.len() as u8];
+    op_ret.extend_from_slice(&data);
+    let mut disk = Vec::new();
+    write_compact_size(&mut disk, data.len() as u64);
+    disk.extend_from_slice(&data);
+    assert_kind_roundtrip(&op_ret, SCRIPT_KIND_V17_OP_RETURN_PUSH, &data, &disk);
+    let p2a = [0x51, 0x02, 0x4e, 0x73];
+    assert_kind_roundtrip(&p2a, SCRIPT_KIND_V17_P2A, &[], &[]);
 }
 
 #[test]
@@ -4155,23 +4141,6 @@ fn script_kind_v17_p2tr_expands_to_wire() {
     assert_eq!(script[1], 0x20);
     assert_eq!(&script[2..], &x);
     assert_kind_roundtrip(&script, SCRIPT_KIND_V17_P2TR, &x, &x);
-}
-
-#[test]
-fn script_kind_v17_op_return_single_push() {
-    let data = [0xde, 0xad, 0xbe, 0xef];
-    let mut script = vec![0x6a, data.len() as u8];
-    script.extend_from_slice(&data);
-    let mut disk = Vec::new();
-    write_compact_size(&mut disk, data.len() as u64);
-    disk.extend_from_slice(&data);
-    assert_kind_roundtrip(&script, SCRIPT_KIND_V17_OP_RETURN_PUSH, &data, &disk);
-}
-
-#[test]
-fn script_kind_v17_p2a_expands_to_wire() {
-    let script = [0x51, 0x02, 0x4e, 0x73];
-    assert_kind_roundtrip(&script, SCRIPT_KIND_V17_P2A, &[], &[]);
 }
 
 #[test]
@@ -4192,13 +4161,9 @@ fn script_kind_v17_p2pkh_lookalike_stays_raw() {
     let (got, n) = decode_script_kind_v17(enc_kind, &buf).unwrap();
     assert_eq!(n, buf.len());
     assert_eq!(got, script);
-}
-
-#[test]
-fn script_kind_v17_op_return_pushdata1_stays_raw() {
     // Non-canonical PUSHDATA1 for a 4-byte payload must not take kind 8.
-    let script = vec![0x6a, 0x4c, 0x04, 0xde, 0xad, 0xbe, 0xef];
-    assert_eq!(classify_script(&script).0, SCRIPT_KIND_V17_RAW);
+    let pushdata1 = vec![0x6a, 0x4c, 0x04, 0xde, 0xad, 0xbe, 0xef];
+    assert_eq!(classify_script(&pushdata1).0, SCRIPT_KIND_V17_RAW);
 }
 
 #[test]
