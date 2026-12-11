@@ -606,6 +606,8 @@ pub struct LivePeer {
     pub minfeefilter_sat_kvb: AtomicU64,
     /// Last BIP133 feefilter we sent (`-1` = none yet).
     pub sent_feefilter_sat_kvb: AtomicI64,
+    /// BIP35 `mempool` sent on this session and the backlog of its reply.
+    pub mempool_sync: crate::mempool_sync::PeerMempoolSync,
     /// Shared with the TCP reader so split-header bytes count (`p2p_invalid_messages`).
     pub wire: Mutex<Option<crate::v2::WireBytes>>,
     /// Compact hashes whose first `blocktxn` reconstruct already failed.
@@ -4386,6 +4388,7 @@ impl PeerHub {
             last_block_announcement: AtomicU64::new(0),
             minfeefilter_sat_kvb: AtomicU64::new(0),
             sent_feefilter_sat_kvb: AtomicI64::new(-1),
+            mempool_sync: crate::mempool_sync::PeerMempoolSync::default(),
             wire: Mutex::new(None),
             failed_cmpct: Mutex::new(HashSet::new()),
             inflight: Mutex::new(Vec::new()),
@@ -4772,6 +4775,44 @@ impl PeerHub {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .copied()
+    }
+
+    /// Whether this live session is a `--connect` target: a manual connection
+    /// to an address `--connect` names, to the socket a `--connect` hostname
+    /// resolved to last, or (under `--proxy`) to a `--connect` hostname itself. `--trust-peer` is one too, because the node
+    /// config adds the trusted address or name to `--connect`
+    /// (`NodeConfig::seal_trust_peer`). An `addnode` target is not, unless
+    /// `--connect` names it as well.
+    ///
+    /// Never waits on a lock, so a session task may call it: `None` while one
+    /// of the tables is busy, and the caller asks again later.
+    pub(crate) fn try_session_is_connect_peer(&self, session: &LivePeer) -> Option<bool> {
+        if session.conn_type != PeerConnType::Manual {
+            return Some(false);
+        }
+        if try_guard(&self.connect_addrs)?.contains(&session.net) {
+            return Some(true);
+        }
+        let keys: Vec<String> = try_guard(&self.connect_hosts)?
+            .iter()
+            .filter_map(|host| self.host_key(host))
+            .collect();
+        if let crate::NetAddr::Name { id, port } = session.net {
+            // Under `--proxy` the proxy resolves a `--connect` name, so the
+            // session carries the name itself rather than a socket. The
+            // port compares as a number: `peer.example:018444` dials 18444.
+            let host = id.try_host()?;
+            return Some(keys.iter().any(|key| {
+                key.rsplit_once(':').is_some_and(|(key_host, key_port)| {
+                    key_host == host && key_port.parse::<u16>() == Ok(port)
+                })
+            }));
+        }
+        let Some(socket) = session.net.socket_addr() else {
+            return Some(false);
+        };
+        let sockets = try_guard(&self.host_sockets)?;
+        Some(keys.iter().any(|key| sockets.get(key) == Some(&socket)))
     }
 
     /// True when `--trust-peer` is set and this live session is that peer.
@@ -5652,4 +5693,13 @@ pub fn parse_peer_addr_with_port(
         .find(|a| a.is_ipv4())
         .or_else(|| addrs.first().copied())
         .ok_or_else(bad)
+}
+
+/// The guard when the mutex is free (poisoned or not), `None` when it is held.
+fn try_guard<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }

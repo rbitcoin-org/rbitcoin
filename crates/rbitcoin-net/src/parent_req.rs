@@ -266,6 +266,14 @@ impl ParentTracker {
         }
     }
 
+    /// This peer has a row not yet requested: waiting for its request time,
+    /// or for another peer's request of the same hash to end.
+    pub fn peer_has_waiting(&self, peer: u64) -> bool {
+        self.due_by_peer
+            .get(&peer)
+            .is_some_and(|rows| !rows.is_empty())
+    }
+
     #[doc(hidden)]
     pub fn peer_at_cap(&self, peer: u64) -> bool {
         self.ann_per_peer.get(&peer).copied().unwrap_or(0) >= MAX_PARENT_ANN_PER_PEER
@@ -828,6 +836,13 @@ impl ParentTracker {
                 self.by_hash.remove(hash);
             }
             self.note_removed_ann(&ann, hash);
+            // Core `MakeCompleted` after `DisconnectedPeer`: when the
+            // remaining announcements of a hash have all failed, the hash
+            // and their charges against each announcer's cap go.
+            if self.slot_all_failed(hash) {
+                self.remove_hash(hash);
+                return;
+            }
             if kind.is_some() {
                 return;
             }
