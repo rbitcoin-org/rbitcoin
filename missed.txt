@@ -5522,3 +5522,7 @@ MISSED   crates/rbitcoin-query/src/scripthash.rs:2308:61: replace + with * in Qu
 MISSED   crates/rbitcoin-query/src/scripthash.rs:2709:9: replace ShJoinProbe::disarm with () in 15s build + 97s test
 MISSED   crates/rbitcoin-query/src/scripthash.rs:2737:60: replace < with <= in ShJoinProbe::enter in 12s build + 99s test
 MISSED   crates/rbitcoin-query/src/scripthash.rs:2737:93: replace < with <= in ShJoinProbe::enter in 16s build + 97s test
+# 48818358744 2 c07e2d2adc349a07077abe28fe21084d036266b4
+MISSED   crates/rbitcoin-net/src/i2p_sam.rs:386:27: replace match guard stream_socket_dead(&e) with false in I2pDialer::stream_connect in 92s build + 57s test
+MISSED   crates/rbitcoin-net/src/netaddr.rs:191:17: replace && with || in ipv4_benchmarking in 5s build + 23s test
+MISSED   crates/rbitcoin-net/src/netaddr.rs:215:9: replace || with && in ipv4_peer_unroutable in 5s build + 22s test
