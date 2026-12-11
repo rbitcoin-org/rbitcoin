@@ -5,14 +5,15 @@
 //! `TapTweakHash::to_scalar` panics on those bytes, and so does
 //! `ControlBlock::verify_taproot_commitment`.
 
-use bitcoin::consensus::Encodable;
 use bitcoin::hashes::Hash;
 use bitcoin::key::XOnlyPublicKey;
 use bitcoin::script::Script;
 use bitcoin::secp256k1::{Message, Parity};
 use bitcoin::sighash::TapSighashType;
-use bitcoin::taproot::{TapLeafHash, TapNodeHash, TapTweakHash};
+use bitcoin::taproot::TapLeafHash;
 use bitcoin::{Amount, Transaction, Witness};
+use rbitcoin_primitives::sha256::Sha256Engine;
+use std::sync::OnceLock;
 
 use super::crypto;
 use super::interpreter::{self, EvalContext, SigVersion};
@@ -151,23 +152,33 @@ pub fn verify_control_commitment(
     let output_key = XOnlyPublicKey::from_slice(output_key_bytes)
         .map_err(|_| ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()))?;
 
-    let mut eng = TapLeafHash::engine();
-    leaf.consensus_encode(&mut eng)
-        .expect("hash engines do not error");
-    script
-        .consensus_encode(&mut eng)
-        .expect("hash engines do not error");
-    let tapleaf_hash = TapLeafHash::from_engine(eng);
-    let mut curr = TapNodeHash::from_byte_array(tapleaf_hash.to_byte_array());
+    static TAP_LEAF: OnceLock<Sha256Engine> = OnceLock::new();
+    static TAP_BRANCH: OnceLock<Sha256Engine> = OnceLock::new();
+    static TAP_TWEAK: OnceLock<Sha256Engine> = OnceLock::new();
+    let mut eng = crypto::tagged_engine(&TAP_LEAF, b"TapLeaf");
+    crate::tx_precompute::enc(&mut eng, &leaf);
+    crate::tx_precompute::enc(&mut eng, script);
+    let mut curr = eng.finish();
+    let tapleaf_hash = TapLeafHash::from_byte_array(curr);
     for i in 0..nodes {
         let start = CONTROL_BASE + i * CONTROL_NODE;
-        let mut raw = [0u8; CONTROL_NODE];
-        raw.copy_from_slice(&control[start..start + CONTROL_NODE]);
-        let node = TapNodeHash::from_byte_array(raw);
-        curr = TapNodeHash::from_node_hashes(curr, node);
+        let node = &control[start..start + CONTROL_NODE];
+        // BIP341: a branch hashes its two children in byte order.
+        let (low, high) = if curr.as_slice() <= node {
+            (curr.as_slice(), node)
+        } else {
+            (node, curr.as_slice())
+        };
+        let mut branch = crypto::tagged_engine(&TAP_BRANCH, b"TapBranch");
+        branch.input(low);
+        branch.input(high);
+        curr = branch.finish();
     }
-    let tweak = TapTweakHash::from_key_and_tweak(internal, Some(curr));
-    let ok = output_key_matches_tweak(&internal, &output_key, parity, &tweak.to_byte_array());
+    let mut eng = crypto::tagged_engine(&TAP_TWEAK, b"TapTweak");
+    eng.input(&internal.serialize());
+    eng.input(&curr);
+    let tweak = eng.finish();
+    let ok = output_key_matches_tweak(&internal, &output_key, parity, &tweak);
     if !ok {
         return Err(ConsensusError::Script("WITNESS_PROGRAM_MISMATCH".into()));
     }
