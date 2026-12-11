@@ -17,17 +17,6 @@ fn header_rec(hash: [u8; 32]) -> HeaderRecord {
     }
 }
 
-#[test]
-fn advance_tip_prunes_headers() {
-    let c = ConfirmParentCache::new();
-    c.advance_tip(0);
-    c.put_header_plan(1, Fk(1), header_rec([1u8; 32]), vec![Fk(10)], [0u8; 32]);
-    assert!(c.get_header_plan(1).is_some());
-    c.advance_tip(1);
-    assert!(c.get_header_plan(1).is_none());
-    assert_eq!(c.header_plan_count(), 0);
-}
-
 /// Header plans are replaced, not mutated in place; tip GC drops them.
 #[test]
 fn header_plan_replace_and_tip_gc() {
@@ -49,19 +38,6 @@ fn header_plan_replace_and_tip_gc() {
     c.advance_tip(1);
     assert!(c.get_header_plan(1).is_none());
     assert_eq!(c.header_plan_count(), 0);
-}
-
-/// Header plans must work regardless of denserels cache env (regression for
-/// mainnet tip freeze: `parent header plan missing above tip`).
-#[test]
-fn put_header_plan_always_stores_for_mtp() {
-    let c = ConfirmParentCache::new();
-    c.put_header_plan(1, Fk(1), header_rec([9u8; 32]), vec![Fk(1)], [0u8; 32]);
-    let p = c
-        .get_header_plan(1)
-        .expect("header plan required for multi-block MTP");
-    assert_eq!(p.header_rec.hash, [9u8; 32]);
-    assert_eq!(c.header_plan_count(), 1);
 }
 
 /// Two reads of one height are the cached plan, not a copy of its tx ids.

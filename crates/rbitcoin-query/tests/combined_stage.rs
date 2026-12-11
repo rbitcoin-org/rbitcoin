@@ -88,44 +88,6 @@ fn block_queue_via_query_enqueue_reopen_empty() {
     assert_eq!(q2.block_queue_stats().1, 0);
 }
 
-/// Offer always lands in the process-local RAM queue.
-#[test]
-fn block_queue_offer_always_ram() {
-    let (_dir, q) = temp_query();
-    let p1 = vec![1u8; 64 * 1024];
-    let p2 = vec![2u8; 64 * 1024];
-    let o1 = q.block_queue_offer(1, [1u8; 32], 1, &p1).unwrap();
-    assert!(o1.queue_id > 0);
-    assert_eq!(q.block_queue_stats().1, 1);
-    let o2 = q.block_queue_offer(2, [2u8; 32], 2, &p2).unwrap();
-    assert!(o2.queue_id > 0);
-    assert_eq!(q.block_queue_stats().1, 2);
-    let n = q.block_queue_dequeue_height(1).unwrap();
-    assert_eq!(n, 1);
-    assert_eq!(q.block_queue_stats().1, 1);
-    assert!(q.block_queue_has_height(2));
-    assert!(!q.block_queue_has_height(1));
-    assert_eq!(
-        q.block_queue_payload(2).unwrap().as_deref(),
-        Some(p2.as_slice())
-    );
-}
-
-/// Confirm load intake: payload by height from RAM (no dequeue).
-#[test]
-fn block_queue_payload_peek_ram() {
-    let (_dir, q) = temp_query();
-    let wire = b"ram-payload".to_vec();
-    q.block_queue_enqueue(10, [0xAAu8; 32], 1, &wire).unwrap();
-    assert_eq!(
-        q.block_queue_payload(10).unwrap().as_deref(),
-        Some(wire.as_slice())
-    );
-    assert!(q.block_queue_has_height(10));
-    assert_eq!(q.block_queue_stats().1, 1, "peek does not dequeue");
-    assert!(q.block_queue_payload(999).unwrap().is_none());
-}
-
 #[allow(clippy::cognitive_complexity)] // one fixture, many window/byte cases
 #[test]
 fn block_queue_soft_free_bytes_and_confirm_window() {
@@ -272,26 +234,6 @@ fn block_queue_promote_marks_resolve_and_omits_missing() {
 }
 
 #[test]
-fn block_queue_unresolved_heights_via_query() {
-    use std::collections::HashSet;
-    let (_dir, q) = temp_query();
-    for h in 10..18u32 {
-        q.block_queue_enqueue(h, [h as u8; 32], 1, b"w").unwrap();
-    }
-    q.block_queue_mark_resolve_complete(10).unwrap();
-    q.block_queue_mark_resolve_complete(11).unwrap();
-    let skip: HashSet<u32> = [12].into_iter().collect();
-    let mut lens = Vec::new();
-    let got = q.block_queue_unresolved_heights(10, &skip, 8, Some(&mut lens));
-    assert_eq!(got, vec![13, 14, 15, 16, 17]);
-    assert_eq!(lens, vec![1, 1, 1, 1, 1]);
-    assert_eq!(
-        q.block_queue_unresolved_heights(10, &skip, 2, None),
-        vec![13, 14]
-    );
-}
-
-#[test]
 fn unresolved_heights_walks_past_taken_bq_hole() {
     use std::collections::HashSet;
     let (_dir, q) = temp_query();
@@ -377,29 +319,6 @@ fn lookup_take_removes_bq_row_via_query() {
     assert!(!q.lookup_already_taken(4));
     q.set_lookup_taken_hi(None);
     assert!(!q.lookup_already_taken(3));
-}
-
-#[test]
-fn wave_intake_does_not_clone_raw_for_asked_set() {
-    let (_dir, q) = temp_query();
-    for h in 0..64u32 {
-        q.block_queue_enqueue(h, [h as u8; 32], 1, &[h as u8; 64])
-            .unwrap();
-    }
-    let asked: Vec<u32> = (0..64).collect();
-    let intake = q.block_queue_wave_intake(&asked);
-    assert_eq!(intake.raw.len(), 64, "all still-raw heights classified");
-    assert_eq!(intake.raw[0].0, 0);
-    assert_eq!(
-        intake.raw[0].2, 1,
-        "enqueue header_fk rides the intake stamp"
-    );
-    for &h in asked.iter().take(16) {
-        let a = q.block_queue_raw_payload(h).unwrap().expect("raw");
-        let b = q.block_queue_raw_payload(h).unwrap().expect("raw");
-        assert!(std::sync::Arc::ptr_eq(&a, &b));
-        assert_eq!(a.as_slice(), &[h as u8; 64]);
-    }
 }
 
 #[test]

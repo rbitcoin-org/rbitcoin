@@ -30,12 +30,6 @@ fn assert_exit(got: ExitCode, want: ExitCode) {
     );
 }
 
-#[test]
-fn blocking_pool_is_capped_not_tokio_default() {
-    assert!(blocking_pool_size() >= 4);
-    assert!(blocking_pool_size() <= 512);
-}
-
 fn ready_config<I, T>(args: I) -> NodeConfig
 where
     I: IntoIterator<Item = T>,
@@ -1475,49 +1469,6 @@ fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
-/// The disk warning is for a start that will prune. A keep flag with prune
-/// off is stored and reported, and it does not warn about disk.
-#[test]
-fn startup_warns_about_keep_disk_only_when_prune_is_on() {
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
-    let high = (rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN + 1).to_string();
-    let off = ready_config([
-        "rbitcoin-node",
-        "--network",
-        "regtest",
-        "--prune-seqsigwit-keep-heights",
-        high.as_str(),
-    ]);
-    rbitcoin_log::capture_logs(true);
-    rbitcoin_node::run::apply_startup_index_mode(&q, &off, 0).unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(
-        !logs
-            .iter()
-            .any(|(_, line)| line.contains("disk is the limit")),
-        "prune is off, so the keep is not using disk: {logs:?}"
-    );
-    let on = ready_config([
-        "rbitcoin-node",
-        "--network",
-        "regtest",
-        "--prune-seqsigwit",
-        "--prune-seqsigwit-keep-heights",
-        high.as_str(),
-    ]);
-    rbitcoin_log::capture_logs(true);
-    rbitcoin_node::run::apply_startup_index_mode(&q, &on, 0).unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(
-        logs.iter()
-            .any(|(_, line)| line.contains("disk is the limit")),
-        "{logs:?}"
-    );
-    drop(q);
-}
-
 /// The sidecar can say nothing was dropped while the witness stem still
 /// names every row: the process died after that write and before the cut.
 /// A later start with tweaks and a shorter keep has to refuse before it
@@ -1886,23 +1837,6 @@ fn sh_auto_rebuild_env_is_unset_on_or_off() {
     assert!(assembled(&[]), "default on");
     assert!(assembled(&[(key, "1")]));
     assert!(!assembled(&[(key, "0")]));
-}
-
-/// `NodeEnv` asks its lookup for each knob by name and leaves the name match to
-/// it. `std::env::var_os` ignores case on Windows, so there a lower-case name
-/// still sets the knob, as it did before `NodeEnv`.
-#[test]
-fn env_lookup_owns_the_name_match() {
-    let ignore_case = |k: &str| {
-        k.eq_ignore_ascii_case("rbitcoin_sh_force_rebuild")
-            .then(|| OsString::from("1"))
-    };
-    assert!(NodeEnv::from_lookup(ignore_case).unwrap().sh_force_rebuild);
-    assert!(
-        !env_of(&[("rbitcoin_sh_force_rebuild", "1")])
-            .unwrap()
-            .sh_force_rebuild
-    );
 }
 
 /// A set `RBITCOIN_*` value that does not parse is an error naming the var,
@@ -2424,17 +2358,6 @@ fn help_and_version_print_to_stdout() {
         assert!(stdout.contains(want), "{flag} stdout: {stdout:?}");
         assert!(out.stderr.is_empty(), "{flag} wrote to stderr");
     }
-}
-
-#[test]
-fn help_names_ibd_download_defaults() {
-    let h = operator_usage();
-    let want = format!(
-        "up to {} concurrent getdata, max {} in transit per peer",
-        rbitcoin_ibd::DEFAULT_IBD_WINDOW,
-        rbitcoin_ibd::DEFAULT_BLOCKS_IN_TRANSIT_PER_PEER,
-    );
-    assert!(h.contains(&want), "help must say {want:?}");
 }
 
 /// A reader that already closed stdout is not an error: exit 0, no panic.

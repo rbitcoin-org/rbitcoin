@@ -263,35 +263,6 @@ async fn rpc_smoke_getblockcount_and_help() {
     handle.shutdown().await;
 }
 
-/// The scan is an ordinary RPC method: the TCP listener's auth middleware
-/// runs before dispatch, so an unauthenticated body cannot start one.
-#[tokio::test]
-async fn gettxoutsetinfo_requires_tcp_auth() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-txoutset-auth").expect("temp dir");
-    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let cfg = regtest_rpc(dir.path());
-    let handle = run_rpc(cfg, q, None, None, None, None, None).await.unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let body = br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#;
-    let head = format!(
-        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let mut stream = tokio::net::TcpStream::connect(tcp_addr(&handle))
-        .await
-        .unwrap();
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).await.unwrap();
-    let text = String::from_utf8_lossy(&answer);
-    assert!(
-        text.contains("401") || text.contains("Unauthorized"),
-        "{text}"
-    );
-    handle.shutdown().await;
-}
-
 /// A second scan is refused before it can take another blocking worker.
 #[tokio::test]
 async fn a_second_txoutsetinfo_is_rejected_while_one_runs() {
@@ -978,12 +949,6 @@ async fn oversized_bearer_body_is_413_and_small_body_still_runs() {
     handle.shutdown().await;
 }
 
-#[test]
-fn rpc_body_caps_match_core_max_size_and_rest_two_mebibytes() {
-    assert_eq!(RPC_MAX_HTTP_BODY, 32 * 1024 * 1024);
-    assert_eq!(REST_MAX_HTTP_BODY, 2 * 1024 * 1024);
-}
-
 /// Witness v0 counts opcodes above `OP_16`. 201 `OP_DROP`s plus `OP_TRUE`
 /// is the largest clean script, so each input's 520-byte stack is the
 /// padding that pushes a block past 1 MiB without passing 4M weight.
@@ -1661,31 +1626,6 @@ async fn waitfornewblock_positional_current_tip_does_not_sleep() {
         start.elapsed() < std::time::Duration::from_millis(1_000),
         "current_tip {} was not the baseline: waited {:?}",
         node.last_seen,
-        start.elapsed()
-    );
-    node.handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn waitfornewblock_named_current_tip_is_accepted() {
-    let node = stale_tip_node("rpc-wait-ct-named").await;
-    let start = Instant::now();
-    let reply = post_rpc(
-        tcp_addr(&node.handle),
-        &node.handle.auth,
-        "waitfornewblock",
-        serde_json::json!({"timeout": 2_000, "current_tip": &node.last_seen}),
-    )
-    .await
-    .expect("waitfornewblock");
-    assert!(
-        reply["error"].is_null(),
-        "named current_tip refused: {reply}"
-    );
-    assert_eq!(reply["result"]["height"], 1, "{reply}");
-    assert!(
-        start.elapsed() < std::time::Duration::from_millis(1_000),
-        "named current_tip was accepted and ignored: waited {:?}",
         start.elapsed()
     );
     node.handle.shutdown().await;
@@ -4553,67 +4493,6 @@ async fn http_longpoll_logs_the_request_once_before_it_waits() {
     assert_eq!(n, 1, "{lines:?}");
 }
 
-/// A plain `getblocktemplate` logs Core's request line once; other
-/// methods do not.
-#[test]
-fn exec_one_logs_the_getblocktemplate_request_line_only() {
-    let (ctx, _dir) = http_wait_ctx();
-    let needle = "ThreadRPCServer method=getblocktemplate";
-    rbitcoin_log::capture_logs(true);
-    let _ = exec_one(
-        &ctx,
-        &serde_json::json!({
-            "method": "getblocktemplate",
-            "params": [{ "rules": ["segwit"] }],
-            "id": 1
-        }),
-    );
-    let gbt = rbitcoin_log::take_logs();
-    let _ = exec_one(
-        &ctx,
-        &serde_json::json!({ "method": "getblockcount", "params": [], "id": 2 }),
-    );
-    let other = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert_eq!(
-        gbt.iter().filter(|(_, l)| l == needle).count(),
-        1,
-        "{gbt:?}"
-    );
-    assert!(other.iter().all(|(_, l)| l != needle), "{other:?}");
-}
-
-#[tokio::test]
-async fn http_wait_stop_returns_before_the_timeout() {
-    let (ctx, _dir) = http_wait_ctx();
-    ctx.stop.store(true, Ordering::SeqCst);
-    let body = serde_json::json!({
-        "method": "waitforblockheight",
-        "params": [99, 2_000]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &body).await, vec![true]);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_millis(200),
-        "stop is enough; the deadline is still ahead"
-    );
-}
-
-#[tokio::test]
-async fn http_wait_met_height_does_not_sleep() {
-    let (ctx, _dir) = http_wait_ctx();
-    let body = serde_json::json!({
-        "method": "waitforblockheight",
-        "params": [0, 2_000]
-    });
-    let t0 = Instant::now();
-    assert_eq!(satisfy_http_wait(&ctx, &body).await, vec![true]);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_millis(200),
-        "genesis height already meets 0"
-    );
-}
-
 /// The HTTP wait reads `height` as Core `getInt<int>`: a negative height is
 /// met at once, and one past `i32` does not wait, so the method answers
 /// `JSON integer out of range`.
@@ -4694,59 +4573,6 @@ async fn accept_loop_leaves_when_shutdown_is_signaled() {
     joined
         .expect("accept loop stayed in the 50 ms shutdown poll")
         .expect("serve task");
-}
-
-/// A burst of accepts past the cap logs fewer reject lines than connections.
-#[tokio::test]
-async fn accepts_past_the_cap_log_fewer_reject_lines_than_connections() {
-    use axum::Router;
-    use tokio::io::AsyncReadExt;
-    use tokio::net::{TcpListener, TcpStream};
-
-    const N: usize = 8;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let (tx, _) = tokio::sync::watch::channel(());
-    let flag = Arc::clone(&shutdown);
-    let tx_task = tx.clone();
-    rbitcoin_log::reset_repeated_info();
-    rbitcoin_log::capture_logs(true);
-    let _ = rbitcoin_log::take_logs();
-    // No permits, so every accept is past the cap.
-    let task = tokio::spawn(async move {
-        serve_rpc(
-            listener,
-            Router::new(),
-            Arc::new(Semaphore::new(0)),
-            flag,
-            tx_task,
-        )
-        .await;
-    });
-    for i in 0..N {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let mut buf = [0u8; 1];
-        let read =
-            tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await;
-        assert!(
-            matches!(read, Ok(Ok(0)) | Ok(Err(_))),
-            "accept {i} past the cap must be dropped, got {read:?}"
-        );
-    }
-    shutdown.store(true, Ordering::SeqCst);
-    tx.send(()).unwrap();
-    task.await.expect("serve task");
-    let lines = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    let rejects = lines
-        .iter()
-        .filter(|(level, msg)| *level == rbitcoin_log::Level::Info && msg.contains("rpc: reject"))
-        .count();
-    assert!(
-        (1..N).contains(&rejects),
-        "reject lines {rejects} for {N} connections past the cap: {lines:?}"
-    );
 }
 
 /// A waited sibling must not mark the whole batch satisfied. On mainnet

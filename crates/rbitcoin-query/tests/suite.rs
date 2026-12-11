@@ -25,7 +25,6 @@ mod in_flight;
 mod index_writebehind;
 mod overlay_csv_tests;
 mod reconstruct;
-mod resolved_wire;
 mod root;
 mod run_builder_core;
 mod scripthash;

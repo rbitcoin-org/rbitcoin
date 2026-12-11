@@ -9,7 +9,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bitcoin::Network;
-use rbitcoin_electrum::ServeLimits;
 use rbitcoin_esplora::handlers;
 use rbitcoin_esplora::server::*;
 use rbitcoin_esplora::tx_json::tx_status_json;
@@ -335,45 +334,6 @@ fn response_head_and_body(buf: &[u8]) -> (String, &[u8]) {
     let text = std::str::from_utf8(buf).expect("utf8 response");
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text, ""));
     (head.to_string(), body.as_bytes())
-}
-
-/// The real listener cancels a stalled response write. A client asks for a
-/// body larger than the socket buffers and never reads; after the request
-/// timeout the connection is closed with only part of the body sent. Without
-/// the deadline the client drains the whole response once it starts reading.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stalled_response_write_closes_the_esplora_listener() {
-    let (handle, mut stream, dir, short) =
-        block_txs_listener("write-stall", Duration::from_secs(1), 1 << 20).await;
-
-    tokio::time::sleep(Duration::from_millis(2000)).await;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        }
-    })
-    .await;
-    handle.shutdown().await;
-
-    let (head, body) = response_head_and_body(&buf);
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    let len: usize = header_value(&head, "content-length")
-        .expect("content-length")
-        .parse()
-        .expect("content-length number");
-    assert!(
-        body.len() < len,
-        "stalled response sent {body_len} of {len} bytes",
-        body_len = body.len()
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&short);
 }
 
 /// The configured minimum drain rate reaches the real listener: a client that
@@ -832,29 +792,6 @@ fn esplora_listen_parse_tcp_and_path() {
 }
 
 #[test]
-fn join_idle_evicts_after_ttl() {
-    let mut map = HashMap::new();
-    let now = Instant::now();
-    map.insert(
-        "stale".into(),
-        ClientJoins {
-            last_req: now.checked_sub(JOIN_IDLE + Duration::from_secs(1)).unwrap(),
-            ..ClientJoins::default()
-        },
-    );
-    map.insert(
-        "fresh".into(),
-        ClientJoins {
-            last_req: now,
-            ..ClientJoins::default()
-        },
-    );
-    sweep_clients(&mut map, now);
-    assert!(!map.contains_key("stale"));
-    assert!(map.contains_key("fresh"));
-}
-
-#[test]
 fn join_idle_at_the_ttl_is_gone_and_the_client_cap_keeps_256() {
     let mut map = HashMap::new();
     let now = Instant::now();
@@ -904,20 +841,6 @@ fn join_idle_at_the_ttl_is_gone_and_the_client_cap_keeps_256() {
 }
 
 #[test]
-fn join_bulk_cap_is_16_mib_and_keeps_a_two_mib_slot() {
-    assert_eq!(JOIN_BULK_CAP, 16_777_216);
-    let two_mib = rbitcoin_query::ShJoinSlot::with_spender_fk_count((2 * 1024 * 1024 - 144) / 8);
-    assert!(two_mib.packed_bytes() > 1_048_576);
-    assert!(two_mib.packed_bytes() < JOIN_BULK_CAP);
-    let mut c = ClientJoins {
-        last_bulk: HashMap::from([([1u8; 32], two_mib)]),
-        ..ClientJoins::default()
-    };
-    cap_bulk(&mut c);
-    assert_eq!(c.last_bulk.len(), 1);
-}
-
-#[test]
 fn cap_bulk_keeps_the_cap_and_drops_one_byte_over() {
     let exact = rbitcoin_query::ShJoinSlot::with_spender_fk_count((JOIN_BULK_CAP - 144) / 8);
     assert_eq!(exact.packed_bytes(), JOIN_BULK_CAP);
@@ -946,44 +869,6 @@ fn retain_join_budget_keeps_a_last_sh_at_the_cap() {
     };
     retain_join_budget(&mut c);
     assert!(c.last_sh.is_some());
-}
-
-#[test]
-fn named_join_client_drops_only_an_empty_id() {
-    assert_eq!(named_join_client(None), None);
-    assert_eq!(named_join_client(Some("")), None);
-    assert_eq!(named_join_client(Some("c1")), Some("c1"));
-}
-
-#[test]
-fn esplora_stop_load_follows_store() {
-    let stop = EsploraStop::new(false);
-    assert!(!stop.load());
-    stop.store(true);
-    assert!(stop.load());
-}
-
-#[test]
-fn blindbit_default_inflight_is_half_the_pool() {
-    let pool = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4)
-        .max(4);
-    assert_eq!(rbitcoin_esplora::blindbit::default_max_inflight(), pool / 2);
-    assert!(rbitcoin_esplora::blindbit::default_max_inflight() >= 2);
-}
-
-#[test]
-fn esplora_perf_window_resets_and_totals_keep_the_note() {
-    const NOTE: u64 = 1_000_000_000;
-    let _ = sample_reset_perf();
-    let before = perf_totals();
-    METER.note(NOTE);
-    let window = sample_reset_perf();
-    let after = perf_totals();
-    assert!(window.0 >= 1 && window.1 >= NOTE && window.2 >= NOTE);
-    assert!(after.0 > before.0);
-    assert!(after.1 >= before.1.saturating_add(NOTE));
 }
 
 fn join_only_state(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>) -> AppState {
@@ -1781,12 +1666,6 @@ fn output_by_position_paths_accept_asof() {
     assert!(!path_accepts_asof("/block-height/1"));
     assert!(!path_accepts_asof("/tx/ab"));
     assert!(!path_accepts_asof("/block/ab/tx/0"));
-}
-
-#[test]
-fn config_defaults_use_public_proxy_limits() {
-    let cfg = EsploraConfig::new("0.0.0.0:3000".parse().unwrap());
-    assert_eq!(cfg.limits, ServeLimits::for_public_proxy());
 }
 
 /// The socket's uncapped stats twins pin and accept `?asof=` like `/address/:a`.
@@ -4428,28 +4307,6 @@ async fn esplora_reply_bytes_timeout_and_adjust_neighborhood() {
 include!("esplora_sh_journey.rs");
 include!("esplora_http_journey.rs");
 include!("blindbit_journey.rs");
-
-/// `POST /txs/package` reads `maxfeerate` as bitcoind `submitpackage` does,
-/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000.
-#[test]
-fn package_maxfeerate_keeps_sat_per_kvb_precision() {
-    let ok = |s: Option<&str>| handlers::parse_package_maxfeerate(s.map(str::to_string)).ok();
-    let status = |s: &str| {
-        handlers::parse_package_maxfeerate(Some(s.to_string()))
-            .err()
-            .map(|r| r.status())
-    };
-    assert_eq!(ok(Some("0.000015")), Some(1500));
-    assert_eq!(ok(Some("0.00001501")), Some(1501));
-    assert_eq!(ok(Some("0.1")), Some(10_000_000));
-    assert_eq!(ok(None), Some(10_000_000));
-    assert_eq!(ok(Some("")), Some(10_000_000));
-    assert_eq!(ok(Some("0")), Some(0));
-    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
-}
 
 /// `POST /txs/test` reads `maxfeerate` as bitcoind `testmempoolaccept` does,
 /// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000. A value

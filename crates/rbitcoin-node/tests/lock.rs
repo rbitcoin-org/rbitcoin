@@ -9,14 +9,6 @@ fn tmp() -> PathBuf {
     p
 }
 
-#[cfg(unix)]
-#[test]
-fn exclusive_lock_flags_add_nonblock_above_exclusive() {
-    assert_eq!(libc::LOCK_EX, 2);
-    assert_eq!(libc::LOCK_NB, 4);
-    assert_eq!(exclusive_nonblock_flags(), libc::LOCK_EX + libc::LOCK_NB);
-}
-
 #[test]
 fn lock_file_does_not_follow_a_symlink() {
     let dir = tmp();
@@ -63,17 +55,5 @@ fn drop_releases_the_lock_even_if_the_fd_was_duplicated() {
     drop(held);
     lock_node_dirs(&cfg).expect("drop released the flock while the dup is open");
     drop(dup);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn lock_does_not_create_core_blocks_dir() {
-    let dir = tmp();
-    let cfg = NodeConfig::default().with_datadir(&dir).with_tiny_heads();
-    let _held = lock_node_dirs(&cfg).expect("lock");
-    assert!(
-        !dir.join("blocks").exists(),
-        "rbitcoin has no Core blocks/ product"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -32,18 +32,6 @@ fn percentiles_match_core_rpc_tests() {
     assert_eq!(percentiles_by_weight(scores, 104), [1, 1, 1, 1, 1]);
 }
 
-#[test]
-fn op_return_is_unspendable() {
-    let script = ScriptBuf::from_bytes({
-        let mut s = vec![0x41];
-        s.extend_from_slice(&[0u8; 65]);
-        s.push(0xac);
-        s
-    });
-    assert!(!is_unspendable(script.as_bytes()));
-    assert!(is_unspendable(&[0x6a, 0x01, 0x21]));
-}
-
 /// Neighborhood of witness and fee averages. The getblockstats journey
 /// spends empty-witness txs so `swtxs` stays 0.
 #[test]

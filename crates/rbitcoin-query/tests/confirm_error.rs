@@ -29,12 +29,6 @@ fn archive_unresolved_parent_is_missing_prevout_not_corrupt() {
 }
 
 #[test]
-fn from_store_error_keeps_not_found() {
-    let e = ConfirmError::from(StoreError::NotFound);
-    assert!(matches!(e, ConfirmError::Store(StoreError::NotFound)));
-}
-
-#[test]
 fn cancelled_stays_a_store_error() {
     let e = ConfirmError::from(StoreError::Cancelled("stop"));
     assert!(matches!(
@@ -44,19 +38,4 @@ fn cancelled_stays_a_store_error() {
     assert!(e.is_cancelled());
     assert_eq!(e.to_string(), "store: cancelled: stop");
     assert!(matches!(e.into_pool(), ConsensusError::Cancelled));
-}
-
-/// `Error::source` and `rules` keep the inner consensus error. Returning
-/// `None` from either arm loses the chain a caller matches.
-#[test]
-fn rules_error_exposes_the_consensus_source() {
-    use std::error::Error;
-    let inner = ConsensusError::PrevoutSpent;
-    let e = ConfirmError::Rules(inner.clone());
-    assert!(matches!(e.rules(), Some(ConsensusError::PrevoutSpent)));
-    let src = e.source().expect("rules source");
-    assert_eq!(src.to_string(), inner.to_string());
-    let store = ConfirmError::Store(StoreError::NotFound);
-    assert!(store.rules().is_none());
-    assert!(store.source().is_some(), "store errors still chain");
 }

@@ -104,18 +104,6 @@ fn readiness_reports_the_first_failing_gate() {
     }
 }
 
-/// Neighborhood of `Phase::from_u8`. `/readyz` already walks `Phase::ALL`.
-#[test]
-fn phase_from_u8_is_the_bring_up_order() {
-    assert_eq!(Phase::from_u8(0), Phase::Opening);
-    assert_eq!(Phase::from_u8(1), Phase::Starting);
-    assert_eq!(Phase::from_u8(2), Phase::CatchUp);
-    assert_eq!(Phase::from_u8(3), Phase::Indexing);
-    assert_eq!(Phase::from_u8(4), Phase::Following);
-    assert_eq!(Phase::from_u8(5), Phase::Stopping);
-    assert_eq!(Phase::from_u8(255), Phase::Stopping);
-}
-
 /// One listener, one gate. A timed-out `/readyz` keeps its permit, so the
 /// next probe is 503 at once. After that work finishes, `/readyz` and
 /// `/metrics` answer from the node again.

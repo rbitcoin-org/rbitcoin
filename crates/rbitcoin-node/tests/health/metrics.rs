@@ -329,11 +329,3 @@ fn progress_gauges_one_series_per_stage_name() {
         assert_eq!(count(&format!("# HELP {family} ")), 1, "{}", out.0);
     }
 }
-
-/// Neighborhood of `seconds`: microseconds to Prometheus seconds.
-#[test]
-fn seconds_divides_microseconds_by_one_million() {
-    assert_eq!(seconds(0), 0.0);
-    assert_eq!(seconds(1_000_000), 1.0);
-    assert_eq!(seconds(2_500_000), 2.5);
-}

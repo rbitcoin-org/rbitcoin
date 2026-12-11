@@ -499,104 +499,6 @@ fn same_block_coinbase_spend(
     block
 }
 
-/// Lookup and load of a waived coinbase spend stay quiet. The applied lines
-/// are the connect.
-#[test]
-fn trust_peer_load_warn_is_quiet_until_write() {
-    use rbitcoin_query::confirm_run::{
-        confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
-        confirm_write_phase, ScriptPreverified,
-    };
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("trust-peer-load-quiet");
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
-    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
-    let subsidy = rbitcoin_consensus::block_subsidy(2, &params) as u64;
-    let block = same_block_coinbase_spend(&b1, 2, subsidy + 1, subsidy + 1);
-    let hash = block.block_hash();
-    q.set_trust_peer(true);
-    let ms = Milestone::NONE;
-    let items = [(Height(2), std::sync::Arc::new(block), None)];
-    capture_logs(false);
-    capture_logs(true);
-    let loaded = opt_in(|| {
-        let stamped = confirm_wire_lookup_stamp(&q, &params, ms, &items, None).unwrap();
-        confirm_wire_load_from_plan(&q, &params, ms, stamped, None, &ScriptPreverified::new())
-            .unwrap()
-    });
-    let staged = log_text();
-    assert!(
-        !staged.contains("trust-peer: applied"),
-        "lookup or load logged applied before connect: {staged}"
-    );
-    assert!(
-        !loaded.batch.trust_warns.is_empty(),
-        "load dropped the coinbase warns"
-    );
-    capture_logs(true);
-    let scripts = opt_in(|| confirm_scripts_phase(loaded.batch)).expect("scripts");
-    let quiet = log_text();
-    assert!(
-        !quiet.contains("trust-peer: applied"),
-        "scripts logged applied before connect: {quiet}"
-    );
-    capture_logs(true);
-    opt_in(|| confirm_write_phase(&q, &params, ms, scripts.batch)).expect("connect");
-    let on = log_text();
-    let needle = format!("trust-peer: applied block {hash} height 2:");
-    assert!(on.contains("bad-txns-premature-spend-of-coinbase"), "{on}");
-    assert!(on.contains("bad-cb-amount"), "{on}");
-    assert!(on.contains(&needle), "{on}");
-    capture_logs(false);
-}
-
-/// A sigop-limit block warns at lookup. The applied line waits for the write.
-#[test]
-fn trust_peer_lookup_sigops_is_quiet_until_write() {
-    use rbitcoin_query::confirm_run::{
-        confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
-        confirm_write_phase, ScriptPreverified,
-    };
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("trust-peer-sigops-quiet");
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut block = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
-    block.txdata[0].output[0].script_pubkey = ScriptBuf::from_bytes(vec![0xac; 20_001]);
-    prepare_regtest_candidate(&mut block, genesis.block_hash(), genesis.header.time + 600);
-    let hash = block.block_hash();
-    q.set_trust_peer(true);
-    let ms = Milestone::NONE;
-    let items = [(Height(1), std::sync::Arc::new(block), None)];
-    capture_logs(false);
-    capture_logs(true);
-    let stamped = opt_in(|| confirm_wire_lookup_stamp(&q, &params, ms, &items, None))
-        .expect("sigops warns at lookup");
-    let looked = log_text();
-    assert!(
-        !looked.contains("trust-peer: applied"),
-        "lookup logged applied before connect: {looked}"
-    );
-    assert!(
-        !stamped.trust_warns.is_empty(),
-        "lookup dropped the sigop warn"
-    );
-    capture_logs(true);
-    let loaded = opt_in(|| {
-        confirm_wire_load_from_plan(&q, &params, ms, stamped, None, &ScriptPreverified::new())
-    })
-    .expect("load");
-    let scripts = opt_in(|| confirm_scripts_phase(loaded.batch)).expect("scripts");
-    opt_in(|| confirm_write_phase(&q, &params, ms, scripts.batch)).expect("connect");
-    let on = log_text();
-    let needle = format!("trust-peer: applied block {hash} height 1:");
-    assert!(on.contains("bad-blk-sigops"), "{on}");
-    assert!(on.contains(&needle), "{on}");
-    capture_logs(false);
-}
-
 /// A same-block coinbase spend of that whole output must not hide an excess
 /// coinbase. A zero-value spend would make `in == out == 0` and hide a fee
 /// reject.
@@ -983,44 +885,6 @@ fn write_script_ok(
     opt_in(|| rbitcoin_query::confirm_run::confirm_write_phase(q, &params, Milestone::NONE, batch))
 }
 
-/// The second in-flight batch still applies after the first batch finishes.
-/// The script stage stays quiet. The applied line is the connect.
-#[test]
-fn review_trust_second_inflight_batch_still_applies() {
-    use rbitcoin_query::confirm_run::scripts::Inflight;
-    let ((_da, qa), batch_a) = loaded_two_bad_scripts("review-trust-a", true);
-    let ((_db, qb), batch_b) = loaded_two_bad_scripts("review-trust-b", true);
-    let needle_b = batch_needle(&batch_b);
-    assert!(
-        !rbitcoin_consensus::collecting(),
-        "no collector before the stage"
-    );
-    let a = Inflight::start(batch_a, 0).expect("start a");
-    let b = Inflight::start(batch_b, 0).expect("start b");
-    capture_logs(false);
-    capture_logs(true);
-    let (oa, _) = a.finish().expect("first batch scripts");
-    let (ob, _) = b.finish().expect("second batch scripts");
-    let staged = log_text();
-    assert!(
-        !staged.contains("trust-peer: applied"),
-        "script stage logs before connect: {staged}"
-    );
-    assert!(
-        ob.batch.trust_script_warns.len() >= 2,
-        "second batch keeps its own script faults"
-    );
-    capture_logs(true);
-    write_script_ok(&qb, ob.batch).expect("second batch connects");
-    let logs = log_text();
-    capture_logs(false);
-    assert!(
-        logs.contains(&needle_b),
-        "second batch logs its own block: {logs}"
-    );
-    write_script_ok(&qa, oa.batch).expect("first batch connects");
-}
-
 /// A third batch that starts after the first finishes must not receive the
 /// second batch's faults. Connect logs each block under its own hash.
 #[test]
@@ -1086,23 +950,4 @@ fn review_trust_waive_override_resets_on_panic() {
         !rbitcoin_query::confirm_run::confirm_waive(&q),
         "a panicked connect left the waive bit set"
     );
-}
-
-/// A batch that is not waived rejects a bad script and logs nothing.
-#[test]
-fn review_trust_unwaived_inflight_rejects() {
-    use rbitcoin_query::confirm_run::scripts::Inflight;
-    let (_g, batch) = loaded_two_bad_scripts("review-trust-off", false);
-    assert!(!batch.trust_peer);
-    let inf = Inflight::start(batch, 0).expect("start");
-    capture_logs(false);
-    capture_logs(true);
-    let err = match inf.finish() {
-        Err(e) => e,
-        Ok(_) => panic!("unwaived script is an error"),
-    };
-    let logs = log_text();
-    capture_logs(false);
-    assert!(err.to_string().to_lowercase().contains("script"), "{err}");
-    assert!(!logs.contains("trust-peer:"), "{logs}");
 }

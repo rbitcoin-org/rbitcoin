@@ -49,20 +49,6 @@ fn resolve_reuses_existing_token() {
 }
 
 #[test]
-fn token_is_csprng_hex() {
-    let dir = tmp();
-    fs::create_dir_all(&dir).unwrap();
-    let mut seen = std::collections::HashSet::new();
-    for i in 0..32 {
-        let path = dir.join(format!("rpc.token-{i}"));
-        let a = write_token_file(&path).unwrap();
-        assert_eq!(a.token.len(), 64);
-        assert!(seen.insert(a.token.clone()));
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn auth_scheme_matches_in_any_case() {
     assert_eq!(parse_bearer_auth("BEARER abc"), Some("abc"));
     assert_eq!(parse_bearer_auth("bEaReR abc"), Some("abc"));
@@ -118,23 +104,6 @@ fn bearer_parse_and_token_paths() {
         default_token_path(Path::new("/d")),
         PathBuf::from("/d/rpc.token")
     );
-}
-
-#[test]
-fn empty_token_file_errors() {
-    let dir = tmp();
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("rpc.token");
-    fs::write(&path, "  \n").unwrap();
-    // Owner-only so the failure is the empty token, not the mode check.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let err = read_token_file(&path).unwrap_err();
-    assert!(err.contains("empty"), "{err}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

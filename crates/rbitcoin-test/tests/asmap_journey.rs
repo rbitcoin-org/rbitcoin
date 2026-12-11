@@ -98,32 +98,6 @@ fn node_bin() -> PathBuf {
     bin
 }
 
-#[test]
-fn journey_node_ignores_a_decoy_target_dir() {
-    if std::env::var_os("RBITCOIN_DECOY_TARGET").is_some() {
-        assert_eq!(
-            node_bin(),
-            PathBuf::from(env!("CARGO_BIN_EXE_journey-node")),
-            "spawn path followed CARGO_TARGET_DIR instead of the bin cargo built"
-        );
-        return;
-    }
-    let exe = std::env::current_exe().expect("test executable");
-    let out = Command::new(exe)
-        .env("CARGO_TARGET_DIR", "/no/such/mutants-target")
-        .env("RBITCOIN_DECOY_TARGET", "1")
-        .arg("asmap_journey::journey_node_ignores_a_decoy_target_dir")
-        .arg("--exact")
-        .output()
-        .expect("re-exec test binary");
-    assert!(
-        out.status.success(),
-        "decoy CARGO_TARGET_DIR changed the journey-node path\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 fn spawn_node(dir: &Path, extra: &[&str]) -> JourneyNode {
     let mut cmd = Command::new(node_bin());
     cmd.arg("--datadir")

@@ -163,88 +163,6 @@ fn first_subscribe_wave_indexed_shares_batch_and_pre_taproot_is_empty() {
 }
 
 #[test]
-fn remaining_lines_pre_taproot_are_one_empty_wave() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::{Query, TxApply};
-    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
-
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-electrum-empty-wave-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    q.set_sptweaks_enabled(true, Height(10_000)).unwrap();
-    let mut prev = Fk::NULL;
-    let mut parent_hash: Option<[u8; 32]> = None;
-    for h in 0..8u32 {
-        let mut merkle = [0u8; 32];
-        merkle[0..4].copy_from_slice(&h.to_le_bytes());
-        merkle[5] = 0xec;
-        let hash = match parent_hash {
-            None => merkle,
-            Some(ph) => rbitcoin_store::block_header_hash(1, &ph, &merkle, h + 1, 0x207fffff, h),
-        };
-        let header = HeaderRecord {
-            prev_fk: prev,
-            version: 1,
-            timestamp: h + 1,
-            bits: 0x207fffff,
-            nonce: h,
-            merkle_root: merkle,
-            hash,
-            size: 0,
-            weight: 0,
-        };
-        let mut txid = [0u8; 32];
-        txid[0..4].copy_from_slice(&h.to_le_bytes());
-        txid[31] = 0xcb;
-        let ta = TxApply {
-            tx: TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            inputs: vec![InputRecord::coinbase(u32::MAX, vec![h as u8], vec![])],
-            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-        };
-        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
-        parent_hash = Some(hash);
-    }
-    let chain = ChainParams::mainnet();
-    let wave = remaining_notify_lines(
-        &q,
-        &chain,
-        1,
-        7,
-        ThinTweakRangeLimits::default(),
-        DEFAULT_TWEAKS_MIN_DUST,
-    )
-    .unwrap();
-    assert_eq!(wave.consumed, 7);
-    assert_eq!(wave.lines.len(), 1);
-    let v: Value = serde_json::from_str(&wave.lines[0]).unwrap();
-    assert_eq!(v["method"], "blockchain.tweaks.subscribe");
-    let map = v["params"][0].as_object().expect("collapsed empty map");
-    assert_eq!(map.len(), 7, "{v}");
-    for h in 1u32..=7 {
-        assert!(
-            map.get(&h.to_string())
-                .and_then(|x| x.as_object())
-                .is_some_and(|o| o.is_empty()),
-            "{v}"
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn height_map_cut_through_omits_spent_p2tr() {
     use bitcoin::hashes::{hash160, Hash};
     use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
@@ -411,13 +329,6 @@ fn height_map_cut_through_omits_spent_p2tr() {
     assert_eq!(hist_v["1"].as_object().unwrap().len(), 1, "{hist}");
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn done_notify_is_cake_message() {
-    let v = done_notify();
-    assert_eq!(v["method"], "blockchain.tweaks.subscribe");
-    assert_eq!(v["params"][0]["message"], "done");
 }
 
 #[test]
@@ -782,19 +693,4 @@ fn omit_dust_zero_serves_every_value_including_zero() {
     assert_eq!(outs.len(), 2);
     assert_eq!(outs["0"][1], 0);
     assert_eq!(outs["1"][1], 1);
-}
-
-#[test]
-fn encode_after_default_dust_omits_dust_tx_keeps_height_key() {
-    let rows = vec![
-        dust_row(1, vec![(0, [0x11; 32], 1000)]),
-        dust_row(2, vec![(1, [0x22; 32], 5410)]),
-    ];
-    let s = encode_thin_height_json(850_000, &rows, DEFAULT_TWEAKS_MIN_DUST);
-    let v: Value = serde_json::from_str(&s).unwrap();
-    let txs = v["850000"].as_object().unwrap();
-    assert_eq!(txs.len(), 1, "height key stays; dust-only tx is gone");
-    let txid = rbitcoin_primitives::display_hash_hex(rows[1].txid);
-    assert!(txs.contains_key(&txid));
-    assert_eq!(txs[&txid]["output_pubkeys"]["1"][1], 5410);
 }

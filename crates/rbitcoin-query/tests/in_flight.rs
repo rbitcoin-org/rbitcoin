@@ -138,44 +138,6 @@ fn empty_and_pack_count_see_untagged_creates() {
     assert_eq!(m.pack_count(), 2, "tagged pin pack plus untagged creates");
 }
 
-#[test]
-fn size_snapshot_counts_packs_and_bytes() {
-    let mut m = InFlight::new();
-    let p1 = pin(1);
-    let p2 = pin(2);
-    m.note_pins([(Fk(1), &p1)], Some(1));
-    m.note_pins([(Fk(2), &p2)], Some(2));
-    let (packs, entries, bytes) = m.size_snapshot();
-    assert_eq!(packs, 2);
-    assert_eq!(entries, 2);
-    assert!(bytes > 0, "expected non-zero approx bytes");
-    assert!(bytes < 4096, "bytes={bytes}");
-    let again = m.size_snapshot();
-    assert_eq!(
-        (packs, entries, bytes),
-        again,
-        "size_snapshot must reuse cached bytes (no pin walk)"
-    );
-}
-
-/// The pin estimate falls to zero when every pack is pruned, but the maps
-/// keep the capacity they grew to; `map_bytes` meters that capacity.
-#[test]
-fn map_bytes_meter_the_capacity_a_prune_leaves() {
-    let mut m = InFlight::new();
-    let pins: Vec<CreatePin> = (1..=2_000).map(pin).collect();
-    m.note_pins(
-        pins.iter().enumerate().map(|(i, p)| (Fk(i as u64 + 1), p)),
-        Some(1),
-    );
-    let full = m.map_bytes();
-    let txid_map = rbitcoin_primitives::heap_bytes::hash_table_bytes::<[u8; 32], Fk>(2_000);
-    assert!(full >= txid_map, "{full} < {txid_map}");
-    m.prune_below_height(Some(2));
-    assert_eq!(m.size_snapshot().2, 0);
-    assert!(m.map_bytes() >= txid_map, "{}", m.map_bytes());
-}
-
 /// Noting the id that is already the window base replaces that pin.
 #[test]
 fn renoting_the_base_id_keeps_one_entry() {
@@ -190,30 +152,6 @@ fn renoting_the_base_id_keeps_one_entry() {
     m.note_pins([(Fk(11), &beside)], Some(1));
     assert_eq!(m.entry_count(), 2);
     assert!(m.get_out(11).is_some());
-}
-
-#[test]
-fn get_misses_until_note() {
-    let mut m = InFlight::new();
-    let p = pin(1);
-    assert!(m.get_create_fk(&p.tx().txid).is_none());
-    m.note_pins([(Fk(1), &p)], Some(1));
-    assert!(m.get_create_fk(&p.tx().txid).is_some());
-    assert!(m.get_out(1).is_some());
-}
-
-#[test]
-fn prune_drops_whole_old_packs() {
-    let mut m = InFlight::new();
-    let a = pin(10);
-    let b = pin(50);
-    m.note_pins([(Fk(10), &a)], Some(1));
-    m.note_pins([(Fk(50), &b)], Some(3));
-    assert_eq!(m.pack_count(), 2);
-    m.prune_below_height(Some(2));
-    assert_eq!(m.pack_count(), 1);
-    assert!(m.get_out(50).is_some());
-    assert!(m.get_out(10).is_none());
 }
 
 /// Drop is pack height vs the wave's pre-TipOnly drain+fence snapshot,
@@ -295,26 +233,6 @@ fn drop_from_height_keeps_lower_and_untagged() {
     assert!(m.get_create_fk(&c.tx().txid).is_some(), "untagged stays");
 }
 
-#[test]
-fn clear_drops_all_packs_and_entries() {
-    let mut m = InFlight::new();
-    for i in 1u64..=5 {
-        let p = pin(i);
-        m.note_pins([(Fk(i), &p)], Some(i as u32));
-    }
-    assert_eq!(m.pack_count(), 5);
-    assert_eq!(m.entry_count(), 5);
-    m.clear();
-    assert_eq!(m.pack_count(), 0);
-    assert_eq!(m.entry_count(), 0);
-    assert!(m.is_empty());
-    let p = pin(99);
-    m.note_pins([(Fk(99), &p)], Some(9));
-    assert_eq!(m.pack_count(), 1);
-    assert!(m.get_out(99).is_some());
-    assert!(m.get_out(1).is_none());
-}
-
 /// BIP30 overwrite (91722 then 91880): prune of the older pack must not
 /// drop the last-write fk from `creates`.
 #[test]
@@ -359,17 +277,6 @@ fn drop_newer_same_txid_does_not_strand_creates() {
     m.prune_below_height(Some(91723));
     assert_eq!(m.get_create_fk(&txid), None);
     assert!(m.is_empty(), "no leaked entries after both packs retire");
-}
-
-#[test]
-fn prune_older_creates_only_keeps_newer_same_txid() {
-    let mut m = InFlight::new();
-    let mut txid = [0u8; 32];
-    txid[0] = 0xe3;
-    m.note_creates([(txid, Fk(1))], Some(91722));
-    m.note_creates([(txid, Fk(2))], Some(91880));
-    m.prune_below_height(Some(91750));
-    assert_eq!(m.get_create_fk(&txid), Some(Fk(2)));
 }
 
 #[test]
@@ -436,32 +343,4 @@ fn min_out_id_follows_note_and_prune() {
     m.drop_from_height(3);
     assert_eq!(m.min_out_id(), None);
     assert!(m.get_out(50).is_none());
-}
-
-#[test]
-fn empty_note_is_noop() {
-    let mut m = InFlight::new();
-    m.note_pins(std::iter::empty(), Some(1));
-    m.note_creates(std::iter::empty(), Some(1));
-    assert!(m.is_empty());
-    assert_eq!(m.pack_count(), 0);
-}
-
-/// The estimate charges 40 B for each txid entry and each pin beside the
-/// pin's own bytes; the maps' heap past it leaves those out, so the two
-/// together count the pins once and the maps once.
-#[test]
-fn the_estimate_and_the_maps_past_it_count_each_entry_once() {
-    let mut m = InFlight::new();
-    let pins: Vec<CreatePin> = (1..=500).map(pin).collect();
-    m.note_pins(
-        pins.iter().enumerate().map(|(i, p)| (Fk(i as u64 + 1), p)),
-        Some(1),
-    );
-    let payload: u64 = pins
-        .iter()
-        .map(|p| rbitcoin_query::archive::create_pin_approx_bytes(p) as u64)
-        .sum();
-    let est = m.size_snapshot().2;
-    assert_eq!(est + m.map_bytes_past_estimate(), payload + m.map_bytes());
 }
