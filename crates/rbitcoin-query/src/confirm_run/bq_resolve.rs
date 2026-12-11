@@ -444,9 +444,12 @@ pub fn bq_resolve_wave_hold_partial(
 pub struct BqResolveWave {
     pub stats: BqResolveWaveStats,
     pub items: Vec<(u32, [u8; 32], ResolvedWire)>,
-    /// Monotone prune floor snapshotted before this wave's TipOnly read
-    /// (`drain_and_fence_hi` lowered by `UndrainedCreates::retain_extra`).
+    /// [`Query::drain_and_fence_hi`] immediately before this wave's TipOnly read.
     pub drain_fence_hi: Option<u32>,
+    /// Monotone prune floor for this wave (`drain_and_fence_hi` lowered by
+    /// `UndrainedCreates::retain_extra`, clamped non-decreasing within a
+    /// re-arm generation). Load never prunes above this height for this wave.
+    pub prune_floor: Option<u32>,
     /// TipOnly hits for this wave, shared by every load chunk.
     pub parent_ids: BatchParentIds,
     /// `(height, hash)` of a raw row that did not decode. The wave stops
@@ -627,6 +630,7 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
                 stats,
                 items: Vec::new(),
                 drain_fence_hi: None,
+                prune_floor: None,
                 parent_ids: BatchParentIds::default(),
                 undecodable: None,
             });
@@ -706,8 +710,9 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
     }
 
     let t_settle = Instant::now();
-    let candidate = inflight_prune_height(query.drain_and_fence_hi(), undrained.retain_extra);
-    let drain_fence_hi = undrained.advance_floor(candidate);
+    let drain_fence_hi = query.drain_and_fence_hi();
+    let candidate = inflight_prune_height(drain_fence_hi, undrained.retain_extra);
+    let prune_floor = undrained.advance_floor(candidate);
     stats.undrained_skip = keys.readmit(undrained);
     stats.collect_ns = stats
         .collect_ns
@@ -763,6 +768,7 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
         stats,
         items: wires,
         drain_fence_hi,
+        prune_floor,
         parent_ids,
         undecodable,
     })

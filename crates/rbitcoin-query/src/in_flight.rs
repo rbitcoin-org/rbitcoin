@@ -8,11 +8,13 @@
 //! side map; prune is the current path when that map is empty.
 //!
 //! **Prune:** lookup snapshots [`rbitcoin_store::HeightFence::drain_and_fence_hi`]
-//! before a wave's TipOnly read and passes it on the last load batch. After
-//! that batch finishes its in-flight read, [`InFlight::prune_below_height`]
-//! drops tagged packs with pack height **below** that snapshot (equality
-//! keeps). Class C tip and `class_a_hi` are not drop gates. Disconnect still
-//! [`InFlight::drop_from_height`] on pack height.
+//! before a wave's TipOnly read and passes both that snapshot and the wave's
+//! monotone prune floor (lowered by load's published retain window) on the last
+//! load batch. After that batch finishes its in-flight read,
+//! [`InFlight::prune_below_height`] drops tagged packs with pack height
+//! **below** `min(floor, drain - extra)` (equality keeps) and shrinks oversized
+//! backing allocations. Class C tip and `class_a_hi` are not drop gates.
+//! Disconnect still [`InFlight::drop_from_height`] on pack height.
 
 use crate::archive::CreatePin;
 use crate::TxidHasher;

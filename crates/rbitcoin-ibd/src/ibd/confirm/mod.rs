@@ -67,13 +67,17 @@ impl LoadAheadState {
             .note(est, self.in_flight.map_bytes_past_estimate());
     }
 
-    /// Drop packs below the lookup wave's monotone prune floor, after that
-    /// batch's in-flight read, and publish the stepped [`InflightRetain`]
-    /// window for subsequent lookup waves.
+    /// Drop packs below `min(floor, hi - extra)` after that batch's in-flight
+    /// read, and publish the stepped [`InflightRetain`] window for subsequent
+    /// lookup waves. `hi` is the wave's raw `drain_and_fence_hi` snapshot;
+    /// `floor` is the wave's monotone `UndrainedCreates` prune floor so a
+    /// retain shrink never drops heights that queued waves still expect in
+    /// `in_flight`.
     #[doc(hidden)]
     pub fn drop_inflight_below(
         &mut self,
         hi: Option<u32>,
+        floor: Option<u32>,
         hub: &ChainHub,
         queues: &ConfirmQueueDepths,
     ) {
@@ -84,14 +88,16 @@ impl LoadAheadState {
             .saturating_add(pipe.write_wire_bytes as u64);
         let accounted =
             AccountedHeap::from_hub(hub, inflight_bytes, wire, pipe.undrained_bytes as u64).bytes();
-        let prev_extra = self.retain.extra();
-        let would_drop = self.in_flight.has_tagged_below(hi);
+        let would_drop = self
+            .in_flight
+            .has_tagged_below(inflight_prune_height(hi, self.retain.extra()));
         let extra = self.retain.observe(accounted, inflight_bytes, would_drop);
         self.retain_extra.store(extra, Ordering::Release);
-        // When retain grows, keep the newly covered packs immediately (<= hi);
-        // when retain shrinks, never prune above `hi` so queued waves stay
-        // matched to in-flight.
-        let prune_at = inflight_prune_height(hi, extra.saturating_sub(prev_extra));
+        let desired = inflight_prune_height(hi, extra);
+        let prune_at = match (desired, floor) {
+            (Some(d), Some(f)) => Some(d.min(f)),
+            (d, _) => d,
+        };
         self.in_flight.prune_below_height(prune_at);
         self.publish_pins();
     }
@@ -1580,11 +1586,15 @@ pub use rbitcoin_query::inflight_prune_height;
 pub struct LoadBatch {
     pub items: Vec<(u32, [u8; 32], rbitcoin_query::ResolvedWire)>,
     pub parent_ids: Option<rbitcoin_query::BatchParentIds>,
-    /// Monotone prune floor snapshotted before this lookup wave's TipOnly
-    /// (`drain_and_fence_hi` lowered by the published retain window). `Some`
-    /// only on the last sent batch of the wave; load drops in-flight layers
-    /// with `max_height` below this after the in-flight read.
+    /// Raw `drain_and_fence_hi` snapshotted before this lookup wave's TipOnly.
+    /// `Some` only on the last sent batch of the wave; load steps
+    /// [`InflightRetain`] against this height and prunes below
+    /// `min(drop_inflight_floor, drop_inflight_below - extra)`.
     pub drop_inflight_below: Option<u32>,
+    /// Monotone prune floor for this wave (`drain_and_fence_hi` lowered by the
+    /// published retain window). `Some` only on the last sent batch of the
+    /// wave; load never prunes above this height for this wave.
+    pub drop_inflight_floor: Option<u32>,
     /// [`ConfirmFeed::epoch`] when lookup built this batch.
     pub epoch: u64,
     /// [`rbitcoin_query::Query::lookup_taken_gen`] when lookup selected the
@@ -1656,13 +1666,14 @@ pub fn split_wave_into_load_batches_kind(
     out
 }
 
-/// Chunk a lookup wave into loadq batches; mark the last sent with `drop_below`.
+/// Chunk a lookup wave into loadq batches; mark the last sent with `drop_below` and `drop_floor`.
 pub fn load_batches_from_wave(
     items: &[(u32, [u8; 32], rbitcoin_query::ResolvedWire)],
     parts: &[usize],
     remaining: usize,
     wave_ids: &rbitcoin_query::BatchParentIds,
     drop_below: Option<u32>,
+    drop_floor: Option<u32>,
 ) -> Vec<LoadBatch> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1679,6 +1690,7 @@ pub fn load_batches_from_wave(
             items: chunk.to_vec(),
             parent_ids: Some(wave_ids.clone()),
             drop_inflight_below: None,
+            drop_inflight_floor: None,
             epoch: 0,
             gen: 0,
         });
@@ -1686,6 +1698,7 @@ pub fn load_batches_from_wave(
     }
     if let Some(last) = out.last_mut() {
         last.drop_inflight_below = drop_below;
+        last.drop_inflight_floor = drop_floor;
     }
     out
 }
@@ -3005,6 +3018,7 @@ pub fn spawn_confirm_engine(
                 };
                 confirm_thr_stats::add_load_pack(&stats, t_recv.elapsed());
                 let drop_below = lb.drop_inflight_below;
+                let drop_floor = lb.drop_inflight_floor;
                 let n = lb.items.len();
                 let wire: usize = lb
                     .items
@@ -3076,7 +3090,12 @@ pub fn spawn_confirm_engine(
                 if batch.is_empty() {
                     if drop_below.is_some() {
                         let t_prune = Instant::now();
-                        lookup_ahead.drop_inflight_below(drop_below, &hub_load, &queues_load);
+                        lookup_ahead.drop_inflight_below(
+                            drop_below,
+                            drop_floor,
+                            &hub_load,
+                            &queues_load,
+                        );
                         confirm_thr_stats::add_load_prune(&stats, t_prune.elapsed());
                     }
                     continue;
@@ -3243,7 +3262,12 @@ pub fn spawn_confirm_engine(
                 }
                 if drop_below.is_some() {
                     let t_prune = Instant::now();
-                    lookup_ahead.drop_inflight_below(drop_below, &hub_load, &queues_load);
+                    lookup_ahead.drop_inflight_below(
+                        drop_below,
+                        drop_floor,
+                        &hub_load,
+                        &queues_load,
+                    );
                     confirm_thr_stats::add_load_prune(&stats, t_prune.elapsed());
                 }
                 let pipe = lookup_ahead.pipeline_for(
@@ -3599,6 +3623,7 @@ pub fn spawn_confirm_engine(
                                 remaining,
                                 &wave.parent_ids,
                                 wave.drain_fence_hi,
+                                wave.prune_floor,
                             );
                             for batch in &mut batches {
                                 batch.epoch = claim_epoch;

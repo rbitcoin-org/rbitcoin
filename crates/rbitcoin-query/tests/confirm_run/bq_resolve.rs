@@ -500,7 +500,8 @@ fn retained_band_below_drain_fence_stays_undrained_and_floor_is_monotone() {
     assert_eq!(q.drain_and_fence_hi(), Some(1));
 
     let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
-    assert_eq!(second.drain_fence_hi, Some(0));
+    assert_eq!(second.drain_fence_hi, Some(1));
+    assert_eq!(second.prune_floor, Some(0));
     assert_eq!(second.stats.keys, 0, "block 1 is inside the retained band");
     assert_eq!(second.stats.undrained_skip, 1);
     assert!(second.parent_ids.get(&parent).is_none());
@@ -508,6 +509,7 @@ fn retained_band_below_drain_fence_stays_undrained_and_floor_is_monotone() {
     undrained.set_retain_extra(0);
     let third = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
     assert_eq!(third.drain_fence_hi, Some(1));
+    assert_eq!(third.prune_floor, Some(1));
     assert_eq!(third.stats.keys, 1);
     assert_eq!(third.stats.hits, 1);
     assert_eq!(third.stats.undrained_skip, 0);
@@ -515,8 +517,9 @@ fn retained_band_below_drain_fence_stays_undrained_and_floor_is_monotone() {
 
     undrained.set_retain_extra(64);
     let fourth = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(fourth.drain_fence_hi, Some(1));
     assert_eq!(
-        fourth.drain_fence_hi,
+        fourth.prune_floor,
         Some(1),
         "floor must not retreat below a height already handed to load"
     );
@@ -552,7 +555,8 @@ fn forget_heights_drops_only_archived_heights_so_retained_spends_probe_head() {
     assert_eq!(q.drain_and_fence_hi(), Some(1));
 
     let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
-    assert_eq!(second.drain_fence_hi, Some(0));
+    assert_eq!(second.drain_fence_hi, Some(1));
+    assert_eq!(second.prune_floor, Some(0));
     assert_eq!(second.stats.keys, 1);
     assert_eq!(second.stats.hits, 1);
     assert_eq!(second.stats.undrained_skip, 0);
