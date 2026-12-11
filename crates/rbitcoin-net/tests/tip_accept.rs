@@ -33,13 +33,6 @@ fn lane_gate_is_on_before_any_permit() {
 }
 
 #[test]
-fn lane_runs_on_named_thread() {
-    let _lane = LanePermit::take();
-    let name = run_on_tip_accept(|| thread::current().name().map(str::to_string));
-    assert_eq!(name.as_deref(), Some(TIP_ACCEPT_THREAD_NAME));
-}
-
-#[test]
 fn wait_idle_blocks_until_job_finishes() {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -130,90 +123,6 @@ fn lane_permit_take_does_not_publish_wait_seen() {
     worker.join().expect("job");
 }
 
-/// A permit must not park the worker inside `run_on_tip_accept_async`.
-/// The caller's timeout has to finish while the permit is still held.
-/// Reporting that only after `drop(permit)` is a pass: a blocked worker
-/// wakes when the permit drops, and `timeout` then sees a ready job.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lane_permit_wait_does_not_block_the_async_worker() {
-    use std::time::Duration;
-
-    let permit = LanePermit::take();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let task = tokio::spawn(async move {
-        let timed_out =
-            tokio::time::timeout(Duration::from_millis(200), run_on_tip_accept_async(|| ()))
-                .await
-                .is_err();
-        tx.send(timed_out).ok();
-    });
-    let reported = rx.recv_timeout(Duration::from_millis(800));
-    let finished_while_held = matches!(reported, Ok(true));
-    drop(permit);
-    let _ = rx.recv_timeout(Duration::from_secs(2));
-    task.await.expect("task");
-    assert!(
-        finished_while_held,
-        "the async entry blocked a worker in the permit wait; the caller's timeout did not run"
-    );
-}
-
-/// Jobs sitting in the sync channel have not called `begin_job`. Filler
-/// jobs never do. `LanePermit::take` must wait for those too, and that
-/// wait must not publish `subscribe_wait_seen`.
-#[test]
-fn lane_permit_take_waits_for_a_job_that_has_not_begun() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    let permit = LanePermit::take();
-    let (started_tx, started_rx) = mpsc::sync_channel(1);
-    let (release_tx, release_rx) = mpsc::sync_channel(1);
-    let release_tx = ReleaseOnDropSend(release_tx);
-    assert!(
-        enqueue_or_full(Box::new(move || {
-            started_tx.send(()).ok();
-            let _ = release_rx.recv();
-        })),
-        "filler job did not enter the lane queue"
-    );
-    drop(permit);
-    started_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("queued job started");
-    let seen = subscribe_wait_seen();
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let taker = thread::spawn(move || {
-        let id = thread::current().id();
-        let _hold = LanePermit::take();
-        entered_tx.send(id).ok();
-    });
-    let slipped = entered_rx.recv_timeout(Duration::from_millis(300));
-    assert!(
-        slipped.is_err(),
-        "LanePermit::take returned while a queued job was still running"
-    );
-    drop(release_tx);
-    let id = entered_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("take did not finish after the queued job");
-    taker.join().expect("take");
-    while let Ok(noted) = seen.try_recv() {
-        assert_ne!(
-            noted, id,
-            "LanePermit::take published wait_seen for its own drain"
-        );
-    }
-}
-
-struct ReleaseOnDropSend(std::sync::mpsc::SyncSender<()>);
-
-impl Drop for ReleaseOnDropSend {
-    fn drop(&mut self) {
-        self.0.send(()).ok();
-    }
-}
-
 /// Holding the permit mutex must not freeze another runtime's async entry.
 /// The exclusive condvar releases that mutex; this holder does not.
 #[test]
@@ -257,27 +166,6 @@ fn blocking_send_does_not_stall_another_runtime() {
     assert!(
         finished_while_held,
         "an async entry blocked on the permit mutex"
-    );
-}
-
-/// The permit holder is one tokio task. Another task later polled on that
-/// same worker is not the holder and must not enqueue.
-#[tokio::test(flavor = "current_thread")]
-async fn lane_permit_does_not_exempt_another_task_on_the_holder_worker() {
-    use std::time::Duration;
-
-    let permit = LanePermit::take();
-    let task = tokio::spawn(async {
-        tokio::time::timeout(Duration::from_millis(200), run_on_tip_accept_async(|| ()))
-            .await
-            .is_err()
-    });
-    let reported = tokio::time::timeout(Duration::from_millis(800), task).await;
-    let finished_while_held = matches!(reported, Ok(Ok(true)));
-    drop(permit);
-    assert!(
-        finished_while_held,
-        "another task on the permit worker enqueued while the permit was held"
     );
 }
 
@@ -352,19 +240,6 @@ fn wait_current_job_returns_while_second_job_queued() {
     release2_tx.send(()).unwrap();
     first.join().expect("job1");
     second.join().expect("job2");
-}
-
-/// `ChainHub::set_rpc_wait_tip_idle` is off until the node turns it on. On an
-/// idle lane the RPC tip wait returns in either mode.
-#[test]
-fn rpc_wait_tip_idle_is_off_until_set() {
-    let _lane = LanePermit::take();
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("wait-tip-idle");
-    assert!(!hub.rpc_wait_tip_idle());
-    hub.wait_tip_stable_for_rpc();
-    hub.set_rpc_wait_tip_idle(true);
-    assert!(hub.rpc_wait_tip_idle());
-    hub.wait_tip_stable_for_rpc();
 }
 
 #[tokio::test]

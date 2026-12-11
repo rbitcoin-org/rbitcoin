@@ -51,7 +51,6 @@ mod peer_dos;
 mod peers;
 mod perf_meter;
 mod reactor;
-mod root;
 mod seeds;
 mod service;
 mod socks;

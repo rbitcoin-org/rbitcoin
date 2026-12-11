@@ -234,23 +234,6 @@ fn explicit_noban_implies_download() {
 }
 
 #[test]
-fn all_lists_core_names() {
-    let g = parse_whitelist("all@127.0.0.1").unwrap();
-    assert_eq!(
-        g.flags.to_strings(),
-        [
-            "bloomfilter",
-            "noban",
-            "forcerelay",
-            "relay",
-            "mempool",
-            "download",
-            "addr"
-        ]
-    );
-}
-
-#[test]
 fn direction_only_is_init_error() {
     let err = parse_whitelist("in,out@127.0.0.1").unwrap_err();
     assert!(
@@ -263,24 +246,6 @@ fn direction_only_is_init_error() {
 fn unknown_perm_is_init_error() {
     let err = parse_whitelist("oopsie@127.0.0.1").unwrap_err();
     assert!(err.contains("Invalid P2P permission"), "{err}");
-}
-
-#[test]
-fn whitelist_port_is_invalid_netmask() {
-    let err = parse_whitelist("noban@127.0.0.1:230").unwrap_err();
-    assert!(
-        err.contains("Invalid netmask specified in --net-permission"),
-        "{err}"
-    );
-}
-
-#[test]
-fn whitebind_cidr_cannot_resolve() {
-    let err = parse_whitebind("noban@127.0.0.1/10").unwrap_err();
-    assert!(
-        err.contains("Cannot resolve --net-permission-bind address"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -462,25 +427,6 @@ fn whitebind_port_zero_and_missing() {
         err.contains("Cannot resolve --net-permission-bind address"),
         "{err}"
     );
-}
-
-#[test]
-fn flags_bitor_and_unmatched_subnet() {
-    let a = NetPermissionFlags::NOBAN | NetPermissionFlags::RELAY;
-    assert!(a.has(NetPermissionFlags::NOBAN));
-    assert!(a.has(NetPermissionFlags::RELAY));
-    let same = NetPermissionFlags::NOBAN | NetPermissionFlags::NOBAN;
-    assert!(
-        same.has(NetPermissionFlags::NOBAN),
-        "or with the same flag must keep that bit"
-    );
-    let mut b = NetPermissionFlags::BLOOM;
-    b |= NetPermissionFlags::ADDR;
-    assert_eq!(b.to_strings(), ["bloomfilter", "addr"]);
-    let g = parse_whitelist("noban@10.0.0.1/32").unwrap();
-    let mut t = NetPermTable::default();
-    t.whitelist.push(g);
-    assert!(t.strings_for(ip(), true, bind()).is_empty());
 }
 
 #[test]

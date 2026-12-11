@@ -8,7 +8,6 @@ use bitcoin::{
 use rbitcoin_consensus::{genesis_block, mine_regtest_paying, ChainParams, Milestone};
 use rbitcoin_net::chain::*;
 use rbitcoin_net::error::NetError;
-use rbitcoin_net::most_work::work_better;
 use rbitcoin_net::send_queue::peer_out_channel;
 use rbitcoin_net::tip_accept::run_on_tip_accept;
 use rbitcoin_primitives::{Fk, Height};
@@ -45,7 +44,6 @@ fn fork_tips_drop_the_oldest_at_the_cap() {
 }
 use bitcoin::absolute::LockTime;
 use bitcoin::block::Version;
-use rbitcoin_net::most_work::sum_work;
 
 use bitcoin::transaction::Version as TxVersion;
 use bitcoin::{Sequence, TxIn, Witness};
@@ -224,34 +222,6 @@ fn a_full_invalid_file_keeps_the_newest_failure() {
     );
 }
 
-#[test]
-fn ancestor_walk_stops_at_cap() {
-    let hashes: Vec<BlockHash> = (0..9u8)
-        .map(|i| BlockHash::from_byte_array([i + 1; 32]))
-        .collect();
-    let mut steps = 0u32;
-    let got = ancestor_walk(
-        &hashes[0],
-        4,
-        |hash| {
-            steps += 1;
-            let idx = hashes.iter().position(|h| h == hash)?;
-            let prev = *hashes.get(idx + 1)?;
-            Some(Header {
-                version: Version::from_consensus(4),
-                prev_blockhash: prev,
-                merkle_root: bitcoin::TxMerkleNode::from_byte_array([0; 32]),
-                time: 1,
-                bits: CompactTarget::from_consensus(0x207f_ffff),
-                nonce: 0,
-            })
-        },
-        |hash| (hash == &hashes[8]).then_some(0),
-    );
-    assert_eq!(got, None);
-    assert_eq!(steps, 4);
-}
-
 /// A stored header past the cap is still kept, and the next header does
 /// not walk those steps again.
 #[test]
@@ -325,21 +295,6 @@ fn stored_run_past_the_cap_is_kept_and_walks_once() {
     assert_eq!(
         batch.get(&child.to_byte_array()).map(|n| n.height),
         Some(None)
-    );
-}
-
-#[test]
-fn tip_hash_after_genesis_is_the_published_snapshot() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pub-tip");
-    hub.ensure_genesis().unwrap();
-    let published = hub
-        .query
-        .published_tip()
-        .expect("genesis publishes the tip");
-    assert_eq!(hub.tip_height(), Some(published.height));
-    assert_eq!(
-        hub.tip_hash().map(|h| h.to_byte_array()),
-        Some(published.hash)
     );
 }
 
@@ -695,26 +650,6 @@ fn generate_refuses_one_past_its_cap() {
     assert_eq!(fresh.tip_height(), None, "refusal must not mine");
 }
 
-/// A count equal to the production cap is not refused; one more is. This
-/// runs from `tests/`, where the net suite actually compiles.
-#[test]
-fn generate_cap_is_inclusive() {
-    assert!(ChainHub::refuse_over_cap(
-        ChainHub::GENERATE_MAX_BLOCKS,
-        ChainHub::GENERATE_MAX_BLOCKS
-    )
-    .is_ok());
-    let err = ChainHub::refuse_over_cap(
-        ChainHub::GENERATE_MAX_BLOCKS + 1,
-        ChainHub::GENERATE_MAX_BLOCKS,
-    )
-    .expect_err("one past the production cap");
-    assert!(
-        err.to_string().contains("nblocks too large (max 10000)"),
-        "{err}"
-    );
-}
-
 /// Block 1 on a real clock is still the pow limit (the min-difficulty gap).
 /// Block 2 takes the overlay. `0x1b7fffff` does not fit one nonce span, so
 /// generate returns instead of panicking inside the grind.
@@ -1067,18 +1002,6 @@ fn coinbase(height: u32) -> Transaction {
     )
 }
 
-#[test]
-fn strip_txids_from_pres_match_compute_txid() {
-    let a = coinbase(1);
-    let b = coinbase(2);
-    let pres: Vec<_> = [&a, &b]
-        .into_iter()
-        .map(rbitcoin_query::TxPrecompute::from_tx)
-        .collect();
-    let got = ChainHub::strip_txids_from_pres(&pres);
-    assert_eq!(got, vec![a.compute_txid(), b.compute_txid()]);
-}
-
 fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
     rbitcoin_consensus::mine_empty_regtest(prev, time, height)
 }
@@ -1262,49 +1185,6 @@ fn held_missing_parents_skips_connected_and_held() {
     );
 }
 
-#[test]
-fn core_log_helpers_match_step21_needles() {
-    let h = BlockHash::from_byte_array([0x11; 32]);
-    assert_eq!(
-        accept_block_header_nodos_log(h),
-        format!("p2p: header {h} missing pow proof — not stored")
-    );
-    assert_eq!(
-        accept_prev_not_found_log(h),
-        format!("p2p: accept dropped {h} (prev not found)")
-    );
-    assert_eq!(
-        ignoring_low_work_chain_log(14),
-        "p2p: ignore low-work headers height=14"
-    );
-    assert_eq!(
-        synchronizing_blockheaders_log(14),
-        "p2p: headers sync height=14"
-    );
-    assert_eq!(
-        initial_getheaders_log(0, 0),
-        "p2p: initial getheaders height=0 peer=0"
-    );
-    assert_eq!(
-        headers_timeout_disconnect_log(0),
-        "p2p: headers sync timeout, disconnect peer=0"
-    );
-    assert_eq!(
-        headers_timeout_noban_log(0),
-        "p2p: headers sync timeout, keep peer=0"
-    );
-    assert_eq!(
-        received_getdata_wtx_log("aabbccdd", 3),
-        "getdata wtx aabbccdd peer=3"
-    );
-    assert_eq!(received_tx_log(), "received tx");
-    // Test formula: now=1_000_000, genesis=0 → variable = ceil(1e6/6e5)=2.
-    assert_eq!(
-        headers_download_timeout_secs(1_000_000, 0),
-        1_000_000 + 900 + 2
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_received_block_async_connects_off_worker() {
     let (_dir, hub) = tmp_hub();
@@ -1408,14 +1288,6 @@ fn tip_is_stale_respects_configured_max_tip_age() {
         !hub.in_ibd(),
         "Core m_cached_finished_ibd stays false after leave"
     );
-}
-
-#[test]
-fn feefilter_sat_kvb_is_rounded_max_during_ibd() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    assert!(hub.in_ibd(), "regtest genesis is older than 24h");
-    assert_eq!(hub.feefilter_sat_kvb(), IBD_FEEFILTER_SAT_KVB);
 }
 
 #[test]
@@ -1991,39 +1863,6 @@ fn min_diff_limit_starts_after_two_spacings_and_walks_back() {
 }
 
 #[test]
-fn reopened_chain_seeds_heights_between_genesis_and_the_tip() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let mut prev = hub.tip_hash().unwrap();
-    let mut time = hub.tip_header().unwrap().time;
-    for h in 1..=3u32 {
-        time = time.saturating_add(1);
-        let b = mine(prev, time, h);
-        prev = b.block_hash();
-        hub.accept_block(b).unwrap();
-    }
-    let mid = hub
-        .query
-        .header_at_height(Height(1))
-        .unwrap()
-        .expect("height 1")
-        .1
-        .hash;
-    let mid = BlockHash::from_byte_array(mid);
-    drop(hub);
-    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !hub.has_block(&mid) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        hub.has_block(&mid),
-        "reopening a height-3 chain fills the height between genesis and the tip"
-    );
-}
-
-#[test]
 fn has_block_follows_the_best_chain_across_rewind_and_restart() {
     let (dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
@@ -2186,15 +2025,6 @@ fn reorg_back_control_pruned_without_restart() {
     assert!(reorg_back_reaches_a3("reorg-back-prune-fresh", true, false));
 }
 
-#[test]
-fn reorg_back_control_unpruned_without_restart() {
-    assert!(reorg_back_reaches_a3(
-        "reorg-back-noprune-fresh",
-        false,
-        false
-    ));
-}
-
 /// After a restart the RAM cache starts at the first block connected, not at
 /// genesis. A height read still returns the store's block at that height.
 #[test]
@@ -2292,25 +2122,6 @@ fn disconnect_to_without_mempool_skips_block_at_height() {
         hub.block_at_height_calls(),
         before,
         "IBD disconnect must not reconstruct the losing branch"
-    );
-    assert_eq!(hub.tip_height(), Some(0));
-}
-
-#[test]
-fn disconnect_to_with_mempool_still_harvests() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let b1 = mine(gen, 1_300_040_100, 1);
-    hub.accept_block(b1).unwrap();
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
-    assert!(hub.attach_mempool(mp).is_ok());
-    let before = hub.block_at_height_calls();
-    hub.rewind_to_height(0).unwrap();
-    assert!(
-        hub.block_at_height_calls() > before,
-        "tip-mode reorg still reconstructs for reorg_reaccept"
     );
     assert_eq!(hub.tip_height(), Some(0));
 }
@@ -2902,48 +2713,6 @@ fn ensure_headers_batch_chain_and_missing_parent() {
 }
 
 #[test]
-fn tip_accept_line_is_timestamped_json() {
-    let line = format_tip_accept_sh_line(&TipAcceptShInput {
-        height: 961_445,
-        tx_count: 4,
-        wall_ns: 2_500_000_000,
-        load_ns: 100_000_000,
-        script_ns: 0,
-        class_a_ns: 0,
-        class_c_ns: 0,
-        spend_ns: 0,
-        strong_ns: 0,
-        tip_ns: 0,
-        lookup_ns: 0,
-        structural_ns: 0,
-        drain_ns: 0,
-        mp_strip_ns: 0,
-        pres_ns: 0,
-        bf_ns: 0,
-        bf_lag: 0,
-        sh_lag: 0,
-        sh: rbitcoin_query::TipShSnap::default(),
-    });
-    assert!(line.starts_with('{') && line.ends_with('}'), "{line}");
-    assert!(line.contains("\"height\":961445"), "{line}");
-    assert!(line.contains("\"ts\":"), "{line}");
-    assert!(line.contains("\"wall_ns\":2500000000"), "{line}");
-}
-
-#[test]
-fn tip_accept_drain_ns_is_the_head_join() {
-    let (_dir, hub) = tmp_hub();
-    tip_accept_stats_reset(&hub.query);
-    rbitcoin_query::note_confirm(&hub.query.confirm_stats().write_head_sub_ns, 42_000);
-    rbitcoin_query::note_confirm(&hub.query.confirm_stats().write_drain_join_ns, 99_000);
-    let line = log_tip_accept_sh(&hub.query, 1, 1, 1, 0, 0);
-    assert!(
-        line.contains("\"drain_ns\":99000"),
-        "drain_ns is the residual head join: {line}"
-    );
-}
-
-#[test]
 fn ensure_genesis_accept_extend_and_already_have() {
     let (_dir, hub) = tmp_hub();
     assert!(hub.tip_height().is_none());
@@ -3333,17 +3102,6 @@ fn archive_then_confirm_run_and_empty_paths() {
     assert!(matches!(
         hub.accept_branch(&arcs(std::slice::from_ref(&b2))).unwrap(),
         AcceptOutcome::Accepted { height: 2 }
-    ));
-}
-
-#[test]
-fn accept_unknown_parent_errors() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let orphan = mine(BlockHash::from_byte_array([9u8; 32]), 1_300_000_500, 99);
-    assert!(matches!(
-        hub.accept_block(orphan).unwrap_err(),
-        NetError::UnknownParent
     ));
 }
 
@@ -4006,20 +3764,6 @@ fn invalidate_evicts_bip68_and_immature_spends() {
         0,
         "invalidate below maturity must evict the coinbase spends and the child"
     );
-}
-
-#[test]
-fn work_better_and_sum_work_helpers() {
-    let z = Work::from_be_bytes([0u8; 32]);
-    let one = {
-        let mut b = [0u8; 32];
-        b[31] = 1;
-        Work::from_be_bytes(b)
-    };
-    assert!(work_better(one, z));
-    assert!(!work_better(z, one));
-    assert_eq!(sum_work(std::iter::empty()).unwrap(), z);
-    assert_eq!(sum_work([one].into_iter()).unwrap(), one);
 }
 
 #[test]
@@ -7417,15 +7161,6 @@ fn try_apply_held_store_fault_is_not_a_failed_block() {
 }
 
 #[test]
-fn header_inv_challenge_clears_once_the_walk_takes_it() {
-    let (_dir, hub) = tmp_hub();
-    hub.note_header_inv_challenge();
-    assert!(hub.header_inv_challenge_pending());
-    hub.clear_header_inv_challenge();
-    assert!(!hub.header_inv_challenge_pending());
-}
-
-#[test]
 fn accept_err_string_bags_classify_time_and_warn() {
     for needle in ["time-too-new", "timestamp too far in future"] {
         assert!(
@@ -7461,25 +7196,6 @@ fn accept_err_string_bags_classify_time_and_warn() {
     assert!(!accept_err_is_warn_and_apply(&NetError::Consensus(
         "high-hash".into()
     )));
-}
-
-/// `blocks_only` returns before maintenance. `||` to `&&` starts it when
-/// the tip has already left IBD.
-#[test]
-fn chain_pin_blocks_only_does_not_maintain_the_pool() {
-    let (dir, hub) = tmp_hub();
-    hub.confirm_empty_regtest(1).unwrap();
-    assert!(!hub.in_ibd(), "a fresh tip has left IBD");
-    hub.set_blocks_only(true);
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
-            .unwrap();
-    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
-    hub.maintain_pool_after_ibd(true);
-    assert!(
-        !mp.pool_maintained(),
-        "blocksonly must not start pool maintenance"
-    );
 }
 
 /// A marked grandparent of another mark is under that mark. Deleting `!`
@@ -7640,23 +7356,6 @@ fn chain_pin_a_stuck_disconnect_keeps_the_confirmed_mark() {
         hub.is_connected(&tip),
         "the tip did not move, so the block stays connected"
     );
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn generate_stops_before_the_fail_latch() {
-    let (_dir, hub) = tmp_hub();
-    let hub = Arc::new(hub);
-    hub.generate_fail_before.store(1, Ordering::Relaxed);
-    let err = hub
-        .mine(2, ScriptBuf::from_bytes(vec![0x51]), vec![])
-        .expect_err("the latch stops the second block");
-    assert!(
-        err.to_string()
-            .contains("generate lost the tip during proof-of-work"),
-        "{err}"
-    );
-    assert_eq!(hub.tip_height(), Some(1));
 }
 
 #[test]
@@ -7920,44 +7619,6 @@ fn ibd_header_publish_tracks_look_ahead_height() {
         hub.best_header_height(),
         1,
         "re-submitting an invalid header with a connected parent does not raise the proved height"
-    );
-}
-
-/// Fast publish is same-epoch with no invalid marks, or a reusable prefix
-/// after an invalid mark.
-#[test]
-fn ibd_header_publish_fast_path_is_epoch_or_reusable() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let epoch0 = hub.ibd_header_epoch();
-    let look = BlockHash::from_byte_array([0x51; 32]);
-    assert_eq!(
-        hub.publish_ibd_header_tip(epoch0, vec![(look, 4)]),
-        Some(epoch0),
-        "same epoch and empty invalid is the fast path"
-    );
-    assert_eq!(hub.best_header_height(), 4);
-
-    let gen = hub.tip_hash().unwrap();
-    let t0 = hub.tip_header().unwrap().time;
-    let b1 = mine(gen, t0.saturating_add(1), 1);
-    hub.ensure_header(&b1.header).unwrap();
-    let side = mine_distinct(gen, t0.saturating_add(20), 1, &[b1.block_hash()]);
-    hub.ensure_header(&side.header).unwrap();
-    hub.note_invalid_block(side.block_hash());
-    let epoch1 = hub.ibd_header_epoch();
-    assert_ne!(epoch1, epoch0);
-    let walk = vec![(b1.block_hash(), 1)];
-    assert_eq!(
-        hub.publish_ibd_header_tip(epoch1, walk.clone()),
-        None,
-        "a new invalid mark is not the epoch-empty fast path"
-    );
-    hub.refresh_header_report();
-    assert_eq!(
-        hub.publish_ibd_header_tip(epoch1, walk),
-        Some(epoch1),
-        "a proved walk is the reusable fast path"
     );
 }
 

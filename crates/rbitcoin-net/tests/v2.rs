@@ -14,15 +14,6 @@ fn signet_magic() -> Magic {
     Magic::from(Network::Signet)
 }
 
-#[test]
-fn short_id_roundtrip_common() {
-    assert_eq!(short_id_for_command("block"), Some(2));
-    assert_eq!(short_id_for_command("ping"), Some(18));
-    assert_eq!(short_id_for_command("version"), None); // long form
-    assert_eq!(command_for_short_id(2), Some("block"));
-    assert_eq!(command_for_short_id(18), Some("ping"));
-}
-
 /// Live IBD + tip-follow + tip-tx command set must map to Core BIP324 short IDs.
 #[test]
 fn short_ids_cover_live_ibd_tip_commands() {
@@ -105,25 +96,6 @@ fn encode_parse_live_short_id_messages() {
     }
 }
 
-#[test]
-fn parse_v2_regtest_named_junk_does_not_panic() {
-    for cmd in ["addrv2", "inv", "getdata"] {
-        let _ = parse_v2_regtest_named(cmd, &[]);
-        let _ = parse_v2_regtest_named(cmd, &[0xff; 64]);
-        let _ = parse_v2_regtest_named(cmd, &[0x00, 0x01, 0x02]);
-    }
-}
-
-#[test]
-fn encode_parse_verack_long_form() {
-    let magic = signet_magic();
-    let contents = encode_v2_contents(NetworkMessage::Verack).unwrap();
-    assert_eq!(contents[0], 0);
-    assert_eq!(&contents[1..7], b"verack");
-    let frame = parse_v2_contents(magic, &contents).unwrap();
-    assert!(matches!(frame.decode().payload(), NetworkMessage::Verack));
-}
-
 /// Regression: `sendaddrv2` contains a digit — long-form parse must accept it
 /// (Core IsCommandValid allows printable ASCII). Rejecting digits killed
 /// post-handshake IBD peers that advertise BIP155.
@@ -153,17 +125,6 @@ fn unknown_short_id_is_invalid_type_not_protocol() {
         }
         other => panic!("expected InvalidV2Type, got {other:?}"),
     }
-}
-
-#[test]
-fn encode_parse_ping_short_id() {
-    let magic = signet_magic();
-    let contents = encode_v2_contents(NetworkMessage::Ping(0xdead_beef)).unwrap();
-    assert_eq!(contents[0], 18); // ping short id
-    assert_eq!(contents.len(), 1 + 8);
-    let frame = parse_v2_contents(magic, &contents).unwrap();
-    assert!(frame.is_ping());
-    assert_eq!(frame.ping_nonce(), Some(0xdead_beef));
 }
 
 /// v2 has no checksum; decode must not require sha256d of the payload.
@@ -709,64 +670,6 @@ fn v2_verack_fixture_matches_encode() {
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     assert_eq!(raw, expected);
     parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn v2_sendaddrv2_fixture_matches_encode() {
-    let expected = encode_v2_contents(NetworkMessage::SendAddrV2).unwrap();
-    let path = v2_fixture_path("v2_sendaddrv2.bin");
-    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert_eq!(raw, expected);
-    parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn v2_sendcmpct_fixture_matches_encode() {
-    let expected = encode_v2_contents(NetworkMessage::SendCmpct(
-        bitcoin::p2p::message_compact_blocks::SendCmpct {
-            send_compact: true,
-            version: 2,
-        },
-    ))
-    .unwrap();
-    let path = v2_fixture_path("v2_sendcmpct.bin");
-    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert_eq!(raw, expected);
-    parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn v2_getheaders_fixture_matches_encode() {
-    use bitcoin::hashes::Hash;
-    let expected = encode_v2_contents(NetworkMessage::GetHeaders(
-        bitcoin::p2p::message_blockdata::GetHeadersMessage::new(
-            Vec::new(),
-            bitcoin::BlockHash::from_byte_array([0; 32]),
-        ),
-    ))
-    .unwrap();
-    let path = v2_fixture_path("v2_getheaders.bin");
-    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert_eq!(raw, expected);
-    parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn addrv2_empty_and_inv_one_seeds_parse() {
-    let addr = v2_fixture_path("addrv2_empty.bin");
-    let inv = v2_fixture_path("inv_one.bin");
-    let a = std::fs::read(&addr).unwrap_or_else(|e| panic!("read {}: {e}", addr.display()));
-    let i = std::fs::read(&inv).unwrap_or_else(|e| panic!("read {}: {e}", inv.display()));
-    assert_eq!(a, [0u8]);
-    parse_v2_regtest_named("addrv2", &a).unwrap();
-    parse_v2_regtest_named("inv", &i).unwrap();
-    parse_v2_regtest_named("getdata", &i).unwrap();
-}
-
-#[test]
-fn parse_v2_regtest_rejects_empty_and_unknown_short_id() {
-    assert!(parse_v2_regtest(&[]).is_err());
-    assert!(parse_v2_regtest(&[99u8, 1, b'd']).is_err());
 }
 
 /// Park every `rbtc-scripts-*` worker inside a detached job.

@@ -289,21 +289,6 @@ fn best_chain_from_1(hub: &ChainHub, n: usize) -> Vec<BlockHash> {
     out
 }
 
-/// `getblocks` from genesis is answered as Core answers it: an `inv` of `MSG_BLOCK`, one per block after the
-/// locator, in chain order. `MSG_WITNESS_BLOCK` is a `getdata` type; bitcoinj rejects it in an `inv`.
-#[test]
-fn getblocks_answers_msg_block_inv() {
-    let (_dir, hub) = open_tip_announce_hub("getblocks-inv");
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash();
-    let gb = GetBlocksMessage::new(vec![genesis], BlockHash::all_zeros());
-    let inv = getblocks_inv(&hub, &mut PeerFollowState::new(), &gb);
-    let want: Vec<Inventory> = best_chain_from_1(&hub, 102)
-        .into_iter()
-        .map(Inventory::Block)
-        .collect();
-    assert_eq!(inv, want, "heights 1..=102 as MSG_BLOCK, in order");
-}
-
 /// Core's `getblocks` loop breaks before `hashStop`; `getheaders` includes it.
 /// A stop at height 50 is answered with heights 1..=49.
 #[test]

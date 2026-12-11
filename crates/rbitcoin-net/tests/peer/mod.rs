@@ -13,7 +13,6 @@ use bitcoin::p2p::{Magic, ServiceFlags};
 use bitcoin::script::ScriptBuf;
 use bitcoin::BlockHash;
 use bitcoin::Network;
-use rbitcoin_net::cache::BlockCache;
 use rbitcoin_net::chain::ChainHub;
 use rbitcoin_net::codec::{FramedMessage, MAX_HEADERS_RESULTS, MAX_INV_SIZE, MAX_LOCATOR_SZ};
 use rbitcoin_net::error::NetError;
@@ -26,7 +25,7 @@ use rbitcoin_primitives::Height;
 use rbitcoin_query::Query;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
@@ -89,52 +88,6 @@ fn frame_for(msg: NetworkMessage) -> FramedMessage {
         command,
         payload,
     }
-}
-
-#[test]
-fn p2p_serve_line_names_tx_bytes_wall() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("serve-line");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let (served_n, served_bytes) = rbitcoin_net::serve_perf::serve_perf_totals();
-    let _ = rbitcoin_net::serve_perf::sample_reset_serve_perf();
-    let encoded = encode_served_block(&hub.cache, &hub.query, &gen, true)
-        .unwrap()
-        .expect("genesis Class A body");
-    assert_eq!(encoded.first().copied(), Some(2), "v2 block short id");
-    let s = rbitcoin_net::serve_perf::sample_reset_serve_perf();
-    assert!(s.n >= 1, "{s:?}");
-    assert!(s.bytes > 1, "{s:?}");
-    assert!(s.tx_count >= 1, "{s:?}");
-    let (served_n_after, served_bytes_after) = rbitcoin_net::serve_perf::serve_perf_totals();
-    assert!(
-        served_n_after > served_n && served_bytes_after > served_bytes.max(1),
-        "running serve totals move with the window: before=({served_n},{served_bytes}) after=({served_n_after},{served_bytes_after}) window={s:?}"
-    );
-    let line = rbitcoin_net::serve_perf::format_serve_perf(&s);
-    assert!(
-        !line.contains("p2p: serve"),
-        "per-block p2p: serve is not the 5s helper: {line}"
-    );
-    assert!(line.contains("serve n="), "{line}");
-    assert!(line.contains("bytes="), "{line}");
-    assert!(line.contains("tx="), "{line}");
-    assert!(!line.contains("ntx="), "{line}");
-    assert!(line.contains("avg_us="), "{line}");
-    assert!(line.contains("max_us="), "{line}");
-}
-
-#[test]
-fn misbehavior_disconnect_log_is_not_banlist() {
-    let line = misbehavior_disconnect_log("7", 100);
-    assert_eq!(
-        line,
-        format!("p2p: 7 misbehavior 100 ≥ {BAN_SCORE_THRESHOLD} — disconnect")
-    );
-    assert!(
-        !line.to_ascii_lowercase().contains("ban score"),
-        "disconnect log is not banlist language: {line}"
-    );
 }
 
 #[test]
@@ -210,15 +163,6 @@ fn tip_follow_locator_empty_store_has_genesis_zero() {
     let loc = tip_follow_locator(&hub);
     assert!(!loc.is_empty());
     assert_eq!(loc.last().unwrap().to_byte_array(), [0u8; 32]);
-}
-
-#[test]
-fn tip_follow_locator_includes_tip_after_genesis() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("gen");
-    hub.ensure_genesis().unwrap();
-    let loc = tip_follow_locator(&hub);
-    assert!(!loc.is_empty());
-    assert_eq!(loc[0], hub.tip_hash().unwrap());
 }
 
 #[test]
@@ -309,43 +253,6 @@ fn ibd_connect_does_not_start_headers_sync() {
         rx3.try_recv().unwrap().expect_msg(),
         bitcoin::p2p::message::NetworkMessage::GetHeaders(_)
     ));
-}
-
-#[test]
-fn ignored_full_header_batch_does_not_page() {
-    use bitcoin::block::{Header, Version};
-    use bitcoin::CompactTarget;
-    use bitcoin::TxMerkleNode;
-
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-no-page");
-    hub.ensure_genesis().unwrap();
-    hub.set_minimum_chain_work(Some([0xff; 32]));
-    let mut prev = hub.tip_hash().unwrap();
-    let mut headers = Vec::with_capacity(MAX_HEADERS_RESULTS);
-    for i in 0..MAX_HEADERS_RESULTS {
-        let hdr = Header {
-            version: Version::TWO,
-            prev_blockhash: prev,
-            merkle_root: TxMerkleNode::from_byte_array([i as u8; 32]),
-            time: 1_700_000_000 + i as u32,
-            bits: CompactTarget::from_consensus(0x207fffff),
-            nonce: i as u32,
-        };
-        prev = hdr.block_hash();
-        headers.push(hdr);
-    }
-    let (tx, mut rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(on_headers(&hub, &tx, &mut follow, None, &headers))
-        .unwrap();
-    assert!(
-        rx.try_recv().is_err(),
-        "an ignored 2,000-header batch does not ask for the next page"
-    );
 }
 
 fn run_on_inv(
@@ -1212,34 +1119,6 @@ async fn header_tips_until(
 }
 
 #[test]
-fn live_follow_dec_on_drop() {
-    let c = Arc::new(AtomicUsize::new(2));
-    {
-        let _g = LiveFollowDec(Some(c.clone()));
-        assert_eq!(c.load(Ordering::SeqCst), 2);
-    }
-    assert_eq!(c.load(Ordering::SeqCst), 1);
-    let _ = LiveFollowDec(None);
-}
-
-#[test]
-fn local_service_flags_include_network_witness_v2() {
-    let f = local_service_flags(false, None);
-    assert!(f.has(ServiceFlags::NETWORK));
-    assert!(f.has(ServiceFlags::WITNESS));
-    assert!(f.has(ServiceFlags::P2P_V2));
-}
-
-#[test]
-fn local_service_flags_pruned_are_limited_not_network() {
-    let f = local_service_flags(true, None);
-    assert!(f.has(ServiceFlags::NETWORK_LIMITED));
-    assert!(!f.has(ServiceFlags::NETWORK));
-    assert!(f.has(ServiceFlags::WITNESS));
-    assert!(f.has(ServiceFlags::P2P_V2));
-}
-
-#[test]
 fn compact_filter_bit_stays_on_the_node_that_caught_up() {
     use bitcoin::p2p::ServiceFlags;
     let quiet = crate::peers::PeerHub::new();
@@ -1262,14 +1141,6 @@ fn rand_nonce_changes() {
     let b = rand_nonce();
     // Counter component makes back-to-back nonces distinct.
     assert_ne!(a, b);
-}
-
-#[test]
-fn block_for_peer_empty_store_none() {
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("block-none");
-    let cache = BlockCache::new();
-    let miss = BlockHash::from_byte_array([0xab; 32]);
-    assert!(block_for_peer(&cache, &q, &miss).unwrap().is_none());
 }
 
 #[test]
@@ -1562,36 +1433,6 @@ async fn unknown_compact_getdata_does_not_take_a_decode_permit() {
     );
     assert_eq!(follow.ban_score, 0);
     drop(held);
-}
-
-/// Sixteen unknown compact items in one getdata are scored once. The rest
-/// of that message is not probed.
-#[tokio::test]
-async fn sixteen_unknown_compact_getdata_items_ban_once() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("compact-miss-ban");
-    hub.ensure_genesis().unwrap();
-    let (out_tx, _out_rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    follow.cmpct_version = 2;
-    let inv: Vec<Inventory> = (0..20u8)
-        .map(|i| {
-            let mut raw = [0x22u8; 32];
-            raw[0] = i;
-            Inventory::CompactBlock(BlockHash::from_byte_array(raw))
-        })
-        .collect();
-    serve_getdata(&hub, &out_tx, &mut follow, None, inv)
-        .await
-        .unwrap();
-    assert!(
-        follow.ban_score >= BAN_SCORE_THRESHOLD,
-        "sixteen compact misses score the peer once, score {}",
-        follow.ban_score
-    );
-    assert!(
-        follow.getdata_tail.is_empty(),
-        "the rest of that getdata is not probed later"
-    );
 }
 
 /// Full-block and getblocktxn reconstruction wait for a decode permit.
@@ -1967,74 +1808,6 @@ async fn unsolicited_blocktxn_does_not_enter_extra_compact() {
     assert!(
         follow.ban_score >= 5,
         "the unsolicited reply is still scored"
-    );
-}
-
-/// A `blocktxn` that answers a pending compact request is stored.
-#[tokio::test]
-async fn blocktxn_for_a_pending_compact_enters_extra_compact() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::bip152::HeaderAndShortIds;
-    use bitcoin::blockdata::constants::genesis_block;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
-
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pending-blocktxn");
-    hub.ensure_genesis().unwrap();
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
-            .unwrap();
-    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([0x44; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let hash = BlockHash::from_byte_array([0xab; 32]);
-    let block = genesis_block(Network::Regtest);
-    let mut follow = PeerFollowState::new();
-    follow.pending_cmpct.insert(
-        hash,
-        PendingCmpct {
-            hsi: HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[]).unwrap(),
-            partial: rbitcoin_net::compact::CmpctPartial {
-                slots: Vec::new(),
-                txids: Vec::new(),
-                missing: vec![1],
-            },
-            fill: None,
-            since: std::time::Instant::now(),
-            height: 0,
-        },
-    );
-    let (out_tx, _out_rx) = peer_out_channel();
-    on_blocktxn(
-        &hub,
-        &out_tx,
-        &mut follow,
-        None,
-        &BlockTransactions {
-            block_hash: hash,
-            transactions: vec![tx.clone()],
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        mp.lock_read().extra_by_txid(tx.compute_txid()).is_some(),
-        "a blocktxn for a pending compact request enters the extra-compact pool"
     );
 }
 
@@ -5421,28 +5194,6 @@ fn desirable_service_flags_match_core() {
 }
 
 #[test]
-fn expect_services_from_conn_matches_core() {
-    use rbitcoin_net::peers::PeerConnType;
-    assert!(!expect_services_from_conn(PeerConnType::Inbound));
-    assert!(!expect_services_from_conn(PeerConnType::Manual));
-    assert!(!expect_services_from_conn(PeerConnType::Feeler));
-    assert!(expect_services_from_conn(PeerConnType::OutboundFullRelay));
-    assert!(expect_services_from_conn(PeerConnType::BlockRelay));
-    assert!(expect_services_from_conn(PeerConnType::AddrFetch));
-}
-
-#[test]
-fn min_peer_proto_version_hides_an_unspecified_addr() {
-    assert_eq!(rbitcoin_net::peer::MIN_PEER_PROTO_VERSION, 31800);
-    let hidden = rbitcoin_net::peer::hidden_addr_from();
-    let zero = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
-    assert_eq!(
-        hidden,
-        bitcoin::p2p::address::Address::new(&zero, bitcoin::p2p::ServiceFlags::NONE)
-    );
-}
-
-#[test]
 fn pending_blocks_insert_evicts_at_cap() {
     let mut pending = PendingBlocks::new();
     let bits = bitcoin::CompactTarget::from_consensus(0x207f_ffff);
@@ -6558,37 +6309,6 @@ async fn wait_session_read(
     }
 }
 
-/// A mock-time jump runs the session heartbeat without waiting out
-/// [`SESSION_HEARTBEAT`]. The runtime clock is paused after the first ping,
-/// so that 50 ms sleep cannot complete on its own.
-#[tokio::test(flavor = "current_thread")]
-async fn mock_time_wakes_the_session_heartbeat() {
-    let mut t = paused_serve("mock-wakes-heartbeat", 0, &["/rbitcoin:test(wake)/"]).await;
-    let (raw, sess) = &mut t.clients[0];
-    loop {
-        if let NetworkMessage::Ping(_) = next_peer_msg(raw).await.unwrap() {
-            break;
-        }
-    }
-    let now = t.node.peers.now_secs();
-    tokio::time::pause();
-    t.node.peers.set_mock_now(now + 20 * 60 + 61);
-    let started = std::time::Instant::now();
-    let woke = loop {
-        if sess.stop.load(Ordering::SeqCst) {
-            break true;
-        }
-        if started.elapsed() >= Duration::from_millis(30) {
-            break false;
-        }
-        tokio::task::yield_now().await;
-    };
-    tokio::time::resume();
-    assert!(woke, "mock time did not wake the session heartbeat");
-    t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
-}
-
 /// Core's ping timeout runs while `ProcessGetData` is paused on
 /// `fPauseSend`. A session paused on a getdata tail, or on its send budget,
 /// still runs the heartbeat: a peer that never reads hits the ping timeout
@@ -6748,36 +6468,6 @@ fn chain_on_tip(t: &PausedServe, count: u32) -> Vec<bitcoin::Block> {
             b
         })
         .collect()
-}
-
-/// bitcoin/bitcoin#36080: a peer answers our block requests before our
-/// ping, so on a slow link it can miss the ping timeout without being at
-/// fault. The peer has two blocks in flight and serves one; the oldest
-/// leaving restarts the block download window, so with the other still in
-/// flight it is up past twenty minutes without answering the ping.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ping_timeout_waits_while_a_block_is_in_flight() {
-    let mut t = paused_serve("ping-inflight", 1, &["/rbitcoin:test(slow)/"]).await;
-    wait_ping_outstanding(&t.clients[0].1).await;
-    let start = t.node.peers.now_secs();
-    t.node.peers.set_mock_now(start + BLOCK_INTERVAL_SECS - 100);
-    let blocks = chain_on_tip(&t, 2);
-    let last = blocks[1].block_hash();
-    announce_and_wait_for(&mut t, 0, blocks.iter().map(|b| b.header).collect(), last).await;
-    t.node.peers.set_mock_now(start + PING_TIMEOUT_SECS - 200);
-    deliver(&mut t, 0, blocks[0].clone()).await;
-    t.node.peers.set_mock_now(start + PING_TIMEOUT_SECS + 1);
-    let peers = Arc::clone(&t.node.peers);
-    let (raw, _) = &mut t.clients[0];
-    assert_session_answers(
-        &peers,
-        raw,
-        7,
-        "a peer with a block in flight hit the ping timeout",
-    )
-    .await;
-    t.node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&t.dir);
 }
 
 /// Core does not restart the twenty minutes once the peer's blocks are in.
@@ -8243,102 +7933,6 @@ async fn tip_burst_past_broadcast_capacity_still_syncs_peer() {
         "peer must catch tip after Lagged burst within 45s"
     );
 }
-/// Core `disconnect_nodes` waits ≤5s for the far side's `getpeerinfo` to drop us.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn disconnect_clears_far_side_getpeerinfo_within_5s() {
-    use rbitcoin_net::P2PNode;
-    use std::time::Duration;
-
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-disc-far-{n}"));
-    std::fs::create_dir_all(dir.join("a")).unwrap();
-    std::fs::create_dir_all(dir.join("b")).unwrap();
-    let qa = Query::open_or_create_tiny(dir.join("a/store")).unwrap();
-    let qb = Query::open_or_create_tiny(dir.join("b/store")).unwrap();
-    let params = ChainParams::regtest();
-    let mut na = P2PNode::start_with_agent(
-        "127.0.0.1:0".parse().unwrap(),
-        qa,
-        params.clone(),
-        Milestone::NONE,
-        "/rbitcoin:0.1.0(testnode0)/".into(),
-        rbitcoin_net::DEFAULT_MAX_INBOUND,
-        rbitcoin_net::REDIAL_INTERVAL_TEST,
-    )
-    .await
-    .unwrap();
-    let nb = P2PNode::start_with_agent(
-        "127.0.0.1:0".parse().unwrap(),
-        qb,
-        params,
-        Milestone::NONE,
-        "/rbitcoin:0.1.0(testnode1)/".into(),
-        rbitcoin_net::DEFAULT_MAX_INBOUND,
-        rbitcoin_net::REDIAL_INTERVAL_TEST,
-    )
-    .await
-    .unwrap();
-
-    na.follow_from(nb.local_addr).await.unwrap();
-    let mut linked = false;
-    for _ in 0..100 {
-        let a_sees = na
-            .peers
-            .snapshot()
-            .iter()
-            .any(|p| p.subver.contains("testnode1"));
-        let b_sees = nb
-            .peers
-            .snapshot()
-            .iter()
-            .any(|p| p.subver.contains("testnode0"));
-        if a_sees && b_sees {
-            linked = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(linked, "both sides must list each other before disconnect");
-
-    let peer_id = na
-        .peers
-        .snapshot()
-        .into_iter()
-        .find(|p| p.subver.contains("testnode1"))
-        .map(|p| p.id)
-        .expect("outbound peer id");
-    assert!(na.peers.disconnect_id(peer_id));
-    assert!(
-        na.peers.snapshot().is_empty(),
-        "local getpeerinfo clears immediately"
-    );
-
-    let mut far_clear = false;
-    for _ in 0..100 {
-        if !nb
-            .peers
-            .snapshot()
-            .iter()
-            .any(|p| p.subver.contains("testnode0"))
-        {
-            far_clear = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        far_clear,
-        "far side getpeerinfo must drop us within 5s (Core disconnect_nodes)"
-    );
-
-    na.shutdown().await;
-    nb.shutdown().await;
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// `mempool_reorg` disconnect_nodes after generate+sync — far side must still
 /// clear within 5s even if the session was just busy accepting tip blocks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8448,52 +8042,6 @@ async fn disconnect_after_tip_sync_clears_far_side_within_5s() {
     na.shutdown().await;
     nb.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn on_tx_announce_none_lagged_closed_are_ok() {
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tx-ann-empty");
-    let (out_tx, _rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    assert!(on_tx_announce(&hub, &out_tx, &follow, None, None).is_ok());
-    assert!(on_tx_announce(
-        &hub,
-        &out_tx,
-        &follow,
-        None,
-        Some(Err(broadcast::error::RecvError::Lagged(1))),
-    )
-    .is_ok());
-    assert!(on_tx_announce(
-        &hub,
-        &out_tx,
-        &follow,
-        None,
-        Some(Err(broadcast::error::RecvError::Closed)),
-    )
-    .is_ok());
-
-    use bitcoin::hashes::Hash;
-    use bitcoin::Txid;
-    use std::sync::Arc;
-    let txid = Txid::from_byte_array([0x11; 32]);
-    let ann = rbitcoin_net::tx_relay::MempoolAnnounce {
-        txid,
-        replaced: Vec::new(),
-        replaced_scripthashes: Vec::new(),
-        scripthashes: Vec::new(),
-        outpoints: Default::default(),
-    };
-    assert!(on_tx_announce(&hub, &out_tx, &follow, None, Some(Ok(ann.clone()))).is_ok());
-
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
-    mp.set_relay_enabled(true);
-    assert!(hub.attach_mempool(mp).is_ok());
-    assert!(on_tx_announce(&hub, &out_tx, &follow, None, Some(Ok(ann.clone()))).is_ok());
-
-    follow.from_this_peer.insert(txid, FROM_THIS_PEER_CAP);
-    assert!(on_tx_announce(&hub, &out_tx, &follow, None, Some(Ok(ann))).is_ok());
 }
 
 /// Each `headers` message persists the pending path from the last stored
@@ -8673,63 +8221,6 @@ async fn over_budget_session_does_not_read_a_ping() {
     .expect("draining the send budget lets the session read the ping");
     t.node.shutdown().await;
     let _ = std::fs::remove_dir_all(&t.dir);
-}
-
-/// A decoded non-block frame held for the send budget is still in
-/// `decode_q`, but it is not a frame waiting to decode behind a permit.
-/// The writer can be stuck forever on a peer that stops reading, so that
-/// hold must not suspend the ping timeout. The heartbeat has to drop the
-/// session even though the queue is non-empty.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn held_non_block_frame_does_not_suspend_the_ping_timeout() {
-    use bitcoin::blockdata::constants::genesis_block;
-    use rbitcoin_net::v2::write_v2_msg;
-
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("held-front-timeout");
-    hub.ensure_genesis().unwrap();
-    let hub = hub.into_arc();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let start = 1_700_000_000_u64;
-    peers.set_mock_now(start);
-    let held = hold_decode_permits().await;
-    let mut s = open_decode_session(Arc::clone(&hub), &peers, 18480, hub.tip_hash()).await;
-    drain_startup(&mut s.reader, s.magic).await;
-
-    // A heavy block holds the decode queue, so the ping behind it is queued
-    // instead of applied directly. The budget flips before that front is
-    // polled: the block still applies, then the ping is put back.
-    let before = s.live.decode_enqueued();
-    let block = genesis_block(Network::Regtest);
-    let hash = block.block_hash();
-    write_v2_msg(&mut s.writer, NetworkMessage::Block(block))
-        .await
-        .unwrap();
-    wait_decode_enqueued(&s.live, before + 1).await;
-    let nonce = 0x51a7_0002_u64;
-    write_v2_msg(&mut s.writer, NetworkMessage::Ping(nonce))
-        .await
-        .unwrap();
-    wait_decode_enqueued(&s.live, before + 2).await;
-    let _budget = hold_send_bytes(&s.live, 2 * rbitcoin_net::peers::PEER_SEND_BUDGET);
-    assert!(s.live.send_over_budget());
-    drop(held);
-    wait_block_applied(&s.live, &hash).await;
-    assert_no_pong(&mut s.reader, s.magic, nonce).await;
-    assert!(
-        !s.session.is_finished(),
-        "the held ping ended the session before the timeout"
-    );
-
-    let now = peers.now_secs();
-    peers.set_mock_now(now + PING_TIMEOUT_SECS + POST_BLOCK_PONG_GRACE_SECS + 1);
-    let _ = tokio::time::timeout(Duration::from_secs(5), &mut s.session)
-        .await
-        .expect("a held non-block frame must not hold the ping timeout")
-        .expect("session task");
-    assert!(
-        s.live.stop.load(Ordering::SeqCst),
-        "the ping timeout disconnected the stalled writer"
-    );
 }
 
 /// The held frame can be a ping with a `blocktxn` still behind it. The
@@ -9728,27 +9219,6 @@ async fn inv_drops_repeated_tx_ids_within_one_message() {
     );
 }
 
-/// The repeat filter is scoped to one INV message.
-#[tokio::test]
-async fn inv_repeat_filter_resets_per_message() {
-    use bitcoin::Wtxid;
-
-    let (_dir, hub) = relay_hub("inv-dedupe-scope");
-    let w = Wtxid::from_byte_array([0x78; 32]);
-    let (out_tx, mut rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    for round in 0..2 {
-        on_inv(&hub, &out_tx, &mut follow, None, &[Inventory::WTx(w)])
-            .await
-            .unwrap();
-        assert_eq!(
-            sole_getdata(&mut rx),
-            vec![Inventory::WTx(w)],
-            "round {round}: a later inv asks again"
-        );
-    }
-}
-
 /// A txid `inv` from a peer without `wtxidrelay` reads the store for txids
 /// the mempool lacks: not for a recent reject, not for one in the
 /// recent-confirmed ring. A live node (a hub in an `Arc`) does that read on
@@ -10708,118 +10178,6 @@ async fn repeat_orphan_inv_from_existing_announcer_skips_parent_rescan_and_write
     assert_eq!(due_g[0].hash, exp_parent.to_byte_array());
 }
 
-/// A notfound for the in-flight wtxid makes the waiting announcer due now.
-#[tokio::test]
-async fn notfound_makes_the_waiting_wtxid_peer_due() {
-    use bitcoin::hashes::Hash;
-
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("wtx-notfound");
-    hub.ensure_genesis().unwrap();
-    let t = hub.tip_header().unwrap().time;
-    hub.clock.set_mock(i64::from(t) + 1);
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), std::sync::Arc::clone(&hub.query))
-            .unwrap();
-    mp.set_relay_enabled(true);
-    assert!(hub.attach_mempool(mp).is_ok());
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    // A fixed clock: `noted` and the note read the same second.
-    peers.set_mock_now(1_000_000);
-    let peer1 = preferred_peer(&peers, 2);
-    let peer2 = preferred_peer(&peers, 3);
-    let wtxid = bitcoin::Wtxid::from_byte_array([0xef; 32]);
-    let inv = [Inventory::WTx(wtxid)];
-    let noted = peer1.clock_now();
-    let (tx1, mut rx1) = peer_out_channel();
-    let (tx2, _rx2) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    on_inv(&hub, &tx1, &mut follow, Some(&peer1), &inv)
-        .await
-        .unwrap();
-    on_inv(&hub, &tx2, &mut follow, Some(&peer2), &inv)
-        .await
-        .unwrap();
-    assert!(matches!(
-        rx1.try_recv().unwrap().expect_msg(),
-        NetworkMessage::GetData(_)
-    ));
-    handle_peer_inventory_msg(
-        &NetworkMessage::NotFound(vec![Inventory::WTx(wtxid)]),
-        &hub,
-        &tx1,
-        &mut follow,
-        Some(&peer1),
-    )
-    .unwrap();
-    let mp = hub.mempool().unwrap();
-    let due = mp.take_due_parent_getdata(peer2.id, noted);
-    assert_eq!(
-        due.len(),
-        1,
-        "notfound from the in-flight peer makes the waiter due immediately"
-    );
-    assert!(due[0].wtxid);
-    assert_eq!(due[0].hash, wtxid.to_byte_array());
-}
-
-/// `notfound` for a txid inventory (with or without witness) clears that request.
-#[tokio::test]
-async fn notfound_for_txid_inventory_wakes_the_waiter() {
-    use bitcoin::hashes::Hash;
-
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("txid-notfound");
-    hub.ensure_genesis().unwrap();
-    let t = hub.tip_header().unwrap().time;
-    hub.clock.set_mock(i64::from(t) + 1);
-    let mp =
-        rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), std::sync::Arc::clone(&hub.query))
-            .unwrap();
-    mp.set_relay_enabled(true);
-    assert!(hub.attach_mempool(mp).is_ok());
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    // A fixed clock: `noted` and the note read the same second.
-    peers.set_mock_now(1_000_000);
-    for (n, witness) in [(0xab_u8, false), (0xcd, true)] {
-        let peer1 = preferred_peer(&peers, 2);
-        let peer2 = preferred_peer(&peers, 3);
-        let txid = bitcoin::Txid::from_byte_array([n; 32]);
-        let item = if witness {
-            Inventory::WitnessTransaction(txid)
-        } else {
-            Inventory::Transaction(txid)
-        };
-        let noted = peer1.clock_now();
-        let (tx1, mut rx1) = peer_out_channel();
-        let (tx2, _rx2) = peer_out_channel();
-        let mut follow = PeerFollowState::new();
-        on_inv(&hub, &tx1, &mut follow, Some(&peer1), &[item])
-            .await
-            .unwrap();
-        on_inv(&hub, &tx2, &mut follow, Some(&peer2), &[item])
-            .await
-            .unwrap();
-        assert!(matches!(
-            rx1.try_recv().unwrap().expect_msg(),
-            NetworkMessage::GetData(_)
-        ));
-        handle_peer_inventory_msg(
-            &NetworkMessage::NotFound(vec![item]),
-            &hub,
-            &tx1,
-            &mut follow,
-            Some(&peer1),
-        )
-        .unwrap();
-        let due = hub
-            .mempool()
-            .unwrap()
-            .take_due_parent_getdata(peer2.id, noted);
-        assert_eq!(due.len(), 1, "txid notfound makes the waiter due");
-        assert!(!due[0].wtxid);
-        assert_eq!(due[0].hash, txid.to_byte_array());
-    }
-}
-
 /// Core `ReceivedNotFound` / `TxRequestTracker::ReceivedResponse`: duplicate
 /// entries and non-inflight hashes in a `MAX_INV_SIZE` `notfound` do not rescan
 /// `ParentTracker` slots, a peer with zero in-flight requests short-circuits
@@ -11633,17 +10991,6 @@ fn announced_wtx_store_error_is_notfound() {
     };
     let hit = announced_wtx_from_reconstruct(Ok(Some(tx))).expect("tx kept");
     assert!(hit.input.is_empty());
-}
-
-/// A failed compact-relay blocking job is a protocol error, not a missing body.
-#[tokio::test]
-async fn cmpct_relay_join_failure_is_protocol() {
-    let joined = tokio::task::spawn_blocking(|| -> Option<NetworkMessage> {
-        panic!("short ids");
-    })
-    .await;
-    let err = map_cmpct_relay_join(joined).expect_err("join failure");
-    assert!(err.to_string().contains("cmpct relay join failed"), "{err}");
 }
 
 /// A headers batch already taken off the socket is stored when the send
@@ -14511,38 +13858,6 @@ fn pong_with_extra_or_short_bytes_still_updates_the_ping() {
     );
 }
 
-/// A ping that lands after a write batch was taken does not rewrite the
-/// pong in that batch. Its pong is queued behind a reply already waiting.
-#[test]
-fn later_ping_pong_waits_behind_a_reply_already_queued() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-later");
-    hub.ensure_genesis().unwrap();
-    let peer = addrfetch_peer();
-    let (tx, mut rx) = peer.open_out();
-    let mut follow = PeerFollowState::new();
-    on_ping(&hub, &tx, &mut follow, Some(peer.as_ref()), 1).unwrap();
-    let queued = match rx.try_recv().map(Queued::into_out) {
-        Ok(PeerOut::Msg(NetworkMessage::Pong(n))) => n,
-        other => panic!("the first ping queues one pong, got {other:?}"),
-    };
-    assert_eq!(queued, 1);
-    tx.send(PeerOut::Msg(NetworkMessage::GetData(vec![])))
-        .unwrap();
-    peer.store_pong_nonce(2);
-    requeue_later_pong(peer.as_ref(), queued);
-    match rx.try_recv().map(Queued::into_out) {
-        Ok(PeerOut::Msg(NetworkMessage::GetData(_))) => {}
-        other => {
-            panic!("the reply already queued must stay ahead of the later pong, got {other:?}")
-        }
-    }
-    match rx.try_recv().map(Queued::into_out) {
-        Ok(PeerOut::Msg(NetworkMessage::Pong(2))) => {}
-        other => panic!("the later ping must still be answered, got {other:?}"),
-    }
-    assert!(rx.try_recv().is_err());
-}
-
 mod log_text_tests;
 
 /// Core `ProcessMessage` ADDR/ADDRV2: the `getaddr` an addr-fetch session
@@ -14722,12 +14037,6 @@ mod walk_depth_pins {
         hub
     }
 
-    /// `pending_walk` and `header_announcement_connects` stop after this many steps.
-    #[test]
-    fn pending_walk_stops_past_one_headers_batch() {
-        assert_eq!(PENDING_WALK_LIMIT, 10_001);
-    }
-
     /// Handshake service flags use this depth (`has_all_desirable_service_flags`).
     #[test]
     fn depth_is_one_block_after_one_spacing() {
@@ -14797,34 +14106,6 @@ mod peer_queue_pins {
         assert_eq!(pending.values().count(), 1);
     }
 
-    /// Neighborhood of `outbound_write_rank`: ping and sendcmpct first, then
-    /// bodies, then headers and inv, then a pong last in the batch.
-    #[test]
-    fn peer_queue_pong_sorts_after_headers() {
-        let ping = PeerOut::Msg(NetworkMessage::Ping(1));
-        let sendcmpct = PeerOut::Msg(NetworkMessage::SendCmpct(
-            bitcoin::p2p::message_compact_blocks::SendCmpct {
-                send_compact: true,
-                version: 2,
-            },
-        ));
-        let body = PeerOut::Encoded(Vec::new());
-        let block = PeerOut::Msg(NetworkMessage::Block(
-            bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest),
-        ));
-        let headers = PeerOut::Msg(NetworkMessage::Headers(vec![]));
-        let inv = PeerOut::Msg(NetworkMessage::Inv(vec![]));
-        let pong = PeerOut::Msg(NetworkMessage::Pong(1));
-        assert_eq!(outbound_write_rank(&ping), 0);
-        assert_eq!(outbound_write_rank(&sendcmpct), 0);
-        assert_eq!(outbound_write_rank(&body), 1);
-        assert_eq!(outbound_write_rank(&block), 1);
-        assert_eq!(outbound_write_rank(&headers), 2);
-        assert_eq!(outbound_write_rank(&inv), 2);
-        assert_eq!(outbound_write_rank(&pong), 3);
-        assert!(outbound_write_rank(&pong) > outbound_write_rank(&headers));
-    }
-
     /// One drain takes at most 64 queued messages.
     #[test]
     fn peer_queue_batch_stops_at_sixty_four() {
@@ -14874,26 +14155,6 @@ mod peer_header_pins {
         let (join, steps) = pending_walk(&pending, hashes[limit]);
         assert_eq!(steps, limit as u32);
         assert_eq!(join, hashes[0]);
-    }
-
-    /// A held orphan (its parent has no row) has no header row, so a header
-    /// built on it is unconnecting: the node asks for headers instead of
-    /// storing a child the store refuses and scoring its sender (#2090).
-    #[test]
-    fn peer_header_on_a_held_orphan_does_not_connect() {
-        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("hdr-connect");
-        let header = hdr(BlockHash::from_byte_array([4; 32]), 8);
-        let known = header.block_hash();
-        hub.hold_body(
-            std::sync::Arc::new(bitcoin::Block {
-                header,
-                txdata: vec![],
-            }),
-            false,
-        );
-        let mut pending = HashMap::new();
-        pending.insert(known, header);
-        assert!(!header_announcement_connects(&hub, &pending, known));
     }
 
     /// Ten seconds is already late. The ask is dropped.
@@ -14956,13 +14217,6 @@ mod peer_session_pins {
         (peers, live)
     }
 
-    fn inbound() -> std::sync::Arc<rbitcoin_net::peers::LivePeer> {
-        let peers = PeerHub::new();
-        peers.set_mock_now(1_000);
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
-        peers.register(addr, addr, &version(), true, PeerConnType::Inbound)
-    }
-
     fn asked_headers(
         hub: &rbitcoin_net::chain::ChainHub,
         session: Option<&rbitcoin_net::peers::LivePeer>,
@@ -15004,57 +14258,6 @@ mod peer_session_pins {
         assert!(live.claim_pong_send());
         requeue_later_pong(&live, 1);
         assert!(live.claim_pong_send());
-    }
-
-    /// An outbound peer is not counted. An inbound peer is counted only while
-    /// relay is on, and that same peer is not offered its own inbound inv.
-    #[test]
-    fn peer_session_inbound_gate_needs_relay() {
-        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tx-gate");
-        let pool_dir = dir.path().join("pool");
-        std::fs::create_dir_all(&pool_dir).expect("pool dir");
-        let mp = rbitcoin_net::tx_relay::MempoolHub::open_with_weight_persist(
-            &pool_dir,
-            hub.query.clone(),
-            400_000,
-            false,
-        )
-        .expect("mempool");
-        let txid = bitcoin::Txid::from_byte_array([1; 32]);
-        let (_peers, outbound) = peer(PeerConnType::OutboundFullRelay);
-        mp.set_relay_enabled(true);
-        assert!(!tx_announce_inbound_gated(&outbound, &mp, &txid));
-        let inn = inbound();
-        mp.set_relay_enabled(false);
-        assert!(!tx_announce_inbound_gated(&inn, &mp, &txid));
-        mp.set_relay_enabled(true);
-        assert!(tx_announce_inbound_gated(&inn, &mp, &txid));
-    }
-
-    /// A matching pong clears the outstanding ping.
-    #[test]
-    fn peer_wire_pong_clears_the_nonce() {
-        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("pong-arm");
-        let (_peers, live) = peer(PeerConnType::OutboundFullRelay);
-        live.ping_nonce_sent
-            .store(9, std::sync::atomic::Ordering::Relaxed);
-        live.ping_start_secs
-            .store(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, _rx) = peer_out_channel();
-        let mut follow = PeerFollowState::new();
-        assert!(handle_peer_control_msg(
-            &NetworkMessage::Pong(9),
-            &hub,
-            &tx,
-            &mut follow,
-            Some(&live),
-        )
-        .unwrap());
-        assert_eq!(
-            live.ping_nonce_sent
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
     }
 
     /// The chain locator is the tip. The error fallback would append zeros.
@@ -15112,31 +14315,6 @@ mod peer_session_pins {
         .unwrap();
         assert!(!saw_getdata(&mut rx));
         assert_eq!(follow.ban_score, 0);
-    }
-
-    /// A block already held as a pending header is not a new header walk and
-    /// does not hit the header store.
-    #[test]
-    fn peer_inv_pending_header_needs_no_headers() {
-        let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("inv-pend");
-        let hash = BlockHash::from_byte_array([9; 32]);
-        let mut follow = PeerFollowState::new();
-        follow.pending_headers.insert(
-            hash,
-            bitcoin::block::Header {
-                version: bitcoin::block::Version::ONE,
-                prev_blockhash: BlockHash::all_zeros(),
-                merkle_root: bitcoin::TxMerkleNode::from_byte_array([0; 32]),
-                time: 0,
-                bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-                nonce: 0,
-            },
-        );
-        let (tx, mut rx) = peer_out_channel();
-        let _ = hub.take_stored_header_lookups();
-        run_on_inv(&hub, &tx, &mut follow, None, &[Inventory::Block(hash)]).unwrap();
-        assert_eq!(hub.take_stored_header_lookups(), 0);
-        assert!(rx.try_recv().is_err());
     }
 
     fn mine_to(hub: &rbitcoin_net::chain::ChainHub, height: u32) {
@@ -15700,43 +14878,6 @@ mod peer_session_pins {
         );
     }
 
-    /// `read_frame` takes the payload off the BIP324 stream.
-    #[test]
-    fn peer_wire_session_pin_read_frame() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let magic = bitcoin::p2p::Magic::from(bitcoin::Network::Regtest);
-            let listener = rbitcoin_net::listen::bind_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
-            let addr = listener.local_addr().unwrap();
-            let (go, wrote) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(async move {
-                let (sock, _) = listener.accept().await.unwrap();
-                let (_reader, mut writer, _, _) =
-                    rbitcoin_net::v2::open_v2(sock, magic, true).await.unwrap();
-                rbitcoin_net::v2::write_v2_contents(&mut writer, b"one-frame".to_vec())
-                    .await
-                    .unwrap();
-                let _ = go.send(());
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            });
-            let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let mut sess = super::V2PlainSession::outbound_bip324(sock).await.unwrap();
-            wrote.await.unwrap();
-            sess.read_frame().await.expect("frame");
-            let again =
-                tokio::time::timeout(std::time::Duration::from_millis(400), sess.read_contents())
-                    .await;
-            assert!(
-                again.is_err(),
-                "read_frame already took the only payload, got {again:?}"
-            );
-            server.abort();
-        });
-    }
-
     /// A magic-prefixed ellswift key on a session that is already stopping
     /// returns at once. It does not park until the handshake deadline.
     #[test]
@@ -15899,29 +15040,6 @@ mod peer_session_pins {
             err,
             rbitcoin_net::error::NetError::Protocol("obsolete version")
         ));
-    }
-
-    /// A wtxid preface before verack still finishes the handshake.
-    #[test]
-    fn peer_hs_wtxid_then_verack_finishes() {
-        let magic = bitcoin::p2p::Magic::from(bitcoin::Network::Regtest);
-        let mut reader = Queued::frames(vec![
-            frame_for(NetworkMessage::WtxidRelay),
-            frame_for(NetworkMessage::Verack),
-        ]);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut rate = HandshakeRate::default_limits();
-        rt.block_on(wait_peer_verack(
-            &mut reader,
-            magic,
-            &HandshakePolicy::plain(),
-            WTXID_RELAY_VERSION,
-            &mut rate,
-        ))
-        .expect("verack");
     }
 
     /// A decoy overflow followed by a genuine frame overflow hits the

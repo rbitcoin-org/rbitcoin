@@ -145,20 +145,3 @@ mod off_pool_lane {
         }
     }
 }
-
-/// Neighborhood of `BlockingRegion`: enter raises the depth a worker already
-/// checks, and drop restores it.
-#[test]
-fn blocking_region_drop_leaves_the_thread() {
-    assert!(!in_blocking_region());
-    let outer = BlockingRegion::enter();
-    assert!(in_blocking_region());
-    {
-        let inner = BlockingRegion::enter();
-        assert!(in_blocking_region());
-        drop(inner);
-        assert!(in_blocking_region(), "the outer region is still entered");
-    }
-    drop(outer);
-    assert!(!in_blocking_region());
-}

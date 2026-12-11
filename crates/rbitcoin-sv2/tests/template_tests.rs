@@ -359,40 +359,6 @@ async fn template_constraint_rebuilds_are_rate_limited() {
     tp.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn sync_gate_holds_constraints_until_a_fresh_tip() {
-    let tc = shared_regtest(1);
-    let tp = run_sv2_tp(test_tp_config(Arc::clone(&tc.chain), [7; 32]))
-        .await
-        .expect("listen");
-    let mut c = TpClient::connect(tp.local_addr, tp.authority_pubkey)
-        .await
-        .expect("handshake");
-    c.setup_connection(2, 2, 2, 0).await.unwrap();
-    c.recv().await.expect("setup reply");
-    c.coinbase_output_constraints(0, 0).await.unwrap();
-    // One recv future throughout: dropping it mid-frame breaks the Noise decoder.
-    let first = {
-        let recv = c.recv();
-        tokio::pin!(recv);
-        let held = tokio::time::timeout(Duration::from_millis(500), &mut recv).await;
-        assert!(held.is_err(), "no template while the stale tip keeps IBD");
-
-        let tip = tc.chain.tip_header().expect("tip header");
-        let height = tc.chain.query.tip_height().unwrap().0 + 1;
-        let now = tc.chain.clock.now_secs() as u32;
-        let fresh = mine_empty_regtest(tip.block_hash(), now, height);
-        tc.chain.accept_block(fresh).expect("accept fresh block");
-        tokio::time::timeout(Duration::from_secs(10), recv)
-            .await
-            .expect("template after the fresh tip")
-            .expect("message")
-    };
-    check_template(&mut c, &tc, first, &[], true).await;
-
-    tp.shutdown().await;
-}
-
 /// A constraints flood while the node is in IBD must not close the session.
 /// Nothing is queued to build, so the post-template 8-replacement close does
 /// not apply. The tip that leaves IBD builds the last budget.

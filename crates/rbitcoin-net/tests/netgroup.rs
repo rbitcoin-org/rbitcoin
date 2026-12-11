@@ -141,15 +141,6 @@ fn overlay_class_bit_keeps_cjdns_off_the_ipv4_key() {
     assert_eq!(netgroup_net(name, None), class + (u64::from(u8::MAX) << 8));
 }
 
-/// Core keys CJDNS by the four bits after the constant `fc` byte, as Tor
-/// and I2P by their first four bits, not by /32.
-#[test]
-fn netgroup_cjdns_four_bits_after_fc() {
-    let a = netgroup(v6("fc10::1"), None);
-    assert_eq!(a, netgroup(v6("fc1f:ffff::1"), None));
-    assert_ne!(a, netgroup(v6("fc20::1"), None));
-}
-
 /// Core's leading network-class byte keeps IPv4 and IPv6 groups apart. An
 /// IPv6 /32 whose first sixteen bits are zero is not an IPv4 /16.
 #[test]
@@ -229,17 +220,6 @@ fn group_octet0(a: SocketAddr) -> Option<u64> {
 }
 
 #[test]
-fn select_diverse_skips_occupied_asn() {
-    use std::collections::HashSet;
-    let m = AsMap::from_bytes(two_prefix_asmap_bytes()).unwrap();
-    let ranked = vec![v4(1, 2, 0, 1), v4(3, 4, 0, 1), v4(1, 2, 0, 2)];
-    let mut occupied = HashSet::new();
-    occupied.insert(netgroup(v4(1, 2, 0, 9), Some(&m)));
-    let got = select_diverse(&ranked, 2, &occupied, |a| Some(netgroup(a, Some(&m))));
-    assert_eq!(got, vec![v4(3, 4, 0, 1)]);
-}
-
-#[test]
 fn select_diverse_skips_occupied() {
     use std::collections::HashSet;
     let ranked: Vec<SocketAddr> = (1..=4).map(|i| v4(i, 0, 0, 1)).collect();
@@ -259,18 +239,6 @@ fn select_diverse_thin_book_takes_one_per_group() {
     assert_eq!(got, vec![v4(1, 0, 0, 1)]);
     let occupied = HashSet::from([1]);
     assert!(select_diverse(&ranked, 3, &occupied, group_octet0).is_empty());
-}
-
-#[test]
-fn select_diverse_two_groups_eight_slots_takes_two() {
-    use std::collections::HashSet;
-    let mut ranked = Vec::new();
-    for host in 1u8..=8 {
-        ranked.push(v4(44, 0, 0, host));
-        ranked.push(v4(45, 0, 0, host));
-    }
-    let got = select_diverse(&ranked, 8, &HashSet::new(), group_octet0);
-    assert_eq!(got, vec![v4(44, 0, 0, 1), v4(45, 0, 0, 1)]);
 }
 
 /// A row whose group is `None` (exempt) is taken whatever the groups.

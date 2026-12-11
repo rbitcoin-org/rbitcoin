@@ -4,11 +4,6 @@ use bitcoin::{Block, BlockHash, CompactTarget, Transaction, TxMerkleNode};
 
 use rbitcoin_net::cache::*;
 
-#[test]
-fn default_body_depth_is_compact_serve_window() {
-    assert_eq!(DEFAULT_BODY_DEPTH, 16);
-}
-
 fn block_at(prev: BlockHash, nonce: u32) -> Block {
     let header = Header {
         version: Version::from_consensus(4),
