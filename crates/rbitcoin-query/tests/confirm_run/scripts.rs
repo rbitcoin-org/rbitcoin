@@ -7,9 +7,10 @@ use rbitcoin_consensus::{
 };
 use rbitcoin_query::confirm_run::index::{apply_index_job, BlockWork, IndexJob};
 use rbitcoin_query::confirm_run::scripts::{
-    apply_script, drive_try_start, DriveStart, Inflight, SCRIPT_WAVES_MAX,
+    apply_script, drive_try_start, take_script_jobs, DriveStart, Inflight, ScriptWork,
+    SCRIPT_WAVES_MAX,
 };
-use rbitcoin_query::confirm_run::{LoadedBatch, ScriptPreverified};
+use rbitcoin_query::confirm_run::{LoadedBatch, Prepared, ScriptPreverified};
 use rbitcoin_query::{BatchParents, ConfirmStats, ParentPinView};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -47,8 +48,14 @@ fn empty_tx() -> bitcoin::Transaction {
     }
 }
 
-fn held_script_wave() -> rbitcoin_consensus::script_pool::OwnedWave<ScriptCheckJob> {
-    let job = || ScriptCheckJob::new(Vec::new(), empty_tx(), ScriptVerifyFlags::unconfirmed());
+fn held_script_wave() -> rbitcoin_consensus::script_pool::OwnedWave<ScriptWork> {
+    let job = || {
+        ScriptWork::Tx(ScriptCheckJob::new(
+            Vec::new(),
+            empty_tx(),
+            ScriptVerifyFlags::unconfirmed(),
+        ))
+    };
     start_for_each_owned_held(vec![job(), job()], apply_script, false)
         .expect("held script")
         .expect("wave")
@@ -168,4 +175,61 @@ fn inflight_is_complete_requires_both_waves() {
         "an open index wave keeps the batch open"
     );
     index_open.index_wave = None;
+}
+
+/// A job that spends `n_in` `OP_TRUE` outputs, with `OP_0` at `bad`.
+fn spend_job(n_in: usize, bad: Option<usize>) -> ScriptCheckJob {
+    let prevouts = (0..n_in)
+        .map(|i| bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![if bad == Some(i) {
+                0x00
+            } else {
+                0x51
+            }]),
+        })
+        .collect();
+    let mut tx = empty_tx();
+    tx.input = vec![bitcoin::TxIn::default(); n_in];
+    ScriptCheckJob::new(
+        prevouts,
+        tx,
+        ScriptVerifyFlags::buried(true, true, true, true, true),
+    )
+}
+
+/// A transaction with more than four inputs becomes one item per run of
+/// four. The runs cover every input: a bad input fails exactly the item
+/// that holds it. `script_jobs` still counts transactions.
+#[test]
+fn a_large_transaction_is_checked_in_runs_that_cover_every_input() {
+    for bad in 0..9 {
+        let mut prepared = vec![Prepared {
+            height: rbitcoin_primitives::Height(7),
+            header_fk: rbitcoin_primitives::Fk(7),
+            tx_fks: Vec::new(),
+            jobs: vec![spend_job(4, None), spend_job(9, Some(bad))],
+            spends: Vec::new(),
+            fees: 0,
+            check_scripts: true,
+            time: 0,
+            bits: bitcoin::CompactTarget::from_consensus(0),
+            hash: [0; 32],
+            txids: Vec::new(),
+            prev_mtp: 0,
+        }];
+        let stats = ConfirmStats::default();
+        let (work, heights) = take_script_jobs(&mut prepared, &ScriptPreverified::new(), &stats);
+
+        assert_eq!(heights, vec![7; 4], "one whole job and three runs");
+        assert!(
+            matches!(work[0], ScriptWork::Tx(_)),
+            "four inputs stay whole"
+        );
+        assert_eq!(stats.script_jobs.load(Ordering::Relaxed), 2);
+        let failed: Vec<bool> = work.iter().map(|w| apply_script(w).is_err()).collect();
+        let mut want = vec![false; 4];
+        want[1 + bad / 4] = true;
+        assert_eq!(failed, want, "bad input {bad}");
+    }
 }

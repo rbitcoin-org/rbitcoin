@@ -58,16 +58,36 @@ pub fn verify_job_all_inputs(job: &ScriptCheckJob) -> Result<(), ConsensusError>
         return Ok(());
     };
     let (value0, script0) = job.prevout_parts(first)?;
+    let tap_spent = crypto::TapSpentHashes::default();
     if !pure_anyone_can_spend(tx, first, script0) {
-        return verify_loaded_inputs_from(job, tx, first, value0, script0, inputs);
+        return verify_loaded_inputs_from(job, tx, first, value0, script0, inputs, &tap_spent);
     }
     for i in inputs {
         let (_, script) = job.prevout_parts(i)?;
         if !pure_anyone_can_spend(tx, i, script) {
-            return verify_loaded_inputs(job, tx);
+            return verify_job_inputs(job, 0..tx.input.len(), &tap_spent);
         }
     }
     Ok(())
+}
+
+/// Verify the inputs in `range`, clamped to the transaction's inputs.
+///
+/// A transaction checked in runs on several threads calls this once per run
+/// and shares `tap_spent`, so the spent outputs are hashed once. Every input
+/// in the range runs. The pure anyone-can-spend shortcut is a decision about
+/// the whole transaction, and a run does not see the other runs.
+pub(crate) fn verify_job_inputs(
+    job: &ScriptCheckJob,
+    range: std::ops::Range<usize>,
+    tap_spent: &crypto::TapSpentHashes,
+) -> Result<(), ConsensusError> {
+    let mut inputs = job.inputs().skip(range.start).take(range.len());
+    let Some(first) = inputs.next() else {
+        return Ok(());
+    };
+    let (value0, script0) = job.prevout_parts(first)?;
+    verify_loaded_inputs_from(job, &job.tx, first, value0, script0, inputs, tap_spent)
 }
 
 /// Empty scriptSig, empty witness, and `OP_TRUE` scriptPubKey.
@@ -88,15 +108,6 @@ fn midstate_row(job: &ScriptCheckJob) -> Result<&crate::TxScriptPrecompute, Cons
     }
 }
 
-fn verify_loaded_inputs(job: &ScriptCheckJob, tx: &Transaction) -> Result<(), ConsensusError> {
-    let mut inputs = job.inputs();
-    let Some(first) = inputs.next() else {
-        return Ok(());
-    };
-    let (value0, script0) = job.prevout_parts(first)?;
-    verify_loaded_inputs_from(job, tx, first, value0, script0, inputs)
-}
-
 fn verify_loaded_inputs_from(
     job: &ScriptCheckJob,
     tx: &Transaction,
@@ -104,17 +115,17 @@ fn verify_loaded_inputs_from(
     value0: u64,
     script0: &[u8],
     rest: impl Iterator<Item = crate::block::InputIndex>,
+    tap_spent: &crypto::TapSpentHashes,
 ) -> Result<(), ConsensusError> {
     let mut cache = None;
     let pre = midstate_row(job)?;
-    let tap_spent = crypto::TapSpentHashes::default();
     verify_input(
         job,
         first,
         tx,
         &mut cache,
         pre,
-        &tap_spent,
+        tap_spent,
         Amount::from_sat(value0),
         script0,
     )
@@ -127,7 +138,7 @@ fn verify_loaded_inputs_from(
             tx,
             &mut cache,
             pre,
-            &tap_spent,
+            tap_spent,
             Amount::from_sat(value),
             script,
         )
@@ -656,8 +667,10 @@ pub mod crypto {
     /// taproot signature check that commits to the spent outputs.
     ///
     /// Hashes borrowed script bytes from the job. Does not build `TxOut`.
+    /// Runs of one transaction on several threads share it. Two that race
+    /// both hash and keep the same value.
     #[derive(Default)]
-    pub struct TapSpentHashes(std::cell::OnceCell<[[u8; 32]; 2]>);
+    pub struct TapSpentHashes(std::sync::OnceLock<[[u8; 32]; 2]>);
 
     impl TapSpentHashes {
         #[doc(hidden)]
