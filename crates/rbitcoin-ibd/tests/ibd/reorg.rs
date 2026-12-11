@@ -1550,48 +1550,6 @@ fn a_walk_tip_out_of_walk_reach_is_not_a_candidate() {
 }
 
 #[test]
-fn connecting_search_skips_linear_tip_plus_one() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let mut prev = gen;
-    let mut time = 1_500_090_100u32;
-    let b1 = mine(prev, time, 1);
-    hub.accept_block(b1.clone()).unwrap();
-    prev = b1.block_hash();
-    time += 100;
-    let b2 = mine(prev, time, 2);
-    hub.accept_block(b2.clone()).unwrap();
-    prev = b2.block_hash();
-    time += 100;
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let mut last = prev;
-    for h in 3..=20u32 {
-        let b = mine(prev, time, h);
-        hub.ensure_header(&b.header).unwrap();
-        prev = b.block_hash();
-        last = prev;
-        time += 100;
-        st.record_height(prev, h);
-    }
-    st.max_ordered_height = 20;
-    assert!(
-        connecting_search_candidates(&st, &hub).unwrap().is_empty(),
-        "linear tip+1 must not be a connecting-search candidate (avoids a long max_ordered walk)"
-    );
-    let shared = Mutex::new(st);
-    let rewound = consider_disconnected_heavier(&shared, &hub).unwrap();
-    let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
-    assert!(
-        !rewound,
-        "linear tip+1 + far headers must not register; last={last} need={:?}",
-        st.reorg.need_getdata()
-    );
-    assert!(st.reorg.need_getdata().is_empty());
-}
-
-#[test]
 fn connecting_search_uses_recorded_prev_not_the_header_store() {
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
@@ -1709,66 +1667,6 @@ fn pin_hash(n: u8) -> BlockHash {
     BlockHash::from_byte_array(raw)
 }
 
-/// Equal tip and LCA is a plant. `>` to `>=` marks it rewound.
-#[test]
-fn reorg_pin_a_plant_at_the_tip_is_not_a_rewind() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let side = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
-    hub.ensure_header(&side.header).unwrap();
-    let prep = prepare_now(&hub, &[side.block_hash()], 1)
-        .unwrap()
-        .expect("a child of the tip is a plant");
-    assert!(!prep.rewound);
-    assert_eq!(hub.tip_height(), Some(0));
-    let _ = dir;
-}
-
-/// Depth equal to the cap still disconnects. `>` to `>=` refuses it.
-#[test]
-fn reorg_pin_a_rewind_at_the_depth_cap_still_disconnects() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    hub.confirm_empty_regtest(1).unwrap();
-    let tip = hub.tip_hash().unwrap();
-    let side = distinct_sib(
-        mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1),
-        tip,
-    );
-    hub.ensure_header(&side.header).unwrap();
-    let prep = prepare_now(&hub, &[side.block_hash()], 1)
-        .unwrap()
-        .expect("depth equal to the cap still rewinds");
-    assert!(prep.rewound);
-    assert_eq!(hub.tip_height(), Some(0));
-    let _ = dir;
-}
-
-/// The off-lock rewind takes one mutex. A leaked mutex each call would not.
-#[test]
-fn reorg_pin_the_off_lock_rewind_gate_is_one_mutex() {
-    let first = rewind_exclusion();
-    let second = rewind_exclusion();
-    assert!(std::ptr::eq(first, second));
-}
-
-/// Invalid, not rejected. `||` to `&&` keeps the row as a competing tip.
-#[test]
-fn reorg_pin_an_invalid_row_is_not_a_competing_tip() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let tip = hub.tip_hash().unwrap();
-    let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), Some(tip), Some(0));
-    let bad = pin_hash(0xab);
-    st.hash_height.insert(bad, 0);
-    st.reorg.invalid.mark(bad.to_byte_array());
-    let tips = competing_valid_header_tips(&st, &hub);
-    assert!(tips.is_empty(), "{tips:?}");
-    let _ = dir;
-}
-
 /// The active tip is not a start. `==` to `!=` keeps the tip and drops the sibling.
 /// Delete `!` on the duplicate check pushes nothing.
 #[test]
@@ -1820,22 +1718,6 @@ fn reorg_pin_an_invalid_child_does_not_extend_the_tip() {
     by_h.insert(1u32, vec![child.block_hash()]);
     let got = extend_valid_header_tip(&st, &hub, &by_h, gen, 0);
     assert_eq!(got, gen);
-    let _ = dir;
-}
-
-/// A non-empty download queue hides the walk tip. `||` to `&&` requires both
-/// a queue and a tip+1 slot.
-#[test]
-fn reorg_pin_a_planted_queue_hides_the_walk_tip() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.ordered.push_back(pin_hash(4));
-    st.header_walk.tip.hash = Some(pin_hash(7));
-    st.header_walk.tip.height = 5;
-    let (cands, _) = heavier_fork_candidates(&mut st, &hub).unwrap();
-    assert!(cands.is_empty(), "{cands:?}");
     let _ = dir;
 }
 

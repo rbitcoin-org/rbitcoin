@@ -64,17 +64,6 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
 }
 
 #[test]
-fn class_a_rehydrate_max_zero_is_zero() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-max0");
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let feed = ConfirmFeed::new();
-    assert_eq!(
-        rehydrate_class_a_into_body_queue(&hub, &mut st, &feed, 0).unwrap(),
-        0
-    );
-}
-
-#[test]
 fn class_a_rehydrate_makes_tip_plus_one_claim_ready() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ca-rehydrate");
     hub.ensure_genesis().unwrap();

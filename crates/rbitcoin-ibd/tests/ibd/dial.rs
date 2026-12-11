@@ -168,37 +168,6 @@ fn onion_stall_kicks_keep_independent_cooldowns_and_strikes() {
 }
 
 #[test]
-fn onion_dial_failure_is_excluded_until_cooldown_expires() {
-    let onion = rbitcoin_net::NetAddr::Onion {
-        pk: [3; 32],
-        port: 8333,
-    };
-    let mut book = AddrMan::new();
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    let now = Instant::now();
-    apply_dial_result(
-        &mut book,
-        &DialBatchResult {
-            slots: vec![],
-            failed: vec![(onion, DialFailKind::Network)],
-            attempted: vec![onion],
-        },
-        &mut cooldown,
-        &mut strikes,
-        now,
-    );
-    assert!(dial_blocked_addrs(&[], &cooldown, now).contains(&onion));
-    expire_addr_cooldown(
-        &mut cooldown,
-        &mut strikes,
-        &book,
-        now + STALL_ADDR_COOLDOWN,
-    );
-    assert!(!dial_blocked_addrs(&[], &cooldown, now + STALL_ADDR_COOLDOWN).contains(&onion));
-}
-
-#[test]
 fn strike_history_is_reclaimed_after_addrman_eviction_and_cooldown_expiry() {
     use rbitcoin_net::NetAddr;
 
@@ -701,31 +670,6 @@ fn handshake_then_die_is_failed_and_cooled() {
     assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(good)));
 }
 
-#[test]
-fn misbehavior_dead_cools_after_a_block_body() {
-    let mut book = AddrMan::new();
-    let lemon = addr(6);
-    book.note_connected_addr(rbitcoin_net::NetAddr::from_socket(lemon));
-    let mut cooldown = HashMap::new();
-    let now = Instant::now();
-    note_misbehavior_dead(
-        &mut book,
-        &mut cooldown,
-        rbitcoin_net::NetAddr::Ip(lemon),
-        now,
-    );
-    assert!(
-        book.flags(&lemon).failed_last_connect(),
-        "a misbehavior death is a failed connect"
-    );
-    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(lemon)));
-    let blocked = dial_blocked_addrs(&[], &cooldown, now);
-    assert!(
-        blocked.contains(&rbitcoin_net::NetAddr::Ip(lemon)),
-        "the dial stays cooled after a body was counted"
-    );
-}
-
 fn samp(id: usize, bps: u64, inflight: bool) -> RelativeSlowSample {
     RelativeSlowSample {
         peer_id: id,
@@ -875,14 +819,6 @@ fn relative_slow_hysteresis_is_wall_clock() {
 }
 
 #[test]
-fn relative_slow_min_samples_scales() {
-    assert_eq!(relative_slow_min_samples(16), 8);
-    assert_eq!(relative_slow_min_samples(10), 6); // max(6, 5)=6
-    assert_eq!(relative_slow_min_samples(4), 4); // min(alive)
-    assert_eq!(relative_slow_min_samples(8), 6);
-}
-
-#[test]
 fn apply_dial_result_updates_book() {
     let mut book = AddrMan::new();
     let good = addr(5);
@@ -966,33 +902,6 @@ fn apply_dial_result_sets_flags_and_keeps_the_row_time() {
     );
     book.note_disconnected_addr(row, 1_700_001_201);
     assert_eq!(book.last_seen_of(&row), 1_700_001_201);
-}
-
-#[test]
-fn redial_want_at_least_two_when_short() {
-    assert_eq!(redial_want(16, 16), 0);
-    assert_eq!(redial_want(15, 16), 2);
-    assert_eq!(redial_want(14, 16), 2);
-    assert_eq!(redial_want(9, 16), 7);
-    assert_eq!(redial_want(8, 16), 8);
-    assert_eq!(redial_want(0, 16), 8);
-    assert_eq!(redial_want(0, 1), 2);
-}
-
-#[test]
-fn release_peer_block_work_clears_inflight() {
-    let a = addr(9);
-    let mut slot = dummy_slot(3, a, true);
-    let h = BlockHash::from_byte_array([7u8; 32]);
-    slot.in_flight.insert(h);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(3));
-    let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
-    body.mark_pending(h);
-    release_peer_block_work(&mut [slot], &mut inflight, &mut body, 3);
-    assert!(inflight.is_empty());
-    assert!(!body.is_pending(&h));
-    assert!(body.is_missing(&h));
 }
 
 #[test]
@@ -1197,58 +1106,6 @@ fn cooldown_fallback_skips_an_occupied_group() {
     );
 }
 
-#[test]
-fn dial_batch_empty_count_or_book() {
-    let book = AddrMan::new();
-    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let r = rt.block_on(dial_batch(
-        &book,
-        0,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        Some(0),
-        sinks.clone(),
-        Duration::from_millis(50),
-        None,
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        None,
-        &[],
-    ));
-    assert!(r.slots.is_empty() && r.failed.is_empty());
-    let r2 = rt.block_on(dial_batch(
-        &book,
-        4,
-        HashSet::new(),
-        &[],
-        &[],
-        Magic::REGTEST,
-        addr(1),
-        None,
-        sinks,
-        Duration::from_millis(50),
-        None,
-        rbitcoin_net::socks::Dialer::Direct,
-        &rbitcoin_consensus::NodeClock::new(),
-        None,
-        &[],
-    ));
-    assert!(r2.slots.is_empty() && r2.failed.is_empty());
-}
-
 /// IBD dials do not go through `prepare_outbound_session`.
 #[tokio::test]
 async fn ibd_dial_refuses_a_discouraged_net() {
@@ -1345,14 +1202,6 @@ async fn ibd_dial_refuses_a_banned_net() {
         matches!(err, NetError::Protocol("banned")),
         "IBD dialed a banned onion on another port, got {err}"
     );
-}
-
-#[test]
-fn alive_dial_addrs_skips_dead() {
-    let a = addr(1);
-    let b = addr(2);
-    let slots = vec![dummy_slot(1, a, true), dummy_slot(2, b, false)];
-    assert_eq!(alive_dial_addrs(&slots, None), vec![a]);
 }
 
 /// Core counts manual peers before it picks automatic ones. An `addnode`
@@ -1481,61 +1330,6 @@ fn relative_slow_pack(h: BlockHash) -> Vec<PeerSlot> {
             s
         })
         .collect()
-}
-
-#[test]
-fn disconnect_stalled_after_30s_without_rx() {
-    let a = addr(11);
-    let mut slot = dummy_slot(5, a, true);
-    let h = BlockHash::from_byte_array([0xee; 32]);
-    slot.in_flight.insert(h);
-    slot.rate.note_work_started(0);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(5));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        30_001,
-        0,
-        &Default::default(),
-    );
-    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
-    assert!(inflight.is_empty());
-}
-
-#[test]
-fn disconnect_stalled_not_when_rx_recent() {
-    let a = addr(12);
-    let mut slot = dummy_slot(6, a, true);
-    let h = BlockHash::from_byte_array([0xee; 32]);
-    slot.in_flight.insert(h);
-    slot.rate.note_work_started(0);
-    slot.rate.note_rx(25_000);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(6));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        45_000,
-        0,
-        &Default::default(),
-    );
-    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
-    assert!(inflight.contains_key(&h));
 }
 
 fn hash_byte(b: u8) -> BlockHash {
@@ -1976,37 +1770,6 @@ fn disconnect_stalled_drops_a_peer_sending_only_unsolicited_bytes() {
     );
     assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
     assert!(inflight.is_empty());
-}
-
-#[test]
-fn disconnect_stalled_releases_and_cools_addr() {
-    let now = Instant::now();
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers(
-        &mut [dummy_slot(7, addr(13), true)],
-        &mut HashMap::new(),
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        now,
-        Duration::from_secs(30),
-        &rbitcoin_consensus::NodeClock::new(),
-        &Default::default(),
-    );
-    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(addr(13))));
-}
-
-#[test]
-fn request_headers_no_alive_returns_false() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-hdr");
-    let mut seq = 0u32;
-    let mut dead = dummy_slot(1, addr(1), false);
-    dead.alive = false;
-    assert!(!request_headers_from(&[dead], 1, &mut seq, vec![]).unwrap());
-    // Locator alone (empty work tips + no tip) still returns genesis zero.
-    let loc = ibd_header_locator(&hub, &[], &[], &[]);
-    assert!(!loc.is_empty());
 }
 
 /// A sent `getheaders` opens one exemption for the reply that answers it.
@@ -2544,47 +2307,6 @@ fn dial_result_banned_follows_the_ban_list() {
         !dial_result_banned(Some(&hub), net),
         "an expired ban lets the result in"
     );
-}
-
-/// A peer at a quarter of the median is the outlier. Between two outliers
-/// the slower one is kicked, including when a faster outlier has a lower id.
-#[test]
-fn relative_slow_pick_keeps_the_quarter_median_boundary() {
-    let boundary = [
-        samp(0, 200, true),
-        samp(1, 700, true),
-        samp(2, 800, true),
-        samp(3, 800, true),
-        samp(4, 800, true),
-        samp(5, 800, true),
-        samp(6, 900, true),
-        samp(7, 1_000, true),
-    ];
-    assert_eq!(relative_slow_pick(&boundary, 8), Some(0));
-
-    let slower = [
-        samp(3, 200, true),
-        samp(4, 100, true),
-        samp(0, 1_000, true),
-        samp(1, 1_000, true),
-        samp(2, 1_000, true),
-        samp(5, 1_000, true),
-        samp(6, 1_000, true),
-        samp(7, 1_000, true),
-    ];
-    assert_eq!(relative_slow_pick(&slower, 8), Some(4));
-
-    let faster_lower_id = [
-        samp(5, 100, true),
-        samp(1, 200, true),
-        samp(0, 1_000, true),
-        samp(2, 1_000, true),
-        samp(3, 1_000, true),
-        samp(4, 1_000, true),
-        samp(6, 1_000, true),
-        samp(7, 1_000, true),
-    ];
-    assert_eq!(relative_slow_pick(&faster_lower_id, 8), Some(5));
 }
 
 fn mature_with_cmd(

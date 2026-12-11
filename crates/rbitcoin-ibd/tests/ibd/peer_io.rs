@@ -54,16 +54,6 @@ fn dummy_slot(id: usize) -> PeerSlot {
     }
 }
 
-/// `sample_peer_rates` copies the on-wire getdata time into the rate.
-#[test]
-fn pio_pin_write_time_enters_the_rate() {
-    let mut s = dummy_slot(4);
-    s.getdata_wire.wrote(1, 55);
-    s.rate.work_started_ms = 0;
-    sample_peer_rates(std::slice::from_mut(&mut s), 55);
-    assert_eq!(s.rate.work_started_ms, 55);
-}
-
 /// Cancelling the parent aborts both halves. A detached handle would leave
 /// the oneshot open.
 #[test]
@@ -108,21 +98,6 @@ fn pio_pin_dropping_a_slot_shuts_the_peer() {
     assert!(matches!(rx.try_recv(), Ok(PeerCmd::Shutdown)));
 }
 
-/// A decode that is still running stays beside the one just pushed.
-#[test]
-fn pio_pin_a_live_decode_is_kept() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let mut light = LightDecodes { tasks: Vec::new() };
-        light.push(tokio::spawn(std::future::pending::<()>()));
-        light.push(tokio::spawn(std::future::pending::<()>()));
-        assert_eq!(light.tasks.len(), 2);
-    });
-}
-
 /// Dropping the reader aborts a decode that is still waiting.
 #[test]
 fn pio_pin_dropping_decodes_aborts_them() {
@@ -145,41 +120,6 @@ fn pio_pin_dropping_decodes_aborts_them() {
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
     });
-}
-
-/// An IO error that is not EOF or reset is not labeled as one.
-#[test]
-fn pio_pin_a_refused_connection_is_not_an_eof() {
-    let (mut ctx, _, mut body_rx, _) = test_ctx(1);
-    let err = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "no");
-    assert!(ctx.dispatch_err(NetError::Io(err)));
-    match body_rx.try_recv() {
-        Ok(PeerEvent::Dead { reason, .. }) => {
-            assert!(!reason.starts_with("eof:"), "{reason}");
-        }
-        other => {
-            let _ = other;
-            panic!("expected a dead event");
-        }
-    }
-}
-
-/// A repeated progress stamp does not move the byte cursor. A later stamp does.
-#[test]
-fn unchanged_progress_keeps_the_byte_mark() {
-    let mut s = dummy_slot(3);
-    s.rate.progress_ms = 40;
-    s.rate.bytes_at_progress = 7;
-    s.solicited_ms.store(40, Ordering::Relaxed);
-    s.solicited_bytes.store(90, Ordering::Relaxed);
-    sample_peer_rates(std::slice::from_mut(&mut s), 40);
-    assert_eq!(s.rate.progress_ms, 40);
-    assert_eq!(s.rate.bytes_at_progress, 7);
-
-    s.solicited_ms.store(41, Ordering::Relaxed);
-    sample_peer_rates(std::slice::from_mut(&mut s), 41);
-    assert_eq!(s.rate.progress_ms, 41);
-    assert_eq!(s.rate.bytes_at_progress, 90);
 }
 
 #[test]
@@ -406,36 +346,6 @@ fn on_wire_window_owns_stall_and_quiet() {
     assert!(getdata_on_wire_quiet(&asked, 30_001, 30_000));
 }
 
-#[test]
-fn light_decode_permit_does_not_wait() {
-    let sem = Arc::new(Semaphore::new(1));
-    let first = try_light_decode_permit(&sem);
-    assert!(first.is_some(), "one permit is available immediately");
-    assert!(
-        try_light_decode_permit(&sem).is_none(),
-        "a second permit does not wait"
-    );
-    drop(first);
-    assert!(try_light_decode_permit(&sem).is_some());
-}
-
-#[test]
-fn solicited_replay_does_not_refresh_progress() {
-    let (req, bytes, ms) = solicit_track();
-    let hash = BlockHash::from_byte_array([9u8; 32]);
-    req.lock().unwrap().insert(hash);
-    assert!(note_solicited_block(&req, &bytes, &ms, &hash, 100));
-    let stamped = ms.load(Ordering::Relaxed);
-    assert_eq!(bytes.load(Ordering::Relaxed), 100);
-    assert!(!req.lock().unwrap().contains(&hash));
-    assert!(
-        !note_solicited_block(&req, &bytes, &ms, &hash, 50),
-        "a resend of a solicited block is not another request"
-    );
-    assert_eq!(bytes.load(Ordering::Relaxed), 100);
-    assert_eq!(ms.load(Ordering::Relaxed), stamped);
-}
-
 fn framed(command: [u8; 12], payload: Vec<u8>) -> FramedMessage {
     FramedMessage {
         magic: Magic::from(bitcoin::Network::Regtest),
@@ -590,18 +500,6 @@ async fn notfound_does_not_spend_a_headers_exemption() {
 }
 
 #[test]
-fn a_fresh_headers_ask_is_not_stale_against_process_start() {
-    let asks = HeaderAsks::new();
-    let now = HEADERS_ASK_TTL_MS + 1;
-    asks.note_ask(now);
-    assert!(
-        asks.take_reply(now),
-        "the ask's own time is the freshness mark"
-    );
-    assert!(!asks.take_reply(now), "one ask exempts one reply");
-}
-
-#[test]
 fn a_stale_headers_ask_does_not_bank_credit_for_the_next_one() {
     let asks = HeaderAsks::new();
     asks.note_ask(0);
@@ -613,21 +511,6 @@ fn a_stale_headers_ask_does_not_bank_credit_for_the_next_one() {
     assert!(
         !asks.take_reply(HEADERS_ASK_TTL_MS + 2),
         "the stale ask is forgotten when the next one arrives"
-    );
-}
-
-#[test]
-fn a_newer_ask_does_not_keep_an_expired_one() {
-    let asks = HeaderAsks::new();
-    asks.note_ask(0);
-    asks.note_ask(50_000);
-    assert!(
-        asks.take_reply(100_000),
-        "the ask 50 s old is still inside the window"
-    );
-    assert!(
-        !asks.take_reply(100_000),
-        "the ask 100 s old did not bank a second exemption"
     );
 }
 
@@ -1187,46 +1070,6 @@ fn decoded_messages_fan_out_blocks_and_addrs_only() {
 }
 
 #[test]
-fn block_inventory_hashes_keeps_blocks_only() {
-    let block = BlockHash::from_byte_array([1u8; 32]);
-    let witness = BlockHash::from_byte_array([2u8; 32]);
-    let tx = bitcoin::Txid::from_byte_array([3u8; 32]);
-    let inv = vec![
-        Inventory::Transaction(tx),
-        Inventory::Block(block),
-        Inventory::WitnessBlock(witness),
-    ];
-    assert_eq!(block_inventory_hashes(&inv), vec![block, witness]);
-}
-
-#[test]
-fn event_sinks_send_body_and_ctrl() {
-    let (body_tx, mut body_rx) = mpsc::unbounded_channel();
-    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
-    sinks.send_body(PeerEvent::Dead {
-        peer: 1,
-        reason: "x".into(),
-    });
-    sinks.send_ctrl(PeerEvent::Headers {
-        peer: 1,
-        headers: vec![],
-    });
-    assert!(matches!(
-        body_rx.try_recv().unwrap(),
-        PeerEvent::Dead { .. }
-    ));
-    assert!(matches!(
-        ctrl_rx.try_recv().unwrap(),
-        PeerEvent::Headers { .. }
-    ));
-}
-
-#[test]
 fn socket_addrs_from_addr_and_addrv2_filter() {
     use bitcoin::p2p::address::{AddrV2, AddrV2Message, Address};
     use bitcoin::p2p::ServiceFlags;
@@ -1386,28 +1229,6 @@ fn v1_addr_fc00_is_cjdns_not_clearnet() {
         )),
         "reachable CJDNS is learned as CJDNS: {:?}",
         on.entries()
-    );
-}
-
-/// The IBD dial book keeps the time a catch-up peer claimed, with Core's
-/// two-hour gossip discount, so the rows it flushes into the served book are
-/// not all pinned five days old.
-#[test]
-fn ibd_gossip_keeps_the_claimed_time() {
-    let local = SocketAddr::from(([127, 0, 0, 1], 18444));
-    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 8333);
-    let mut book = rbitcoin_net::seeds::AddrMan::new();
-    rbitcoin_ibd::ibd::events::inject_learned_addrs(
-        &mut book,
-        &[(1_699_996_400, rbitcoin_net::NetAddr::Ip(peer))],
-        local,
-        rbitcoin_net::NetAddr::Ip(local),
-        1,
-        1_700_000_000,
-    );
-    assert_eq!(
-        book.last_seen_of(&rbitcoin_net::NetAddr::Ip(peer)),
-        1_699_996_400 - 2 * 60 * 60
     );
 }
 

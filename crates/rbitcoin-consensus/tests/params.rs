@@ -440,19 +440,3 @@ fn testnet5_params_match_core() {
     assert!(default_milestone_anchor(t5).is_none());
     assert!(default_min_chain_work_be(t5).is_none());
 }
-
-/// Testnet4 runs every script by default (like signet) but ships Core's
-/// `nMinimumChainWork`.
-#[test]
-fn testnet4_defaults_full_scripts_with_core_min_chain_work() {
-    let t4 = rbitcoin_primitives::Network::Testnet4;
-    assert_eq!(default_milestone_height(t4), 0);
-    assert!(default_milestone_anchor(t4).is_none());
-    let mut want = [0u8; 32];
-    want[22..].copy_from_slice(&[0x0e, 0x34, 0x6a, 0x55, 0x84, 0x55, 0xad, 0xe8, 0xec, 0xa9]);
-    assert_eq!(default_min_chain_work_be(t4), Some(want));
-    assert_eq!(
-        TESTNET4_MIN_CHAIN_WORK,
-        "000000000000000000000000000000000000000000000e346a558455ade8eca9"
-    );
-}

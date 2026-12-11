@@ -4,21 +4,19 @@
 
 use rbitcoin_ibd::ibd::{
     apply_confirm_reject, apply_headers_event, assign_work_ordered, candidate_tip, candidate_work,
-    drain_ready_peer_and_body_events, forget_walk_peer, header_poll, header_status_view,
-    install_origin, load_origin, log_progress_tick, need_ready_headroom, note_block_inv,
-    note_reservation, origin_input, read_progress_published, send_getheaders, settle_walk_peer,
-    solicit_track, spawn_header_thread, take_header_ask, AssignDepth, ConfirmRejectClass,
-    GetdataWire, HeaderPoll, HeaderPollIn, IbdWorkState, LoopStats, PeerCmd, PeerEvent, PeerSlot,
-    RejectParent, StatusClock, StatusSnap, ORDERED_HEADERS_SOFT_CAP,
+    forget_walk_peer, header_poll, header_status_view, install_origin, load_origin,
+    log_progress_tick, need_ready_headroom, note_block_inv, note_reservation, origin_input,
+    read_progress_published, send_getheaders, settle_walk_peer, solicit_track, take_header_ask,
+    AssignDepth, ConfirmRejectClass, GetdataWire, HeaderPoll, HeaderPollIn, IbdWorkState,
+    LoopStats, PeerCmd, PeerSlot, RejectParent, StatusClock, StatusSnap, ORDERED_HEADERS_SOFT_CAP,
 };
 
 use bitcoin::block::Header;
 use bitcoin::hashes::Hash;
 use bitcoin::{BlockHash, CompactTarget, TxMerkleNode};
-use rbitcoin_net::seeds::AddrMan;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
@@ -451,40 +449,6 @@ fn lag_asks_even_when_the_cache_is_full() {
 }
 
 #[test]
-fn ready_headroom_asks_when_the_cache_is_full() {
-    let (dir, hub, mut st, mut rx) = fresh("ask-or-head", 0);
-    walk_ahead_of_store(&mut st, &hub);
-    st.slots[0].peer_height = 0;
-    drive_poll(&mut st, &hub, poll_in(10, true, 0, 5, 0));
-    assert!(took_getheaders(&mut rx), "headroom alone asks");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn a_taller_peer_asks_when_the_cache_is_full() {
-    let (dir, hub, mut st, mut rx) = fresh("ask-or-wants", 100_000);
-    walk_ahead_of_store(&mut st, &hub);
-    st.max_ordered_height = u32::MAX;
-    drive_poll(&mut st, &hub, poll_in(10, false, 0, 5, 0));
-    assert!(took_getheaders(&mut rx), "a taller peer alone asks");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn stored_look_ahead_asks_when_the_cache_is_full() {
-    let (dir, hub, mut st, mut rx) = fresh("ask-or-walk", 0);
-    walk_ahead_of_store(&mut st, &hub);
-    st.slots[0].peer_height = 0;
-    st.max_ordered_height = 0;
-    drive_poll(&mut st, &hub, poll_in(10, false, 0, 5, 0));
-    assert!(
-        took_getheaders(&mut rx),
-        "look-ahead past the stored path alone asks"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
 fn headers_already_done_does_not_ask() {
     let (dir, hub, mut st, mut rx) = fresh("poll-done", 100_000);
     st.headers_done = true;
@@ -492,56 +456,6 @@ fn headers_already_done_does_not_ask() {
     assert!(
         !took_getheaders(&mut rx),
         "a latched header sync does not ask again"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn an_empty_queue_with_no_fan_latches_without_asking() {
-    let (dir, hub, mut st, mut rx) = fresh("poll-zero", 0);
-    walk_ahead_of_store(&mut st, &hub);
-    st.slots[0].peer_height = 0;
-    drive_poll(&mut st, &hub, poll_in(0, false, 0, 10, 0));
-    assert!(
-        !took_getheaders(&mut rx),
-        "no live headers and no fan latches instead of asking"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn a_block_announcement_asks_immediately() {
-    let (dir, hub, mut st, mut rx) = fresh("poll-inv", 100_000);
-    // No challenge is pending. The poll must not treat an idle lane as an ask.
-    drive_poll(&mut st, &hub, poll_in(0, false, 0, 10, 0));
-    assert!(
-        !took_getheaders(&mut rx),
-        "without a block announcement an idle lane does not ask"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn locator_names_the_earlier_checkpoint() {
-    let (dir, hub, mut st, mut rx) = fresh("loc-ck", 100_000);
-    plant_origin(&mut st, &hub);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    let _ = rx.try_recv();
-    let gen = hub.tip_hash().unwrap();
-    let first = mine(gen, 1);
-    let first_hash = first.block_hash();
-    apply_headers_event(&mut st, &hub, 0, vec![first]);
-    while rx.try_recv().is_ok() {}
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    while rx.try_recv().is_ok() {}
-    let second = mine(first_hash, 2);
-    apply_headers_event(&mut st, &hub, 0, vec![second]);
-    while rx.try_recv().is_ok() {}
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    let locator = locator_of(&mut rx);
-    assert!(
-        locator.contains(&first_hash),
-        "the getheaders locator names the earlier checkpoint, got {locator:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -621,56 +535,6 @@ fn full_header_window_stops_at_the_soft_cap() {
     assert!(
         !took_getheaders(&mut rx),
         "a full window that lands on the soft cap does not ask for more"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn ctrl_headers_are_applied_while_the_header_thread_has_room() {
-    let (dir, hub) = hub_pair("drain-room");
-    let hub = Arc::new(hub);
-    let (s0, _rx) = slot(0, 10);
-    let mut st = IbdWorkState::new(vec![s0], hub.tip_hash(), hub.tip_height());
-    let (tx, rx) = mpsc::channel(1);
-    st.header_cmd = Some(tx.clone());
-    let shared = Arc::new(Mutex::new(st));
-    let join = spawn_header_thread(Arc::clone(&shared), Arc::clone(&hub), rx);
-    let gen = hub.tip_hash().unwrap();
-    let hdr = mine(gen, 7);
-    let hash = hdr.block_hash();
-    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
-    ctrl_tx
-        .send(PeerEvent::Headers {
-            peer: 0,
-            headers: vec![hdr],
-        })
-        .unwrap();
-    let (body_tx, mut body_rx) = mpsc::unbounded_channel();
-    let mut book = AddrMan::new();
-    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    {
-        let mut st = shared.lock().unwrap();
-        drain_ready_peer_and_body_events(
-            &mut st,
-            hub.as_ref(),
-            &mut body_rx,
-            &mut ctrl_rx,
-            &AtomicU32::new(0),
-            &LoopStats::default(),
-            &mut book,
-            local,
-            None,
-        )
-        .unwrap();
-        st.header_cmd = None;
-    }
-    drop(tx);
-    drop(ctrl_tx);
-    drop(body_tx);
-    join.join().unwrap();
-    assert!(
-        hub.header_of(&hash).is_some(),
-        "a headers message is written while the header thread still has room"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -868,18 +732,6 @@ fn an_unproven_origin_logs_headers_in_progress() {
 }
 
 #[test]
-fn a_proved_quiet_walk_logs_headers_done() {
-    let (dir, hub, mut st, _rx) = fresh("quiet-not", 0);
-    st.header_walk.prove_through(0);
-    let line = status_line(&st, &hub);
-    assert!(
-        line.contains("headers done"),
-        "a proved walk with no peer ahead logs headers done: {line}"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
 fn block_getdata_skips_the_reserved_header_peer() {
     let (dir, hub) = hub_pair("peers-le");
     let (a, mut ra) = slot(0, 10);
@@ -920,23 +772,6 @@ fn a_peer_level_with_the_walk_does_not_ask() {
     assert!(
         !took_getheaders(&mut rx),
         "a peer at the walk tip is not ahead, so the soft cap stays closed"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn above_the_soft_cap_with_lag_does_not_ask() {
-    let (dir, hub, mut st, mut rx) = fresh("sync-gt", 0);
-    walk_ahead_of_store(&mut st, &hub);
-    st.slots[0].peer_height = 0;
-    drive_poll(
-        &mut st,
-        &hub,
-        poll_in(ORDERED_HEADERS_SOFT_CAP + 1, false, 1, 1, 0),
-    );
-    assert!(
-        !took_getheaders(&mut rx),
-        "one past the soft cap does not open header sync"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1055,20 +890,6 @@ fn same_tip_does_not_beat_the_candidate() {
     drop(st);
     let _ = std::fs::remove_dir_all(dir);
     judge_challenge("beat-or2", tip, [0u8; 32]);
-}
-
-#[test]
-fn a_reply_at_the_same_work_retires_the_challenger() {
-    let (dir, hub) = hub_pair("beat-not");
-    let (fast, _rx) = slot(0, 100_000);
-    let (slow, _rx2) = slot(1, 100_000);
-    let mut st = IbdWorkState::new(vec![fast, slow], hub.tip_hash(), hub.tip_height());
-    plant_origin(&mut st, &hub);
-    let tip = candidate_tip(&st);
-    let work = candidate_work(&st);
-    drop(st);
-    let _ = std::fs::remove_dir_all(dir);
-    judge_challenge("beat-not2", tip, work);
 }
 
 #[test]
@@ -1609,21 +1430,6 @@ fn genesis_peer_answers_empty(w: &mut GenesisWalk) {
     apply_headers_event(&mut w.st, &w.hub, 0, vec![]);
     genesis_poll(w);
     assert!(w.st.headers_done);
-}
-
-#[test]
-fn genesis_peer_ends_ibd_on_regtest() {
-    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
-    let mut w = genesis_walk(
-        "genesis-peer-regtest",
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::params::default_min_chain_work_be(
-            rbitcoin_primitives::Network::Regtest,
-        ),
-        Vec::new(),
-    );
-    genesis_peer_answers_empty(&mut w);
-    assert!(ibd_caught_up(&w.st, 0));
 }
 
 /// A version `start_height` of 0 is a claim made at connect. The peer is

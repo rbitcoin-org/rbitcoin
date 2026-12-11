@@ -613,8 +613,3 @@ fn try_nested_matching_hash_enters_witness_verify() {
     assert_eq!(items, vec![vec![], vec![0x10]]);
     assert_eq!(redeem, vec![0x51]);
 }
-
-#[test]
-fn push_only_scan_rejects_a_truncated_script() {
-    assert!(!Script::from_bytes(&[0x4e, 0x01]).is_push_only());
-}

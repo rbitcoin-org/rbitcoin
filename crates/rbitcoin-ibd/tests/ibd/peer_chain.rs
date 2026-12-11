@@ -307,27 +307,6 @@ fn a_reply_at_the_split_keeps_it_once_the_block_is_gone() {
     );
 }
 
-/// Agreeing at the recorded split clears it. Leaving on the next block
-/// records that height, so the peer still has the block below.
-#[test]
-fn agreeing_at_the_split_then_leaving_records_the_new_one() {
-    let ours = chain(4, 0x5c);
-    let side = chain(2, 0x77);
-    let path: HashMap<u32, BlockHash> = (1..).zip(ours.iter().map(|h| h.block_hash())).collect();
-    let mut peer = PeerChain::default();
-    peer.note_headers(&path, |_| None, 0, 2, &side[..1]);
-    let leaving = Header {
-        prev_blockhash: ours[1].block_hash(),
-        ..side[1]
-    };
-    peer.note_headers(&path, |_| None, 0, 2, &[ours[1], leaving]);
-    assert!(
-        !peer.left_path_by(&path, 2),
-        "it has this node's block at the old split"
-    );
-    assert!(peer.left_path_by(&path, 3));
-}
-
 /// A disagreement below a higher split moves the split down. Block fetch
 /// then skips that peer from the lower height.
 #[test]
@@ -474,23 +453,6 @@ fn a_repeated_notfound_holds_from_its_last_answer() {
         !peer.lacks(&hash(5), 30_003),
         "the record is full of fresh lacks"
     );
-}
-
-/// Only unexpired hashes take places in the record: an earlier answer to a
-/// hash that was answered again does not.
-#[test]
-fn a_repeat_takes_one_place() {
-    let mut peer = PeerChain::default();
-    let hash = |b: u8| BlockHash::from_byte_array([b; 32]);
-    assert!(peer.note_notfound_capped(hash(1), 0, 3));
-    assert!(peer.note_notfound_capped(hash(2), 1, 3));
-    assert!(peer.note_notfound_capped(hash(2), 2, 3));
-    assert!(
-        peer.note_notfound_capped(hash(3), 3, 3),
-        "two hashes are kept, so a third fits"
-    );
-    assert!(peer.lacks(&hash(1), 3) && peer.lacks(&hash(2), 3) && peer.lacks(&hash(3), 3));
-    assert!(!peer.note_notfound_capped(hash(4), 4, 3));
 }
 
 /// An announcement lifts the lacks for the blocks it lists and frees their

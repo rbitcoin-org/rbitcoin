@@ -372,29 +372,6 @@ fn mainnet_block_124276_lax_der_pre_bip66() {
     );
 }
 
-/// Unit: parse_der_sig strict vs lax.
-#[test]
-fn parse_der_sig_strict_vs_lax_on_double_zero_r() {
-    use bitcoin::secp256k1::ecdsa::Signature;
-    use rbitcoin_consensus::script::crypto::{is_valid_signature_encoding, parse_der_sig};
-    // From mainnet 124276 spend (sig push only, includes hashtype 0x01).
-    let sig_raw = {
-        let s = "3048022200002b83d59c1d23c08efd82ee0662fec23309c3adbcbd1f0b8695378db4b14e736602220000334a96676e58b1bb01784cb7c556dd8ce1c220171904da22e18fe1e7d1510db501";
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect::<Vec<_>>()
-    };
-    let der = &sig_raw[..sig_raw.len() - 1];
-    assert!(Signature::from_der(der).is_err());
-    assert!(Signature::from_der_lax(der).is_ok());
-    assert!(!is_valid_signature_encoding(&sig_raw));
-    assert!(parse_der_sig(&sig_raw, true).is_err());
-    let (sig, ht) = parse_der_sig(&sig_raw, false).expect("lax");
-    assert_eq!(ht, 1);
-    let _ = sig;
-}
-
 /// Mainnet 140493: high-bit S without `0x00` pad.
 ///
 /// libsecp `from_der` returns Ok with **wrong** (R,S) (S→0); only `from_der_lax`

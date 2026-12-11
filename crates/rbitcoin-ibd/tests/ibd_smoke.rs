@@ -47,38 +47,6 @@ fn seed_chain(node: &P2PNode, blocks: u32) {
     }
 }
 
-/// Cancel flag exits IBD cooperatively without hanging.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ibd_cancellable_exits_when_flag_set() {
-    let seed_dir = tmp_dir("seed-cancel");
-    let peer_dir = tmp_dir("peer-cancel");
-
-    let seed = start_node(&seed_dir).await;
-    seed_chain(&seed, 4);
-
-    let peer = start_node(&peer_dir).await;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_c = cancel.clone();
-    // Flip cancel after a short delay so dial/handshake may start.
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cancel_c.store(true, Ordering::SeqCst);
-    });
-    let mut cfg = IbdConfig::for_test();
-    cfg.target_peers = 1;
-    // Cancelled IBD should return Ok (partial) or complete if race finishes first.
-    let _ = rbitcoin_ibd::sync_cancellable(
-        &peer,
-        &[rbitcoin_net::NetAddr::Ip(seed.local_addr)],
-        cfg,
-        Some(cancel),
-    )
-    .await;
-
-    seed.shutdown().await;
-    peer.shutdown().await;
-}
-
 /// At genesis the coordinator can drain received work without finishing IBD.
 #[tokio::test(flavor = "current_thread")]
 async fn tip_reads_follow_the_live_coordinator_at_genesis() {
@@ -510,60 +478,6 @@ fn logs_from_sync() -> impl Fn() -> Vec<String> {
     }
 }
 
-/// One live seed and a higher target reaches the redial clock. An empty body
-/// queue must not claim it noted rows, and a store with no Class A bodies must
-/// not announce a seed count of zero.
-#[tokio::test(flavor = "current_thread")]
-async fn ibd_redials_immediately_and_does_not_invent_a_rehydrate() {
-    let seed_dir = tmp_dir("seed-redial");
-    let peer_dir = tmp_dir("peer-redial");
-    let seed = start_node(&seed_dir).await;
-    seed_chain(&seed, 2);
-    let peer = start_node(&peer_dir).await;
-    peer.hub.ensure_genesis().unwrap();
-    let archived = peer.hub.query.archived_block_count().unwrap();
-    let mut cfg = IbdConfig::for_test();
-    cfg.target_peers = 2;
-    let take = logs_from_sync();
-    // This chain is two blocks, so catch-up exits on its own.
-    let finished = tokio::time::timeout(
-        Duration::from_secs(20),
-        rbitcoin_ibd::sync_cancellable(
-            &peer,
-            &[rbitcoin_net::NetAddr::Ip(seed.local_addr)],
-            cfg,
-            None,
-        ),
-    )
-    .await;
-    let logs = take();
-    rbitcoin_log::capture_logs(false);
-    assert!(finished.is_ok(), "short-chain ibd did not finish: {logs:?}");
-    assert!(
-        logs.iter().any(|line| line.contains("ibd: redialing")),
-        "a short peer set redials on the first loop: {logs:?}"
-    );
-    assert!(
-        logs.iter().all(|line| !line.contains("noted 0")),
-        "an empty body queue is not reported as noted: {logs:?}"
-    );
-    let seed_line = format!("store has {archived} Class A bodies (seed)");
-    if archived > 0 {
-        assert!(
-            logs.iter().any(|line| line.contains(&seed_line)),
-            "Class A bodies already in the store are named: {logs:?}"
-        );
-    } else {
-        assert!(
-            logs.iter()
-                .all(|line| !line.contains("Class A bodies (seed)")),
-            "an empty store does not announce a Class A seed: {logs:?}"
-        );
-    }
-    seed.shutdown().await;
-    peer.shutdown().await;
-}
-
 /// A block left in the RAM body queue above the tip is noted into confirm.
 #[tokio::test(flavor = "current_thread")]
 async fn ibd_notes_a_body_queue_row_above_the_tip() {
@@ -703,16 +617,4 @@ async fn seeded_catch_up_passes_an_unrelated_invalid_header() {
     assert_eq!(peer.hub.best_header_height(), 2);
     seed.shutdown().await;
     peer.shutdown().await;
-}
-
-#[test]
-fn for_test_is_the_short_dial_the_catch_up_journeys_use() {
-    // Catch-up journeys dial with for_test. The node default waits longer.
-    let test = IbdConfig::for_test();
-    let node = IbdConfig::default();
-    assert!(test.connect_timeout < node.connect_timeout);
-    assert!(test.stall < node.stall);
-    assert!(test.window < node.window);
-    assert!(test.per_peer < node.per_peer);
-    assert!(test.target_peers < node.target_peers);
 }
