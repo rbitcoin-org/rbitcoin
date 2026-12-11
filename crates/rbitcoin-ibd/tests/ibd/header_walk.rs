@@ -96,7 +96,7 @@ fn a_probe_that_fails_its_target_drops_the_peer() {
     let (_dir, hub, mut st, gen) = opened("unproven-bad-pow-probe", true);
     st.header_walk.reserved = Some(0);
     st.header_walk.probe_open = Some(1);
-    st.header_walk.probe_top = Some((0, gen.block_hash()));
+    st.header_walk.probe_after = Some((0, gen.block_hash()));
     note_lane(&mut st, 1);
     let before = hub.query.store().header_count();
     let hdr = Header {
@@ -2674,12 +2674,13 @@ fn two_peers_reserve_the_header_walk() {
     assert!(may_serve(&st, 8, &taken2.block_hash()));
 
     // A sixth, on its own hub, because a probe must say what a peer has. It
-    // asks after the path top alone, and a reply on that top shows the whole
-    // path. A peer that does not show it is asked from the confirmed tip,
-    // where an empty reply is a chain that ends there. The probe is not a
-    // walk answer, and a reply with a header the walk has not seen gets the
-    // walk's own ask. An empty reply to a walk ask is a caught-up peer as well
-    // as one behind, so that peer is probed again.
+    // asks after the path block below the top alone, and a reply on that
+    // block starts with the top, so it shows the whole path, also from a peer
+    // whose chain ends at the top. A peer that does not show it is asked from
+    // the confirmed tip, where an empty reply is a chain that ends there. The
+    // probe is not a walk answer, and a reply with a header the walk has not
+    // seen gets the walk's own ask. An empty reply to a walk ask is a
+    // caught-up peer as well as one behind, so that peer is probed again.
     let (_dir6, hub6) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-probe");
     hub6.ensure_genesis().unwrap();
     let gen6 = hub6.tip_hash().unwrap();
@@ -2710,8 +2711,8 @@ fn two_peers_reserve_the_header_walk() {
     let locator = getheaders_locator(&mut caught_rx).expect("the caught-up peer is probed");
     assert_eq!(
         locator,
-        vec![path[1].block_hash()],
-        "the probe asks after the path top alone"
+        vec![path[0].block_hash()],
+        "the probe asks after the path block below the top alone"
     );
     // An announcement that crosses the probe is not its reply.
     let stray = mine(BlockHash::from_byte_array([0x77; 32]), 53);
@@ -2723,27 +2724,22 @@ fn two_peers_reserve_the_header_walk() {
     );
     // That stray batch went to the walk, which retired the peer from it.
     st.header_walk.walk_quiet.remove(&14);
-    // At the top the peer has nothing after it, so it is asked again from
-    // the tip.
-    apply(&mut st, &hub6, 14, Vec::new());
+    // A peer whose chain ends at the top answers with the top, and that
+    // one reply shows the path.
+    apply(&mut st, &hub6, 14, vec![path[1]]);
     assert_eq!(st.header_walk.probe_open, None);
     assert!(
         !st.header_walk.walk_quiet.contains(&14),
         "a probe reply is not a walk answer"
     );
     assert_eq!(st.header_walk.reserved, Some(13));
-    probe_unprobed_peer(&mut st, &hub6);
-    assert!(send_getheaders(&mut st, &hub6).unwrap());
-    let locator = getheaders_locator(&mut caught_rx).expect("the peer is asked again");
-    assert_eq!(locator.first(), Some(&gen6), "then from the confirmed tip");
+    assert!(may_serve(&st, 14, &path[1].block_hash()));
     assert!(
         !st.slots[1].chain.probe_from_tip(),
-        "and the probe after that asks after the top again"
+        "so it is not asked again from the tip"
     );
-    apply(&mut st, &hub6, 14, path.to_vec());
-    assert!(may_serve(&st, 14, &path[1].block_hash()));
 
-    // A peer without the top answers from genesis: this node sends genesis
+    // A peer without that block answers from genesis: this node sends genesis
     // itself, Core the header after it. One that stops at or below the tip
     // is asked again from the tip, where an empty reply is a chain that ends
     // there.
@@ -2755,7 +2751,12 @@ fn two_peers_reserve_the_header_walk() {
     assert!(st.slots[2].chain.probe_from_tip());
     probe_unprobed_peer(&mut st, &hub6);
     assert!(send_getheaders(&mut st, &hub6).unwrap());
-    assert!(getheaders_locator(&mut behind_rx).is_some());
+    let locator = getheaders_locator(&mut behind_rx).expect("the peer is asked again");
+    assert_eq!(locator.first(), Some(&gen6), "from the confirmed tip");
+    assert!(
+        !st.slots[2].chain.probe_from_tip(),
+        "and the probe after that asks below the top again"
+    );
     apply(&mut st, &hub6, 15, Vec::new());
     assert!(
         st.slots[2].chain.left_path_by(&st.height_to_hash, 1),
@@ -2772,13 +2773,18 @@ fn two_peers_reserve_the_header_walk() {
     assert!(st.slots[3].chain.left_path_by(&st.height_to_hash, 1));
     st.header_walk.challenge = None;
 
-    // A reply on the path top shows the path below it. Its new header is one
-    // the walk has not seen, so that peer gets the walk's own ask.
+    // A reply that runs past the top shows the path too. Its new header is
+    // one the walk has not seen, so that peer gets the walk's own ask.
     probe_unprobed_peer(&mut st, &hub6);
     assert!(send_getheaders(&mut st, &hub6).unwrap());
     assert!(getheaders_locator(&mut side_rx).is_some());
-    apply(&mut st, &hub6, 16, vec![mine(path[1].block_hash(), 54)]);
-    assert!(st.slots[4].chain.shows(&st.height_to_hash, 1));
+    apply(
+        &mut st,
+        &hub6,
+        16,
+        vec![path[1], mine(path[1].block_hash(), 54)],
+    );
+    assert!(st.slots[4].chain.shows(&st.height_to_hash, 2));
     assert_eq!(st.header_walk.challenge, Some(16));
     st.header_walk.challenge = None;
 
@@ -9625,6 +9631,139 @@ fn hw_pin_a_cut_back_keeps_the_fork_anchor() {
     assert_eq!(tip.milestone_hash, Some(byte_hash(8)));
 }
 
+/// Two block peers beside a header peer on a path of `blocks` above genesis,
+/// with the first block peer's probe sent. The receivers keep the peers'
+/// command channels open.
+fn probed_path(
+    label: &str,
+    blocks: usize,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    ChainHub,
+    IbdWorkState,
+    Vec<Header>,
+    Vec<mpsc::UnboundedReceiver<PeerCmd>>,
+) {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_hash().unwrap();
+    let (mut head, head_rx) = slot(13);
+    let (mut caught, caught_rx) = slot(14);
+    let (mut forked, forked_rx) = slot(15);
+    head.first_data_ms = 50;
+    caught.first_data_ms = 5_000;
+    forked.first_data_ms = 6_000;
+    let mut st = IbdWorkState::new(vec![head, caught, forked], Some(gen), Some(0));
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let mut path = Vec::new();
+    let mut prev = gen;
+    for n in 0..blocks {
+        let hdr = mine(prev, 51 + n as u32);
+        prev = hdr.block_hash();
+        path.push(hdr);
+    }
+    apply(&mut st, &hub, 13, path.clone());
+    let _ = take_header_ask(&mut st, 13);
+    probe_unprobed_peer(&mut st, &hub);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    assert_eq!(st.header_walk.probe_open, Some(14));
+    (dir, hub, st, path, vec![head_rx, caught_rx, forked_rx])
+}
+
+/// With only the tip's child queued, the block below the top is the
+/// confirmed tip, so the probe asks from the tip and an empty reply is a
+/// chain that ends there.
+#[test]
+fn a_probe_with_one_block_queued_asks_from_the_tip() {
+    let (_dir, hub, mut st, _path, mut rx) = probed_path("probe-one-queued", 1);
+    assert!(st.header_walk.probe_after.is_none());
+    let locator = getheaders_locator(&mut rx[1]).expect("the probe was sent");
+    assert_eq!(locator.first(), hub.tip_hash().as_ref());
+    apply(&mut st, &hub, 14, Vec::new());
+    assert!(
+        !st.slots[1].chain.probe_from_tip(),
+        "one empty reply is the answer"
+    );
+    assert!(st.slots[1].chain.left_path_by(&st.height_to_hash, 1));
+    // An inv for a block this node has not seen: the chain no longer ends
+    // there. Only one such inv becomes the walk's challenge.
+    blocks_inv(
+        &mut st,
+        &hub,
+        14,
+        vec![BlockHash::from_byte_array([0x66; 32])],
+    );
+    assert!(!st.slots[1].chain.left_path_by(&st.height_to_hash, 1));
+}
+
+/// A peer one block behind the path top has nothing after the block below
+/// it. The empty reply is asked again from the confirmed tip, and that reply
+/// shows what it holds.
+#[test]
+fn an_empty_probe_reply_is_asked_again_from_the_tip() {
+    let (_dir, hub, mut st, path, mut rx) = probed_path("probe-empty-reply", 2);
+    let gen = hub.tip_hash().unwrap();
+    assert_eq!(
+        getheaders_locator(&mut rx[1]),
+        Some(vec![path[0].block_hash()])
+    );
+    apply(&mut st, &hub, 14, Vec::new());
+    assert_eq!(st.header_walk.probe_open, None);
+    assert!(st.slots[1].chain.probe_from_tip());
+    probe_unprobed_peer(&mut st, &hub);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let locator = getheaders_locator(&mut rx[1]).expect("the peer is asked again");
+    assert_eq!(locator.first(), Some(&gen));
+    assert!(!st.slots[1].chain.probe_from_tip());
+    apply(&mut st, &hub, 14, vec![path[0]]);
+    assert!(st.slots[1].chain.shows(&st.height_to_hash, 1));
+    assert!(st.slots[1].chain.left_path_by(&st.height_to_hash, 2));
+}
+
+/// A peer whose chain ended at the path top announces the next path block
+/// after another peer's header put it on the path. Its chain no longer ends
+/// below that block, so the record is open to a probe again. A peer on a
+/// sibling of the top shows the path below it and not the top.
+#[test]
+fn a_known_block_inv_above_a_chain_end_reopens_the_record() {
+    let (_dir, hub, mut st, path, _rx) = probed_path("probe-end-inv", 2);
+    apply(&mut st, &hub, 14, vec![path[1]]);
+    assert!(may_serve(&st, 14, &path[1].block_hash()));
+
+    probe_unprobed_peer(&mut st, &hub);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    assert_eq!(st.header_walk.probe_open, Some(15));
+    apply(&mut st, &hub, 15, vec![mine(path[0].block_hash(), 99)]);
+    assert_eq!(st.header_walk.probe_open, None);
+    assert!(st.slots[2].chain.shows(&st.height_to_hash, 1));
+    assert!(st.slots[2].chain.left_path_by(&st.height_to_hash, 2));
+    assert!(!may_serve(&st, 15, &path[1].block_hash()));
+    st.header_walk.challenge = None;
+
+    let next = mine(path[1].block_hash(), 60).block_hash();
+    st.hash_height.insert(next, 3);
+    st.height_to_hash.insert(3, next);
+    assert!(
+        st.slots[1].chain.left_path_by(&st.height_to_hash, 3),
+        "the reply ended at the top"
+    );
+    // A known block off the path says nothing about where the chain ends.
+    let stale = BlockHash::from_byte_array([0x66; 32]);
+    st.hash_height.insert(stale, 3);
+    blocks_inv(&mut st, &hub, 14, vec![stale]);
+    assert!(st.slots[1].chain.left_path_by(&st.height_to_hash, 3));
+    // Neither does the path block the chain ended on.
+    blocks_inv(&mut st, &hub, 14, vec![path[1].block_hash()]);
+    assert!(st.slots[1].chain.left_path_by(&st.height_to_hash, 3));
+    blocks_inv(&mut st, &hub, 14, vec![next]);
+    assert!(!st.slots[1].chain.left_path_by(&st.height_to_hash, 3));
+    assert!(st.slots[1].chain.needs_refresh(
+        &st.height_to_hash,
+        3,
+        Instant::now() + Duration::from_secs(10)
+    ));
+}
+
 /// A stored successor does not cancel an owed probe.
 #[test]
 fn hw_pin_an_owed_probe_asks_past_a_stored_successor() {
@@ -9636,13 +9775,13 @@ fn hw_pin_an_owed_probe_asks_past_a_stored_successor() {
     assert!(st.header_walk.probe_open.is_some());
 }
 
-/// A probe at the confirmed tip asks from that tip, not after the path top.
+/// A probe at the confirmed tip asks from that tip, not below the path top.
 #[test]
 fn hw_pin_a_probe_at_the_tip_asks_from_the_tip() {
     let (_dir, hub, mut st, _gen) = opened("hw-probe-at-tip", false);
     st.header_walk.probe = Some(0);
     assert!(arm_header_ask(&mut st, &hub).unwrap());
-    assert!(st.header_walk.probe_top.is_none());
+    assert!(st.header_walk.probe_after.is_none());
 }
 
 /// Dropping the oldest timestamp keeps the next header inside the median.
