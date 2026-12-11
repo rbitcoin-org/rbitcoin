@@ -147,15 +147,17 @@ repair (`scripts/repair-idx-double-append.py`) does not apply to schema 22.
 
 In-flight is the only RAM `txid → create_fk` cache for **planned** creates
 (plus `CreatePin` outs). Archived parents ride the load-batch skeleton.
-Lookup snapshots drain+fence **before** TipOnly and rides that height on
-the last load batch of the wave. Load drops map rows with pack height
-below the snapshot **after** that batch's in-flight read. Stamp skips
+Lookup snapshots drain+fence **before** TipOnly and rides both that height
+and the wave's monotone prune floor (drain+fence lowered by load's published
+retain window) on the last load batch of the wave. Load steps the retain
+window against `drain - extra` and drops map rows with pack height below
+`min(floor, drain - extra)` **after** that batch's in-flight read. Stamp skips
 `body_range` when in-flight still has outs (n−1); pin needs those outs.
 Skeleton / leftover TipOnly is the home once the pack is gone.
 Last-write identity and write-phase reject of an out-of-order in-flight
 bind: [`errata.md`](./errata.md).
 
-Equality (`pack height == snapshot`) keeps the row. Disconnect drops
+Equality (`pack height == prune height`) keeps the row. Disconnect drops
 packs at/above the leaving **pack** height **before** the next bind.
 
 Lookup keeps the txids of the blocks it has decoded above its last
