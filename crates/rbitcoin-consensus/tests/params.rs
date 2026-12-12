@@ -229,6 +229,31 @@ fn testactivationheight_csv_overlay() {
     assert!(main.apply_test_activation_height("csv", 102).is_err());
 }
 
+/// `-testactivationheight` moves a buried deployment on every network but
+/// mainnet, so a custom signet such as SHRINCSnet can set its own heights.
+#[test]
+fn testactivationheight_off_regtest_refuses_mainnet_only() {
+    let custom = ChainParams::custom_signet(
+        rbitcoin_consensus::default_signet_challenge(),
+        150,
+    )
+    .unwrap();
+    for mut p in [
+        ChainParams::signet(),
+        custom,
+        ChainParams::testnet(),
+        ChainParams::testnet4(),
+    ] {
+        p.apply_test_activation_height("p2mr", 1850).unwrap();
+        assert!(!p.p2mr_active_at(1849));
+        assert!(p.p2mr_active_at(1850));
+    }
+    let err = ChainParams::mainnet()
+        .apply_test_activation_height("p2mr", 1850)
+        .unwrap_err();
+    assert!(err.contains("mainnet"), "{err}");
+}
+
 #[test]
 fn regtest_pow_bits_overlay_is_regtest_only_and_bounded() {
     let limit = 0x207f_ffff;

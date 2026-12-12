@@ -459,7 +459,8 @@ impl ChainParams {
         }
     }
 
-    /// Core `-testactivationheight=name@height` (regtest only).
+    /// Core `-testactivationheight=name@height`, on every network but mainnet.
+    /// A custom signet uses it to set its own heights (SHRINCSnet: `p2mr@1850`).
     ///
     /// Names match Core v31.1 `GetBuriedDeployment`: `segwit`, `bip34`,
     /// `dersig`, `cltv`, `csv`, plus `p2mr` of the BIP 360 draft. Confirm /
@@ -469,8 +470,8 @@ impl ChainParams {
         name: &str,
         height: u32,
     ) -> Result<(), &'static str> {
-        if self.network != Network::Regtest {
-            return Err("testactivationheight is regtest only");
+        if self.network == Network::Bitcoin {
+            return Err("testactivationheight may not be used on mainnet");
         }
         match name {
             "bip34" => self.btc.bip34_height = height,
@@ -645,8 +646,9 @@ impl ChainParams {
         height >= self.p2mr_height()
     }
 
-    /// The draft is deployed on regtest only, from height 1 as in the
-    /// reference branch of Core. Elsewhere it never activates.
+    /// The draft is deployed on regtest, from height 1 as in the reference
+    /// branch of Core. Elsewhere it activates only at a
+    /// `-testactivationheight=p2mr@H` overlay.
     pub fn p2mr_height(&self) -> u32 {
         if let Some(h) = self.p2mr_height_overlay {
             return h;
