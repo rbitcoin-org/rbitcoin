@@ -17,13 +17,16 @@ use rbitcoin_consensus::error::ConsensusError;
 use serde_json::Value;
 
 /// The deployments this tree and its reference branch implement.
-const IMPLEMENTED: &[&str] = &["P2MR", "CHECKSHRINCS"];
+const IMPLEMENTED: &[&str] = &["P2MR", "BKCURVES", "CHECKSHRINCS"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
 /// this tree runs can expect. A Core error may map to more than one of ours:
 /// Core's PUSH_SIZE covers both an oversized witness item and an oversized push.
 const ERRORS: &[(&str, &str)] = &[
     ("Invalid Schnorr signature", "tapscript CHECKSIG failed"),
+    ("Invalid bk signature hash type", "BK_SIG_HASHTYPE"),
+    ("Invalid bk signature size", "BK_SIG_SIZE"),
+    ("Invalid bk signature", "BK_SIG"),
     (
         "Invalid Taproot control block size",
         "TAPROOT_WRONG_CONTROL_SIZE",
@@ -56,6 +59,11 @@ const ERRORS: &[(&str, &str)] = &[
     ),
     ("Invalid SHRINCS signature size", "SHRINCS_SIG_SIZE"),
     ("Invalid SHRINCS signature", "SHRINCS_SIG"),
+    ("Stack size limit exceeded", "stack size"),
+    (
+        "Stack size must be exactly one after execution",
+        "cleanstack",
+    ),
     (
         "Script failed an OP_CHECKSHRINCSVERIFY operation",
         "CHECKSHRINCSVERIFY",
@@ -63,6 +71,10 @@ const ERRORS: &[(&str, &str)] = &[
     (
         "Too much signature validation relative to witness weight",
         "tapscript validation weight",
+    ),
+    (
+        "Script failed an OP_CHECKSIGVERIFY operation",
+        "CHECKSIGVERIFY empty",
     ),
 ];
 
@@ -85,6 +97,7 @@ fn flags(names: &str) -> ScriptVerifyFlags {
             "TAPROOT" => f.taproot_active = true,
             "P2MR" => f.p2mr_active = true,
             "CHECKSHRINCS" => f.checkshrincs_active = true,
+            "BKCURVES" => f.bkcurves_active = true,
             n => panic!("unknown flag {n}"),
         }
     }
