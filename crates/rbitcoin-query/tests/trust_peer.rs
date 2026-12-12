@@ -499,6 +499,59 @@ fn same_block_coinbase_spend(
     block
 }
 
+/// Lookup and load of a waived coinbase spend stay quiet. The applied lines
+/// are the connect.
+#[test]
+fn trust_peer_load_warn_is_quiet_until_write() {
+    use rbitcoin_query::confirm_run::{
+        confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
+        confirm_write_phase, ScriptPreverified,
+    };
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("trust-peer-load-quiet");
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
+    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
+    let subsidy = rbitcoin_consensus::block_subsidy(2, &params) as u64;
+    let block = same_block_coinbase_spend(&b1, 2, subsidy + 1, subsidy + 1);
+    let hash = block.block_hash();
+    q.set_trust_peer(true);
+    let ms = Milestone::NONE;
+    let items = [(Height(2), std::sync::Arc::new(block), None)];
+    capture_logs(false);
+    capture_logs(true);
+    let loaded = opt_in(|| {
+        let stamped = confirm_wire_lookup_stamp(&q, &params, ms, &items, None).unwrap();
+        confirm_wire_load_from_plan(&q, &params, ms, stamped, None, &ScriptPreverified::new())
+            .unwrap()
+    });
+    let staged = log_text();
+    assert!(
+        !staged.contains("trust-peer: applied"),
+        "lookup or load logged applied before connect: {staged}"
+    );
+    assert!(
+        !loaded.batch.trust_warns.is_empty(),
+        "load dropped the coinbase warns"
+    );
+    capture_logs(true);
+    let scripts = opt_in(|| confirm_scripts_phase(loaded.batch)).expect("scripts");
+    let quiet = log_text();
+    assert!(
+        !quiet.contains("trust-peer: applied"),
+        "scripts logged applied before connect: {quiet}"
+    );
+    capture_logs(true);
+    opt_in(|| confirm_write_phase(&q, &params, ms, scripts.batch)).expect("connect");
+    let on = log_text();
+    let needle = format!("trust-peer: applied block {hash} height 2:");
+    assert!(on.contains("bad-txns-premature-spend-of-coinbase"), "{on}");
+    assert!(on.contains("bad-cb-amount"), "{on}");
+    assert!(on.contains(&needle), "{on}");
+    capture_logs(false);
+}
+
 /// A sigop-limit block warns at lookup. The applied line waits for the write.
 #[test]
 fn trust_peer_lookup_sigops_is_quiet_until_write() {

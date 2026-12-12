@@ -308,9 +308,16 @@ fn ban_expiring_exactly_now_is_listed_but_not_enforced() {
     // Core's SweepBanned drops a row only once now > banned_until, and
     // IsBanned matches only while banned_until > now.
     let hub = rbitcoin_net::PeerHub::new();
+    let addr = SocketAddr::new(ip(198, 51, 100, 55), 8333);
+    hub.register(addr, addr, &ver(), false, PeerConnType::OutboundFullRelay);
     hub.set_mock_now(5_000);
     let target = parse_ban_target("198.51.100.0/24").unwrap();
     hub.ban_add(target, 5_000, false).unwrap();
+    assert_eq!(
+        hub.snapshot().len(),
+        1,
+        "a ban that is already inactive disconnects nobody"
+    );
     let rows = hub.ban_list().1;
     assert_eq!(rows.len(), 1, "the row is still listed: {rows:?}");
     assert!(
