@@ -638,6 +638,12 @@ impl ChainParams {
         }
     }
 
+    /// bip-bk-tapscript (draft) active? The reference branch of Core deploys
+    /// it with version bits, always active on regtest and never elsewhere.
+    pub fn bkcurves_active(&self) -> bool {
+        self.network == Network::Regtest
+    }
+
     /// BIP 360 P2MR (draft) active? bip-checkshrincs activates with it: one
     /// deployment, `p2mr`, in the reference branch of Core.
     #[inline]

@@ -915,6 +915,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbitcoin-bkcurves"
+version = "0.10.99"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "rbitcoin-cli"
 version = "0.10.99"
 dependencies = [
@@ -933,6 +940,7 @@ dependencies = [
  "bitcoin_hashes 0.14.101",
  "loom",
  "mutants",
+ "rbitcoin-bkcurves",
  "rbitcoin-primitives",
  "ruzstd",
  "serde_json",

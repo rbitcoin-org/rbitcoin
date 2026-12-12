@@ -22,6 +22,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::script::{Instruction, Script};
 use bitcoin::sighash::SighashCache;
 use bitcoin::{Amount, Sequence, Transaction};
+use rbitcoin_bkcurves::{BK383_PUBKEY_LEN, BK511_PUBKEY_LEN};
 
 use super::crypto;
 use crate::error::ConsensusError;
@@ -86,6 +87,18 @@ pub const SHRINCS_KEY_VERSION: u8 = 0x03;
 /// bip-checkshrincs: the SHRINCS context string of every tapscript signature.
 #[doc(hidden)]
 pub const SHRINCS_CONTEXT: &[u8] = b"bitcoin/tapscript";
+/// bip-bk-tapscript: validation weight of one non-empty bk383 signature.
+#[doc(hidden)]
+pub const BK383_VALIDATION_WEIGHT: i64 = 147;
+/// bip-bk-tapscript: validation weight of one non-empty bk511 signature.
+#[doc(hidden)]
+pub const BK511_VALIDATION_WEIGHT: i64 = 195;
+/// bip-bk-tapscript: the BIP342 `key_version` of a bk383 signature message.
+#[doc(hidden)]
+pub const BK383_KEY_VERSION: u8 = 0x01;
+/// bip-bk-tapscript: the BIP342 `key_version` of a bk511 signature message.
+#[doc(hidden)]
+pub const BK511_KEY_VERSION: u8 = 0x02;
 
 /// Legacy / witness-v0 script size cap (BIP16 / BIP141). **Not** applied in tapscript
 /// (BIP342: size only bounded by block weight).
@@ -490,6 +503,9 @@ pub struct EvalContext<'a> {
     pub tapscript: Option<crypto::TapscriptExecData<'a>>,
     /// bip-checkshrincs: OP_CHECKSHRINCS* run in tapscript.
     pub checkshrincs: bool,
+    /// bip-bk-tapscript: 48- and 64-byte keys in OP_CHECKSIG* are bk383 and
+    /// bk511 keys.
+    pub bkcurves: bool,
 }
 
 /// Placeholder row for a base sighash. Legacy `CHECKSIG` hashes through
@@ -611,6 +627,7 @@ impl<'a> EvalContext<'a> {
             )),
             tapscript: None,
             checkshrincs: false,
+            bkcurves: false,
         }
     }
 
@@ -631,6 +648,7 @@ impl<'a> EvalContext<'a> {
         self.witness_pubkeytype = job.witness_pubkeytype;
         self.const_scriptcode = job.const_scriptcode;
         self.checkshrincs = job.checkshrincs_active;
+        self.bkcurves = job.bkcurves_active;
         if job.const_scriptcode {
             job.legacy_budget.arm();
             self.shared_legacy_budget = Some(&job.legacy_budget);
@@ -1460,6 +1478,41 @@ pub fn shrincs_sig_result(
     Ok(TapSigResult::Valid)
 }
 
+/// bip-bk-tapscript: a non-empty signature on a bk key is 2L bytes, or
+/// 2L + 1 with an explicit hash type other than 0x00, over the BIP342
+/// message with the curve's `key_version`. A key that is not a curve point
+/// fails like a bad signature.
+fn bk_sig_check(
+    sig: &[u8],
+    pubkey: &[u8],
+    key_version: u8,
+    ctx: &EvalContext<'_>,
+) -> Result<(), ConsensusError> {
+    let len = 2 * pubkey.len();
+    let (body, hash_type) = match sig.len() {
+        n if n == len => (sig, bitcoin::sighash::TapSighashType::Default),
+        n if n == len + 1 => {
+            let ty = bitcoin::sighash::TapSighashType::from_consensus_u8(sig[len])
+                .ok()
+                .filter(|&ty| ty != bitcoin::sighash::TapSighashType::Default)
+                .ok_or_else(|| ConsensusError::Script("BK_SIG_HASHTYPE".into()))?;
+            (&sig[..len], ty)
+        }
+        _ => return Err(ConsensusError::Script("BK_SIG_SIZE".into())),
+    };
+    let exec = ctx.tapscript.as_ref().ok_or_else(|| {
+        ConsensusError::Script("invariant: tapscript spend without tapleaf hash".into())
+    })?;
+    // SIGHASH_SINGLE without a matching output has no message.
+    let sighash = exec
+        .signature_hash(hash_type, ctx.codeseparator_pos.get(), key_version)
+        .map_err(|_| ConsensusError::Script("BK_SIG_HASHTYPE".into()))?;
+    if !rbitcoin_bkcurves::verify(body, pubkey, &sighash[..]) {
+        return Err(ConsensusError::Script("BK_SIG".into()));
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn tapscript_init_weight(tx: &Transaction, input_index: usize, sig_version: SigVersion) -> i64 {
     if sig_version != SigVersion::TapScript {
@@ -1480,8 +1533,15 @@ pub fn tapscript_sig_result(
     pubkey: &[u8],
     ctx: &EvalContext<'_>,
 ) -> Result<TapSigResult, ConsensusError> {
+    // bk383 (48-byte) and bk511 (64-byte) keys (bip-bk-tapscript).
+    let bk = match pubkey.len() {
+        BK383_PUBKEY_LEN if ctx.bkcurves => Some((BK383_VALIDATION_WEIGHT, BK383_KEY_VERSION)),
+        BK511_PUBKEY_LEN if ctx.bkcurves => Some((BK511_VALIDATION_WEIGHT, BK511_KEY_VERSION)),
+        _ => None,
+    };
     if !sig.is_empty() {
-        let left = ctx.validation_weight_left.get() - TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP;
+        let cost = bk.map_or(TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP, |(weight, _)| weight);
+        let left = ctx.validation_weight_left.get() - cost;
         ctx.validation_weight_left.set(left);
         if left < 0 {
             return Err(ConsensusError::Script("tapscript validation weight".into()));
@@ -1489,6 +1549,13 @@ pub fn tapscript_sig_result(
     }
     if pubkey.is_empty() {
         return Err(ConsensusError::Script("tapscript empty pubkey".into()));
+    }
+    if let Some((_, key_version)) = bk {
+        if sig.is_empty() {
+            return Ok(TapSigResult::EmptySig);
+        }
+        bk_sig_check(sig, pubkey, key_version, ctx)?;
+        return Ok(TapSigResult::Valid);
     }
     // Unknown public key type (not 32 bytes): treat signature as valid (soft-fork hook).
     if pubkey.len() != 32 {
