@@ -1474,6 +1474,28 @@ pub fn verify_one_script_job(job: &ScriptCheckJob) -> Result<(), ConsensusError>
     crate::script::verify_job_all_inputs(job)
 }
 
+/// A script job checked in runs of its inputs, so the inputs of one
+/// transaction spread over several threads. The job passes when every run
+/// passes.
+pub struct SplitScriptJob {
+    job: ScriptCheckJob,
+    tap_spent: crate::script::crypto::TapSpentHashes,
+}
+
+impl SplitScriptJob {
+    pub fn new(job: ScriptCheckJob) -> Self {
+        Self {
+            job,
+            tap_spent: Default::default(),
+        }
+    }
+
+    /// Verify the inputs in `range`, clamped to the transaction's inputs.
+    pub fn verify_inputs(&self, range: std::ops::Range<usize>) -> Result<(), ConsensusError> {
+        crate::script::verify_job_inputs(&self.job, range, &self.tap_spent)
+    }
+}
+
 /// Halving subsidy. Regtest interval is 150; other networks 210_000 (Core).
 pub fn block_subsidy(height: u32, params: &ChainParams) -> i64 {
     let interval = params.subsidy_halving_interval();

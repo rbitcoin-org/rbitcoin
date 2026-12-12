@@ -1209,6 +1209,66 @@ fn key_path_rejects_bad_sig() {
     assert!(script::verify_job_all_inputs(&job).is_err());
 }
 
+/// A split job checks each run of inputs by itself. A bad signature fails
+/// the run that holds it and no other run.
+#[test]
+fn split_job_fails_only_the_run_with_the_bad_input() {
+    const INPUTS: usize = 9;
+    let secp = Secp256k1::new();
+    let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[4u8; 32]).unwrap());
+    let tweaked: TweakedKeypair = kp.tap_tweak(&secp, None);
+    let prevouts: Vec<TxOut> = (0..INPUTS)
+        .map(|i| TxOut {
+            value: Amount::from_sat(50_000 + i as u64),
+            script_pubkey: p2tr_spk(tweaked.to_keypair().x_only_public_key().0),
+        })
+        .collect();
+    let mut tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: (0..INPUTS)
+            .map(|i| TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([1; 32]),
+                    vout: i as u32,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            })
+            .collect(),
+        output: vec![TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let mut cache = SighashCache::new(tx.clone());
+    for (i, input) in tx.input.iter_mut().enumerate() {
+        let sighash = cache
+            .taproot_key_spend_signature_hash(i, &Prevouts::All(&prevouts), TapSighashType::Default)
+            .unwrap();
+        let msg = Message::from_digest(sighash.to_byte_array());
+        let sig = secp.sign_schnorr_no_aux_rand(&msg, &tweaked.to_keypair());
+        input.witness = Witness::from_slice(&[sig.as_ref()]);
+    }
+    let split = |tx: Transaction| {
+        let job = ScriptCheckJob::new(prevouts.clone(), tx, super::super::standard_flags());
+        rbitcoin_consensus::block::SplitScriptJob::new(job)
+    };
+
+    let good = split(tx.clone());
+    for start in [0, 4, 8] {
+        good.verify_inputs(start..start + 4).expect("valid run");
+    }
+
+    tx.input[6].witness = Witness::from_slice(&[[0u8; 64].as_slice()]);
+    let bad = split(tx);
+    bad.verify_inputs(0..4).expect("run before the bad input");
+    bad.verify_inputs(8..12).expect("run after the bad input");
+    let err = bad.verify_inputs(4..8).expect_err("run with the bad input");
+    assert!(err.to_string().contains("vin=6"), "got {err}");
+}
+
 #[test]
 fn script_path_rejects_a_witness_shorter_than_script_and_control() {
     let job = ScriptCheckJob::new(
