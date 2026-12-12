@@ -6,9 +6,10 @@ Added
   75 validation weight, or 750 when its indicator byte is 255 (stateless).
   As in OP_CHECKSIG*, an empty key fails the script and a key of any other
   size is an unknown type that a non-empty signature passes, here at no
-  validation weight. A tapscript
-  that holds one may start with stack elements over 520 bytes; copy opcodes
-  fail on them, and the result must not be one. It activates with P2MR, as one deployment: Confirm enforces it
+  validation weight. In a tapscript that holds one, witness stack elements
+  and pushes may be up to 6000 bytes instead of 520, and every opcode
+  treats them as any other element. It activates with P2MR, as one
+  deployment: Confirm enforces it
   from regtest height 1, moved by `test_activation_height=p2mr@H`; other
   networks never activate it. The mempool applies it on every network,
   which only tightens what it admits.

@@ -1054,8 +1054,8 @@ fn strip_codeseparator_keeps_0xab_inside_a_pushdata1_payload() {
 }
 
 /// bip-checkshrincs: with the deployment, OP_CHECKSHRINCS* (0xd2..=0xd4) are
-/// opcodes whose presence lets the initial stack hold large elements; before
-/// it they are OP_SUCCESSx. An OP_SUCCESSx after one still succeeds.
+/// opcodes whose presence raises the push and witness item cap to 6000 bytes;
+/// before it they are OP_SUCCESSx. An OP_SUCCESSx after one still succeeds.
 #[test]
 fn tapscript_scan_checkshrincs_opcodes() {
     for op in 0xd2..=0xd4u8 {
@@ -1065,14 +1065,14 @@ fn tapscript_scan_checkshrincs_opcodes() {
         assert_eq!(
             tapscript_scan(script, true),
             TapscriptScan::Run {
-                large_elements: true
+                max_element: MAX_SHRINCS_SCRIPT_ELEMENT_SIZE
             }
         );
     }
     assert_eq!(
         tapscript_scan(Script::from_bytes(&[0x51]), true),
         TapscriptScan::Run {
-            large_elements: false
+            max_element: MAX_SCRIPT_ELEMENT_SIZE
         }
     );
     assert_eq!(
