@@ -1680,13 +1680,23 @@ fn parse_envelope(req: &serde_json::Value) -> Result<Envelope, OneOut> {
     })
 }
 
+/// Core `JSONRPCRequest::parse`: an absent or null method is missing, any
+/// other non-string method is the wrong type.
+fn parse_method(req: &serde_json::Value) -> Result<&str, &'static str> {
+    match req.get("method") {
+        None | Some(serde_json::Value::Null) => Err("Missing method"),
+        Some(serde_json::Value::String(m)) => Ok(m),
+        Some(_) => Err("Method must be a string"),
+    }
+}
+
 fn parse_params(req: &serde_json::Value) -> Result<crate::methods::RpcParams, serde_json::Value> {
     match req.get("params") {
         None | Some(serde_json::Value::Null) => Ok(crate::methods::RpcParams::empty()),
         Some(v) => crate::methods::RpcParams::from_json(v).ok_or_else(|| {
             serde_json::json!({
-                "code": -32602,
-                "message": "params must be array or object",
+                "code": -32600,
+                "message": "Params must be an array or object",
             })
         }),
     }
@@ -1853,12 +1863,12 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
         Ok(env) => env,
         Err(out) => return out,
     };
-    let method = match req.get("method").and_then(|m| m.as_str()) {
-        Some(m) => m,
-        None => {
+    let method = match parse_method(req) {
+        Ok(m) => m,
+        Err(message) => {
             return invalid_request_reply(
                 &env,
-                serde_json::json!({ "code": -32600, "message": "Missing method" }),
+                serde_json::json!({ "code": -32600, "message": message }),
             );
         }
     };

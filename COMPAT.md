@@ -2,7 +2,7 @@
 
 Pinned reference version: **Bitcoin Core v32.1** (the release nightly fuzz
 runs).
-Core's tests run from master `e211dd01`, after v32.1
+Core's tests run from master `f9e4b897`, after v32.1
 ([`docs/core-functional.md`](./docs/core-functional.md)).
 
 BIP324 v2 interop.

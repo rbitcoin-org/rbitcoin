@@ -9639,7 +9639,7 @@ fn http_request_task_methods_mine_and_accept_a_package() {
             .await;
             let text = String::from_utf8_lossy(&bytes);
             assert!(
-                text.contains("params must be array or object"),
+                text.contains("Params must be an array or object"),
                 "{status} {text}"
             );
             let (status, bytes) = raw(json!({
@@ -9691,7 +9691,7 @@ fn http_request_task_methods_mine_and_accept_a_package() {
             let v2_params = String::from_utf8_lossy(&bytes);
             assert_eq!(status, axum::http::StatusCode::OK, "{v2_params}");
             assert!(
-                v2_params.contains("params must be array or object"),
+                v2_params.contains("Params must be an array or object"),
                 "{v2_params}"
             );
             let (status, bytes) = raw(json!([

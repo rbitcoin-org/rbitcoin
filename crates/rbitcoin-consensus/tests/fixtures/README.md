@@ -13,8 +13,8 @@
 Core JSON under `src/test/data/` (`script_tests.json`, `tx_valid.json`,
 `tx_invalid.json`, `sighash.json`, `bip341_wallet_vectors.json`, …) is
 **not** checked in here. Each `cargo test` run hard-links or copies named
-files from Bitcoin Core master **`e211dd01`**, after v32.1
-(`e211dd0186e9646167d063a16f0da88e5f72e05f`) at
+files from Bitcoin Core master **`f9e4b897`**, after v32.1
+(`f9e4b8970709b737abc50bbc73911fab40bd4cc1`) at
 `third_party/bitcoin/src/test/data/` into `$CARGO_TARGET_DIR/core-data/`.
 
 ```bash

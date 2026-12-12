@@ -314,7 +314,7 @@ async fn a_second_txoutsetinfo_is_rejected_while_one_runs() {
         (
             br#"{"jsonrpc":"2.0","method":"gettxoutsetinfo","params":1}"#,
             "200 OK",
-            r#""error":{"code":-32602,"message":"params must be array or object"},"id":null"#,
+            r#""error":{"code":-32600,"message":"Params must be an array or object"},"id":null"#,
         ),
     ] {
         let (server, mut client) = tokio::io::duplex(4096);
@@ -366,7 +366,7 @@ async fn a_busy_scan_is_rejected_before_the_store_budget() {
         serde_json::from_slice::<serde_json::Value>(&bytes).expect("json"),
         serde_json::json!({
             "jsonrpc": "2.0",
-            "error": {"code": -32602, "message": "params must be array or object"},
+            "error": {"code": -32600, "message": "Params must be an array or object"},
             "id": null,
         })
     );
@@ -376,7 +376,7 @@ async fn a_busy_scan_is_rejected_before_the_store_budget() {
         axum::extract::Request::new(Body::from(legacy.as_slice())),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let bytes = axum::body::to_bytes(response.into_body(), 4096)
         .await
         .expect("legacy body");
@@ -384,7 +384,7 @@ async fn a_busy_scan_is_rejected_before_the_store_budget() {
         serde_json::from_slice::<serde_json::Value>(&bytes).expect("json"),
         serde_json::json!({
             "result": null,
-            "error": {"code": -32602, "message": "params must be array or object"},
+            "error": {"code": -32600, "message": "Params must be an array or object"},
             "id": 1,
         })
     );
@@ -579,10 +579,11 @@ async fn jsonrpc_http_body_matches_core_line() {
 
     // A malformed 2.0 request without an id is not a notification.
     let missing = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Missing method\"},\"id\":null}";
-    let params = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"params must be array or object\"},\"id\":null}";
+    let not_string = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Method must be a string\"},\"id\":null}";
+    let params = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"Params must be an array or object\"},\"id\":null}";
     for (body, expect) in [
         (&br#"{"jsonrpc":"2.0","params":[]}"#[..], missing),
-        (br#"{"jsonrpc":"2.0","method":1}"#, missing),
+        (br#"{"jsonrpc":"2.0","method":1}"#, not_string),
         (
             br#"{"jsonrpc":"2.0","method":"getblockcount","params":1}"#,
             params,
@@ -2579,7 +2580,7 @@ async fn received_tip_wait_preserves_batch_errors_and_notifications() {
     assert_eq!(reply[1]["id"], 2);
     assert_eq!(reply[1]["error"]["code"], -1);
     assert_eq!(reply[2]["id"], serde_json::Value::Null);
-    assert_eq!(reply[2]["error"]["code"], -32602);
+    assert_eq!(reply[2]["error"]["code"], -32600);
     assert_eq!(reply[3]["id"], 3);
     assert!(reply[3]["result"].is_number());
 }
@@ -3911,10 +3912,10 @@ async fn jsonrpc_envelope_junk_and_auth() {
         br#"{"jsonrpc":"1.0","id":1,"method":"getblockcount","params":5}"#,
     )
     .await;
-    assert_eq!(st, 500);
+    assert_eq!(st, 400);
     assert_eq!(
         body.unwrap()["error"]["message"],
-        "params must be array or object"
+        "Params must be an array or object"
     );
 
     let (st, body) = post_raw(
@@ -3924,7 +3925,7 @@ async fn jsonrpc_envelope_junk_and_auth() {
     )
     .await;
     assert_eq!(st, 400);
-    assert_eq!(body.unwrap()["error"]["message"], "Missing method");
+    assert_eq!(body.unwrap()["error"]["message"], "Method must be a string");
 
     let (st, body) = post_raw(
         addr,

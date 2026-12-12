@@ -725,6 +725,13 @@ fn a_count_that_cannot_fit_is_message_too_large() {
             }
             other => panic!("{name}: a short frame with a large count, got {other:?}"),
         }
+        // Core p2p_invalid_messages.py test_corrupt_compactsize: MAX_SIZE + 1.
+        match frame(padded(name), counted_payload(prefix, 0x0200_0001, 0)).try_decode() {
+            Err(rbitcoin_net::error::NetError::MessageTooLarge(n)) => {
+                assert_eq!(n, 0x0200_0001, "{name}")
+            }
+            other => panic!("{name}: a count past Core's MAX_SIZE, got {other:?}"),
+        }
     }
 }
 
