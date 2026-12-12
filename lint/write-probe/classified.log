@@ -23,3 +23,6 @@ PROBE MULTI_SECTOR scripthash.ovf/ingest rbitcoin_store::scripthash::ScriptHashT
     rbitcoin_store::scripthash::ShDirty::mark_and_run
     rbitcoin_store::scripthash::ScriptHashTable::commit_staged_batch
     rbitcoin_store::scripthash::ScriptHashTable::put_create_batch_append
+PROBE MULTI_SECTOR <tmp>/txout.body rbitcoin_store::assumehot::RekeyPass::flush_chunk#1aa21da84f7918e4 end=4912 off=16 len=4896
+    rbitcoin_store::assumehot::prepare
+    rbitcoin_node::run::run_node

@@ -17,6 +17,7 @@ fn exclusive_lock_flags_add_nonblock_above_exclusive() {
     assert_eq!(exclusive_nonblock_flags(), libc::LOCK_EX + libc::LOCK_NB);
 }
 
+#[cfg(unix)]
 #[test]
 fn lock_file_does_not_follow_a_symlink() {
     let dir = tmp();

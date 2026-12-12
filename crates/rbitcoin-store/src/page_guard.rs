@@ -27,6 +27,13 @@ pub(crate) const GUARD_DIR: &str = "guard";
 
 /// Forward images for `confirmed[]`, `header_txs_*`, and `strong_tx`.
 pub const CLASS_C_MARK: &str = "guard/class_c";
+/// The files a [`CLASS_C_MARK`] names: the Class C tables.
+pub(crate) const CLASS_C_FILES: [&str; 4] = [
+    "confirmed.body",
+    "header_txs_first.body",
+    "header_txs_count.body",
+    "strong_tx.body",
+];
 /// Empty flag: the first `header.body` append may not be in `header.head`.
 pub const HEADER_BODY_MARK: &str = "guard/header.body";
 /// Forward images for one `header.head` generation.
@@ -842,6 +849,22 @@ fn commit_appends_once(writes: &[Append<'_>]) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+/// The files `mark` names, once each. A missing mark names none.
+pub(crate) fn marked_files(mark: &Path) -> Result<Vec<String>, StoreError> {
+    let raw = match std::fs::read(mark) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::io(mark, e)),
+    };
+    let mut names: Vec<String> = mark_group_pages(&raw)?
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
 }
 
 fn mark_group_pages(raw: &[u8]) -> Result<Vec<(String, u64, usize)>, StoreError> {
