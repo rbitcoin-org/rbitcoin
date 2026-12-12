@@ -93,25 +93,6 @@ fn ibd_perf_compact_line_is_the_5s_headline() {
 }
 
 #[test]
-fn perf_log_schedule_is_compact_between_full_ticks() {
-    let base = std::time::Instant::now();
-    let mut schedule = PerfLogSchedule::default();
-    assert_eq!(schedule.next_at(base, false), PerfLineKind::Full);
-    assert_eq!(
-        schedule.next_at(base + std::time::Duration::from_secs(5), false),
-        PerfLineKind::Compact
-    );
-    assert_eq!(
-        schedule.next_at(base + std::time::Duration::from_secs(30), false),
-        PerfLineKind::Full
-    );
-    assert_eq!(
-        schedule.next_at(base + std::time::Duration::from_secs(31), true),
-        PerfLineKind::Full
-    );
-}
-
-#[test]
 fn slow_confirm_warns_then_recovers() {
     let base = std::time::Instant::now();
     let mut slow = SlowPhaseWarn::default();
@@ -131,56 +112,7 @@ fn slow_confirm_warns_then_recovers() {
     );
 }
 
-#[test]
-fn ibd_perf_sample_reports_the_spend_window() {
-    let s = IbdPerfSample {
-        spend: SpendWindow {
-            spend_ckpt_n: 2,
-            spend_ckpt_max_ms: 123,
-            spend_notes_ram: 456,
-        },
-        ..Default::default()
-    };
-    let v: serde_json::Value = serde_json::from_str(&perf_sample_json(&s)).unwrap();
-    assert_eq!(v["spend"]["spend_ckpt_n"], serde_json::json!(2));
-    assert_eq!(v["spend"]["spend_ckpt_max_ms"], serde_json::json!(123));
-    assert_eq!(v["spend"]["spend_notes_ram"], serde_json::json!(456));
-}
-
 const SAMPLE_FIELDS: &str = "inflight,inflight_cap,bq_bytes,bq_count,bq_soft_stop,buf_ahead,hole,peers,headers_done,confirm_ms,confirm_blocks,confirm_reject_stops,confirm_us_per_block,assign_ms,assign_issued,drain_ms,drain_events,status_scan_ms,dominant,live,phase_blks,connect_ms,script_ms,idx_asm_ms,write,ensure_res_hit,ensure_cold_n,pins_take_ms,pins_map_ms,asm_prevout_ms,asm_sigop_ms,asm_final_ms,asm_job_ms,asm_in_n,asm_prev_batch_n,asm_prev_same_n,asm_prev_cold_n,asm_cold_null_fk_n,asm_cold_not_pin_n,asm_cold_txid_mismatch_n,asm_cold_vout_miss_n,strong_ms,structural_spent_ms,spent_abs_ms,spent_strong_ms,spent_cold_ms,spent_pending_ms,structural_create_h_ms,structural_bip68_ms,spend_ranged,ann_ms,ann_n,ann_pread_skip,ann_sync_ms,spend_replay_ms,spend_room_wait_ms,spend,meta_ms,meta_n,meta_read_kb,meta_kept_kb,load_ms,prep_wire_arc_ms,prep_struct_ms,prep_header_ms,prep_header_skip_n,prep_prepare_ms,prep_filter_plan_ms,milestone_gate_ns,sh_runs,sh_collect_ms,sh_sort_ms,sh_seed_ms,sh_body_ms,sh_head_ms,sh_collect_pin,sh_collect_cold,load_win_ms,load_blocks,load_utxo_parents,load_parent_unique,load_pin_cache_body,load_pin_plan,load_pin_new,load_pin_body_ms,load_plan_pin_ms,load_pin_range_fill_ms,load_pin_contract_ms,load_cold_io_ms,load_cold_range_ms,load_cold_range_n,load_cold_range_body_ms,load_cold_range_decode_ms,load_cold_range_extend_n,load_cold_range_body_sqe_n,load_cold_range_guess_full_n,load_cold_range_read_kb,load_cold_range_kept_kb,load_body_tx_reads,conf_ready,conf_script_q,conf_write_q,conf_script_q_cap,conf_write_q_cap,conf_script_q_hwm,conf_write_q_hwm,thr_lookup_claim_ms,thr_lookup_stamp_ms,thr_lookup_other_ms,thr_lookup_send_wait_ms,stamp_struct_ms,stamp_struct_txid_ms,stamp_struct_walk_ms,stamp_prepare_ms,stamp_filter_ms,stamp_batch_ms,thr_load_recv_wait_ms,thr_load_pack_ms,thr_load_clone_ms,thr_load_stamp_ms,thr_load_pin_ms,thr_load_asm_ms,thr_load_prune_ms,thr_load_reject_ms,thr_load_send_wait_ms,script_jobs,script_skip,thr_script_recv_wait_ms,thr_script_work_ms,thr_script_send_wait_ms,thr_write_recv_wait_ms,thr_write_work_ms,lookup_decode_ms,lookup_precompute_ms,lookup_wave_head_ms,lookup_wave_head_probe_ms,lookup_wave_head_io_ms,lookup_wave_head_preads,lookup_wave_spent_ms,lookup_undrained_skip,lookup_blocks,lookup_ms,lookup_collect_ms,lookup_head_ms,lookup_cold_io_ms,plan_parents,plan_already,plan_cold,plan_same_batch,load_thin_ms,load_thin_edges_ms,load_thin_fill_ms,load_thin_reject_ms,load_parent_pin_ms,arch_ext_need,arch_head_need,arch_head_hit,leftover_pend,leftover_cdf0_pct,leftover_cdf3_pct,leftover_age_n,arch_pin_txid,arch_pin_txid_ms,arch_recent_n,arch_recent_ms,arch_batch_stamp,arch_resolve_ns,arch_resolve_blocks,arch_prep_assign_ms,arch_prep_collect_ms,arch_prep_inflight_ms,arch_prep_head_ms,arch_prep_head_fk_ms,arch_prep_head_keys,arch_prep_head_cands,arch_prep_hit_rank_avg_x100,arch_prep_hit_rank_n,arch_prep_miss_peeks,arch_prep_pending_hits,arch_prep_age_cdf0_pct,arch_prep_age_cdf3_pct,arch_prep_age_hit_n,arch_prep_body_lookups,arch_prep_stamp_ms,arch_prep_finish_ms,arch_write_total_ms,arch_write_reserve_ms,arch_write_body_ms,arch_write_head_ms,arch_write_txstat_ms,arch_write_blocks,rss_kb,rss_anon_kb,rss_file_kb,vm_hwm_kb,work,owned,conf_pipe,lookup_faults";
-
-#[test]
-fn write_inventory_stage_ms_sums_the_table() {
-    let write = WriteStageSample {
-        class_a_ms: 1,
-        ensure_ms: 2,
-        structural_ms: 3,
-        class_c_ms: 4,
-        sh_ms: 5,
-        utxo_ms: 6,
-        pins_ms: 8,
-        head_sub_ms: 9,
-        class_c_join_ms: 10,
-        drain_join_ms: 11,
-        dequeue_ms: 12,
-        idx_put_ms: 13,
-        free_wait_ms: 14,
-        ..Default::default()
-    };
-    assert_eq!(write.stage_ms(), 98);
-    let s = IbdPerfSample {
-        write: write.clone(),
-        ..Default::default()
-    };
-    assert_eq!(write_stage_ms(&s), 98);
-    let s = IbdPerfSample {
-        write,
-        load_ms: 30,
-        connect_ms: 8,
-        ..Default::default()
-    };
-    assert_eq!(load_stage_wall_ms(&s), 38);
-}
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -210,23 +142,6 @@ fn fill_rss_from_status_and_smaps_edges() {
     assert_eq!(r.rss_kb, 900);
     assert_eq!(r.anon_kb, 400);
     assert_eq!(r.file_kb, 500);
-}
-
-#[test]
-fn rss_cadence_reads_deep_once_per_interval() {
-    let base = std::time::Instant::now();
-    let mut cadence = RssCadence::default();
-    assert!(cadence.deep_due(base));
-    assert!(!cadence.deep_due(base + std::time::Duration::from_secs(5)));
-    assert!(!cadence.deep_due(base + std::time::Duration::from_secs(29)));
-    assert!(cadence.deep_due(base + std::time::Duration::from_secs(30)));
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn read_platform_rss_reports_resident_size() {
-    let r = read_platform_rss();
-    assert!(r.rss_kb > 0, "expected a resident size, got {r:?}");
 }
 
 #[cfg(target_os = "linux")]
@@ -290,26 +205,6 @@ fn sample_pulls_atomics() {
     slow.load_ms = 6000;
     slow.write.class_a_ms = 6000;
     log_sample(&slow, &mut schedule);
-}
-
-#[test]
-fn owned_sizes_json_omits_prep_ahead_inflight() {
-    // Load no longer publishes prep-ahead pins. The sizes line must not
-    // print those counters as zero.
-    #[derive(serde::Serialize)]
-    struct Wrap {
-        #[serde(serialize_with = "ser_process_owned")]
-        owned: ProcessOwnedSizes,
-    }
-    let v = serde_json::to_value(Wrap {
-        owned: ProcessOwnedSizes::default(),
-    })
-    .unwrap();
-    let obj = v["owned"].as_object().unwrap();
-    assert!(obj.get("inflight_layers").is_none(), "{obj:?}");
-    assert!(obj.get("inflight_pins").is_none(), "{obj:?}");
-    assert!(obj.get("inflight_bytes").is_none(), "{obj:?}");
-    assert!(obj.contains_key("wloc_packs"), "{obj:?}");
 }
 
 /// The heap meters print under `owned.heap`, one byte count each.

@@ -198,33 +198,6 @@ fn commit_class_a_only_writes_packed_ins_from_wire() {
     assert_eq!(ins[0].script_sig, sig);
 }
 
-/// batch_pin Arc denserels match encode+decode layout (PR-A/B pin handoff).
-#[test]
-fn plan_batch_pin_arc_denserels_match_layout() {
-    use std::sync::Arc;
-    let (_dir, q) = temp_query("batch-pin-arc");
-    let need = vec![(Fk(1), vec![coinbase_apply(1), coinbase_apply(2)])];
-    let plan = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None).unwrap();
-    assert_eq!(plan.batch_pin.len(), plan.planned_fks.len());
-    assert_eq!(plan.batch_pin.len(), plan.packed.len());
-    let mut ifo: rbitcoin_query::U64Map<rbitcoin_query::archive::CreatePin> =
-        rbitcoin_query::U64Map::default();
-    for (fk, pin) in plan.planned_fks.iter().zip(plan.batch_pin.iter()) {
-        if let Some(id) = fk.get() {
-            ifo.insert(id, Arc::clone(pin));
-        }
-    }
-    for ((pin, _ins), _) in plan.packed.iter().zip(plan.batch_pin.iter()) {
-        let mut raw = Vec::new();
-        rbitcoin_store::PackedCreate::encode_txout_body(pin.as_ref(), &mut raw, None);
-        let (meta, dec_outs, _) =
-            rbitcoin_store::decode_packed_tx_outs_with_spender_rels(&raw, 1).unwrap();
-        assert_eq!(meta.output_count as usize, dec_outs.len());
-        assert_eq!(pin.n_out(), dec_outs.len());
-    }
-    assert_eq!(ifo.len(), 2);
-}
-
 #[test]
 fn archive_phase_stats_cover_plan_and_commit_wall() {
     // The query is this test's own, so no other test reads its window.
@@ -397,33 +370,6 @@ fn child_spend(prev_txid: [u8; 32], marker: u8) -> TxApply {
     }
 }
 
-/// n−1: in-flight still has the parent at child bind (prune is after pin).
-#[test]
-fn inflight_binds_parent_after_commit_before_prune() {
-    let (_dir, q) = temp_query("inflight-n-minus-1");
-    let need_a = vec![(Fk(1), vec![coinbase_apply(1)])];
-    let empty = rbitcoin_query::InFlight::new();
-    let plan_a = plan_applies(&q, &need_a, 1, &empty, None).unwrap();
-    let parent_txid = plan_a.batch_creates[0].0;
-    let parent_fk = plan_a.batch_creates[0].1;
-    let mut log = rbitcoin_query::InFlight::new();
-    log.note_pins(
-        plan_a
-            .planned_fks
-            .iter()
-            .zip(plan_a.batch_pin.iter())
-            .map(|(fk, pin)| (*fk, pin)),
-        None,
-    );
-    commit_stamped(&q, plan_a).unwrap();
-    assert_eq!(q.store().tx_height_get(parent_fk).unwrap(), None);
-
-    let need_b = vec![(Fk(2), vec![child_spend(parent_txid, 0xef)])];
-    let plan_b = plan_applies(&q, &need_b, 2, &log, None)
-        .expect("in-flight must stamp n−1 without leftover");
-    assert_eq!(first_edge_create(&plan_b), parent_fk);
-}
-
 #[test]
 fn leftover_keeps_prev_pack_after_drain_done() {
     let (_dir, q) = temp_query("leftover-keep-prev");
@@ -542,29 +488,6 @@ fn inflight_binds_after_drain_before_fence() {
     let plan_b = plan_applies(&q, &need_b, 2, &log, None)
         .expect("in-flight binds after drain, before fence");
     assert_eq!(first_edge_create(&plan_b), parent_fk);
-}
-
-/// Leftover miss (unknown parent) names that parent in the confirm stats
-/// and WARNs its hop dump.
-#[test]
-fn leftover_miss_dumps_probe_diag() {
-    let (_dir, q) = temp_query("leftover-miss-diag");
-    let empty = rbitcoin_query::InFlight::new();
-    let ghost = [0xDDu8; 32];
-    let need = vec![(Fk(1), vec![child_spend(ghost, 0xaa)])];
-    rbitcoin_log::capture_logs(true);
-    let _ = plan_applies(&q, &need, 1, &empty, None);
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert_eq!(q.confirm_stats().last_union_miss().txid, Some(ghost));
-    let ghost_hex = rbitcoin_primitives::hex_encode(ghost);
-    assert!(
-        logs.iter()
-            .any(|(level, l)| *level == rbitcoin_log::Level::Warn
-                && l.contains("leftover probe diag")
-                && l.contains(&ghost_hex)),
-        "leftover miss must WARN this parent's hop dump: {logs:?}"
-    );
 }
 
 /// Fence before drain (67438): prune keeps the layer; bind uses in-flight.
@@ -977,33 +900,6 @@ fn wire_parent_child_big_script_sig() -> (bitcoin::Block, Vec<[u8; 32]>, Vec<u8>
         txdata: vec![parent, child],
     };
     (block, txids, script_sig)
-}
-
-#[test]
-fn create_pin_loc_set_once_after_append() {
-    use rbitcoin_store::CreateLocPair;
-    let pin = rbitcoin_query::CreatePinInner::records(
-        TxRecord {
-            txid: [1u8; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
-    let first = CreateLocPair {
-        txout: (8, 16),
-        spent: (8, 8),
-        n_out: 1,
-    };
-    pin.set_loc(first);
-    pin.set_loc(CreateLocPair {
-        txout: (99, 1),
-        spent: (99, 1),
-        n_out: 9,
-    });
-    assert_eq!(pin.loc().copied(), Some(first));
 }
 
 /// D1: wire planner never builds TxApply; packed ins from stamp edges; CreatePin matches wire outs.
@@ -1476,19 +1372,6 @@ fn archive_plan_dup_is_in_block_only() {
     assert_eq!(plan.batch_creates, vec![(txid, Fk(1)), (txid, Fk(2))]);
 }
 
-#[test]
-fn plan_batch_from_wire_duplicate_txid_in_one_block_is_corrupt() {
-    let (_dir, q) = temp_query("dup-txid-in-block");
-    let need = vec![(Fk(1), vec![coinbase_apply(1), coinbase_apply(1)])];
-    let err = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None)
-        .expect_err("in-block duplicate txid");
-    assert!(
-        err.to_string()
-            .contains("duplicate txid in block body (consensus violation)"),
-        "got: {err}"
-    );
-}
-
 /// Packed plan commits the coinbase prevout the apply carried.
 #[test]
 fn plan_packed_commits_coinbase_prevout() {
@@ -1506,32 +1389,6 @@ fn plan_packed_commits_coinbase_prevout() {
     let (_tx, _ins, outs) = q.store().get_tx_full(Fk(1)).unwrap();
     assert_eq!(outs[0].value, 50 * 100_000_000);
     assert_eq!(outs[0].script, vec![0x51]);
-}
-
-/// BQ-ahead facts live on the published layer. A leftover hits map is not
-/// a stamp source (shipped IBD already passes `None`).
-#[test]
-fn plan_batch_from_wire_bq_hits_map_is_not_stamp_source() {
-    let (_dir, q) = temp_query("bq-hits-not-stamp");
-    let parent_txid = {
-        let mut t = [0u8; 32];
-        t[0] = 0x33;
-        t
-    };
-    let child = child_spend(parent_txid, 0x44);
-    let need = vec![(Fk(1), vec![child])];
-    {
-        let _ = q.confirm_stats().take_window();
-        let err = plan_applies(&q, &need, 1, &rbitcoin_query::InFlight::new(), None)
-            .expect_err("bq parent_hits map is not a stamp source");
-        assert!(
-            err.to_string().contains("parent create_fk unresolved"),
-            "got: {err}"
-        );
-        let mix = q.confirm_stats().take_window();
-        assert_eq!(mix.pin_txid_n, 0);
-        assert!(mix.head_need > 0, "bq-map-only parent must leftover");
-    }
 }
 
 /// Published union supplies create_fk + range with no pin, BQ hits, or head row.

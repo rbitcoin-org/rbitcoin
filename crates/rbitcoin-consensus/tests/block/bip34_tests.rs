@@ -11,24 +11,12 @@ fn small_heights_use_op_n() {
 }
 
 #[test]
-fn height_17_uses_push() {
+fn kill_bip34_remaining_edges() {
     assert_eq!(bip34_height_script(17), vec![0x01, 0x11]);
-}
-
-#[test]
-fn height_128_sign_byte() {
     // 128 = 0x80 needs trailing 0x00 so it is not negative
     assert_eq!(bip34_height_script(128), vec![0x02, 0x80, 0x00]);
-}
-
-#[test]
-fn multi_byte_pad_and_256() {
     assert_eq!(bip34_height_script(255), vec![0x02, 0xff, 0x00]);
     assert_eq!(bip34_height_script(256), vec![0x02, 0x00, 0x01]);
-}
-
-#[test]
-fn kill_bip34_remaining_edges() {
     // 32768 = 0x8000 -> little endian 0x00 0x80, high bit set -> needs 0x00 pad
     // tests high-bit pad path: last & 0x80!=0 => push 0x00
     assert_eq!(bip34_height_script(32768), vec![0x03, 0x00, 0x80, 0x00]);

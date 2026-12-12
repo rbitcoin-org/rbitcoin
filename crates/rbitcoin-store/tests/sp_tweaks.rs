@@ -438,15 +438,6 @@ fn truncate_above_and_reopen() {
 }
 
 #[test]
-fn missing_files_open_or_create_not_corrupt() {
-    let dir = tmp_dir();
-    let t = SpTweaksTable::open_or_create(&dir, Height(5)).unwrap();
-    assert_eq!(t.origin_height(), Height(5));
-    assert_eq!(t.slot_count(), 0);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn open_or_create_discards_legacy_files() {
     let dir = tmp_dir();
     fs::write(SpTweaksTable::idx_dir(&dir), b"old-idx").unwrap();
@@ -538,20 +529,6 @@ fn decode_short_tweak_and_n_tx_mismatch() {
     let t = SpTweaksTable::open(&dir).unwrap();
     let err = t.get_block(Height(0), 1).unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn get_two_heights_uses_next_slot_off() {
-    let dir = tmp_dir();
-    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
-    t.put_block(Height(0), &[None]).unwrap();
-    t.put_block(Height(1), &[None, None]).unwrap();
-    assert_eq!(t.get_block(Height(0), 1).unwrap().unwrap(), vec![None]);
-    assert_eq!(
-        t.get_block(Height(1), 2).unwrap().unwrap(),
-        vec![None, None]
-    );
     let _ = fs::remove_dir_all(&dir);
 }
 

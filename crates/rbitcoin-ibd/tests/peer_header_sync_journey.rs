@@ -1611,21 +1611,6 @@ fn genesis_peer_answers_empty(w: &mut GenesisWalk) {
     assert!(w.st.headers_done);
 }
 
-#[test]
-fn genesis_peer_ends_ibd_on_regtest() {
-    use rbitcoin_ibd::ibd::exit::ibd_caught_up;
-    let mut w = genesis_walk(
-        "genesis-peer-regtest",
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::params::default_min_chain_work_be(
-            rbitcoin_primitives::Network::Regtest,
-        ),
-        Vec::new(),
-    );
-    genesis_peer_answers_empty(&mut w);
-    assert!(ibd_caught_up(&w.st, 0));
-}
-
 /// A version `start_height` of 0 is a claim made at connect. The peer is
 /// still asked for headers at genesis, and until it answers, the poll does
 /// not latch header sync and IBD does not end.

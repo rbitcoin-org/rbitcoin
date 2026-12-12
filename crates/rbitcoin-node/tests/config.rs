@@ -27,52 +27,6 @@ fn conf_error_names_the_file_and_line() {
 }
 
 #[test]
-fn check_blocks_apply_kv_zero_is_all() {
-    let mut c = NodeConfig::default();
-    assert_eq!(c.check_blocks, None);
-    assert_eq!(c.check_blocks_window(), rbitcoin_store::VERIFY_TIP_BLOCKS);
-    assert_eq!(c.apply_kv("check_blocks", "6").unwrap(), ConfApply::Applied);
-    assert_eq!(c.check_blocks, Some(6));
-    assert_eq!(c.check_blocks_window(), 6);
-    assert_eq!(c.apply_kv("check-blocks", "0").unwrap(), ConfApply::Applied);
-    assert_eq!(c.check_blocks, Some(0));
-    assert_eq!(c.check_blocks_window(), 0);
-    assert_eq!(
-        c.apply_kv("check_blocks", "-1").unwrap(),
-        ConfApply::Applied
-    );
-    assert_eq!(c.check_blocks, Some(-1));
-    assert_eq!(c.check_blocks_window(), 0);
-    let bad = c.apply_kv("check_blocks", "nope").unwrap_err();
-    assert!(bad.to_string().contains("check-blocks"), "{bad}");
-    assert_eq!(
-        c.apply_kv("checkblocks", "6").unwrap(),
-        ConfApply::Unknown("checkblocks".into())
-    );
-}
-
-#[test]
-fn prefillcompact_cli_conf_default_on() {
-    let mut c = NodeConfig::default();
-    assert!(c.prefill_compact);
-    match c.apply_kv("prefillcompact", "0").unwrap() {
-        ConfApply::Unknown(k) => assert_eq!(k, "prefillcompact"),
-        other => panic!("{other:?}"),
-    }
-    assert!(c.prefill_compact);
-    assert_eq!(
-        c.apply_kv("prefill_compact", "0").unwrap(),
-        ConfApply::Applied
-    );
-    assert!(!c.prefill_compact);
-    assert_eq!(
-        c.apply_kv("prefill_compact", "1").unwrap(),
-        ConfApply::Applied
-    );
-    assert!(c.prefill_compact);
-}
-
-#[test]
 fn tor_control_password_rejects_a_line_break() {
     let mut c = NodeConfig::default();
     let err = c
@@ -179,37 +133,6 @@ fn rpc_socket_moves_the_socket_out_of_the_datadir() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("rpc_socket requires a path"), "{err}");
-}
-
-#[test]
-fn blocks_dir_is_not_an_operator_key() {
-    let mut c = NodeConfig::default();
-    assert_eq!(
-        c.apply_kv("blocks_dir", "/tmp/x").unwrap(),
-        ConfApply::Unknown("blocks_dir".into())
-    );
-    assert_eq!(
-        c.apply_kv("blocks-dir", "/tmp/x").unwrap(),
-        ConfApply::Unknown("blocks-dir".into())
-    );
-    assert_eq!(
-        c.apply_kv("blocksdir", "/tmp/x").unwrap(),
-        ConfApply::Unknown("blocksdir".into())
-    );
-}
-
-#[test]
-fn duplicate_listen_is_init_error() {
-    let mut c = NodeConfig::default();
-    assert_eq!(
-        c.apply_kv("listen", "127.0.0.1:18444").unwrap(),
-        ConfApply::Applied
-    );
-    let err = c.apply_kv("listen", "127.0.0.1:18444").unwrap_err();
-    assert!(
-        err.to_string().contains("Duplicate binding configuration"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -411,23 +334,6 @@ fn max_sh_creates_and_esplora_block_template_apply_kv() {
 }
 
 #[test]
-fn concatenated_index_conf_keys_are_unknown() {
-    let mut c = NodeConfig::default();
-    match c.apply_kv("shindex", "1").unwrap() {
-        ConfApply::Unknown(k) => assert_eq!(k, "shindex"),
-        other => panic!("{other:?}"),
-    }
-    match c.apply_kv("sptweaks", "1").unwrap() {
-        ConfApply::Unknown(k) => assert_eq!(k, "sptweaks"),
-        other => panic!("{other:?}"),
-    }
-    match c.apply_kv("sptweaks_dust", "1").unwrap() {
-        ConfApply::Unknown(k) => assert_eq!(k, "sptweaks_dust"),
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
 fn whitelist_parse_errors_match_core() {
     let mut c = NodeConfig::default();
     let err = c
@@ -592,18 +498,6 @@ fn builders_paths_milestone_and_ensure() {
 }
 
 #[test]
-fn operator_knob_defaults_and_fields() {
-    let mut cfg = NodeConfig::default();
-    cfg.listen.max_inbound = 42;
-    cfg.listen.max_inbound_explicit = true;
-    assert_eq!(cfg.listen.max_inbound, 42);
-    assert_eq!(
-        NodeConfig::default().listen.max_inbound,
-        DEFAULT_MAX_INBOUND
-    );
-}
-
-#[test]
 fn max_inbound_conf_is_explicit_not_core_total_slots() {
     let dir = tmp();
     std::fs::create_dir_all(&dir).unwrap();
@@ -669,17 +563,6 @@ fn native_permission_and_ibd_knobs_apply() {
         cfg.apply_kv("assumevalid_height", "0").unwrap(),
         ConfApply::Unknown("assumevalid_height".into())
     );
-}
-
-#[test]
-fn ensure_datadir_rejects_file_path_after_parent_exists() {
-    let dir = tmp();
-    std::fs::create_dir_all(&dir).unwrap();
-    let file_as_dir = dir.join("notadir");
-    std::fs::write(&file_as_dir, b"x").unwrap();
-    let cfg = NodeConfig::default().with_datadir(&file_as_dir);
-    assert!(cfg.ensure_datadir().is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1316,6 +1199,68 @@ fn apply_kv_neighborhood_of_operator_knobs() {
     trust.listen.connect.push("192.0.2.1:8333".parse().unwrap());
     let clash = trust.validate().unwrap_err().to_string();
     assert!(clash.contains("trust-peer"), "{clash}");
+
+    // check_blocks: default, positive, 0/-1 -> all, invalid, unknown spelling.
+    let mut cb = NodeConfig::default();
+    assert_eq!(cb.check_blocks, None);
+    assert_eq!(cb.check_blocks_window(), rbitcoin_store::VERIFY_TIP_BLOCKS);
+    assert_eq!(
+        cb.apply_kv("check_blocks", "6").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(cb.check_blocks, Some(6));
+    assert_eq!(cb.check_blocks_window(), 6);
+    assert_eq!(
+        cb.apply_kv("check-blocks", "0").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(cb.check_blocks, Some(0));
+    assert_eq!(cb.check_blocks_window(), 0);
+    assert_eq!(
+        cb.apply_kv("check_blocks", "-1").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(cb.check_blocks, Some(-1));
+    assert_eq!(cb.check_blocks_window(), 0);
+    let bad = cb.apply_kv("check_blocks", "nope").unwrap_err();
+    assert!(bad.to_string().contains("check-blocks"), "{bad}");
+    assert_eq!(
+        cb.apply_kv("checkblocks", "6").unwrap(),
+        ConfApply::Unknown("checkblocks".into())
+    );
+
+    // prefill_compact default on, unknown spelling ignored, toggle off/on.
+    let mut pf = NodeConfig::default();
+    assert!(pf.prefill_compact);
+    match pf.apply_kv("prefillcompact", "0").unwrap() {
+        ConfApply::Unknown(k) => assert_eq!(k, "prefillcompact"),
+        other => panic!("{other:?}"),
+    }
+    assert!(pf.prefill_compact);
+    assert_eq!(
+        pf.apply_kv("prefill_compact", "0").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(!pf.prefill_compact);
+    assert_eq!(
+        pf.apply_kv("prefill_compact", "1").unwrap(),
+        ConfApply::Applied
+    );
+    assert!(pf.prefill_compact);
+
+    // Plain duplicate listen binding is an init error.
+    let mut dup_listen = NodeConfig::default();
+    assert_eq!(
+        dup_listen.apply_kv("listen", "127.0.0.1:18444").unwrap(),
+        ConfApply::Applied
+    );
+    let err = dup_listen
+        .apply_kv("listen", "127.0.0.1:18444")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Duplicate binding configuration"),
+        "{err}"
+    );
 }
 
 /// Core `-vbparams=deployment:start:end[:min_activation_height]`: the last

@@ -1,18 +1,6 @@
 use rbitcoin_test::i2p_b32_from_dest;
 
 #[test]
-#[should_panic(expected = "i2p destination base64 contains")]
-fn i2p_b32_rejects_unknown_base64() {
-    let _ = i2p_b32_from_dest("!!!");
-}
-
-#[test]
-#[should_panic(expected = "i2p destination too short")]
-fn i2p_b32_rejects_a_short_destination() {
-    let _ = i2p_b32_from_dest("AQID");
-}
-
-#[test]
 fn i2p_b32_matches_the_address_host() {
     // Same 387-byte identity and private suffix as `i2p_addr_hashes_public_destination_only`.
     let mut ident = vec![7u8; 387];

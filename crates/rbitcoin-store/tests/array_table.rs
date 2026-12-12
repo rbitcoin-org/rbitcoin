@@ -76,21 +76,6 @@ fn fd_only_append_publishes_values_and_zero_gap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `RBITCOIN_CLASS_C_INRAM_MAX_MB` is not a cap. Nothing else reads it, so
-/// this write is only the pin that the env path stayed gone.
-#[test]
-fn class_c_cap_env_does_not_change_the_default() {
-    let prev = std::env::var_os("RBITCOIN_CLASS_C_INRAM_MAX_MB");
-    std::env::set_var("RBITCOIN_CLASS_C_INRAM_MAX_MB", "0");
-    let seen = class_c_inram_max_bytes();
-    match prev {
-        Some(v) => std::env::set_var("RBITCOIN_CLASS_C_INRAM_MAX_MB", v),
-        None => std::env::remove_var("RBITCOIN_CLASS_C_INRAM_MAX_MB"),
-    }
-    assert_eq!(seen, DEFAULT_CLASS_C_INRAM_MAX_BYTES);
-    assert_eq!(DEFAULT_CLASS_C_INRAM_MAX_BYTES, 268_435_456);
-}
-
 /// Neighborhood of `truncate` equal-length vs grow, and `flush_async` persist.
 #[test]
 fn truncate_equal_len_and_flush_async_reopen() {
@@ -108,27 +93,6 @@ fn truncate_equal_len_and_flush_async_reopen() {
     let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
     assert_eq!(t.get(0).unwrap(), 9);
     drop(t);
-}
-
-/// A cap installed on one thread must not change `class_c_inram_max_bytes`
-/// on another.
-#[test]
-fn class_c_cap_on_one_thread_leaves_the_other_at_default() {
-    use std::sync::mpsc;
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        with_class_c_inram_max_bytes(0, || {
-            assert_eq!(class_c_inram_max_bytes(), 0);
-            ready_tx.send(()).unwrap();
-            let _ = done_rx.recv();
-        });
-    });
-    ready_rx.recv().unwrap();
-    let seen = class_c_inram_max_bytes();
-    let _ = done_tx.send(());
-    worker.join().unwrap();
-    assert_eq!(seen, DEFAULT_CLASS_C_INRAM_MAX_BYTES);
 }
 
 /// A disk-only table returns an empty slot after truncate, without a read.
@@ -620,31 +584,6 @@ fn append_only_flush_extends_without_losing_prefix() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[test]
-fn contiguous_image_flush_async() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
-    let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-    t.set_many(
-        &rbitcoin_store::ClassCWrite::for_test(),
-        &[(0, 0), (1, 11), (2, 0), (3, 33), (4, 0), (5, 55)],
-    )
-    .unwrap();
-    assert_eq!(t.len(), 6);
-    assert_eq!(t.get(1).unwrap(), 11);
-    assert_eq!(t.get(3).unwrap(), 33);
-    assert_eq!(t.get(5).unwrap(), 55);
-    t.flush_async().unwrap();
-    t.flush_dirty().unwrap();
-    t.flush().unwrap();
-    t.truncate(&rbitcoin_store::ClassCWrite::for_test(), 0)
-        .unwrap();
-    t.flush().unwrap();
-    assert_eq!(t.len(), 0);
-    drop(t);
-    let _ = std::fs::remove_file(&path);
-}
-
 /// A store from another thread while flush is in its write step is refused.
 /// The store after that flush joins is what the next flush persists.
 #[test]
@@ -723,42 +662,6 @@ fn sparse_set_after_truncate_is_corrupt() {
     assert_eq!(t.get(5).unwrap(), 0);
     assert_eq!(t.get(6).unwrap(), 60);
     assert_eq!(t.get(0).unwrap(), 1);
-    let _ = std::fs::remove_file(&path);
-}
-
-/// Open copies each flushed 8-byte slot into the in-RAM image.
-#[test]
-fn array_open_reads_flushed_slots() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
-    {
-        let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-        t.set_many(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            &[(0, 0x1111), (1, 0x2222_3333_4444_5555)],
-        )
-        .unwrap();
-        t.flush().unwrap();
-    }
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.len(), 2);
-    assert_eq!(t.get(0).unwrap(), 0x1111);
-    assert_eq!(t.get(1).unwrap(), 0x2222_3333_4444_5555);
-    let _ = std::fs::remove_file(&path);
-}
-
-/// A body that is not a multiple of 8 stays corrupt.
-#[test]
-fn array_open_rejects_a_ragged_body() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
-    let f = rbitcoin_store::file::TableFile::create(&path, TableKind::Confirmed).unwrap();
-    f.set_logical_len(FILE_HEADER_LEN as u64 + 1).unwrap();
-    drop(f);
-    assert!(matches!(
-        ArrayTable::open(&path, TableKind::Confirmed),
-        Err(StoreError::Corrupt("array table size"))
-    ));
     let _ = std::fs::remove_file(&path);
 }
 

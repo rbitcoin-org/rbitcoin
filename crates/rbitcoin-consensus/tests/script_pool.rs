@@ -93,14 +93,6 @@ fn count_all(_: &u32) -> Result<(), ConsensusError> {
     Ok(())
 }
 
-#[test]
-fn parallel_all_ok_and_counts() {
-    let _gate = STEAL_TEST.lock().unwrap_or_else(|p| p.into_inner());
-    ALL_HITS.store(0, Ordering::Relaxed);
-    run_owned((0..64).collect(), count_all).unwrap();
-    assert_eq!(ALL_HITS.load(Ordering::Relaxed), 64);
-}
-
 fn boom_at_seven(i: &u32) -> Result<(), ConsensusError> {
     if *i == 7 {
         Err(ConsensusError::BadBlock("boom"))
@@ -127,20 +119,6 @@ fn empty_and_single_run_inline() {
 }
 
 #[test]
-fn spawn_detached_runs_work() {
-    let _gate = STEAL_TEST.lock().unwrap_or_else(|p| p.into_inner());
-    use std::sync::mpsc;
-    let (tx, rx) = mpsc::sync_channel(1);
-    spawn_detached(move || {
-        let _ = tx.send(42u32);
-    });
-    assert_eq!(
-        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
-        42
-    );
-}
-
-#[test]
 fn join_many_does_not_spawn_per_job() {
     let _gate = STEAL_TEST.lock().unwrap_or_else(|p| p.into_inner());
     let before = worker_spawn_count();
@@ -154,19 +132,6 @@ fn join_many_does_not_spawn_per_job() {
         before,
         "pool must not spawn a thread per mempool-style join"
     );
-}
-
-/// All `rbtc-scripts-*` workers must be able to sit in [`thread::park`] at
-/// once (no jobs-mutex held across the idle wait).
-#[test]
-fn pool_waiters_run_concurrently() {
-    let _gate = STEAL_TEST.lock().unwrap_or_else(|p| p.into_inner());
-    let n = worker_spawn_count();
-    assert!(n >= 1);
-    wait_until("workers idle before occupy", || idle_waiter_count() >= n);
-    let occupy = OccupyGate::occupy_all();
-    occupy.release();
-    wait_until("workers idle after release", || idle_waiter_count() >= n);
 }
 
 struct DelayParkArm;

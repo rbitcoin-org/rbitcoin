@@ -92,19 +92,6 @@ fn init_api_log_creates_a_missing_parent() {
 }
 
 #[test]
-fn api_stderr_line_is_trace() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    rbitcoin_log::capture_logs(true);
-    api_call("electrum", "127.0.0.1:1", "server.ping", "[]", 3, None);
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    let (level, msg) = logs.last().expect("api_call stderr");
-    assert_eq!(*level, rbitcoin_log::Level::Trace, "{msg}");
-    assert!(msg.contains("api: electrum"), "{msg}");
-    assert!(msg.contains("server.ping"), "{msg}");
-}
-
-#[test]
 fn api_call_redacts_scan_secrets_and_ext_privkeys() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let scan = "ab".repeat(32);

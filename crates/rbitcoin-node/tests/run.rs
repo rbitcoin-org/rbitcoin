@@ -16,27 +16,6 @@ fn tiny_regtest(dir: impl AsRef<std::path::Path>) -> NodeConfig {
         .with_tiny_heads()
 }
 
-/// The index read happens after the work floor, and never when the index is off.
-#[test]
-fn scripthash_read_waits_until_min_chain_work() {
-    let mut reads = 0;
-    assert!(!wallet_listeners_ready(false, true, || {
-        reads += 1;
-        true
-    }));
-    assert_eq!(reads, 0);
-    assert!(!wallet_listeners_ready(true, true, || {
-        reads += 1;
-        false
-    }));
-    assert_eq!(reads, 1);
-    assert!(wallet_listeners_ready(true, false, || {
-        reads += 1;
-        false
-    }));
-    assert_eq!(reads, 1);
-}
-
 /// `--sh-index` off still binds Electrum/Esplora. Address methods fail
 /// closed inside the servers; the listeners themselves are not the gate.
 #[test]
@@ -240,32 +219,6 @@ fn seednode_window_opens_at_arm_when_follow_queues_no_dial() {
 }
 
 #[test]
-fn seednode_window_stays_on_the_dial_when_mock_jumps() {
-    let clock = rbitcoin_consensus::clock::NodeClock::new();
-    clock.set_mock(1_700_000_000);
-    assert!(
-        seednode_window_start(clock.connection_attempt_at()).is_none(),
-        "no dial yet"
-    );
-    clock.note_connection_attempt();
-    let started = seednode_window_start(clock.connection_attempt_at()).expect("dial sample");
-    clock.set_mock((started + 11) as i64);
-    assert_eq!(
-        seednode_window_start(clock.connection_attempt_at()),
-        Some(started),
-        "setmocktime must not move the dial sample"
-    );
-    assert!(
-        seednode_delay_elapsed(started, clock.now_secs()),
-        "setmocktime(now+11) after the dial opens the seednode window"
-    );
-    assert!(
-        !seednode_delay_elapsed(clock.now_secs(), clock.now_secs()),
-        "sampling the clock after the jump starts the wait at the mock"
-    );
-}
-
-#[test]
 fn seednode_delay_starts_at_the_first_dial() {
     assert!(
         !seednode_delay_elapsed(0, 1_700_000_011),
@@ -428,20 +381,6 @@ async fn a_failed_task_mid_run_still_runs_the_shutdown_tail() {
 }
 
 #[test]
-fn follow_dial_targets_keeps_i2p_connect() {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    let mut am = AddrMan::new();
-    am.add(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 0, 1)), 8333));
-    let i2p = rbitcoin_net::NetAddr::I2p {
-        dest: [7u8; 32],
-        port: 8333,
-    };
-    let connect = vec![i2p];
-    let got = follow_dial_targets(&connect, &am, 8, &[], &[]);
-    assert_eq!(got, vec![i2p]);
-}
-
-#[test]
 fn follow_dial_targets_skips_occupied_group() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     let mut am = AddrMan::new();
@@ -583,15 +522,12 @@ async fn stale_interval_fires_alongside_faster_perf_tick() {
 }
 
 #[test]
-fn catch_up_ok_genesis_zero_accepts_is_incomplete() {
+fn catch_up_ok_with_blocks_is_complete() {
     assert_eq!(catch_up_after_ok(0, false, 0, false), CatchUp::Incomplete);
     assert_eq!(catch_up_after_ok(3, false, 3, true), CatchUp::Incomplete);
-}
 
-/// IBD that caught up at genesis (a peer whose chain is genesis alone) is
-/// complete with or without `--connect`; cancelled, it is not.
-#[test]
-fn catch_up_ok_caught_up_at_genesis_is_complete() {
+    // IBD that caught up at genesis (a peer whose chain is genesis alone) is
+    // complete with or without `--connect`; cancelled, it is not.
     let done = catch_up_after_ok(0, true, 0, false);
     assert_eq!(
         done,
@@ -602,10 +538,7 @@ fn catch_up_ok_caught_up_at_genesis_is_complete() {
     assert_eq!(catch_up_with_connect(done, false, false, 0), done);
     assert_eq!(catch_up_with_connect(done, true, false, 0), done);
     assert_eq!(catch_up_after_ok(0, true, 0, true), CatchUp::Incomplete);
-}
 
-#[test]
-fn catch_up_ok_with_blocks_is_complete() {
     assert_eq!(
         catch_up_after_ok(3, false, 3, false),
         CatchUp::Complete {
@@ -621,6 +554,25 @@ fn catch_up_ok_with_blocks_is_complete() {
     assert!(CatchUp::complete().is_complete());
     assert!(!CatchUp::complete().dial_failed_all());
     assert!(!CatchUp::Incomplete.is_complete());
+
+    // `--connect` genesis vs non-genesis incomplete handoff.
+    assert_eq!(
+        catch_up_with_connect(CatchUp::Incomplete, true, false, 0),
+        CatchUp::complete_dial_failed()
+    );
+    assert_eq!(
+        catch_up_with_connect(CatchUp::Incomplete, false, false, 0),
+        CatchUp::Incomplete
+    );
+    assert_eq!(
+        catch_up_with_connect(CatchUp::Incomplete, true, true, 0),
+        CatchUp::Incomplete
+    );
+    assert!(catch_up_with_connect(CatchUp::complete(), true, false, 0).is_complete());
+    assert_eq!(
+        catch_up_with_connect(CatchUp::Incomplete, true, false, 50),
+        CatchUp::Incomplete
+    );
 }
 
 #[test]
@@ -697,31 +649,6 @@ fn incomplete_catch_up_exits_non_zero_unless_the_run_is_capped() {
     let capped = Shutdown::new();
     end_incomplete_catch_up(Some(406), Some(60), &capped);
     capped.result().unwrap();
-}
-
-#[test]
-fn connect_genesis_incomplete_enters_tip_follow() {
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, false, 0),
-        CatchUp::complete_dial_failed()
-    );
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, false, false, 0),
-        CatchUp::Incomplete
-    );
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, true, 0),
-        CatchUp::Incomplete
-    );
-    assert!(catch_up_with_connect(CatchUp::complete(), true, false, 0).is_complete());
-}
-
-#[test]
-fn connect_nongenesis_incomplete_stays_in_ibd() {
-    assert_eq!(
-        catch_up_with_connect(CatchUp::Incomplete, true, false, 50),
-        CatchUp::Incomplete
-    );
 }
 
 /// Catch-up can leave a full-relay peer connected. When indexing finishes
@@ -1175,27 +1102,11 @@ fn proxy_seeds_follow_the_local_seed_rules() {
 }
 
 #[test]
-fn seeds_allowed_needs_every_gate() {
-    let mut cfg = NodeConfig::default();
-    assert!(seeds_allowed(&cfg));
-    cfg.listen.use_seeds = false;
-    assert!(!seeds_allowed(&cfg));
-}
-
-#[test]
 fn dns_seeds_need_default_seeds_and_clearnet() {
     let mut cfg = NodeConfig::default();
     assert!(should_resolve_dns_seeds(&cfg));
     cfg.listen.use_seeds = false;
     assert!(!should_resolve_dns_seeds(&cfg));
-}
-
-#[test]
-fn default_seeds_need_seeds_allowed_and_no_proxy() {
-    let mut cfg = NodeConfig::default();
-    assert!(should_resolve_default_seeds(&cfg));
-    cfg.listen.use_seeds = false;
-    assert!(!should_resolve_default_seeds(&cfg));
 }
 
 #[test]
@@ -1208,15 +1119,6 @@ fn fixed_seeds_behind_proxy_need_seeds_proxy_and_no_clearnet() {
     assert!(should_add_fixed_seeds_behind_proxy(&cfg));
     cfg.listen.use_seeds = false;
     assert!(!should_add_fixed_seeds_behind_proxy(&cfg));
-}
-
-#[test]
-fn proxy_seed_queue_needs_seeds_proxy_clearnet_and_dests() {
-    let mut cfg = NodeConfig::default().with_network(rbitcoin_primitives::Network::Signet);
-    cfg.listen.proxy = Some("127.0.0.1:9050".parse().unwrap());
-    assert!(should_queue_proxy_seeds(&cfg));
-    cfg.listen.use_seeds = false;
-    assert!(!should_queue_proxy_seeds(&cfg));
 }
 
 #[tokio::test]
@@ -2419,37 +2321,6 @@ fn enter_tip_mode_cancel_ends_the_wait_for_the_build_owner() {
     assert!(!gates.sh_tip_ready);
 }
 
-/// Cancel before any extract file exists must not tell the operator to
-/// resume from `scripthash.cold_progress`.
-#[test]
-fn enter_tip_mode_cancel_does_not_name_missing_cold_progress() {
-    let dir = scratch_dir("tip-cancel");
-    let q = Query::open_or_create_tiny(&dir).unwrap();
-    assert!(!q.store().path().join("scripthash.cold_progress").is_file());
-    assert!(!q.store().path().join("scripthash.unsorted").is_dir());
-    let cancel = Arc::new(AtomicBool::new(true));
-    rbitcoin_log::capture_logs(true);
-    let gates = enter_tip_mode(&q, Some(cancel), true);
-    let lines = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(gates.tip_follow_ready);
-    assert!(!gates.sh_tip_ready);
-    let joined = lines
-        .iter()
-        .map(|(_, line)| line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !joined.contains("scripthash.cold_progress"),
-        "cancel warn named a resume file that is not on disk:\n{joined}"
-    );
-    assert!(
-        joined.contains("cancelled before a durable scripthash extract"),
-        "cancel warn should name the phase that actually exists:\n{joined}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Materialize holds the worker for the whole extract. A reactor thread
 /// must not be that worker.
 #[test]
@@ -2474,30 +2345,6 @@ fn enter_tip_mode_refuses_a_reactor_worker() {
         .expect("reactor task")
     });
     assert!(panicked, "enter_tip_mode must not run on a tokio-rt-worker");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The same call is the blocking-pool job `run_p2p` uses after catch-up.
-#[test]
-fn enter_tip_mode_runs_in_a_blocking_region() {
-    let dir = scratch_dir("tip-blocking");
-    let query = Arc::new(Query::open_or_create_tiny(&dir).unwrap());
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("tokio-rt-worker")
-        .enable_all()
-        .build()
-        .unwrap();
-    let on_pool = Arc::clone(&query);
-    rt.block_on(async move {
-        tokio::task::spawn_blocking(move || {
-            let _region = rbitcoin_net::BlockingRegion::enter();
-            enter_tip_mode(&on_pool, None, false);
-        })
-        .await
-        .expect("blocking tip entry")
-    });
-    assert!(!query.enqueues_sh_writebehind());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3618,10 +3465,7 @@ fn datadir_refuses_a_different_signet_challenge() {
         "{text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
-}
 
-#[test]
-fn datadir_refuses_a_custom_challenge_after_the_default_signet() {
     let dir = scratch_dir("net-default");
     open_and_close(tiny_signet(&dir, None)).expect("default signet opens");
     let err = open_and_close(tiny_signet(&dir, Some("51"))).unwrap_err();

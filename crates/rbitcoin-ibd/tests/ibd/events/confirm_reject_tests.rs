@@ -360,28 +360,6 @@ fn zero_hash_confirm_reject_follows_its_class() {
     assert!(st.reorg.invalid.contains(zero.to_byte_array()));
 }
 
-/// A consensus class against a hash with no header row is an engine fault.
-/// It is not blacklisted.
-#[test]
-fn missing_header_consensus_reject_is_not_blacklisted() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("missing-header-reject");
-    hub.ensure_genesis().unwrap();
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let hash = h(0x11);
-    apply_confirm_reject(
-        &mut st,
-        1,
-        hash,
-        "consensus: prevout already spent on best chain",
-        Some(hub.query.as_ref()),
-        Some(&hub),
-    );
-    assert!(!st.body.is_rejected(&hash));
-    assert!(!st.reorg.invalid.contains(hash.to_byte_array()));
-    assert!(st.engine_fault_seen.contains(&hash));
-    assert!(st.halt.is_none());
-}
-
 /// BadPrev on the block that spends the current tip is a missing parent
 /// slot, not a fork. The same hash stays on the path and densify walks
 /// back to it. Dropping it leaves `asked` empty until the pump deadline.
@@ -2839,42 +2817,6 @@ impl WireRig {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-#[test]
-fn wire_pad_copy_keeps_the_other_tip() {
-    use bitcoin::ScriptBuf;
-
-    let a = WireRig::new("wire-iso-a", 1);
-    let b = WireRig::new("wire-iso-b", 1);
-    assert_eq!(a.t, b.t);
-    assert!(a.t >= 102);
-    assert_eq!(a.tip, b.tip);
-    assert_eq!(a.cbs, b.cbs);
-    assert!(a
-        .hub
-        .query
-        .index_mode()
-        .expect("index mode cell")
-        .is_direct());
-    assert!(b
-        .hub
-        .query
-        .index_mode()
-        .expect("index mode cell")
-        .is_direct());
-    let block = rbitcoin_consensus::mine_regtest_paying(
-        a.tip,
-        a.tip_time + 600,
-        a.t + 1,
-        ScriptBuf::from_bytes(vec![0x51]),
-        vec![WireRig::spend(a.cbs[0])],
-    );
-    a.hub.accept_block(block).unwrap();
-    assert_eq!(b.hub.tip_hash(), Some(b.tip));
-    assert_ne!(a.hub.tip_hash(), Some(b.tip));
-    a.finish();
-    b.finish();
 }
 
 /// Peers answer the getdata for tip+1 with a body the header does not

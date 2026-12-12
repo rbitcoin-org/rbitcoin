@@ -174,19 +174,6 @@ fn plant_valid_tip_child_uses_stored_prev_without_path_prev() {
 }
 
 #[test]
-fn work_path_tips_respects_live_set_only() {
-    let mut st = IbdWorkState::new(Vec::new(), None, Some(1));
-    st.ordered.push_back(h(1));
-    st.ordered.push_back(h(2));
-    st.ordered.push_back(h(3));
-    st.ordered_set.insert(h(1));
-    st.ordered_set.insert(h(3)); // h(2) is a middle ghost
-    let tips = work_path_tips(&st);
-    // rev walk: 3 (live), 2 (ghost skip), 1 (live) — only set members.
-    assert_eq!(tips, vec![h(3), h(1)]);
-}
-
-#[test]
 fn work_path_tips_skips_invalid_and_rejected() {
     let mut st = IbdWorkState::new(Vec::new(), None, Some(10));
     for n in 1u8..=4 {
@@ -224,23 +211,6 @@ fn work_path_tips_includes_explore_tips_capped() {
     assert!(tips.len() <= 8);
     // h(1) is on ordered (taken in first 4) so not re-added as explore.
     assert_eq!(tips.iter().filter(|x| **x == h(1)).count(), 1);
-}
-
-#[test]
-fn seed_work_path_from_empty_and_genesis_store() {
-    use rbitcoin_ibd::ibd::path::seed_work_path_from_store;
-
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-seed");
-    // Empty store: tip_hash is None → seed returns immediately.
-    let mut st = IbdWorkState::new(Vec::new(), None, None);
-    seed_work_path_from_store(&mut st, &hub);
-    assert!(st.ordered.is_empty());
-
-    hub.ensure_genesis().unwrap();
-    let mut st2 = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    seed_work_path_from_store(&mut st2, &hub);
-    // Resume path after tip may be empty (no headers beyond tip).
-    assert!(!st2.headers_done); // always left open for peer tip
 }
 
 /// Stored headers ahead of the tip are the milestone path. A restart

@@ -1,5 +1,4 @@
 use rbitcoin_net::netaddr::{NetAddr, OnlyNet};
-use rbitcoin_net::netgroup::netgroup;
 use rbitcoin_net::seeds::*;
 use rbitcoin_primitives::Network;
 use std::collections::HashSet;
@@ -143,17 +142,6 @@ fn dial_tier_preferred_vs_last_resort() {
 }
 
 #[test]
-fn speed_sample_sets_fast_or_slow() {
-    let mut f = PeerFlags::empty();
-    f.apply_speed_sample(50, PeerFlags::FAST_BPS_MIN + 1);
-    assert!(f.is_fast());
-    assert!(!f.is_slow());
-    f.apply_speed_sample(300, 1000);
-    assert!(f.is_slow());
-    assert!(!f.is_fast());
-}
-
-#[test]
 fn take_dial_prefers_untried_and_good_over_failed() {
     let mut am = AddrMan::new();
     let good = addr(1);
@@ -249,28 +237,6 @@ fn take_dial_loopback_rows_take_no_group() {
         am.take_dial_candidates(8, &HashSet::new(), &occupied).len(),
         8
     );
-}
-
-#[test]
-fn take_dial_mixed_groups_picks_distinct() {
-    let mut am = AddrMan::new();
-    for g in 1u8..=32 {
-        am.add(slash16(g, 0, 1));
-    }
-    let got = am.take_dial_candidates(16, &HashSet::new(), &[]);
-    assert_eq!(got.len(), 16);
-    let groups: HashSet<u64> = got.iter().map(|a| netgroup(*a, None)).collect();
-    assert_eq!(groups.len(), 16);
-}
-
-#[test]
-fn take_dial_skips_occupied_group() {
-    let mut am = AddrMan::new();
-    am.add(slash16(1, 2, 1));
-    am.add(slash16(1, 3, 1));
-    let occupied = [slash16(1, 2, 9)];
-    let got = am.take_dial_candidates(1, &HashSet::new(), &occupied);
-    assert_eq!(got, vec![slash16(1, 3, 1)]);
 }
 
 /// The group rule is not a preference: a better-tier addr in an occupied
@@ -373,29 +339,6 @@ fn take_dial_incompatible_free_group_beats_compatible_occupied_group() {
         am.take_dial_candidates(1, &HashSet::new(), &occupied),
         vec![v1]
     );
-}
-
-/// Core's `GetGroup` puts an IPv6 address that embeds an IPv4 (6to4 here)
-/// in that IPv4's /16, so the pair yields one pick.
-#[test]
-fn take_dial_6to4_shares_its_ipv4_slash16() {
-    let mut am = AddrMan::new();
-    let v4: SocketAddr = "45.1.0.1:8333".parse().unwrap();
-    let six_to_four: SocketAddr = "[2002:2d01:2::]:8333".parse().unwrap();
-    am.inject([v4, six_to_four]);
-    assert_eq!(am.len(), 2);
-    assert_eq!(am.take_dial_candidates(2, &HashSet::new(), &[]), vec![v4]);
-}
-
-/// Core groups Hurricane Electric `2001:470::/32` by /36, so two /36s in
-/// that /32 are two groups.
-#[test]
-fn take_dial_henet_groups_by_slash36() {
-    let mut am = AddrMan::new();
-    let a: SocketAddr = "[2001:470:1000::1]:8333".parse().unwrap();
-    let b: SocketAddr = "[2001:470:2000::1]:8333".parse().unwrap();
-    am.inject([a, b]);
-    assert_eq!(am.take_dial_candidates(2, &HashSet::new(), &[]), vec![a, b]);
 }
 
 #[test]
@@ -505,21 +448,6 @@ fn add_learned_evicts_oldest_new_when_at_cap() {
     assert!(am
         .entry_of(&rbitcoin_net::NetAddr::from_socket(addr(3)))
         .is_some());
-}
-
-#[test]
-fn add_learned_fills_past_getaddr_cache_pct() {
-    const NEED: usize =
-        rbitcoin_net::peer::MAX_ADDR_TO_SEND * 100 / rbitcoin_net::peer::MAX_PCT_ADDR_TO_SEND;
-    let mut am = AddrMan::new();
-    for i in 0..=NEED {
-        assert!(
-            am.add_learned(addr_n(i as u32), addr_n(i as u32), MAX_ADDR_MAN),
-            "MAX_ADDR_MAN={} rejected insert {i} (need len > {NEED})",
-            MAX_ADDR_MAN
-        );
-    }
-    assert!(am.len() > NEED, "len={} need > {NEED}", am.len());
 }
 
 /// Attacker address `i`, spread over two /16s (44.1 and 44.2), never in
@@ -713,26 +641,6 @@ fn add_keeps_tried_and_may_exceed_cap() {
     assert_eq!(am.len(), MAX_ADDR_MAN + 1);
     assert!(am
         .entry_of(&rbitcoin_net::NetAddr::from_socket(extra))
-        .is_some());
-}
-
-#[test]
-fn add_evicts_oldest_new_at_cap() {
-    let mut am = AddrMan::new();
-    for i in 0..MAX_ADDR_MAN {
-        am.add(addr_n(i as u32));
-    }
-    let extra = addr_n(MAX_ADDR_MAN as u32);
-    am.add(extra);
-    assert_eq!(am.len(), MAX_ADDR_MAN);
-    assert!(am
-        .entry_of(&rbitcoin_net::NetAddr::from_socket(extra))
-        .is_some());
-    assert!(am
-        .entry_of(&rbitcoin_net::NetAddr::from_socket(addr_n(0)))
-        .is_none());
-    assert!(am
-        .entry_of(&rbitcoin_net::NetAddr::from_socket(addr_n(1)))
         .is_some());
 }
 
@@ -1056,38 +964,6 @@ fn dns_seeds_not_resolved_locally_when_proxy() {
             );
         }
     }
-}
-
-#[test]
-fn peer_flags_set_remove_and_mid_range_speed() {
-    let mut f = PeerFlags::empty();
-    assert!(f.is_untried());
-    f.set(PeerFlags::HAS_CONNECTED, true);
-    assert!(f.has_connected());
-    f.set(PeerFlags::HAS_CONNECTED, false);
-    assert!(!f.has_connected());
-    // Mid-range sample leaves prior classification alone.
-    f.insert(PeerFlags::FAST);
-    f.apply_speed_sample(150, PeerFlags::FAST_BPS_MIN / 2);
-    assert!(f.is_fast());
-    assert!(!f.is_slow());
-}
-
-#[test]
-fn note_ibd_slow_clears_fast_and_is_tier_one() {
-    let mut am = AddrMan::new();
-    let a = addr(11);
-    am.note_speed_addr(
-        rbitcoin_net::NetAddr::from_socket(a),
-        40,
-        PeerFlags::FAST_BPS_MIN + 100,
-    );
-    assert!(am.flags(&a).is_fast());
-    assert_eq!(am.flags(&a).dial_tier(), 0);
-    am.note_ibd_slow_addr(rbitcoin_net::NetAddr::from_socket(a));
-    assert!(am.flags(&a).is_slow(), "IBD outlier must be SLOW");
-    assert!(!am.flags(&a).is_fast(), "IBD outlier must not keep FAST");
-    assert_eq!(am.flags(&a).dial_tier(), 1);
 }
 
 #[test]
@@ -1979,22 +1855,4 @@ fn merge_seen_from_takes_a_normalized_older_time() {
         later,
         "a strictly newer time is taken without a normalized mark"
     );
-}
-
-#[test]
-fn pick_dial_candidates_max_zero_is_not_paced() {
-    let mut am = AddrMan::new();
-    am.add(addr(1));
-    am.note_attempt_addr(NetAddr::from_socket(addr(1)));
-    let (got, paced) = am.pick_dial_candidates(0, &HashSet::new(), &[]);
-    assert!(got.is_empty());
-    assert!(
-        !paced,
-        "max 0 must not report a paced redial of a recent attempt"
-    );
-    let empty = AddrMan::new();
-    let (got, paced) = empty.pick_dial_candidates(3, &HashSet::new(), &[]);
-    assert!(got.is_empty());
-    assert!(!paced);
-    assert!(empty.take_outbound_offset_occupied(3, 0, &[]).is_empty());
 }

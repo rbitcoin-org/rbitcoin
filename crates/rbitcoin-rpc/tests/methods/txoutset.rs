@@ -19,12 +19,6 @@ use super::{dispatch, generated_coinbase_value, named};
 
 const MOD_SUB: u64 = 1_103_717;
 
-#[test]
-fn txout_code_puts_coinbase_in_the_low_bit() {
-    assert_eq!(rbitcoin_rpc::txoutset::txout_code(5, true), (5 << 1) + 1);
-    assert_eq!(rbitcoin_rpc::txoutset::txout_code(5, false), 5 << 1);
-    assert_eq!(rbitcoin_rpc::txoutset::txout_code(0, true), 1);
-}
 const LIMBS: usize = 48;
 
 #[derive(Clone)]

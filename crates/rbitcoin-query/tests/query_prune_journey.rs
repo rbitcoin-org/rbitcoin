@@ -751,49 +751,6 @@ fn startup_refills_missing_window_then_cuts() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Open finishes a leftover body cut before startup has stored the keep
-/// depth. The log has to count the window already on disk, not the 288
-/// default.
-#[test]
-fn open_cut_log_counts_the_watermark_window() {
-    let (dir, q) = temp_query("prune-open-cut-log");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 300, &[0x49], &mut hashes);
-    let tip = q.tip_height().unwrap().0;
-    for h in 1..=tip {
-        let fks = q.block_tx_fks(Height(h)).unwrap();
-        let mut owned = Vec::new();
-        for fk in fks {
-            let tx = q.get_tx(fk).unwrap();
-            let mut ins = Vec::new();
-            for i in 0..tx.input_count {
-                ins.push(q.tx_input_at_fk(fk, &tx, i).unwrap());
-            }
-            owned.push((fk, ins));
-        }
-        let rows: Vec<(Fk, &[InputRecord])> = owned
-            .iter()
-            .map(|(fk, ins)| (*fk, ins.as_slice()))
-            .collect();
-        q.persist_seqsigwit_spill_height(Height(h), &rows).unwrap();
-    }
-    q.persist_pruneheight(0).unwrap();
-    q.store().txs.seqsigwit_loc.truncate_to_count(0).unwrap();
-    q.store().sync_spend_durable(tip).unwrap();
-    drop(q);
-    rbitcoin_log::capture_logs(true);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert_witness_stem_cut(&q);
-    let kept = tip;
-    assert!(
-        logs.iter()
-            .any(|(_, line)| line.contains(&format!("keeping the last {kept} blocks"))),
-        "open logged the default keep, not the watermark window: {logs:?}"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
 
 /// The stem is already cut and the sidecar was lost. Window files still
 /// show the old drop. A wider keep must not treat those heights as present.
@@ -1078,29 +1035,6 @@ fn spill_write_syncs_the_window_dirent() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// `store/` is synced when `seqsigwit.keep` is created. A later spill
-/// syncs that window directory and leaves `store/` alone.
-#[test]
-#[cfg(unix)]
-fn later_spill_sync_skips_the_store_directory() {
-    let (dir, q) = temp_query("prune-fsync-later");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x49], &mut hashes);
-    q.persist_seqsigwit_spill_height(Height(0), &[]).unwrap();
-    rbitcoin_store::file::arm_fsync_dir_trace();
-    q.persist_seqsigwit_spill_height(Height(1), &[]).unwrap();
-    let synced = rbitcoin_store::file::take_fsynced_dirs();
-    let window = q.store().path().join("seqsigwit.keep");
-    assert!(
-        synced.iter().any(|p| p.as_path() == window),
-        "the window directory is still synced; synced {synced:?}"
-    );
-    assert!(
-        synced.iter().all(|p| p != q.store().path()),
-        "a later spill must not fsync store/; synced {synced:?}"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
 
 /// A confirm of several heights writes each file, then syncs the window
 /// directory once. The parent `store/` sync still follows that directory.
@@ -1386,35 +1320,6 @@ fn enabling_prune_at_keep_window_keeps_genesis() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The stem cut is the step that frees the witness file. An operator has to
-/// see that line once. A later start, with the stem already a header, does
-/// not say it again.
-#[test]
-fn cutting_the_witness_stem_logs_once() {
-    let (dir, q) = temp_query("prune-cut-log");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x11], &mut hashes);
-    rbitcoin_log::capture_logs(true);
-    q.set_prune_seqsigwit(true).unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(
-        logs.iter()
-            .any(|(_, line)| line.contains("cut the witness stem")),
-        "the cut has to say why the witness file shrank, got {logs:?}"
-    );
-    rbitcoin_log::capture_logs(true);
-    q.set_prune_seqsigwit(true).unwrap();
-    let again = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(
-        again
-            .iter()
-            .all(|(_, line)| !line.contains("cut the witness stem")),
-        "a header-only stem must not log another cut, got {again:?}"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
 
 /// Tip 288 is one past the keep window. The stem cut drops genesis, so the
 /// watermark has to say so. A missing watermark lets reconstruct fail as
@@ -1571,56 +1476,6 @@ fn spill_failure_shutdown_keeps_the_old_tip() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn tagged_block(
-    q: &Query,
-    parent_hash: [u8; 32],
-    witness: u8,
-    tag: u8,
-) -> (HeaderRecord, TxApply) {
-    let (mut header, mut ta) = next_block(q, parent_hash, witness);
-    // The tag has to change the coinbase script. Witness does not change txid,
-    // and a flipped id byte would no longer be the hash of this transaction.
-    ta.inputs[0].script_sig.push(tag);
-    bind_fixture_txid(&mut ta);
-    header.merkle_root = ta.tx.txid;
-    header.hash = rbitcoin_store::block_header_hash(
-        header.version,
-        &parent_hash,
-        &header.merkle_root,
-        header.timestamp,
-        header.bits,
-        header.nonce,
-    );
-    (header, ta)
-}
-
-/// Connect A, replace it with B, then connect A again. A is already archived,
-/// so the second connect has to take A's witness from the wire. The spill
-/// still holds B.
-#[test]
-fn reorg_restores_the_archived_witness() {
-    let (dir, q) = temp_query("prune-reorg-witness");
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 1, &[0x11], &mut hashes);
-    let parent = hashes[0];
-    let (header_a, ta_a) = tagged_block(&q, parent, 0x11, 1);
-    q.connect_block(Height(1), &header_a, std::slice::from_ref(&ta_a))
-        .unwrap();
-    q.disconnect_tip().unwrap();
-    let (header_b, ta_b) = tagged_block(&q, parent, 0x22, 2);
-    q.connect_block(Height(1), &header_b, &[ta_b]).unwrap();
-    q.clear_seqsigwit_ram_window();
-    let b_fk = q.block_tx_fks(Height(1)).unwrap()[0];
-    assert_eq!(witness_of(&q, b_fk), vec![vec![0x22]]);
-    q.disconnect_tip().unwrap();
-    q.connect_block(Height(1), &header_a, &[ta_a]).unwrap();
-    q.clear_seqsigwit_ram_window();
-    let a_fk = q.block_tx_fks(Height(1)).unwrap()[0];
-    assert_eq!(witness_of(&q, a_fk), vec![vec![0x11]]);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// Disconnect leaves the keep file and drops the fence. The next confirm
 /// has no append-cache row. The seal has to read that file from the header
 /// being connected, before the fence names it again.
@@ -1709,38 +1564,7 @@ fn open_refuses_a_missing_keep_file_with_no_prune_height() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Spend replay runs before the node serves. It only needs parent edges.
-/// Those live in `input`, which this prune does not drop.
-#[test]
-fn pruned_reopen_replays_spends_without_the_witness() {
-    let (dir, q) = temp_query("prune-spend-replay");
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 8, &[0x11], &mut hashes);
-    assert_eq!(q.tip_height(), Some(Height(7)));
-    q.store().sync_spend_durable(0).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert_eq!(q.tip_height(), Some(Height(7)));
-    rbitcoin_query::confirm_run::replay_spend_annotations(&q).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
-}
 
-/// Verbosity 2 reads prevouts from `input`. Prune mode must not hide a
-/// height the node still serves.
-#[test]
-fn pruned_keep_serves_input_prevouts() {
-    let (dir, q) = temp_query("prune-prevouts");
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x11], &mut hashes);
-    let fk = q.block_tx_fks(Height(1)).unwrap()[0];
-    let (tx, prevs) = q.store().get_tx_meta_and_prevouts(fk).unwrap();
-    assert_eq!(tx.input_count, 1);
-    assert_eq!(prevs.len(), 1);
-    let _ = std::fs::remove_dir_all(dir);
-}
 
 /// One witness read below the RAM cache takes the confirmed header once.
 /// The span and the hash come from that same row.

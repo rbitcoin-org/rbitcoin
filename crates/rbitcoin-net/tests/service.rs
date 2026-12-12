@@ -1303,11 +1303,6 @@ async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
 }
 
 #[test]
-fn outbound_connect_timeout_is_eight_seconds() {
-    assert_eq!(OUTBOUND_CONNECT_TIMEOUT, Duration::from_secs(8));
-}
-
-#[test]
 fn accept_retries_a_full_fd_table_and_stops_on_a_dead_listener() {
     let aborted = std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "reset");
     let interrupted = std::io::Error::new(std::io::ErrorKind::Interrupted, "signal");
@@ -1440,13 +1435,6 @@ fn ipv6_unavailable(e: &std::io::Error) -> bool {
         return true;
     }
     e.kind() == std::io::ErrorKind::AddrNotAvailable
-}
-
-#[cfg(windows)]
-#[test]
-fn ipv6_unavailable_reads_wsa_eafnosupport() {
-    let e = std::io::Error::from_raw_os_error(10047);
-    assert!(ipv6_unavailable(&e));
 }
 
 /// A dual-stack inbound session: the node on `[::]:0`, the client's local

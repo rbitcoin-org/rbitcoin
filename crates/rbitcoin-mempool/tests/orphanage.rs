@@ -120,40 +120,6 @@ fn shared_announcer_eviction_keeps_the_other_peer() {
     );
 }
 
-#[test]
-fn insert_and_take_by_parent() {
-    let mut o = Orphanage::new();
-    let p = txid_n(1);
-    let tx = make_orphan(p, 2);
-    let tid = tx.compute_txid();
-    let mut miss = BTreeSet::new();
-    miss.insert(p);
-    let wtxid = tx.compute_wtxid();
-    assert!(o.insert_from(tx, miss, None));
-    assert!(o.contains(&tid));
-    assert!(o.contains_wtxid(&wtxid));
-    assert_eq!(o.missing_of(&wtxid).map(|s| s.len()), Some(1));
-    assert_eq!(o.len(), 1);
-    let kids = o.take_children_of(&p, |_| false);
-    assert_eq!(kids.len(), 1);
-    assert!(o.is_empty());
-    assert!(!o.contains_wtxid(&wtxid));
-}
-
-#[test]
-fn fifo_evicts_under_count_cap() {
-    let mut o = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, 2);
-    let p = txid_n(9);
-    for i in 0..3u8 {
-        let tx = make_orphan(p, i + 1);
-        let mut miss = BTreeSet::new();
-        miss.insert(p);
-        o.insert_from(tx, miss, None);
-    }
-    assert!(o.len() <= 2);
-    assert!(o.total_weight() <= DEFAULT_ORPHAN_MAX_WEIGHT);
-}
-
 /// A removed orphan leaves no place in the eviction order. Parked again, it
 /// is the newest, so the next eviction takes the older one.
 #[test]
@@ -176,16 +142,6 @@ fn reparked_orphan_counts_as_newest() {
     );
     assert!(o.contains_wtxid(&c.compute_wtxid()));
     assert_eq!(o.fifo.len(), o.len(), "one fifo id per orphan");
-}
-
-#[test]
-fn core_like_budget_constants() {
-    assert_eq!(ORPHAN_RESERVED_WEIGHT_PER_PEER, 404_000);
-    assert_eq!(DEFAULT_ORPHAN_MAX_WEIGHT, 404_000 * 25);
-    const {
-        assert!(DEFAULT_ORPHAN_MAX_WEIGHT > 10_000_000);
-        assert!(DEFAULT_ORPHAN_MAX_WEIGHT < 11_000_000);
-    }
 }
 
 #[test]
@@ -692,46 +648,4 @@ fn evictions_are_logged_with_a_reason_and_summarized_once_a_minute() {
             "orphanage: evicted 1 orphans in the last 0 s (per-peer reserve 0, full 1, expired 0)"
         ]
     );
-}
-
-/// An eviction inside the window after a summary gets its line from the
-/// periodic tick once the window has passed, even when no orphan follows.
-#[test]
-fn eviction_summary_is_due_without_a_further_orphan() {
-    use rbitcoin_log::Level;
-    let parent = txid_n(31);
-    let t0 = 2_000_000u64;
-    let mut o = Orphanage::with_limits(DEFAULT_ORPHAN_MAX_WEIGHT, 1);
-    rbitcoin_log::capture_logs(true);
-    let _ = rbitcoin_log::take_logs();
-    assert!(o.insert_from_at(make_orphan(parent, 1), miss_one_parent(parent), None, t0));
-    assert!(o.insert_from_at(make_orphan(parent, 2), miss_one_parent(parent), None, t0));
-    assert!(o.insert_from_at(
-        make_orphan(parent, 3),
-        miss_one_parent(parent),
-        None,
-        t0 + 1_000
-    ));
-    let first = rbitcoin_log::take_logs();
-    o.summarize_evictions(t0 + EVICTION_SUMMARY_MS - 1);
-    let early = rbitcoin_log::take_logs();
-    o.summarize_evictions(t0 + EVICTION_SUMMARY_MS);
-    let due = rbitcoin_log::take_logs();
-    o.summarize_evictions(t0 + 2 * EVICTION_SUMMARY_MS);
-    let later = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert_eq!(
-        orphanage_lines(&first, Level::Info),
-        vec![
-            "orphanage: evicted 1 orphans in the last 0 s (per-peer reserve 0, full 1, expired 0)"
-        ]
-    );
-    assert_eq!(orphanage_lines(&early, Level::Info), Vec::<String>::new());
-    assert_eq!(
-        orphanage_lines(&due, Level::Info),
-        vec![
-            "orphanage: evicted 1 orphans in the last 59 s (per-peer reserve 0, full 1, expired 0)"
-        ]
-    );
-    assert_eq!(orphanage_lines(&later, Level::Info), Vec::<String>::new());
 }

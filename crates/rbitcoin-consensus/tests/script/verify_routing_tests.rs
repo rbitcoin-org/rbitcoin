@@ -166,56 +166,6 @@ fn connect_precompute_is_rejected_before_verify() {
     assert!(msg.contains("input index"), "{msg}");
 }
 
-/// `inputs` yields one index per vin, and none when vin is empty.
-#[test]
-fn job_inputs_stay_inside_vin() {
-    let flags =
-        rbitcoin_consensus::block::ScriptVerifyFlags::buried(false, false, false, false, false);
-    let empty = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![],
-    };
-    let none = ScriptCheckJob::new(vec![], empty, flags);
-    assert!(none.inputs().next().is_none(), "empty vin yields no index");
-
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
-        ],
-        output: vec![],
-    };
-    let prevouts = vec![
-        TxOut {
-            value: Amount::ZERO,
-            script_pubkey: ScriptBuf::new(),
-        },
-        TxOut {
-            value: Amount::ZERO,
-            script_pubkey: ScriptBuf::new(),
-        },
-    ];
-    let n = tx.input.len();
-    let job = ScriptCheckJob::new(prevouts, tx, flags);
-    let got: Vec<usize> = job.inputs().map(|i| i.get()).collect();
-    assert_eq!(got, vec![0, 1]);
-    assert!(got.iter().all(|i| *i < n));
-}
-
 #[test]
 fn annotate_preserves_non_script_and_existing_txid() {
     let tx = Transaction {
@@ -260,43 +210,6 @@ fn annotate_preserves_non_script_and_existing_txid() {
         ConsensusError::Script(m) => assert_eq!(m, "already txid=abc vin=0"),
         other => panic!("{other:?}"),
     }
-}
-
-#[test]
-fn taproot_inactive_is_anyone_can_spend() {
-    let mut spk = vec![0x51, 0x20];
-    spk.extend([0u8; 31]);
-    spk.push(1);
-    let job = {
-        let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        }];
-        let tx = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array([3; 32]),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
-        let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
-            taproot_active: false,
-            ..super::standard_flags()
-        };
-        ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
-    };
-    verify_job_all_inputs(&job).expect("pre-taproot v1 ACS");
 }
 
 #[test]

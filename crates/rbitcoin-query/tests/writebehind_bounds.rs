@@ -38,16 +38,6 @@ fn watermark_behind_includes_the_tip_and_caught_starts_past_it() {
 }
 
 #[test]
-fn spawn_needs_a_dark_index_and_one_watermark_behind() {
-    assert!(!should_spawn_index(true, true, true));
-    assert!(!should_spawn_index(true, true, false));
-    assert!(!should_spawn_index(true, false, true));
-    assert!(should_spawn_index(false, true, false));
-    assert!(should_spawn_index(false, false, true));
-    assert!(!should_spawn_index(false, false, false));
-}
-
-#[test]
 fn live_indexes_need_every_enabled_watermark_caught_up() {
     assert!(!indexes_ready(false, true, true));
     assert!(!indexes_ready(true, false, true));

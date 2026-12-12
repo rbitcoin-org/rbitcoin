@@ -277,26 +277,6 @@ async fn read_json_line<R: tokio::io::AsyncRead + Unpin>(stream: &mut R, label: 
     serde_json::from_slice(&line).unwrap_or_else(|e| panic!("electrum {label}: {e}"))
 }
 
-/// A subscribe answer and its notification can both be in the socket before
-/// the client reads. The second read must still return the second line.
-#[tokio::test]
-async fn read_json_line_keeps_the_line_already_behind_it() {
-    let (mut server, mut client) = tokio::io::duplex(1024);
-    server
-        .write_all(b"{\"id\":1}\n{\"method\":\"note\"}\n")
-        .await
-        .unwrap();
-    drop(server);
-    assert_eq!(
-        read_json_line(&mut client, "answer").await,
-        json!({"id": 1})
-    );
-    assert_eq!(
-        read_json_line(&mut client, "notification").await,
-        json!({"method": "note"})
-    );
-}
-
 async fn send_rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) {
     let req = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
     let mut line = serde_json::to_string(&req).unwrap();

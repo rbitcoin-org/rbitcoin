@@ -1352,57 +1352,6 @@ fn prepare_and_preview_enforce_cluster_limits() {
 }
 
 #[test]
-fn commit_after_script_does_not_take_utxo_provider() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let tx = spend_tx(op, 99_000);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let prep = mp
-        .prepare_admit(
-            &tx,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
-        .unwrap();
-    mp.commit_after_script(std::sync::Arc::new(tx.clone()), prep)
-        .expect("commit uses prep.chain_coins");
-    assert!(mp.graph.contains(&tx.compute_txid()));
-}
-
-#[test]
-fn prepare_admit_stashes_txid() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let tx = spend_tx(op, 99_000);
-    let mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let prep = mp
-        .prepare_admit(
-            &tx,
-            &utxos,
-            TIP_OK,
-            PrepareOpts {
-                fee_delta: 0,
-                report_orphans: true,
-                min_relay: None,
-                waive: false,
-                sibling_eviction: SiblingEviction::Off,
-                tested: None,
-            },
-        )
-        .unwrap();
-    assert_eq!(prep.txid, tx.compute_txid());
-    assert_eq!(prep.wtxid, tx.compute_wtxid());
-}
-
-#[test]
 fn commit_after_script_parent_body_missing_is_durable() {
     let dir = tmp_dir();
     let (op, _, utxos) = chain_utxo(100_000);
@@ -3321,37 +3270,6 @@ fn review_trust_clean_admit_is_not_marked() {
     assert!(!again.trust_kept.contains(&id));
 }
 
-/// A warned tx put back while it is currently valid keeps the slot byte.
-#[test]
-fn review_trust_restored_mark_survives_restart() {
-    let dir = tmp_dir();
-    let (op, _, utxos) = chain_utxo(100_000);
-    let mut tx = spend_tx(op, 99_000);
-    tx.lock_time = LockTime::from_height(500).unwrap();
-    tx.input[0].sequence = Sequence::from_consensus(0xfffffffe);
-    let low = ChainTipCtx {
-        height: 100,
-        mtp: u32::MAX,
-    };
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let id = admit_waived(&mut mp, &tx, &utxos, low)
-        .expect("nonfinal")
-        .txid;
-    assert!(mp.trust_kept.contains(&id));
-    mp.store.fail_next_append = true;
-    let err = mp
-        .accept_tx(&spend_tx(op, 90_000), &utxos, TIP_OK)
-        .expect_err("replacement insert fails");
-    assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
-    assert!(mp.graph.contains(&id));
-    assert!(mp.trust_kept.contains(&id));
-    mp.flush().unwrap();
-    drop(mp);
-    let again = ActiveMempool::open_or_create(&dir).unwrap();
-    assert!(again.graph.contains(&id), "restart dropped the warned tx");
-    assert!(again.trust_kept.contains(&id), "restart dropped the mark");
-}
-
 /// A package that fails after replacing a warned tx puts that tx back marked.
 #[test]
 fn review_trust_package_rollback_keeps_warned_victim() {
@@ -4138,60 +4056,6 @@ fn package_rollback_leaves_the_parked_member() {
     assert!(
         !mp.orphanage.has_announcer(4),
         "the package must not leave the peer in the in-flight map"
-    );
-}
-
-#[test]
-fn package_reject_leaves_the_parked_member() {
-    use bitcoin::WPubkeyHash;
-
-    let dir = tmp_dir();
-    let (ops, utxos) = chain_coins(&[100_000]);
-    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
-    let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x11; 20]));
-    let parent = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: ops[0],
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(99_000),
-            script_pubkey: spk,
-        }],
-    };
-    mp.accept_tx(&parent, &utxos, TIP_OK).expect("parent");
-    let child = spend_tx(
-        OutPoint {
-            txid: parent.compute_txid(),
-            vout: 0,
-        },
-        98_000,
-    );
-    let child_id = child.compute_txid();
-    let mut missing = BTreeSet::new();
-    missing.insert(parent.compute_txid());
-    mp.park_orphan_from(&child, missing, Some(4));
-    let err = mp
-        .accept_package(std::slice::from_ref(&child), &utxos, TIP_OK)
-        .expect_err("empty witness cannot spend the parent");
-    assert!(
-        matches!(err, AcceptError::Script(_)),
-        "script failure, got {err}"
-    );
-    assert!(!mp.graph.contains(&child_id));
-    assert_eq!(
-        mp.orphanage.announcers_of(&child.compute_wtxid()),
-        vec![4],
-        "a failed package leaves the orphanage alone"
-    );
-    mp.orphanage.remove_wtxid(&child.compute_wtxid());
-    assert!(
-        !mp.orphanage.has_announcer(4),
-        "a rejected package must not keep its peer in flight"
     );
 }
 

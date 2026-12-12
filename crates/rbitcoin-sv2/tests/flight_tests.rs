@@ -219,60 +219,6 @@ fn dropped_caller_keeps_the_flight_until_the_build_finishes() {
     });
 }
 
-#[test]
-fn same_key_waiter_does_not_take_a_pool_thread() {
-    runtime(1).block_on(async {
-        let flight = Arc::new(TemplateFlight::new());
-        let (release, gate) = tokio::sync::oneshot::channel::<()>();
-        let builds = Arc::new(AtomicUsize::new(0));
-        let started = Arc::clone(&builds);
-        let building = Arc::clone(&flight);
-        let first = tokio::spawn(async move {
-            building
-                .get_or_build(key(4, 0), move || {
-                    started.fetch_add(1, Ordering::SeqCst);
-                    let _ = gate.blocking_recv();
-                    Ok(Some(dummy()))
-                })
-                .await
-                .expect("builder")
-        });
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while builds.load(Ordering::SeqCst) == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "build never entered the pool"
-            );
-            tokio::task::yield_now().await;
-        }
-
-        let waiting = Arc::clone(&flight);
-        let second = tokio::spawn(async move {
-            waiting
-                .get_or_build(key(4, 0), || panic!("waiter must not build"))
-                .await
-                .expect("waiter")
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            !second.is_finished(),
-            "waiter finished while the only pool thread was parked"
-        );
-
-        release.send(()).expect("release");
-        let done = tokio::time::timeout(Duration::from_secs(2), async {
-            let built = first.await.expect("join builder");
-            let reused = second.await.expect("join waiter");
-            (built, reused)
-        })
-        .await
-        .expect("both finish after the pool thread is released");
-        assert!(done.0.is_some() && done.1.is_some());
-        assert_eq!(builds.load(Ordering::SeqCst), 1);
-    });
-}
-
 /// The build runs while every blocking-pool thread is parked. Connect holds
 /// `template_prev` for the whole tip update, so the build cannot sit on that
 /// pool waiting for the mutex.

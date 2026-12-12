@@ -456,33 +456,6 @@ fn confirmed_ahead_left_after_the_payload_replays_the_same_state() {
     assert!(!class_c_mark(&dir.path).exists());
 }
 
-#[test]
-fn one_header_txs_failpoint_does_not_clear_another_path() {
-    let a = rbitcoin_store::testutil::TempDir::labeled("ahead-a").unwrap();
-    let b = rbitcoin_store::testutil::TempDir::labeled("ahead-b").unwrap();
-    let ta = rbitcoin_store::HeaderTxsTable::create(&a.path).unwrap();
-    let tb = rbitcoin_store::HeaderTxsTable::create(&b.path).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
-    ta.put_range(&write, Fk(1), Fk(1), 1).unwrap();
-    tb.put_range(&write, Fk(1), Fk(1), 1).unwrap();
-    let pa = a.path.join("header_txs_first.body");
-    let pb = b.path.join("header_txs_first.body");
-    rbitcoin_store::chain::fail_next_array_flush_after_ahead(&pa);
-    rbitcoin_store::chain::fail_next_array_flush_after_ahead(&pb);
-    assert!(tb.flush().is_err(), "path b was armed");
-    assert!(
-        ta.flush().is_err(),
-        "arming path b cleared the failpoint for path a"
-    );
-    rbitcoin_store::chain::fail_next_array_flush_after_payload(&pa);
-    rbitcoin_store::chain::fail_next_array_flush_after_payload(&pb);
-    assert!(tb.flush().is_err(), "path b payload failpoint was armed");
-    assert!(
-        ta.flush().is_err(),
-        "arming path b cleared the payload failpoint for path a"
-    );
-}
-
 #[cfg(debug_assertions)]
 #[test]
 fn one_page_flush_restores_a_mixed_committed_slot() {

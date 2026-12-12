@@ -1,5 +1,3 @@
-use std::mem::size_of;
-
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::encode::Encodable;
 use bitcoin::hashes::{sha256, sha256d, Hash};
@@ -167,11 +165,6 @@ fn coinbase_witness_nonce() -> Transaction {
 }
 
 #[test]
-fn tx_precompute_matches_legacy() {
-    assert_matches_rust_bitcoin(&legacy_1in());
-}
-
-#[test]
 fn tx_precompute_matches_p2wpkh_witness() {
     assert_matches_rust_bitcoin(&p2wpkh_like());
 }
@@ -189,16 +182,6 @@ fn tx_precompute_matches_zero_input_bip144() {
     };
     assert_matches_rust_bitcoin(&tx);
     assert!(TxPrecompute::from_tx(&tx).has_witness);
-}
-
-/// A connect row is stored at the connect size. A script row still
-/// carries `sha_prevouts`.
-#[test]
-fn connect_row_is_the_connect_size() {
-    assert_eq!(size_of::<TxPrecompute>(), size_of::<TxConnectPrecompute>(),);
-    let tx = p2wpkh_like();
-    let row = TxPrecompute::from_tx(&tx);
-    assert_eq!(row.sha_prevouts(), Some(oracle_sha_prevouts(&tx)));
 }
 
 #[test]
@@ -256,6 +239,7 @@ fn assert_wire_matches_from_tx(tx: &Transaction) {
 
 #[test]
 fn from_tx_wire_matches_from_tx_on_legacy_and_witness() {
+    assert_matches_rust_bitcoin(&legacy_1in());
     for tx in [
         legacy_1in(),
         p2wpkh_like(),

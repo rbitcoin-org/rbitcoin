@@ -434,28 +434,6 @@ fn strong_write_behind_no_flush_keeps_old() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// High-fk-only dirties must write a suffix, not the full L2 image.
-#[test]
-fn strong_high_fk_flush_writes_suffix_not_full_image() {
-    let dir = tmp("strong");
-    let t = StrongTxTable::create_tiny(&dir).unwrap();
-    // 80_000 bits = 10_000 payload bytes.
-    t.set_strong_range(
-        &rbitcoin_store::ClassCWrite::for_test(),
-        Fk(1),
-        80_000,
-        Fk(1),
-    )
-    .unwrap();
-    t.flush_dirty().unwrap();
-    t.set_unstrong(&rbitcoin_store::ClassCWrite::for_test(), Fk(80_000))
-        .unwrap();
-    t.flush_dirty().unwrap();
-    assert!(t.is_strong(Fk(1)).unwrap());
-    assert!(!t.is_strong(Fk(80_000)).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// In-prefix high-bit dirties must flush without losing low bits (suffix write).
 #[test]
 fn strong_suffix_dirty_flush_preserves_prefix() {

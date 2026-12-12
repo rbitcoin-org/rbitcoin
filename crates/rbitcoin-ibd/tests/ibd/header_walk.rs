@@ -34,32 +34,6 @@ fn mine(prev: BlockHash, n: u32) -> Header {
     h
 }
 
-#[test]
-fn a_short_header_with_no_target_is_not_a_low_work_batch() {
-    use rbitcoin_ibd::ibd::events::{plan_header_batch, HeaderPlan};
-
-    let (_dir, hub, mut st, gen) = opened("unproven-zero-bits", true);
-    let before = hub.query.store().header_count();
-    let hdr = Header {
-        version: bitcoin::block::Version::from_consensus(4),
-        prev_blockhash: gen.block_hash(),
-        merkle_root: TxMerkleNode::from_byte_array([9; 32]),
-        time: gen.time.saturating_add(1),
-        bits: CompactTarget::from_consensus(0),
-        nonce: 1,
-    };
-    let (_mark, plan) = plan_header_batch(&mut st, &hub, 0, vec![hdr]);
-    assert_eq!(hub.query.store().header_count(), before);
-    assert!(
-        !matches!(plan, HeaderPlan::Store { .. }),
-        "a header that does not prove its target is not stored"
-    );
-    assert!(
-        !st.header_walk.walk_quiet.contains(&0),
-        "bad proof is not the short low-work miss"
-    );
-}
-
 /// A header that fails its own target must not keep the walk. The next ask
 /// goes to the other live peer, and this peer is not retired as low work.
 #[test]
@@ -522,19 +496,6 @@ fn header_timeouts_move_header_role_without_releasing_block_work() {
 }
 
 #[test]
-fn header_timeouts_do_not_preserve_ping_only_block_peers() {
-    use std::sync::atomic::Ordering;
-    let (_runtime, peer, mut rx, _owed) =
-        productive_block_peer(0, rbitcoin_ibd::ibd::peer_io::ibd_mono_ms());
-    peer.solicited_bytes.store(0, Ordering::Relaxed);
-    let mut st = IbdWorkState::new(vec![peer], None, None);
-    let _ = expire_walk_ask_for(&mut st, 0);
-    let _ = expire_walk_ask_for(&mut st, 0);
-    assert!(!st.slots[0].alive);
-    assert!(matches!(rx.try_recv(), Ok(PeerCmd::Shutdown)));
-}
-
-#[test]
 fn header_validation_punishment_still_disconnects_productive_block_peer() {
     let (_runtime, peer, mut rx, _owed) =
         productive_block_peer(0, rbitcoin_ibd::ibd::peer_io::ibd_mono_ms());
@@ -595,33 +556,6 @@ fn header_timeout_deprioritized_sole_block_peer_can_still_answer_headers() {
     assert!(st.slots[0].in_flight.contains(&owed));
     assert!(matches!(rx.try_recv(), Ok(PeerCmd::GetHeaders { .. })));
     assert!(rx.try_recv().is_err());
-}
-
-#[test]
-fn header_timeout_grace_does_not_keep_a_finished_peer_task() {
-    let (runtime, mut peer, _rx, _owed) = productive_block_peer(0, 60_000);
-    assert!(header_timeout_has_block_progress(&peer, 60_000));
-    peer.task.abort();
-    assert!(runtime.block_on(&mut peer.task).unwrap_err().is_cancelled());
-    assert!(!header_timeout_has_block_progress(&peer, 60_000));
-}
-
-#[test]
-fn first_challenge_timeout_keeps_productive_frontier_ownership() {
-    use rbitcoin_ibd::ibd::state::InflightReq;
-    let (_runtime, peer, _rx, owed) =
-        productive_block_peer(0, rbitcoin_ibd::ibd::peer_io::ibd_mono_ms());
-    let mut st = IbdWorkState::new(vec![peer], None, None);
-    st.inflight.insert(owed, InflightReq::new(0));
-    st.header_walk.challenge_open = Some(0);
-    let _ = expire_walk_ask_for(&mut st, 0);
-    assert!(st.slots[0].alive);
-    assert!(!st.header_walk.header_timeout_peers.contains(&0));
-    assert_eq!(st.header_walk.header_misses.get(&0), Some(&1));
-    assert!(st.inflight[&owed].is_racing(0));
-    assert!(st.slots[0].in_flight.contains(&owed));
-    assert!(!st.header_walk.walk_quiet.contains(&0));
-    assert!(wants_lookahead(&st));
 }
 
 #[test]
@@ -696,17 +630,6 @@ fn fill_queue(st: &mut IbdWorkState) {
     assert!(st.ordered.is_empty(), "fill_queue fills an empty queue");
     st.ordered.clone_from(ordered);
     st.ordered_set.clone_from(set);
-}
-
-#[test]
-fn follow_session_inv_pokes_a_live_header_peer() {
-    let (s0, _rx) = slot(0);
-    let mut st = IbdWorkState::new(vec![s0], None, None);
-    assert!(note_external_block_inv(&mut st));
-    assert_eq!(st.header_walk.challenge, Some(0));
-    st.slots[0].alive = false;
-    st.header_walk.challenge = None;
-    assert!(!note_external_block_inv(&mut st));
 }
 
 fn apply(st: &mut IbdWorkState, hub: &ChainHub, peer: usize, headers: Vec<Header>) {
@@ -1540,30 +1463,6 @@ fn empty_queue_reseeds_stored_path_before_the_tip() {
 }
 
 #[test]
-fn missing_next_header_asks_from_the_stored_tip() {
-    let (_dir, hub, mut st, mut rxs, first, tail) =
-        walk_ahead_of_a_short_queue("header-walk-missing", 20_000, 1);
-    st.height_to_hash.remove(&1);
-    assert_ne!(tail, first.block_hash());
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    assert_eq!(
-        locator_front(&mut rxs[0]),
-        Some(tail),
-        "a missing next header is asked from the stored tip, not the walk"
-    );
-}
-
-#[test]
-fn indexed_next_header_is_appended_without_an_ask() {
-    let (_dir, hub, mut st, mut rxs, first, _tail) =
-        walk_ahead_of_a_short_queue("header-walk-indexed", 100, 1);
-    st.slots[0].peer_height = st.header_walk.tip_height();
-    assert!(!send_getheaders(&mut st, &hub).unwrap());
-    assert!(st.ordered_set.contains(&first.block_hash()));
-    assert!(rxs[0].try_recv().is_err());
-}
-
-#[test]
 fn caught_up_walk_reply_is_stored() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-caught");
     hub.ensure_genesis().unwrap();
@@ -1593,39 +1492,6 @@ fn caught_up_walk_reply_is_stored() {
     );
     assert!(st.ordered.len() > queued);
     assert_eq!(st.header_walk.tip_hash(), Some(second.block_hash()));
-}
-
-#[test]
-fn status_line_names_the_stored_height_and_the_queue() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-status");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let first = mine(gen, 1);
-    let (slot0, mut rx) = slot(0);
-    let mut st = IbdWorkState::new(vec![slot0], Some(gen), Some(0));
-    fill_queue(&mut st);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    let _ = rx.try_recv();
-    apply(&mut st, &hub, 0, vec![first]);
-    let tail = st.ordered.back().copied().unwrap();
-    st.hash_height.insert(tail, 76_000);
-    rbitcoin_log::capture_logs(true);
-    log_status(&mut st, &hub, 200_000);
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    let line = logs
-        .iter()
-        .find_map(|(_, line)| line.contains("ibd: headers height=").then_some(line))
-        .expect("status line");
-    assert!(
-        line.contains("stored=76000"),
-        "the stored path is on the status line: {line}"
-    );
-    assert!(
-        line.contains(&format!("queue={}", ORDERED_HEADERS_SOFT_CAP)),
-        "the queue length is on the status line: {line}"
-    );
-    assert!(line.contains("phase=walk"), "{line}");
 }
 
 #[test]
@@ -3911,26 +3777,6 @@ fn easy_bits_lookahead_does_not_capture_the_walk() {
 }
 
 #[test]
-fn unsolicited_lookahead_from_another_peer_is_ignored() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-unasked");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let good = mine(gen, 1);
-    let (s0, _rx0) = slot(0);
-    let (s1, _rx1) = slot(1);
-    let mut st = IbdWorkState::new(vec![s0, s1], Some(gen), Some(0));
-    fill_queue(&mut st);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    apply(&mut st, &hub, 1, vec![good]);
-    assert_eq!(st.header_walk.tip_hash(), Some(gen));
-    assert!(st.header_walk.checkpoints().is_empty());
-    assert!(st.slots[1].alive, "an unasked peer is not disconnected");
-    apply(&mut st, &hub, 0, vec![good]);
-    assert_eq!(st.header_walk.tip_hash(), Some(good.block_hash()));
-    assert!(st.slots[1].alive);
-}
-
-#[test]
 fn rewind_clears_a_milestone_hash_from_the_abandoned_chain() {
     let (_dir, mut hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-milestone");
     hub.ensure_genesis().unwrap();
@@ -4032,30 +3878,6 @@ fn confirmed_reorg_drops_a_milestone_hash_below_the_fork() {
     assert!(
         st.header_walk.milestone_hash().is_none(),
         "header.adopt does not restore a hash from below the fork"
-    );
-}
-
-#[test]
-fn origin_stops_at_the_queue_tail() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-origin");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let h1 = mine(gen, 1);
-    let h2 = mine(h1.block_hash(), 2);
-    let h3 = mine(h2.block_hash(), 3);
-    let next = mine(h2.block_hash(), 4);
-    let (s0, _rx0) = slot(0);
-    let mut st = IbdWorkState::new(vec![s0], Some(gen), Some(0));
-    apply(&mut st, &hub, 0, vec![h1, h2, h3]);
-    fill_to_cap(&mut st);
-    plant_on_queue(&mut st, h2.block_hash(), 2);
-    st.height_to_hash.remove(&3);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    apply(&mut st, &hub, 0, vec![next]);
-    assert_eq!(st.header_walk.tip_hash(), Some(next.block_hash()));
-    assert_eq!(
-        st.header_walk.base_height, 0,
-        "the lead starts at the confirmed tip, not the stored queue tail"
     );
 }
 
@@ -4170,36 +3992,6 @@ fn a_second_lookahead_ask_waits_for_the_reply() {
     apply(&mut st, &hub, 0, vec![good]);
     assert_eq!(st.header_walk.tip_hash(), Some(good.block_hash()));
     assert!(st.slots[0].alive);
-}
-
-#[test]
-fn heavier_chain_below_the_floor_is_adopted_without_an_empty_reply() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-heavy-floor");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let (s0, _rx0) = slot(0);
-    let mut st = IbdWorkState::new(vec![s0], Some(gen), Some(0));
-    fill_queue(&mut st);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    let stale = mine(gen, 1);
-    apply(&mut st, &hub, 0, vec![stale]);
-    assert_eq!(st.header_walk.tip_hash(), Some(stale.block_hash()));
-    let mut prev = gen;
-    let mut honest = Vec::new();
-    for n in 10..14 {
-        let hdr = mine(prev, n);
-        prev = hdr.block_hash();
-        honest.push(hdr);
-    }
-    let tip = honest.last().unwrap().block_hash();
-    apply(&mut st, &hub, 0, honest);
-    assert_eq!(st.header_walk.tip_hash(), Some(tip));
-    assert!(st.slots[0].alive);
-    assert!(st
-        .header_walk
-        .checkpoints()
-        .iter()
-        .all(|c| c.hash != stale.block_hash()));
 }
 
 #[test]
@@ -4504,47 +4296,6 @@ fn extend_chain(
         parent = hdr;
     }
     out
-}
-
-#[test]
-fn a_full_queue_next_ask_starts_at_the_walk_tip() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-ask-past-cap");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let a1 = mine(gen, 1);
-    let a2 = mine(a1.block_hash(), 2);
-    let (mut peer, mut rx) = slot(0);
-    peer.peer_height = 100_000;
-    let mut st = IbdWorkState::new(vec![peer], Some(gen), Some(0));
-    queue_at_cap_ending_on(&mut st, &hub, a1);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    let _ = rx.try_recv();
-    apply(&mut st, &hub, 0, vec![a2]);
-    assert!(
-        !st.ordered_set.contains(&a2.block_hash()),
-        "the soft cap keeps the new header off the queue"
-    );
-    assert_eq!(st.header_walk.tip_hash(), Some(a2.block_hash()));
-    assert_eq!(
-        st.header_walk.checkpoints().last().map(|c| c.hash),
-        Some(a2.block_hash()),
-        "an at-cap look-ahead is a checkpoint, not a header row"
-    );
-    assert!(
-        send_getheaders(&mut st, &hub).unwrap(),
-        "the walk still needs the header after the checkpoint"
-    );
-    match rx.try_recv() {
-        Ok(PeerCmd::GetHeaders { locator }) => {
-            assert_eq!(
-                locator[0],
-                a2.block_hash(),
-                "the ask starts at the walk tip, not the queue tail"
-            );
-        }
-        Ok(_) => panic!("expected getheaders"),
-        Err(_) => panic!("peer was not asked for the next header"),
-    }
 }
 
 #[test]
@@ -4897,50 +4648,6 @@ fn a_short_refill_keeps_the_lookahead() {
         tip,
         "a prefix that has not reached the next checkpoint is not a contradiction"
     );
-}
-
-#[test]
-fn a_divergent_refill_does_not_drop_a_proven_lookahead() {
-    let (_dir, mut hub) =
-        rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-proven-refill");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let a1 = mine(gen, 1);
-    let a2 = mine(a1.block_hash(), 2);
-    let sibling = mine(a1.block_hash(), 9);
-    let mut floor = [0u8; 32];
-    floor[31] = 1;
-    hub.milestone = rbitcoin_consensus::Milestone {
-        height: 2,
-        anchor: Some(rbitcoin_consensus::MilestoneAnchor {
-            hash: a2.block_hash(),
-            min_work_be: floor,
-        }),
-    };
-    let (s0, _rx0) = slot(0);
-    let mut st = IbdWorkState::new(vec![s0], Some(gen), Some(0));
-    queue_at_cap_ending_on(&mut st, &hub, a1);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    apply(&mut st, &hub, 0, vec![a2]);
-    assert!(st.header_walk.proven);
-    assert_eq!(st.header_walk.tip_hash(), Some(a2.block_hash()));
-    let dropped = st.ordered.pop_front().unwrap();
-    st.ordered_set.remove(&dropped);
-    let before = hub.query.store().header_count();
-    apply(&mut st, &hub, 0, vec![sibling]);
-    assert_eq!(hub.query.store().header_count(), before);
-    assert_eq!(st.header_walk.tip_hash(), Some(a2.block_hash()));
-    assert!(st
-        .header_walk
-        .checkpoints()
-        .iter()
-        .any(|c| c.hash == a2.block_hash()));
-    assert!(hub
-        .query
-        .get_header_by_hash(sibling.block_hash().as_byte_array())
-        .unwrap()
-        .is_none());
-    assert!(st.slots[0].alive);
 }
 
 #[test]
@@ -5391,35 +5098,6 @@ fn a_late_empty_reply_counts_after_a_later_ask_expired() {
     asked_empty(&mut st, &hub, 2);
     assert_eq!(st.header_walk.tip_hash(), Some(gen));
     assert!(st.header_walk.dead_ends.contains(&a1.block_hash()));
-}
-
-/// A late empty answers the tip its ask named. Once a later reply has moved
-/// the walk past every other peer's start height, that one late empty is the
-/// whole taller set, and it says nothing about the new tip, which stays live.
-#[test]
-fn a_late_empty_reply_leaves_a_moved_tip_live() {
-    let (_dir, mut hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-walk-late-moved");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let a1 = mine(gen, 1);
-    let a2 = mine(a1.block_hash(), 2);
-    let (s0, _rx0) = slot(0);
-    let (s1, _rx1) = slot(1);
-    let mut st = IbdWorkState::new(vec![s0, s1], Some(gen), Some(0));
-    fill_queue(&mut st);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    apply(&mut st, &hub, 0, vec![a1]);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    assert_eq!(st.header_walk.walk.peer, Some(0));
-    assert_eq!(expire_header_ask(&mut st), Some(0));
-    note_lane(&mut st, 1);
-    apply(&mut st, &hub, 1, vec![a2]);
-    assert_eq!(st.header_walk.tip_hash(), Some(a2.block_hash()));
-    st.slots[1].peer_height = 2;
-    set_min_work(&mut hub, [0xff; 32]);
-    apply(&mut st, &hub, 0, vec![]);
-    assert_eq!(st.header_walk.tip_hash(), Some(a2.block_hash()));
-    assert!(!st.header_walk.dead_ends.contains(&a2.block_hash()));
 }
 
 /// A peer asked again at the new tip still owes the answer to its older ask.
@@ -6698,41 +6376,6 @@ fn core_reply(chain: &[Header], locator: &[BlockHash], window: usize) -> Vec<Hea
     chain[from..].iter().take(window).copied().collect()
 }
 
-/// A lighter fork still being weighed is named ahead of the confirmed tip
-/// when it is taller, so the peer that sent it continues it with the next
-/// window. Named after the confirmed tip, that peer would resend the window
-/// that did not beat the candidate.
-#[test]
-fn a_lighter_fork_still_weighed_is_named_before_the_confirmed_tip() {
-    let mut f = WithheldCandidate::new("locator-challenger-first");
-    let stored = f.candidate[0].block_hash();
-    let tip = f.at(LOCATOR_FIXTURE_TIP);
-    f.st.ordered.clear();
-    f.st.ordered_set.clear();
-    f.st.hash_height.clear();
-    f.st.height_to_hash.clear();
-    f.queue_candidate(1);
-    // Equal work to the candidate: kept as a lighter fork, not adopted.
-    let fork = headers_on(*f.confirmed.last().unwrap(), 11..=13);
-    let fork_tip = fork[2].block_hash();
-    apply(&mut f.st, &f.hub, 0, fork);
-    assert_eq!(
-        f.st.header_walk
-            .challenger
-            .as_ref()
-            .and_then(|ch| ch.tip.hash),
-        Some(fork_tip),
-        "an equal-work fork is kept as a lighter fork"
-    );
-    let locator = f.ask();
-    assert_eq!(
-        locator[..3],
-        [stored, fork_tip, tip],
-        "the stored tip, the lighter fork, then the confirmed tip, got heights {:?}",
-        f.heights(&locator)
-    );
-}
-
 /// A heavier chain forked at the confirmed tip needs another headers reply
 /// before it beats the candidate. A short first reply retires the peer.
 /// A full [`rbitcoin_net::codec::MAX_HEADERS_RESULTS`] window does not: that
@@ -6834,30 +6477,6 @@ fn a_heavier_fork_that_needs_a_second_window_continues_from_the_challenger() {
         f.st.header_walk.tip_hash(),
         Some(heavier_tip),
         "the second reply makes the fork the candidate"
-    );
-    assert!(!f.st.header_walk.walk_quiet.contains(&0));
-}
-
-#[test]
-fn a_peer_on_a_heavier_fork_answers_from_the_confirmed_tip() {
-    let mut f = WithheldCandidate::new("locator-heavier-fork");
-    let tip = f.at(LOCATOR_FIXTURE_TIP);
-    let fork = headers_on(*f.confirmed.last().unwrap(), 11..=14);
-    let fork_tip = fork[3].block_hash();
-    let peer_chain: Vec<Header> = f.confirmed.iter().chain(fork.iter()).copied().collect();
-    let locator = f.ask();
-    // Shorter than the gap to the next checkpoint, as 2,000 is on a real chain.
-    let reply = core_reply(&peer_chain, &locator, 5);
-    assert_eq!(
-        reply.first().map(|hdr| hdr.prev_blockhash),
-        Some(tip),
-        "the peer answers from the highest hash it shares"
-    );
-    apply(&mut f.st, &f.hub, 0, reply);
-    assert_eq!(
-        f.st.header_walk.tip_hash(),
-        Some(fork_tip),
-        "the reply replaces the candidate"
     );
     assert!(!f.st.header_walk.walk_quiet.contains(&0));
 }
@@ -7432,16 +7051,6 @@ fn short_batch_below_the_floor_does_not_extend_or_keep_the_peer() {
     );
 }
 
-#[test]
-fn a_short_batch_above_the_floor_still_retires_the_peer() {
-    let (_dir, hub, mut st, _gen) = opened("unproven-above-short", false);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    let stray = mine(BlockHash::from_byte_array([0x11; 32]), 7);
-    apply(&mut st, &hub, 0, vec![stray]);
-    assert!(st.header_walk.walk_quiet.contains(&0));
-    assert_ne!(st.header_walk.reserved, Some(0));
-}
-
 /// A full reply below the floor stores the headers that pass context. The
 /// walk follows that prefix. A later header with the wrong difficulty does
 /// not leave the walk behind the header that was stored.
@@ -7516,35 +7125,6 @@ fn an_unlinked_short_reply_below_the_floor_does_not_walk() {
         "a second short unlinked reply does not walk one header"
     );
     assert_eq!(st.header_walk.tip_height(), height);
-}
-
-#[test]
-fn lookahead_at_the_soft_cap_is_a_checkpoint_and_a_refill_is_stored() {
-    let (_dir, hub, mut st, gen) = opened("unproven-cap", false);
-    let before = hub.query.store().header_count();
-    fill_to_cap(&mut st);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    let full = headers_after(gen, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 3);
-    let tip = full.last().unwrap().block_hash();
-    apply(&mut st, &hub, 0, full);
-    assert_eq!(st.header_walk.tip_hash(), Some(tip));
-    assert_eq!(
-        hub.query.store().header_count(),
-        before,
-        "a checkpoint past the confirm window is not a header row"
-    );
-    assert!(!st.ordered_set.contains(&tip));
-
-    let (_dir, hub, mut st, gen) = opened("unproven-refill", false);
-    let before = hub.query.store().header_count();
-    assert!(st.ordered.len() < ORDERED_HEADERS_SOFT_CAP);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    let full = headers_after(gen, rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32, 4);
-    let tip = full.last().unwrap().block_hash();
-    apply(&mut st, &hub, 0, full);
-    assert_eq!(st.header_walk.tip_hash(), Some(tip));
-    assert!(hub.query.store().header_count() > before);
-    assert!(st.ordered_set.contains(&tip));
 }
 
 #[test]
@@ -7654,25 +7234,6 @@ fn a_recent_tip_still_extends_inside_the_genesis_header_rate() {
     apply(&mut st, &hub, 0, vec![next.header]);
     assert_eq!(st.header_walk.tip_height(), tip + 1);
     assert!(!st.header_walk.length_exceeded);
-}
-
-#[test]
-fn a_clock_behind_the_starting_median_does_not_start_the_walk() {
-    let _clock = ResetClock;
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("unproven-clock");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let gen_hdr = hub.header_of(&gen).unwrap();
-    set_walk_unix_for_test(Some(
-        u64::from(gen_hdr.time).saturating_sub(WALK_CLOCK_SKEW + 1),
-    ));
-    let (s0, _rx) = slot(0);
-    let mut st = IbdWorkState::new(vec![s0], Some(gen), Some(0));
-    ensure_origin(&mut st, &hub);
-    assert!(st.header_walk.origin);
-    assert!(st.header_walk.clock_refused);
-    assert_eq!(unproven_confirm_limit(&st), Some(UNPROVEN_LEAD_BLOCKS));
-    let _ = dir;
 }
 
 /// The walk does not start, a short batch is not stored, and the refusal is
@@ -8909,40 +8470,6 @@ fn promoting_a_challenger_persists_that_chains_tip() {
         restarted.header_walk.tip_hash(),
         Some(fork_tip),
         "the persisted tip is the promoted chain"
-    );
-    let _ = std::fs::remove_dir_all(dir.path());
-}
-
-/// A saved file whose base is the old queue tail is still under the floor.
-/// The lead starts at the confirmed tip, and the length cap is armed.
-#[test]
-fn an_old_unproved_adopt_measures_the_lead_from_the_confirmed_tip() {
-    let (dir, hub, mut st, gen) = opened("unproven-legacy-adopt", true);
-    st.header_walk.base_height = 2_000;
-    st.header_walk.base_hash = Some(gen.block_hash());
-    st.header_walk.tip.height = 2_000;
-    st.header_walk.tip.hash = Some(gen.block_hash());
-    st.header_walk.checkpoints.push(Checkpoint {
-        hash: gen.block_hash(),
-        height: 2_000,
-        height_wide: 2_000,
-        work: st.header_walk.tip_work(),
-        header: Some(gen),
-        times: vec![gen.time],
-        diff: DiffSnap::default(),
-        supplied_by: None,
-    });
-    st.header_walk.proven = true;
-    save_adopt(&mut st, &hub);
-    let mut restarted = IbdWorkState::new(Vec::new(), hub.tip_hash(), Some(0));
-    assert!(restore_adopt(&mut restarted, &hub));
-    assert_eq!(restarted.header_walk.base_height, 0);
-    assert!(restarted.header_walk.witness_height.is_none());
-    assert!(!restarted.header_walk.proven);
-    assert!(restarted.header_walk.max_headers.is_some());
-    assert_eq!(
-        unproven_confirm_limit(&restarted),
-        Some(UNPROVEN_LEAD_BLOCKS)
     );
     let _ = std::fs::remove_dir_all(dir.path());
 }

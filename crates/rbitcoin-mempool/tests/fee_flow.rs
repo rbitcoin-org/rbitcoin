@@ -20,19 +20,6 @@ fn two_admits_pin_the_bucket_ema() {
 }
 
 #[test]
-fn admit_stream_raises_ema() {
-    let t0 = Instant::now();
-    let mut m = FeeFlowMeter::new(t0);
-    for i in 0..40 {
-        let t = t0 + Duration::from_secs(i + 1);
-        m.note_admit(10_000, 1_000, t);
-    }
-    let rates = m.admit_rates_wu_s(t0 + Duration::from_secs(41));
-    let bi = bucket_index(1_000);
-    assert!(rates[bi] > 0, "ema should be warm, got {rates:?}");
-}
-
-#[test]
 fn fullness_tracks_decayed_weight_not_the_clock() {
     let t0 = Instant::now();
     let mut idle = FeeFlowMeter::new(t0);

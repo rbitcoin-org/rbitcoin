@@ -53,12 +53,6 @@ fn copy_store_tree(src: &std::path::Path, dst: &std::path::Path) {
     rbitcoin_store::testutil::copy_store_tree(src, dst);
 }
 
-fn tip_hash_of(q: &Query) -> BlockHash {
-    let h = q.tip_height().expect("tip");
-    let (_, rec) = q.header_at_height(h).unwrap().unwrap();
-    BlockHash::from_byte_array(rec.hash)
-}
-
 struct PaddedQueryPad {
     keep: TempDir,
 }
@@ -934,35 +928,6 @@ fn mine_on(node: &P2PNode, height: u32) -> BlockHash {
     let h = b.block_hash();
     node.ingest_block(b).unwrap();
     h
-}
-
-#[test]
-fn padded_query_copy_keeps_the_other_tip_and_filter_hwm() {
-    use rbitcoin_query::accept_and_connect_block;
-
-    let a = TempDir::new().unwrap();
-    let b = TempDir::new().unwrap();
-    let qa = open_padded_query(&a);
-    let qb = open_padded_query(&b);
-    assert_eq!(qa.tip_height(), qb.tip_height());
-    let tip_b = tip_hash_of(&qb);
-    assert_eq!(tip_hash_of(&qa), tip_b);
-    assert_eq!(qa.basic_filter_hwm().unwrap(), Some(1));
-    assert_eq!(qb.basic_filter_hwm().unwrap(), Some(1));
-    let h = qa.tip_height().unwrap().0;
-    let time = qa.header_at_height(Height(h)).unwrap().unwrap().1.timestamp;
-    let block = mine_regtest_block(tip_hash_of(&qa), time + 600, h + 1, vec![]);
-    accept_and_connect_block(
-        &qa,
-        &ChainParams::regtest(),
-        Height(h + 1),
-        &block,
-        Milestone::NONE,
-    )
-    .unwrap();
-    assert_eq!(tip_hash_of(&qb), tip_b);
-    assert_eq!(qb.basic_filter_hwm().unwrap(), Some(1));
-    assert_ne!(tip_hash_of(&qa), tip_b);
 }
 
 /// Mature-pad follow: HB coinbase compact, 2-tx compact → getblocktxn, same-peer

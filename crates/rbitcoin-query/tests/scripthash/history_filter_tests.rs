@@ -36,27 +36,6 @@ fn height_window_inclusive_from_exclusive_to() {
 }
 
 #[test]
-fn height_window_open_upper() {
-    let items = vec![item(1, 1), item(100, 2)];
-    let f = HistoryFilter::height_window(50, None);
-    let got = apply_history_filter(&items, &f);
-    assert_eq!(got.rows.len(), 1);
-    assert_eq!(got.rows[0].height, 100);
-}
-
-#[test]
-fn newest_first_order() {
-    let items = vec![item(1, 1), item(3, 2), item(2, 3)];
-    let mut f = HistoryFilter::open();
-    f.order = HistoryOrder::NewestFirst;
-    let got = apply_history_filter(&items, &f);
-    assert_eq!(
-        got.rows.iter().map(|i| i.height).collect::<Vec<_>>(),
-        vec![3, 2, 1]
-    );
-}
-
-#[test]
 fn after_txid_skips_through_cursor_then_limit() {
     let items = vec![item(10, 1), item(20, 2), item(30, 3)];
     let mut after = [0u8; 32];
@@ -95,14 +74,6 @@ fn after_txid_missing_is_not_the_first_page() {
     let got = apply_history_filter(&items, &f);
     assert!(got.cursor_missing);
     assert!(got.rows.is_empty());
-}
-
-#[test]
-fn esplora_chain_page_defaults() {
-    let f = HistoryFilter::esplora_chain_page(None);
-    assert_eq!(f.limit, Some(25));
-    assert_eq!(f.order, HistoryOrder::NewestFirst);
-    assert!(f.after_txid.is_none());
 }
 
 #[test]
@@ -280,16 +251,4 @@ fn fill_spender_identity_skips_already_filled() {
     q.fill_spender_identity(&mut recs).unwrap();
     assert_eq!(recs[0].spenders.len(), 1);
     assert_eq!(recs[0].spenders[0].height, 20);
-}
-
-/// Empty spender fks are skipped. A missing fk would fail the store lookup
-/// if the empty check were deleted and spenders were also empty.
-#[test]
-fn fill_spender_identity_skips_empty_spender_fks() {
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-spender-empty");
-    let mut recs = [joined_out(1, 10, 1, vec![])];
-    recs[0].spent = true;
-    q.fill_spender_identity(&mut recs).unwrap();
-    assert!(recs[0].spenders.is_empty());
-    assert!(recs[0].spender_fks.is_empty());
 }

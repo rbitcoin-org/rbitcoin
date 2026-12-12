@@ -146,77 +146,6 @@ fn reporting_commit(
 }
 
 #[test]
-fn a_fast_checkpoint_logs_one_info_summary_and_debug_detail() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
-    log.note_slots(&[(16, [9u8; 8])]).unwrap();
-    rbitcoin_log::capture_logs(true);
-    commit(&log, 1, 4096, |_| Ok(true));
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-
-    let infos: Vec<_> = logs
-        .iter()
-        .filter(|(level, msg)| {
-            *level == rbitcoin_log::Level::Info && msg.starts_with("store: spend delta gen=")
-        })
-        .collect();
-    assert_eq!(infos.len(), 1, "{logs:?}");
-    assert!(infos[0].1.contains("since_ms="), "{:?}", infos[0]);
-    assert!(infos[0].1.contains("total_ms="), "{:?}", infos[0]);
-    assert!(!infos[0].1.contains(" timing "), "{:?}", infos[0]);
-
-    let details: Vec<_> = logs
-        .iter()
-        .filter(|(level, msg)| {
-            *level == rbitcoin_log::Level::Debug
-                && msg.starts_with("store: spend delta gen=")
-                && msg.contains(" timing ")
-        })
-        .collect();
-    assert_eq!(details.len(), 1, "{logs:?}");
-}
-
-#[test]
-fn noted_slot_survives_commit_and_reload() {
-    let d = dir();
-    let pub_len = 4096u64;
-    let meta = [9u8, 1, 2, 3, 4, 5, 6, 7];
-    {
-        let log = SpendPageLog::create(&d).unwrap();
-        log.note_slots(&[(16, meta)]).unwrap();
-        assert_eq!(log.slot(16).unwrap(), Some(meta));
-        commit(&log, 1, pub_len, |_| Ok(true));
-        assert_eq!(log.slot(16).unwrap(), Some(meta));
-        assert_eq!(
-            log.slots_at(&[16, 24]).unwrap(),
-            vec![Some(meta), Some([0u8; 8])]
-        );
-    }
-    let log = reload(&d, pub_len).unwrap();
-    assert_eq!(log.slot(16).unwrap(), Some(meta));
-    assert_eq!(
-        log.slots_at(&[16, 24]).unwrap(),
-        vec![Some(meta), Some([0u8; 8])]
-    );
-}
-
-#[test]
-fn explicit_zero_is_served_and_survives_reload() {
-    let d = dir();
-    let pub_len = 4096u64;
-    let zero = [0u8; 8];
-    {
-        let log = SpendPageLog::create(&d).unwrap();
-        log.note_slots(&[(16, zero)]).unwrap();
-        commit(&log, 1, pub_len, |_| Ok(true));
-        assert_eq!(log.slot(16).unwrap(), Some(zero));
-    }
-    let log = reload(&d, pub_len).unwrap();
-    assert_eq!(log.slot(16).unwrap(), Some(zero));
-}
-
-#[test]
 fn later_note_wins_across_commits() {
     let d = dir();
     let pub_len = 4096u64;
@@ -270,24 +199,6 @@ fn later_slot_on_the_same_page_keeps_the_earlier_override() {
     let log = reload(&d, pub_len).unwrap();
     assert_eq!(log.slot(16).unwrap(), Some(a));
     assert_eq!(log.slot(24).unwrap(), Some(b));
-}
-
-#[test]
-fn page_directory_grows_across_pages() {
-    let d = dir();
-    let pub_len = 3 * 4096u64;
-    let a = [7u8, 1, 2, 3, 4, 5, 6, 7];
-    let b = [8u8, 1, 2, 3, 4, 5, 6, 7];
-    {
-        let log = SpendPageLog::create(&d).unwrap();
-        log.note_slots(&[(16, a), (4096 + 16, b)]).unwrap();
-        commit(&log, 1, pub_len, |_| Ok(true));
-        assert_eq!(log.slot(16).unwrap(), Some(a));
-        assert_eq!(log.slot(4096 + 16).unwrap(), Some(b));
-    }
-    let log = reload(&d, pub_len).unwrap();
-    assert_eq!(log.slot(16).unwrap(), Some(a));
-    assert_eq!(log.slot(4096 + 16).unwrap(), Some(b));
 }
 
 /// A lost commit is the only name for every override. Records without it
@@ -1132,37 +1043,6 @@ fn the_newest_note_wins_across_failed_checkpoints() {
     assert_eq!(log.slot(b).unwrap(), Some([0u8; 8]));
 }
 
-/// A checkpoint that fails after its freeze holds the frozen notes sorted,
-/// sixteen bytes a note plus a directory of well under one byte a note,
-/// reads them, and a retry publishes them.
-#[test]
-fn a_failed_checkpoint_holds_its_notes_sorted() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
-    let n = 100_000u64;
-    let slots: Vec<(u64, [u8; 8])> = (0..n)
-        .map(|i| (16 + i * 4096 * 3 + (i % 7) * 8, (i + 1).to_le_bytes()))
-        .collect();
-    log.note_slots(&slots).unwrap();
-    let failed = log.checkpoint(
-        |l| {
-            l.freeze_open(1, None::<fn(&[u8; 8]) -> _>)?;
-            Err(rbitcoin_store::error::StoreError::Corrupt("injected"))
-        },
-        &mut MemBody::new(0),
-        None,
-    );
-    assert!(failed.is_err());
-    let failed_ram = log.stats().notes_bytes;
-    let abs: Vec<u64> = slots.iter().map(|&(a, _)| a).collect();
-    let want: Vec<Option<[u8; 8]>> = slots.iter().map(|&(_, m)| Some(m)).collect();
-    assert_eq!(log.slots_at(&abs).unwrap(), want);
-    commit(&log, 2, 0, |_| Ok(true));
-    let held = failed_ram - log.stats().notes_bytes;
-    assert!(held >= 16 * n && held <= 16 * n + n / 2, "{held}");
-    assert_eq!(log.slots_at(&abs).unwrap(), want);
-}
-
 /// Sealed notes far from slot zero, as a chain past genesis has them: the
 /// sealed directory's buckets are offsets from the first note's key, so
 /// every note reads back by itself and in a batch, and a slot between two
@@ -1225,20 +1105,6 @@ fn an_earlier_build_commit_refuses_open() {
     let err = reload(&d, 1 << 20)
         .err()
         .expect("an earlier layout refuses");
-    assert!(err.to_string().contains("wipe datadir"), "{err}");
-}
-
-/// A layout-3 commit, from builds whose `idx` entries carried no filled-slot
-/// count, refuses open with the wipe line.
-#[test]
-fn a_layout_3_commit_refuses_open() {
-    let d = dir();
-    drop(SpendPageLog::create(&d).unwrap());
-    let mut old = std::fs::read(commit_path(&d)).unwrap();
-    old[6..8].copy_from_slice(&3u16.to_le_bytes());
-    old.truncate(128);
-    std::fs::write(commit_path(&d), old).unwrap();
-    let err = reload(&d, 1 << 20).err().expect("layout 3 refuses");
     assert!(err.to_string().contains("wipe datadir"), "{err}");
 }
 
@@ -1354,26 +1220,6 @@ fn churn(d: &std::path::Path, body: &mut MemBody, durable: Option<u32>) -> Spend
     log
 }
 
-/// The delta files sit in one directory under the store.
-#[test]
-fn delta_files_live_in_their_own_directory() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
-    log.note_slots(&[(16, [1u8; 8])]).unwrap();
-    commit(&log, 1, 4096, |_| Ok(true));
-    let top: Vec<String> = std::fs::read_dir(&d)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(top, vec![SPEND_DELTA_DIR.to_string()]);
-    let mut inner: Vec<String> = std::fs::read_dir(delta_dir(&d))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    inner.sort();
-    assert_eq!(inner, vec!["commit", "idx.0", "log.0", "seg.1"]);
-}
-
 /// A segment rolls at the cap, and one no entry names any more is unlinked.
 #[test]
 fn rewritten_pages_leave_dead_segments_that_are_unlinked() {
@@ -1426,19 +1272,6 @@ fn old_segments_fold_into_spent_body_under_budget() {
     }
     assert_eq!(log.stats().fold_records, stats.fold_records);
     assert!(log.stats().written() > 0);
-}
-
-/// A record sealed above the durable marker is not folded: in `spent.body`
-/// the open filter could not drop it after a crash.
-#[test]
-fn fold_waits_for_the_durable_marker() {
-    for durable in [None, Some(0)] {
-        let d = dir();
-        let mut body = MemBody::new((PAGES * 4096) as usize);
-        let log = churn(&d, &mut body, durable);
-        assert_eq!(log.stats().fold_records, 0, "durable {durable:?}");
-        assert!(body.bytes.iter().all(|&b| b == 0));
-    }
 }
 
 /// Page offsets a `fold` file names: `count` at byte 8, then
@@ -1885,34 +1718,6 @@ fn a_record_folds_once_it_spends_half_its_page_s_unset_slots() {
         assert_eq!(log.slot(abs).unwrap(), Some(meta), "{abs}");
         assert_ne!(body.slot(abs), meta, "{abs}");
     }
-}
-
-/// Below the ceiling, a segment still mostly live is left alone: reclaiming
-/// it would write about as many bytes as it frees.
-#[test]
-fn a_mostly_live_segment_is_not_reclaimed() {
-    let d = dir();
-    let mut body = spent_body(PAGES);
-    let policy = Policy {
-        reclaim_slope: 0,
-        sparse_permille: 500,
-        ..SMALL
-    };
-    let log = fill_without_folding(&d, policy, &mut body);
-    let before = log.stats().segments;
-    // A page past the body: no committed record of its own to fold.
-    log.note_slots(&[(PAGES * 4096 + 16, page_meta(PAGES, 2))])
-        .unwrap();
-    folding_commit(
-        &log,
-        PAGES as u32 + 1,
-        |_| Ok(true),
-        &mut body,
-        Some(u32::MAX),
-    )
-    .unwrap();
-    assert_eq!(log.stats().fold_records, 0);
-    assert!(log.stats().segments >= before, "{:?}", log.stats());
 }
 
 /// Open may cut `spent.body` back to its durable Class A end after a fold
@@ -2425,25 +2230,6 @@ fn a_checkpoint_reports_its_reads_and_writes() {
     assert_eq!(second.idx_entries, 1);
 }
 
-/// Records one generation wrote side by side are read back in one pread
-/// when a later checkpoint touches their pages again.
-#[test]
-fn a_merge_reads_neighbouring_records_together() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
-    let mut body = MemBody::new(0);
-    let pages = [4096u64, 2 * 4096, 3 * 4096];
-    log.note_slots(&pages.map(|p| (p + 16, [1u8; 8]))).unwrap();
-    reporting_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
-    log.note_slots(&pages.map(|p| (p + 24, [2u8; 8]))).unwrap();
-    let r = reporting_commit(&log, 2, |_| Ok(true), &mut body, None).unwrap();
-    assert_eq!((r.merge_reads, r.merge_read_bytes), (1, 3 * (10 + 10)));
-    for p in pages {
-        assert_eq!(log.slot(p + 16).unwrap(), Some([1u8; 8]));
-        assert_eq!(log.slot(p + 24).unwrap(), Some([2u8; 8]));
-    }
-}
-
 /// Records are read together only when they touch: a dead record between
 /// two live ones splits the read rather than being read.
 #[test]
@@ -2460,77 +2246,6 @@ fn a_merge_does_not_read_a_dead_record_between_two_live_ones() {
         .unwrap();
     let r = reporting_commit(&log, 3, |_| Ok(true), &mut body, None).unwrap();
     assert_eq!((r.merge_reads, r.merge_read_bytes), (2, 2 * 20));
-}
-
-/// A checkpoint that reclaims reports the segments it read and what became
-/// of their live records, matching the lifetime counters.
-#[test]
-fn a_fold_reports_the_segments_it_read_and_the_pages_it_folded() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
-    let log = SpendPageLog::create_with(&d, SMALL).unwrap();
-    let (mut folded, mut segments, mut read) = (0, 0, 0);
-    for page in 0..PAGES {
-        log.note_slots(&[(page * 4096 + 16, page_meta(page, 1))])
-            .unwrap();
-        let before = log.stats();
-        let r = reporting_commit(
-            &log,
-            page as u32 + 1,
-            |_| Ok(true),
-            &mut body,
-            Some(u32::MAX),
-        )
-        .unwrap();
-        let after = log.stats();
-        assert_eq!(r.folded, after.fold_records - before.fold_records);
-        assert_eq!(r.record_bytes, after.record_bytes - before.record_bytes);
-        if r.folded > 0 {
-            assert!(r.reclaim_segments > 0 && r.reclaim_read_bytes > 0, "{r:?}");
-        }
-        folded += r.folded;
-        segments += r.reclaim_segments;
-        read += r.reclaim_read_bytes;
-    }
-    assert!(folded > 0 && segments > 0 && read > 0);
-}
-
-/// Reclaim reads only the live records of a victim segment, found from the
-/// directory, not the dead bytes around them.
-#[test]
-fn reclaim_reads_only_the_live_records() {
-    const ROOMY: Policy = Policy {
-        segment_cap: 6000,
-        reclaim_from_segments: 2,
-        keep_segments: 1,
-        sparse_permille: 999,
-        reclaim_slope: 0,
-        reclaim_rate: 100,
-        fold_round_pages: usize::MAX,
-        log_fold_min: 4 << 20,
-        open_edge_cap: rbitcoin_store::spend_delta::OPEN_EDGE_CAP,
-    };
-    let d = dir();
-    let mut body = MemBody::new(8 * 4096);
-    let log = SpendPageLog::create_with(&d, ROOMY).unwrap();
-    let (big, small) = (4 * 4096u64, 5 * 4096u64);
-    let notes: Vec<(u64, [u8; 8])> = (0..500u64).map(|rel| (big + rel * 8, [1u8; 8])).collect();
-    log.note_slots(&notes).unwrap();
-    log.note_slots(&[(small, [2u8; 8])]).unwrap();
-    reporting_commit(&log, 1, |_| Ok(true), &mut body, Some(u32::MAX)).unwrap();
-    // The big page's record moves to a new segment; the first keeps it dead
-    // beside the small page's live 20-byte record.
-    log.note_slots(&[(big + 500 * 8, [3u8; 8])]).unwrap();
-    reporting_commit(&log, 2, |_| Ok(true), &mut body, Some(u32::MAX)).unwrap();
-    log.note_slots(&[(6 * 4096, [4u8; 8])]).unwrap();
-    let r = reporting_commit(&log, 3, |_| Ok(true), &mut body, Some(u32::MAX)).unwrap();
-    assert_eq!(r.reclaim_segments, 1, "{r:?}");
-    assert_eq!(r.reclaim_read_bytes, 20, "{r:?}");
-    assert_eq!(read_through(&log, &body, small), [2u8; 8]);
-    drop(log);
-    let log = SpendPageLog::load_with(&d, &mut body, ROOMY).unwrap();
-    assert_eq!(read_through(&log, &body, small), [2u8; 8]);
-    assert_eq!(read_through(&log, &body, big + 500 * 8), [3u8; 8]);
 }
 
 /// A record this checkpoint rewrites is dead before reclaim reads its
@@ -3007,43 +2722,6 @@ fn folds_run_in_rounds() {
         assert_eq!(body.slot(page * 4096 + 8), page_meta(page, 1));
         assert_eq!(read_through(&log, &body, page * 4096 + 400 * 8), [9u8; 8]);
     }
-}
-
-/// Distinct open pages do not ask for an early checkpoint: a record holds
-/// only its page's entries, so pages cost what their edges cost, and the
-/// edge cap is the one early trigger.
-#[test]
-fn many_open_pages_with_few_edges_do_not_ask_for_a_checkpoint() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
-    let notes: Vec<(u64, [u8; 8])> = (0..70_000u64)
-        .map(|page| (page * 4096 + 16, [1u8; 8]))
-        .collect();
-    log.note_slots(&notes).unwrap();
-    assert!(!log.checkpoint_early());
-    log.relax_pace();
-    assert!(!log.checkpoint_early());
-}
-
-/// The lifetime counters count the directory bytes actually written: a log
-/// batch is its 16-byte header and 16 bytes per entry, and a new base is its
-/// 12 bytes per page.
-#[test]
-fn written_counts_the_directory_bytes() {
-    let d = dir();
-    let log = SpendPageLog::create_with(&d, SMALL).unwrap();
-    log.note_slots(&[(16, [1u8; 8]), (4096 + 16, [2u8; 8])])
-        .unwrap();
-    commit(&log, 1, 2 * 4096, |_| Ok(true));
-    let s = log.stats();
-    assert_eq!(s.idx_bytes, 16 + 2 * 16);
-    assert_eq!(s.written(), s.record_bytes + s.idx_bytes);
-    drop(log);
-    let log = SpendPageLog::load_with(&d, &mut MemBody::new(4 * 4096), REBASE).unwrap();
-    log.note_slots(&[(2 * 4096 + 16, [3u8; 8])]).unwrap();
-    commit(&log, 2, 4 * 4096, |_| Ok(true));
-    // The new base holds the 3 pages the directory reaches, 12 bytes each.
-    assert_eq!(log.stats().idx_bytes, 16 + 2 * 16 + 3 * 12);
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {

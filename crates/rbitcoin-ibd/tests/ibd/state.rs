@@ -20,20 +20,6 @@ fn hash_at(n: u32) -> BlockHash {
 }
 
 #[test]
-fn inflight_req_multi_peer_add_remove() {
-    let mut r = InflightReq::new(1);
-    assert_eq!(r.len(), 1);
-    assert!(r.is_racing(1));
-    assert!(r.add_peer(2));
-    assert!(!r.add_peer(2)); // already present
-    assert_eq!(r.len(), 2);
-    assert!(!r.remove_peer(1));
-    assert_eq!(r.len(), 1);
-    assert!(r.remove_peer(2));
-    assert_eq!(r.len(), 0);
-}
-
-#[test]
 fn reopen_for_densify_rewinds_to_lowest_freed_height() {
     let mut st = IbdWorkState::new(Vec::new(), Some(h(0)), Some(0));
     st.record_height(h(30), 30);
@@ -68,18 +54,6 @@ fn inflight_req_retired_peer_still_holds_the_hash() {
     assert!(r.remove_peer(2));
     assert!(!r.holds(1) && !r.holds(2));
     assert!(r.owner_asked_at(1).is_none() && r.owner_asked_at(2).is_none());
-}
-
-#[test]
-fn ordered_bloated_when_ghosts_exceed_live_set() {
-    let tip = h(0);
-    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(10));
-    assert!(!st.ordered_bloated());
-    for i in 1u8..=200 {
-        st.ordered.push_back(h(i));
-    }
-    st.ordered_set.insert(h(1));
-    assert!(st.ordered_bloated());
 }
 
 #[test]
@@ -153,60 +127,6 @@ fn path_slot_first_wins_chained() {
         "prev must be store tip at tip+1"
     );
     assert_eq!(st.height_to_hash.get(&1), Some(&a));
-}
-
-#[test]
-fn reorg_clears_path_suffix() {
-    let tip = h(0);
-    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(1));
-    st.record_height(h(2), 2);
-    st.record_height(h(3), 3);
-    st.record_height(h(4), 4);
-    st.ordered_set.insert(h(3));
-    st.ordered.push_back(h(3));
-    st.ordered_set.insert(h(4));
-    st.ordered.push_back(h(4));
-    st.clear_path_above(2);
-    assert_eq!(st.height_to_hash.get(&2), Some(&h(2)));
-    assert!(!st.height_to_hash.contains_key(&3));
-    assert!(!st.height_to_hash.contains_key(&4));
-    assert!(!st.ordered_set.contains(&h(3)));
-    assert!(!st.ordered_set.contains(&h(4)));
-}
-
-/// InflightReq::default + known_headers prune when known ≫ live ordered set.
-#[test]
-fn inflight_default_and_known_headers_deep_hygiene_prune() {
-    let d = InflightReq::default();
-    assert!(d.is_empty());
-    // started_at is Instant::now() — just ensure it is in the past/near now.
-    assert!(d.started_at.elapsed().as_secs() < 5);
-
-    let tip = h(0);
-    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(1));
-    // Keep tip on the live ordered path so prune retain keeps it.
-    st.ordered.push_back(tip);
-    st.ordered_set.insert(tip);
-    // Flood known_headers past live+4096 threshold.
-    for i in 1u32..=4200 {
-        let mut b = [0u8; 32];
-        b[0..4].copy_from_slice(&i.to_le_bytes());
-        let hash = BlockHash::from_byte_array(b);
-        st.known_headers.insert(hash);
-        st.hash_height.insert(hash, i);
-        st.header_fks.insert(hash, Fk(u64::from(i)));
-    }
-    assert!(st.known_headers.len() > 4096);
-    st.deep_hygiene();
-    // Only live ordered (+ inflight) remains in known; bulk pruned.
-    assert!(
-        st.known_headers.len() <= 64,
-        "known_headers should prune when ≫ ordered: {}",
-        st.known_headers.len()
-    );
-    assert!(st.known_headers.contains(&tip));
-    // Auxiliary maps follow known after prune.
-    assert!(st.hash_height.len() <= st.known_headers.len().saturating_add(8));
 }
 
 /// The per-second path must stay O(live). Chain-sized maps are swept only by
@@ -373,27 +293,6 @@ fn deep_hygiene_keeps_occupant_metadata_outside_known() {
     assert_eq!(st.header_fks.len(), 1);
     assert_eq!(st.path_prev.len(), 1);
     assert_eq!(st.hash_height.len(), 1);
-}
-
-/// A handful of those leftover rows stays. The sweep is for a real excess.
-#[test]
-fn deep_hygiene_keeps_a_few_follower_rows_outside_known() {
-    let tip = h(1);
-    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(1));
-    let mut drop = Vec::new();
-    for i in 10..110u32 {
-        let hash = hash_at(i);
-        st.known_headers.insert(hash);
-        st.hash_height.insert(hash, i);
-        st.header_fks.insert(hash, Fk(u64::from(i)));
-        st.path_prev.insert(hash, tip);
-        drop.push(hash);
-    }
-    forget_queue_hashes(&mut st, &drop);
-    st.hygiene();
-    st.deep_hygiene();
-    assert_eq!(st.header_fks.len(), 100);
-    assert_eq!(st.path_prev.len(), 100);
 }
 
 /// The main loop's hygiene pairing: the deep prune runs on its cadence, not

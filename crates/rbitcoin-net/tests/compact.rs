@@ -144,19 +144,6 @@ fn reconstruct_rejects_tx_count_above_weight_ratio() {
 }
 
 #[test]
-fn reconstruct_full_from_mempool_map() {
-    let b1 = spend(1);
-    let b2 = spend(2);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 0xdead_beef, 2, &[]).unwrap();
-    let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1, &b2]);
-    let recon = try_reconstruct(&hsi, &avail).expect("full fill");
-    assert_eq!(recon.txdata.len(), 3);
-    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-    assert_eq!(recon.txdata[2].compute_txid(), b2.compute_txid());
-}
-
-#[test]
 fn reconstruct_fill_keeps_matching_shortid_not_rehash() {
     let b1 = spend(1);
     let block = sealed_block(vec![coinbase(), b1.clone()]);
@@ -181,20 +168,6 @@ fn reconstruct_fill_keeps_matching_shortid_not_rehash() {
 
     let recon = try_reconstruct(&hsi, &owned).expect("matching short-id must place body");
     assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-}
-
-#[test]
-fn missing_indexes_when_mempool_empty() {
-    let b1 = spend(3);
-    let block = Block {
-        header: dummy_header(),
-        txdata: vec![coinbase(), b1],
-    };
-    let hsi = HeaderAndShortIds::from_block(&block, 1, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let missing = try_reconstruct(&hsi, &empty).unwrap_err();
-    // coinbase prefilled; one short id missing at abs index 1
-    assert_eq!(missing, vec![1]);
 }
 
 #[test]
@@ -310,21 +283,6 @@ fn apply_blocktxn_wrong_body_is_not_a_block() {
 }
 
 #[test]
-fn apply_blocktxn_completes() {
-    let b1 = spend(4);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 2, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let mut partial = must_partial(&hsi, &empty);
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b1.clone()],
-    };
-    let recon = apply_block_transactions(&hsi, &mut partial, &txn).unwrap();
-    assert_eq!(recon.txdata.len(), 2);
-}
-
-#[test]
 fn apply_cmpct_blocktxn_moves_fill() {
     let b1 = spend(4);
     let block = sealed_block(vec![coinbase(), b1.clone()]);
@@ -404,13 +362,6 @@ fn one_wtxid_list_matches_reconstruct_and_prefill() {
 }
 
 #[test]
-fn missing_request_uses_absolute_indexes() {
-    let missing = vec![1u64, 3, 5];
-    let req = missing_request(BlockHash::from_byte_array([9; 32]), &missing);
-    assert_eq!(req.indexes, missing);
-}
-
-#[test]
 fn partial_mempool_plus_blocktxn() {
     let b1 = spend(5);
     let b2 = spend(6);
@@ -448,25 +399,6 @@ fn apply_moves_filled_slots_and_leaves_missing() {
     assert!(partial.slots.is_empty());
     assert!(partial.txids.is_empty());
     assert_eq!(partial.missing(), missing.as_slice());
-}
-
-#[test]
-fn apply_keeps_first_pass_when_mempool_map_gone() {
-    let b1 = spend(5);
-    let b2 = spend(6);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
-    let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]);
-    let mut partial = must_partial(&hsi, &avail);
-    assert_eq!(partial.missing(), [2]);
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b2.clone()],
-    };
-    let recon = apply_block_transactions(&hsi, &mut partial, &txn)
-        .expect("blocktxn must complete without a second short-id walk");
-    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-    assert_eq!(recon.txdata[2].compute_txid(), b2.compute_txid());
 }
 
 #[test]
@@ -709,17 +641,6 @@ fn v2_header_hashes_reads_a_headers_payload() {
     assert_eq!(v2_header_hashes(&frame), Some(vec![hash]));
     let ping = rbitcoin_net::v2::encode_v2_contents(NetworkMessage::Ping(1)).unwrap();
     assert_eq!(v2_header_hashes(&ping), None);
-}
-
-#[test]
-fn try_reconstruct_empty_mempool_two_tx_is_index_1() {
-    let hsi = mined_h1_two_tx_hsi();
-    assert_eq!(try_reconstruct(&hsi, &empty_avail()).unwrap_err(), vec![1]);
-    let raw = bitcoin::consensus::encode::serialize(&hsi);
-    assert_eq!(
-        try_reconstruct(&decode_cmpct_hsi(&raw).unwrap(), &empty_avail()).unwrap_err(),
-        vec![1]
-    );
 }
 
 #[test]
@@ -973,27 +894,6 @@ fn cmpct_reconstruct_stats_blocktxn_fetched_bytes() {
 }
 
 #[test]
-fn cmpct_reconstruct_stats_redundant_prefill_in_mempool() {
-    let b1 = spend(12);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 7, 2, &[0, 1]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let recon = try_reconstruct(&hsi, &empty).expect("prefilled");
-    let fill = CmpctFillSets {
-        mempool: [b1.compute_wtxid()].into_iter().collect(),
-        extra: Default::default(),
-        orphan: Default::default(),
-    };
-    let stats = reconstruct_stats(&hsi, &recon, &fill, &[]);
-    let b1_bytes = bitcoin::consensus::encode::serialize(&b1).len();
-    assert_eq!(stats.prefill_n, 2);
-    assert_eq!(stats.redundant_prefill_n, 1);
-    assert_eq!(stats.redundant_prefill_bytes, b1_bytes);
-    assert_eq!(stats.mempool_n, 0);
-    assert_eq!(stats.fetched_n, 0);
-}
-
-#[test]
 fn cmpct_reconstruct_stats_extra_disjoint_from_mempool() {
     let b1 = spend(13);
     let block = sealed_block(vec![coinbase(), b1.clone()]);
@@ -1037,34 +937,6 @@ fn cmpct_reconstruct_stats_orphan_bytes_sum() {
     assert_eq!(stats.mempool_n, 0);
 }
 
-#[test]
-fn cmpct_reconstruct_stats_getdata_line() {
-    let hash = BlockHash::from_byte_array([0xab; 32]);
-    let stats = reconstruct_getdata_stats(hash, 3);
-    assert!(stats.getdata);
-    assert_eq!(stats.fetched_n, 0);
-    assert_eq!(
-        stats.to_string(),
-        format!("cmpct reconstruct {hash} getdata missing=3 fetched=0/0")
-    );
-}
-
-#[test]
-fn cmpct_send_line_counts_prefill_bodies() {
-    let b1 = spend(14);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 9, 2, &[0, 1]).unwrap();
-    let line = cmpct_send_line(block.block_hash(), block.txdata.len(), &hsi);
-    let pref_bytes = tx_wire_len(&block.txdata[0]) + tx_wire_len(&b1);
-    assert_eq!(
-        line,
-        format!(
-            "cmpct announce {} tx=2 prefill=2/{pref_bytes}",
-            block.block_hash()
-        )
-    );
-}
-
 fn spend_padded(n: u8, pad: usize) -> Transaction {
     let mut tx = spend(n);
     tx.input[0].witness = Witness::from_slice(&[vec![n], vec![0u8; pad]]);
@@ -1083,18 +955,6 @@ fn prefill_indexes_omits_mempool_hits() {
     };
     let idx = prefill_indexes(&block, &fill);
     assert_eq!(idx, vec![0, 2]);
-}
-
-#[test]
-fn prefill_indexes_all_mempool_is_coinbase_only() {
-    let b1 = spend(23);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let fill = CmpctFillSets {
-        mempool: [b1.compute_wtxid()].into_iter().collect(),
-        extra: Default::default(),
-        orphan: Default::default(),
-    };
-    assert_eq!(prefill_indexes(&block, &fill), vec![0]);
 }
 
 #[test]

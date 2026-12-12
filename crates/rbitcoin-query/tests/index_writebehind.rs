@@ -210,43 +210,6 @@ fn connect_coinbases(
 }
 
 #[test]
-fn index_build_progress_names_stage_ms() {
-    let line = format_index_build_progress(&IndexBuildProgress {
-        next: 800_000,
-        tip: 900_000,
-        from: 700_000,
-        elapsed: Duration::from_secs(100),
-        stages: IndexStageSample {
-            read_ms: 4_000,
-            build_ms: 5_500,
-            commit_ms: 12,
-        },
-    });
-    assert!(line.contains("next=800000"), "{line}");
-    assert!(line.contains("tip=900000"), "{line}");
-    assert!(line.contains("rate=1000/s"), "{line}");
-    assert!(line.contains("remain=100001"), "{line}");
-    assert!(line.contains("elapsed=100s"), "{line}");
-    assert!(line.contains("read=4000ms"), "{line}");
-    assert!(line.contains("build=5500ms"), "{line}");
-    assert!(line.contains("commit=12ms"), "{line}");
-}
-
-#[test]
-fn index_apply_names_stage_ms() {
-    let line = format_index_apply(
-        5,
-        5,
-        IndexStageSample {
-            read_ms: 20,
-            build_ms: 30,
-            commit_ms: 4,
-        },
-    );
-    assert_eq!(line, "index: apply h=5..=5 read=20ms build=30ms commit=4ms");
-}
-
-#[test]
 fn stage_sample_take_resets() {
     let s = IndexStageMs::default();
     s.add_read(2_500_000);

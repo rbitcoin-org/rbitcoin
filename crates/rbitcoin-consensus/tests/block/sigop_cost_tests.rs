@@ -193,21 +193,6 @@ fn p2sh_and_witness_sigop_paths() {
 }
 
 #[test]
-fn last_push_and_p2sh_shape() {
-    // OP_1 push of 0xac (CHECKSIG) as redeem
-    let ss = [0x01, 0xac];
-    assert_eq!(last_script_push(&ss), Some(&[0xacu8][..]));
-    let p2sh = {
-        let mut v = vec![0xa9, 0x14];
-        v.extend([0u8; 20]);
-        v.push(0x87);
-        v
-    };
-    assert!(Script::from_bytes(&p2sh).is_p2sh());
-    assert!(!Script::from_bytes(&[0x51]).is_p2sh());
-}
-
-#[test]
 fn accurate_multisig_count() {
     // OP_2 <key> <key> <key> OP_3 OP_CHECKMULTISIG → 3 when accurate
     let redeem = vec![

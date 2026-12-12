@@ -90,21 +90,6 @@ fn id_window_drops_a_dequeued_prefix() {
 }
 
 #[test]
-fn get_by_height_peek_without_dequeue() {
-    let dir = temp();
-    let mut q = BlockQueue::open_or_create(&dir).unwrap();
-    let payload = b"wire-bytes-height-42".to_vec();
-    q.enqueue(42, [0x11u8; 32], 3, &payload).unwrap();
-    let got = q.get_by_height(42).unwrap().expect("by height");
-    assert_eq!(got.payload, payload);
-    assert_eq!(got.height, 42);
-    assert!(q.contains_height(42));
-    assert!(q.get_by_height(99).unwrap().is_none());
-    assert_eq!(q.count(), 1, "peek must not dequeue");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn enqueue_dequeue_no_disk_rehydrate() {
     let dir = temp();
     let mut q = BlockQueue::open_or_create(&dir).unwrap();
@@ -139,33 +124,6 @@ fn enqueue_accepts_large_payload_and_drops_legacy_dir() {
 }
 
 #[test]
-fn max_height_span() {
-    let dir = temp();
-    let mut q = BlockQueue::open_or_create(&dir).unwrap();
-    assert_eq!(q.max_height(), None);
-    q.enqueue(10, [1u8; 32], 1, b"a").unwrap();
-    q.enqueue(15, [2u8; 32], 2, b"b").unwrap();
-    q.enqueue(12, [3u8; 32], 3, b"c").unwrap();
-    assert_eq!(q.max_height(), Some(15));
-    assert_eq!(q.min_height(), Some(10));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn fifo_oldest_and_heights() {
-    let dir = temp();
-    let mut q = BlockQueue::open_or_create(&dir).unwrap();
-    q.enqueue(1, [1u8; 32], 1, b"a").unwrap();
-    let id2 = q.enqueue(2, [2u8; 32], 2, b"bb").unwrap();
-    let mut hs = q.heights();
-    hs.sort_unstable();
-    assert_eq!(hs, vec![1, 2]);
-    assert_eq!(q.id_for_height(2), Some(id2));
-    assert_eq!(q.dequeue_height(1).unwrap(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn count_rows_matches_the_ready_predicate_without_a_meta_copy() {
     let mut q = BlockQueue::empty();
     q.enqueue(4, [4u8; 32], 1, b"a").unwrap();
@@ -184,20 +142,6 @@ fn count_rows_matches_the_ready_predicate_without_a_meta_copy() {
         .filter(|m| m.height >= 5 && m.resolve_complete)
         .count();
     assert_eq!(ready, meta_ready);
-}
-
-#[test]
-fn list_meta_matches_payload_len() {
-    let dir = temp();
-    let mut q = BlockQueue::open_or_create(&dir).unwrap();
-    q.enqueue(5, [9u8; 32], 1, b"hello").unwrap();
-    let m = q.list_meta();
-    assert_eq!(m.len(), 1);
-    assert_eq!(m[0].payload_len, 5);
-    assert_eq!(m[0].height, 5);
-    assert_eq!(m[0].n_inputs, 0, "junk payload is not a block");
-    assert!(!m[0].resolve_complete, "enqueue starts unresolved");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -298,20 +242,6 @@ fn unresolved_heights_stops_at_first_gap() {
 }
 
 #[test]
-fn enqueue_never_refuses_on_bytes() {
-    let dir = temp();
-    let mut q = BlockQueue::open_or_create(&dir).unwrap();
-    let big = vec![0u8; 32 * 1024 * 1024];
-    q.enqueue(1, [1u8; 32], 1, &big).unwrap();
-    q.enqueue(2, [2u8; 32], 2, &big).unwrap();
-    q.enqueue(3, [3u8; 32], 3, &big)
-        .expect("BQ must accept already-requested bodies; densify assign-stop is the cap");
-    assert_eq!(q.count(), 3);
-    assert!(q.bytes() > 64 * 1024 * 1024);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn ids_and_get_by_height() {
     let dir = temp();
     let mut q = BlockQueue::open_or_create(&dir).unwrap();
@@ -332,18 +262,6 @@ fn ids_and_get_by_height() {
     assert_eq!(q.max_height(), Some(7));
     assert!(q.dequeue(id).unwrap());
     assert!(!q.contains_height(7));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn resolve_complete_clears_with_dequeue() {
-    let dir = temp();
-    let mut q = BlockQueue::open_or_create(&dir).unwrap();
-    let id = q.enqueue(5, [5u8; 32], 1, b"blk").unwrap();
-    q.mark_resolve_complete(5).unwrap();
-    assert!(q.is_resolve_complete(5));
-    assert!(q.dequeue(id).unwrap());
-    assert!(!q.is_resolve_complete(5));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

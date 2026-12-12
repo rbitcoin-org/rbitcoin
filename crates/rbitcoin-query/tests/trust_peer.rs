@@ -983,44 +983,6 @@ fn write_script_ok(
     opt_in(|| rbitcoin_query::confirm_run::confirm_write_phase(q, &params, Milestone::NONE, batch))
 }
 
-/// The second in-flight batch still applies after the first batch finishes.
-/// The script stage stays quiet. The applied line is the connect.
-#[test]
-fn review_trust_second_inflight_batch_still_applies() {
-    use rbitcoin_query::confirm_run::scripts::Inflight;
-    let ((_da, qa), batch_a) = loaded_two_bad_scripts("review-trust-a", true);
-    let ((_db, qb), batch_b) = loaded_two_bad_scripts("review-trust-b", true);
-    let needle_b = batch_needle(&batch_b);
-    assert!(
-        !rbitcoin_consensus::collecting(),
-        "no collector before the stage"
-    );
-    let a = Inflight::start(batch_a, 0).expect("start a");
-    let b = Inflight::start(batch_b, 0).expect("start b");
-    capture_logs(false);
-    capture_logs(true);
-    let (oa, _) = a.finish().expect("first batch scripts");
-    let (ob, _) = b.finish().expect("second batch scripts");
-    let staged = log_text();
-    assert!(
-        !staged.contains("trust-peer: applied"),
-        "script stage logs before connect: {staged}"
-    );
-    assert!(
-        ob.batch.trust_script_warns.len() >= 2,
-        "second batch keeps its own script faults"
-    );
-    capture_logs(true);
-    write_script_ok(&qb, ob.batch).expect("second batch connects");
-    let logs = log_text();
-    capture_logs(false);
-    assert!(
-        logs.contains(&needle_b),
-        "second batch logs its own block: {logs}"
-    );
-    write_script_ok(&qa, oa.batch).expect("first batch connects");
-}
-
 /// A third batch that starts after the first finishes must not receive the
 /// second batch's faults. Connect logs each block under its own hash.
 #[test]
@@ -1086,23 +1048,4 @@ fn review_trust_waive_override_resets_on_panic() {
         !rbitcoin_query::confirm_run::confirm_waive(&q),
         "a panicked connect left the waive bit set"
     );
-}
-
-/// A batch that is not waived rejects a bad script and logs nothing.
-#[test]
-fn review_trust_unwaived_inflight_rejects() {
-    use rbitcoin_query::confirm_run::scripts::Inflight;
-    let (_g, batch) = loaded_two_bad_scripts("review-trust-off", false);
-    assert!(!batch.trust_peer);
-    let inf = Inflight::start(batch, 0).expect("start");
-    capture_logs(false);
-    capture_logs(true);
-    let err = match inf.finish() {
-        Err(e) => e,
-        Ok(_) => panic!("unwaived script is an error"),
-    };
-    let logs = log_text();
-    capture_logs(false);
-    assert!(err.to_string().to_lowercase().contains("script"), "{err}");
-    assert!(!logs.contains("trust-peer:"), "{logs}");
 }

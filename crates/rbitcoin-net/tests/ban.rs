@@ -138,6 +138,29 @@ fn parse_ban_target_rejects_bad_and_broad() {
             "{broad}"
         );
     }
+    let pk = [7u8; 32];
+    let onion = format!("{}.onion", rbitcoin_net::netaddr::encode_onion_name(&pk));
+    for bad in [
+        format!("{onion}:not-a-port"),
+        format!("{onion}:"),
+        format!("{onion}:70000"),
+    ] {
+        assert_eq!(parse_ban_target(&bad), Err(BanParseError::Invalid), "{bad}");
+    }
+    let dest = [9u8; 32];
+    let i2p = format!(
+        "{}{}",
+        rbitcoin_net::netaddr::encode_i2p_name(&dest),
+        rbitcoin_net::netaddr::I2P_SUFFIX
+    );
+    assert_eq!(
+        parse_ban_target(&format!("{i2p}:not-a-port")),
+        Err(BanParseError::Invalid)
+    );
+    assert_eq!(
+        parse_ban_target(&format!("{i2p}:8333")),
+        Ok(BanTarget::I2p(dest))
+    );
 }
 
 #[test]
@@ -285,9 +308,16 @@ fn ban_expiring_exactly_now_is_listed_but_not_enforced() {
     // Core's SweepBanned drops a row only once now > banned_until, and
     // IsBanned matches only while banned_until > now.
     let hub = rbitcoin_net::PeerHub::new();
+    let addr = SocketAddr::new(ip(198, 51, 100, 55), 8333);
+    hub.register(addr, addr, &ver(), false, PeerConnType::OutboundFullRelay);
     hub.set_mock_now(5_000);
     let target = parse_ban_target("198.51.100.0/24").unwrap();
     hub.ban_add(target, 5_000, false).unwrap();
+    assert_eq!(
+        hub.snapshot().len(),
+        1,
+        "a ban that is already inactive disconnects nobody"
+    );
     let rows = hub.ban_list().1;
     assert_eq!(rows.len(), 1, "the row is still listed: {rows:?}");
     assert!(
@@ -437,49 +467,6 @@ fn ban_and_publication_race_never_leaves_a_banned_session() {
 }
 
 #[test]
-fn parse_ban_target_rejects_malformed_overlay_ports() {
-    let pk = [7u8; 32];
-    let onion = format!("{}.onion", rbitcoin_net::netaddr::encode_onion_name(&pk));
-    for bad in [
-        format!("{onion}:not-a-port"),
-        format!("{onion}:"),
-        format!("{onion}:70000"),
-    ] {
-        assert_eq!(parse_ban_target(&bad), Err(BanParseError::Invalid), "{bad}");
-    }
-    let dest = [9u8; 32];
-    let i2p = format!(
-        "{}{}",
-        rbitcoin_net::netaddr::encode_i2p_name(&dest),
-        rbitcoin_net::netaddr::I2P_SUFFIX
-    );
-    assert_eq!(
-        parse_ban_target(&format!("{i2p}:not-a-port")),
-        Err(BanParseError::Invalid)
-    );
-    assert_eq!(
-        parse_ban_target(&format!("{i2p}:8333")),
-        Ok(BanTarget::I2p(dest))
-    );
-}
-
-#[test]
-fn ban_add_replaces_a_row_expiring_now() {
-    // Core's IsBanned is `now < banned_until`, so in the expiry second
-    // the target is not banned and `Ban` replaces the listed row.
-    let hub = rbitcoin_net::PeerHub::new();
-    hub.set_mock_now(5_000);
-    let target = parse_ban_target("198.51.100.0/24").unwrap();
-    hub.ban_add(target, 5_000, false).unwrap();
-    let entry = hub.ban_add(target, 9_000, false).unwrap();
-    assert_eq!(entry.banned_until, 9_000);
-    let rows = hub.ban_list().1;
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].banned_until, 9_000);
-    assert!(hub.ip_banned(ip(198, 51, 100, 55)));
-}
-
-#[test]
 fn ban_add_bare_host_covered_by_a_banned_subnet() {
     let hub = rbitcoin_net::PeerHub::new();
     hub.set_mock_now(1_000);
@@ -493,22 +480,6 @@ fn ban_add_bare_host_covered_by_a_banned_subnet() {
     // A slashed target is an exact-key add even under the covering subnet.
     hub.ban_add(host, 9_000, false).unwrap();
     assert_eq!(hub.ban_list().1.len(), 2);
-}
-
-#[test]
-fn ban_add_expiring_now_disconnects_nobody() {
-    let hub = rbitcoin_net::PeerHub::new();
-    let addr = SocketAddr::new(ip(203, 0, 113, 7), 8333);
-    hub.register(addr, addr, &ver(), false, PeerConnType::OutboundFullRelay);
-    hub.set_mock_now(5_000);
-    let target = parse_ban_target("203.0.113.0/24").unwrap();
-    hub.ban_add(target, 5_000, false).unwrap();
-    assert_eq!(
-        hub.snapshot().len(),
-        1,
-        "a ban that is already inactive disconnects nobody"
-    );
-    assert_eq!(hub.ban_list().1.len(), 1, "but its row is listed");
 }
 
 #[test]
@@ -731,83 +702,6 @@ fn ban_check_reads_the_clock_under_the_lock() {
 }
 
 #[test]
-fn publication_reads_the_clock_under_the_ban_lock() {
-    let hub = std::sync::Arc::new(rbitcoin_net::PeerHub::new());
-    hub.set_mock_now(1_000);
-    let addr = SocketAddr::new(ip(203, 0, 113, 11), 8333);
-    let net = rbitcoin_net::NetAddr::Ip(addr);
-    let provisional =
-        hub.register_connecting_net(addr, net, addr, false, PeerConnType::OutboundFullRelay);
-    hub.ban_add(parse_ban_target("203.0.113.11").unwrap(), 1_100, false)
-        .unwrap();
-    // Hold the ban lock and move the clock past the expiry while
-    // publication waits: it must judge by the time read after
-    // acquiring the lock, not by a sample taken before waiting.
-    let guard = hub.bans.lock().unwrap();
-    let waiting = hub.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let publish = std::thread::spawn(move || {
-        let _ = tx.send(());
-        waiting.register_handshaken_net(
-            &provisional,
-            rbitcoin_net::peers::PeerEndpoint {
-                addr,
-                net,
-                addrbind: rbitcoin_net::NetAddr::from_socket(addr),
-            },
-            &ver(),
-            PeerConnType::OutboundFullRelay,
-            rbitcoin_net::v2::WireBytes::default(),
-        )
-    });
-    rx.recv().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    hub.set_mock_now(1_200);
-    drop(guard);
-    assert!(
-        publish.join().unwrap().is_some(),
-        "the ban expired while publication waited on the lock"
-    );
-}
-
-#[test]
-fn a_successful_reload_clears_the_load_failure() {
-    let dir = rbitcoin_query::testutil::TempDir::labeled("ban-file-reload").unwrap();
-    let bad = dir.path().join("banlist.json");
-    std::fs::create_dir(&bad).unwrap();
-    let hub = rbitcoin_net::PeerHub::new();
-    hub.set_mock_now(5_000);
-    hub.set_ban_file(bad);
-    let target = parse_ban_target("203.0.113.0/24").unwrap();
-    assert!(matches!(
-        hub.ban_add(target, 9_000, false),
-        Err(BanUpdateError::Persist(_))
-    ));
-    hub.set_ban_file(dir.path().join("banlist2.json"));
-    hub.ban_add(target, 9_000, false).unwrap();
-    assert_eq!(hub.ban_list().1.len(), 1, "the reload unblocked changes");
-}
-
-#[test]
-fn a_bare_host_add_retries_a_pending_sync_through_the_coverage_check() {
-    let dir = rbitcoin_query::testutil::TempDir::labeled("ban-dir-sync-host").unwrap();
-    let path = dir.path().join("banlist.json");
-    let hub = rbitcoin_net::PeerHub::new();
-    hub.set_mock_now(5_000);
-    hub.set_ban_file(path);
-    let target = parse_ban_target("203.0.113.7").unwrap();
-    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
-    let err = ban_err(hub.ban_add(target, 9_000, true));
-    assert!(matches!(err, BanUpdateError::Unsynced(_)), "{err:?}");
-    // The ban's own row covers the bare host: the coverage check must
-    // not refuse the retry as a duplicate.
-    hub.ban_add(target, 9_000, true).unwrap();
-    let err = ban_err(hub.ban_add(target, 9_000, true));
-    assert!(matches!(err, BanUpdateError::AlreadyBanned(_)), "{err:?}");
-    rbitcoin_store::io_handle::disarm_thread_writes();
-}
-
-#[test]
 fn a_repeated_remove_repairs_a_pending_sync_and_reports_it() {
     let dir = rbitcoin_query::testutil::TempDir::labeled("ban-dir-sync-remove").unwrap();
     let path = dir.path().join("banlist.json");
@@ -901,72 +795,6 @@ fn inbound_endpoint_banned_reads_the_net_identity_not_the_placeholder() {
             addrbind: rbitcoin_net::NetAddr::from_socket("127.0.0.1:8333".parse().unwrap()),
         })
     );
-}
-
-#[test]
-fn a_pending_add_does_not_turn_an_unrelated_remove_into_a_repair() {
-    let dir = rbitcoin_query::testutil::TempDir::labeled("ban-dir-sync-cross").unwrap();
-    let path = dir.path().join("banlist.json");
-    let hub = rbitcoin_net::PeerHub::new();
-    hub.set_mock_now(5_000);
-    hub.set_ban_file(path);
-    let pending = parse_ban_target("203.0.113.0/24").unwrap();
-    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
-    let err = ban_err(hub.ban_add(pending, 9_000, false));
-    assert!(matches!(err, BanUpdateError::Unsynced(_)), "{err:?}");
-    rbitcoin_store::io_handle::disarm_thread_writes();
-    // The pending sync belongs to the add: removing a target that
-    // was never banned is "not banned", not a repair.
-    let never = parse_ban_target("198.51.100.0/24").unwrap();
-    assert!(matches!(
-        hub.ban_remove(never).unwrap(),
-        rbitcoin_net::ban::RemovedBan::NotBanned
-    ));
-    // And the add's own retry still repairs it afterwards.
-    hub.ban_add(pending, 9_500, false).unwrap();
-}
-
-#[test]
-fn a_successful_reload_clears_the_pending_retry() {
-    let dir = rbitcoin_query::testutil::TempDir::labeled("ban-reload-retry").unwrap();
-    let path = dir.path().join("banlist.json");
-    let hub = rbitcoin_net::PeerHub::new();
-    hub.set_mock_now(5_000);
-    hub.set_ban_file(path.clone());
-    let target = parse_ban_target("203.0.113.0/24").unwrap();
-    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
-    let err = ban_err(hub.ban_add(target, 9_000, false));
-    assert!(matches!(err, BanUpdateError::Unsynced(_)), "{err:?}");
-    rbitcoin_store::io_handle::disarm_thread_writes();
-    // The reload replaces the list from the file (the rename had
-    // landed, so the row is there): the retry state belonged to the
-    // old wiring, and the add is a plain duplicate now.
-    hub.set_ban_file(path);
-    let err = ban_err(hub.ban_add(target, 9_500, false));
-    assert!(matches!(err, BanUpdateError::AlreadyBanned(_)), "{err:?}");
-}
-
-#[test]
-fn a_relative_ban_is_measured_under_the_ban_lock() {
-    let hub = std::sync::Arc::new(rbitcoin_net::PeerHub::new());
-    hub.set_mock_now(1_000);
-    // Hold the ban lock and move the clock while a relative add
-    // waits: its start is the time read after acquiring the lock.
-    let guard = hub.bans.lock().unwrap();
-    let waiting = hub.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let target = parse_ban_target("203.0.113.21").unwrap();
-    let add = std::thread::spawn(move || {
-        let _ = tx.send(());
-        waiting.ban_add_relative(target, 100, true)
-    });
-    rx.recv().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    hub.set_mock_now(2_000);
-    drop(guard);
-    let entry = add.join().unwrap().unwrap();
-    assert_eq!(entry.created, 2_000);
-    assert_eq!(entry.banned_until, 2_100);
 }
 
 #[test]

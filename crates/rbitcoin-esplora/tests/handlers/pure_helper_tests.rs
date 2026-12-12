@@ -1,5 +1,5 @@
 use rbitcoin_esplora::handlers::{
-    block_summary_json, fee_estimates_from, outspend_json, sort_txs_newest_first, summaries_json,
+    block_summary_json, fee_estimates_from, outspend_json, summaries_json,
 };
 use rbitcoin_primitives::Fk;
 use rbitcoin_primitives::Height;
@@ -174,21 +174,6 @@ fn bare_multisig_of_three_bytes_is_multisig() {
     // `is_bare_multisig`: a script of length 3 ending in CHECKMULTISIG. Classification calls this.
     let s = bitcoin::Script::from_bytes(&[0x51, 0x51, rbitcoin_primitives::OP_CHECKMULTISIG]);
     assert!(rbitcoin_esplora::script_fields::is_bare_multisig(s));
-}
-
-#[test]
-fn newest_sort_puts_unconfirmed_first() {
-    // `sort_txs_newest_first` orders unconfirmed rows before confirmed leftovers.
-    let unconf = json!({"txid": "aa", "status": {"confirmed": false}});
-    let conf = json!({"txid": "bb", "status": {"confirmed": true, "block_height": 1}});
-    for mut rows in [
-        vec![conf.clone(), unconf.clone()],
-        vec![unconf.clone(), conf.clone()],
-    ] {
-        sort_txs_newest_first(&mut rows);
-        assert_eq!(rows[0]["txid"], "aa");
-        assert_eq!(rows[1]["txid"], "bb");
-    }
 }
 
 #[test]

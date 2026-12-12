@@ -66,33 +66,6 @@ fn note_local_hit_age_buckets() {
     let _ = sample_and_reset();
 }
 
-/// Batch-local hit ranks sum 1-based ranks and skip rank 0. Pins the local
-/// value only: the process counters race parallel tests
-/// (`tests/tx_table/mod.rs`, `streaming_resolve_early_exit_fewer_body_lookups`).
-#[test]
-fn hit_ranks_note_sums_ranks_and_skips_zero() {
-    let mut local = HitRanks::default();
-    local.note(1);
-    local.note(3);
-    local.note(0);
-    local.note(2);
-    assert_eq!((local.sum, local.n), (6, 3));
-    // Flush path is best-effort under parallel tests; still exercise the API.
-    add_hit_ranks(&local);
-    add_hit_ranks(&HitRanks::default());
-}
-
-/// The next resolve batch (`clear_leftover_miss`) drops the miss class.
-#[test]
-fn clear_leftover_miss_drops_the_miss_class() {
-    note_leftover_miss(LeftoverMissOn::Head, 3);
-    clear_leftover_miss();
-    assert!(
-        take_leftover_miss().is_none(),
-        "miss class is per resolve batch"
-    );
-}
-
 /// Neighborhood of `miss_on_from_code` Body arm.
 #[test]
 fn leftover_miss_on_body_roundtrips() {

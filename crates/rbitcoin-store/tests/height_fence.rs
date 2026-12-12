@@ -49,6 +49,14 @@ fn height_fence_adjacent_runs_and_edges() {
         f.get_batch(&[Fk(2), Fk(4), Fk(9)]),
         vec![Some(0), Some(1), None]
     );
+    assert_eq!(HeightFence::empty().max_connected_fk(), 0);
+    assert_eq!(HeightFence::empty().max_height(), None);
+    let gapped = HeightFence::from_runs(vec![run(1, 2, 0), run(10, 3, 2)]);
+    // last connected run is 10..=12, not 2 — holes must not use last_tip_fk.
+    assert_eq!(gapped.max_connected_fk(), 12);
+    assert_eq!(gapped.max_height(), Some(2));
+    assert_eq!(gapped.height_of(Fk(12)), Some(2));
+    assert_eq!(gapped.height_of(Fk(3)), None);
 }
 
 #[test]
@@ -95,33 +103,6 @@ fn height_fence_clone_shares_runs_until_extend() {
     assert_eq!(f.height_of(Fk(3)), Some(1));
     assert_eq!(snap.len(), 1);
     assert_eq!(f.len(), 2);
-}
-
-#[test]
-fn height_fence_max_connected_fk_is_last_run_end() {
-    assert_eq!(HeightFence::empty().max_connected_fk(), 0);
-    let f = HeightFence::from_runs(vec![run(1, 2, 0), run(10, 3, 2)]);
-    // last connected run is 10..=12, not 2 — holes must not use last_tip_fk.
-    assert_eq!(f.max_connected_fk(), 12);
-    assert_eq!(f.height_of(Fk(12)), Some(2));
-    assert_eq!(f.height_of(Fk(3)), None);
-}
-
-#[test]
-fn height_fence_fk_before_first_and_empty() {
-    let f = HeightFence::from_runs(vec![run(10, 2, 4)]);
-    assert_eq!(f.height_of(Fk(9)), None);
-    assert_eq!(f.height_of(Fk(10)), Some(4));
-    assert_eq!(f.height_of(Fk(12)), None);
-    assert_eq!(HeightFence::empty().height_of(Fk(1)), None);
-}
-
-#[test]
-fn height_fence_max_height_is_highest_run_not_last_fk() {
-    assert_eq!(HeightFence::empty().max_height(), None);
-    let f = HeightFence::from_runs(vec![run(1, 2, 0), run(10, 3, 2)]);
-    assert_eq!(f.max_height(), Some(2));
-    assert_eq!(f.max_connected_fk(), 12);
 }
 
 /// Mainnet 258870: fence tip 40, drain still on height 2 → ready height 2.

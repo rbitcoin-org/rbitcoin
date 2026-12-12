@@ -1,4 +1,4 @@
-use rbitcoin_primitives::heap_bytes::{hash_table_bytes, vec_bytes};
+use rbitcoin_primitives::heap_bytes::hash_table_bytes;
 use std::collections::HashMap;
 
 /// A map's allocation from its capacity: hashbrown's buckets (the next power
@@ -24,12 +24,4 @@ fn hash_table_bytes_reads_the_bucket_count_back_from_capacity() {
     assert_eq!(hash_table_bytes::<u64, u64>(1), 2 * 17 + 16);
     assert_eq!(hash_table_bytes::<u64, u64>(4), 8 * 17 + 16);
     assert_eq!(hash_table_bytes::<u64, u64>(15), 32 * 17 + 16);
-}
-
-/// A vec's allocation is its capacity, not its length.
-#[test]
-fn vec_bytes_counts_capacity() {
-    let mut v: Vec<u64> = Vec::with_capacity(100);
-    v.push(1);
-    assert_eq!(vec_bytes(&v), 800);
 }

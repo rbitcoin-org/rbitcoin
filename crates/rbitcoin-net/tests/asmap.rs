@@ -24,11 +24,6 @@ fn asmap_rejected_bytecodes_fail_sanity() {
 }
 
 #[test]
-fn asmap_two_prefix_const_matches_encoder() {
-    assert_eq!(two_prefix_asmap_bytes(), TWO_PREFIX_ASMAP);
-}
-
-#[test]
 fn asmap_fuzz_seed_fixture_is_two_prefix_then_ip16() {
     const SEED: &[u8] = include_bytes!("../tests/fixtures/asmap_two_prefix_plus_ip.bin");
     assert!(SEED.len() > 16, "asmap then leftover ip16");

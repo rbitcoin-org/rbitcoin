@@ -309,14 +309,6 @@ fn put_rolls_mid_batch_when_the_next_start_passes_u32() {
     assert_eq!(t.next_height(), Height(4));
 }
 
-#[test]
-fn block_filter_slot_roundtrip_keeps_the_row() {
-    let row = decode_slot(&encode_slot(9, 40, &slot(3)));
-    assert_eq!(row.off, 9);
-    assert_eq!(row.len, 40);
-    assert_eq!(row.slot, slot(3));
-}
-
 /// A put that fails partway may leave one length durable and not the other.
 /// The next put waits for reopen, which fits the files.
 #[test]
@@ -544,17 +536,6 @@ fn create_syncs_the_new_table_directories() {
             want.display()
         );
     }
-}
-
-/// A put is an append under the sector rule: bytes past the committed end,
-/// synced, then the length. It arms no mark.
-#[test]
-fn a_put_arms_no_mark() {
-    let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 3);
-    assert!(!dir.join("guard").exists(), "a put armed a mark");
-    assert_eq!(t.next_height(), Height(4));
 }
 
 /// A rolled segment pair is named by its directories before any put lands

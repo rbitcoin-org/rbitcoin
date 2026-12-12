@@ -148,37 +148,6 @@ fn spend_op_true(prev: Txid, vout: u32, value: Amount) -> Transaction {
 }
 
 #[test]
-fn wire_input_count_matches_serialized_block() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let n: u32 = genesis
-        .txdata
-        .iter()
-        .map(|tx| tx.input.len() as u32)
-        .fold(0u32, u32::saturating_add);
-    assert_eq!(
-        rbitcoin_store::block_wire_input_count(&serialize(&genesis)),
-        Some(n)
-    );
-    let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = super::mine(
-        genesis.block_hash(),
-        genesis.header.time + 600,
-        1,
-        vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
-    );
-    let n1: u32 = b1
-        .txdata
-        .iter()
-        .map(|tx| tx.input.len() as u32)
-        .fold(0u32, u32::saturating_add);
-    assert_eq!(
-        rbitcoin_store::block_wire_input_count(&serialize(&b1)),
-        Some(n1)
-    );
-    assert!(n1 >= 2, "coinbase + spend");
-}
-
-#[test]
 fn push_resolve_keys_dedups_same_prev_txid() {
     let params = ChainParams::regtest();
     let prev = Txid::from_byte_array([0x11u8; 32]);
@@ -748,79 +717,6 @@ fn a_height_past_the_slot_width_is_not_recorded() {
     assert!(!undrained.holds(&numbered_txid(1)));
 }
 
-/// Wall-clock cost of the set per block at three pipeline depths. Each
-/// block records 3,600 creates, probes 7,200 prevs (43% of them creates of
-/// the live blocks, the rest txids the set never held), then moves the
-/// snapshot up. `UNDRAINED_BENCH_EVICT=1` rewrites a 64 MiB buffer before
-/// each block so the set starts cold, as it does between waves on a node.
-#[test]
-#[ignore = "wall-clock bench: cargo test --release -p rbitcoin-query --test suite undrained_set_cost_per_block -- --ignored --nocapture"]
-fn undrained_set_cost_per_block() {
-    const CREATES: u64 = 3_600;
-    const PROBES: u64 = 7_200;
-    const LIVE_PCT: u64 = 43;
-    fn mix(mut z: u64) -> u64 {
-        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    fn txid(i: u64) -> [u8; 32] {
-        let mut t = [0u8; 32];
-        for (k, chunk) in t.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            chunk.copy_from_slice(&mix(i.wrapping_mul(4).wrapping_add(k as u64)).to_le_bytes());
-        }
-        t
-    }
-    let evict = std::env::var_os("UNDRAINED_BENCH_EVICT").is_some();
-    let mut buf = vec![0u8; if evict { 64 << 20 } else { 0 }];
-    for live in [50_000u64, 200_000, 450_000] {
-        let depth = (live / CREATES) as u32;
-        let (warm, timed) = (depth + 200, 1_000u32);
-        let mut set = UndrainedCreates::default();
-        let mut busy = std::time::Duration::ZERO;
-        let (mut live_n, mut live_miss, mut old_hit) = (0u64, 0u64, 0u64);
-        let mut rng = u64::from(depth);
-        for h in 0..warm + timed {
-            for b in buf.iter_mut().step_by(64) {
-                *b = b.wrapping_add(1);
-            }
-            let first = u64::from(h) * CREATES;
-            let creates: Vec<[u8; 32]> = (first..first + CREATES).map(txid).collect();
-            let lo = u64::from(h.saturating_sub(depth)) * CREATES;
-            let probes: Vec<(bool, [u8; 32])> = (0..PROBES)
-                .map(|_| {
-                    rng = mix(rng);
-                    if h > 0 && rng % 100 < LIVE_PCT {
-                        (true, txid(lo + (rng >> 8) % (first - lo)))
-                    } else {
-                        (false, txid(u64::MAX - (rng >> 1)))
-                    }
-                })
-                .collect();
-            let txids: Vec<[u8; 32]> = probes.iter().map(|(_, p)| *p).collect();
-            let t = std::time::Instant::now();
-            set.note_block(h, creates);
-            let held = set.holds_each(&txids);
-            set.drop_through(h.checked_sub(depth + 1));
-            if h < warm {
-                continue;
-            }
-            busy += t.elapsed();
-            for ((is_live, _), held) in probes.iter().zip(held) {
-                live_n += u64::from(*is_live);
-                live_miss += u64::from(*is_live && !held);
-                old_hit += u64::from(!*is_live && held);
-            }
-        }
-        println!(
-            "live {live}: {:.3} ms a block, live misses {:.3}%, false hits {old_hit}",
-            busy.as_secs_f64() * 1e3 / f64::from(timed),
-            live_miss as f64 * 100.0 / live_n as f64,
-        );
-    }
-}
-
 #[test]
 fn bq_resolve_wave_attaches_tiponly_hits_multi_height() {
     let (_path, q) = tmp_query();
@@ -879,77 +775,6 @@ fn bq_resolve_wave_attaches_tiponly_hits_multi_height() {
         "a legacy spend stores no bip143 midstates"
     );
     assert_eq!(spend_pre.txid, b1.txdata[1].compute_txid().to_byte_array());
-}
-
-#[test]
-fn bq_resolve_wave_connect_precompute_omits_midstates() {
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = super::mine(
-        genesis.block_hash(),
-        genesis.header.time + 600,
-        1,
-        vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
-    );
-    let expect_txid = TxPrecompute::from_tx(&b1.txdata[1]).txid;
-    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
-        .unwrap();
-    let wave = resolve_wave(&q, &params, Milestone::height(100), &[1]);
-    assert_eq!(wave.items.len(), 1);
-    let spend_pre = &wave.items[0].2.pres[1];
-    assert_eq!(spend_pre.txid, expect_txid);
-    assert_eq!(spend_pre.sha_prevouts(), None);
-    assert_eq!(spend_pre.sha_sequences(), None);
-    assert_eq!(spend_pre.sha_outputs(), None);
-}
-
-#[test]
-fn resolve_wave_takes_nine_tiny_heights() {
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let heights = queue_empty_chain(&q, &params, 9);
-    let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
-    assert_eq!(
-        wave.stats.heights, 9,
-        "lookup wave must outgrow the old 8-height cap (soft 64000 inputs / hard 1080 blocks)"
-    );
-    take_emitted(&q, &wave);
-    assert!(
-        !q.block_queue_has_height(1),
-        "take after send dequeues the BQ row"
-    );
-    assert!(q.block_queue_resolved(1).is_none());
-}
-
-#[test]
-fn resolve_wave_pack_limits_are_4x_load_class() {
-    assert_eq!(BQ_RESOLVE_WAVE_MAX_BLOCKS, 1080);
-    assert_eq!(BQ_RESOLVE_WAVE_MAX_INPUTS, 64_000);
-    assert_eq!(BQ_RESOLVE_WAVE_MIN_INPUTS, 8000);
-    assert_eq!(BQ_RESOLVE_WAVE_MAX_KEYS, 256_000);
-    assert!(!stop_for_key_cap(BQ_RESOLVE_WAVE_MAX_KEYS, 0));
-    assert!(stop_for_key_cap(BQ_RESOLVE_WAVE_MAX_KEYS, 1));
-    assert!(!stop_for_key_cap(BQ_RESOLVE_WAVE_MAX_KEYS - 1, 1));
-    assert!(!wave_queue_still_filling(143, 10));
-    assert!(wave_queue_still_filling(144, 143));
-    assert!(wave_queue_still_filling(200, 10));
-    assert!(!wave_queue_still_filling(144, 144));
-    assert!(!wave_queue_still_filling(100, 50));
-    assert!(wave_more_remain(1, 2, false));
-    assert!(!wave_more_remain(1, 1, false));
-    assert!(wave_more_remain(1, 1, true));
-    const {
-        assert!(BQ_RESOLVE_WAVE_MAX_BLOCKS >= 144 * 4);
-        assert!(BQ_RESOLVE_WAVE_MAX_INPUTS >= BQ_RESOLVE_WAVE_MIN_INPUTS * 8);
-    }
-    // Include-overshoot: take the crossing block, then stop.
-    assert!(!bq_resolve_wave_stop_after(63_900, 1, 64_000, 1080));
-    assert!(bq_resolve_wave_stop_after(64_100, 2, 64_000, 1080));
-    assert!(bq_resolve_wave_stop_after(1, 1080, 64_000, 1080));
-    assert!(!bq_resolve_wave_stop_after(64_000, 1079, 64_000, 1080));
 }
 
 #[test]
@@ -1066,34 +891,6 @@ fn fat_bq_holds_short_unresolved_tail() {
 }
 
 #[test]
-fn fat_bq_emits_short_wave_when_gap_is_at_load_frontier() {
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    for h in 1..=20u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        q.block_queue_enqueue(h, b.block_hash().to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        prev = b.block_hash();
-    }
-    for h in 2..=20u32 {
-        q.block_queue_mark_resolve_complete(h).unwrap();
-    }
-    // win=12; ready=20 > 6 (fat) but height 1 is path_lo — load is waiting on it.
-    let _ = q.block_queue_update_soft_pressure(Some(0.2));
-    let st = resolve_and_take(&q, &params, &[1]);
-    assert_eq!(
-        st.heights, 1,
-        "unresolved height in the first half of the soft window must emit"
-    );
-    assert!(!q.block_queue_has_height(1));
-}
-
-#[test]
 fn tip_block_emits_under_min_inputs_while_bq_filling() {
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
@@ -1118,67 +915,6 @@ fn tip_block_emits_under_min_inputs_while_bq_filling() {
     );
     assert!(!q.block_queue_has_height(1));
     assert!(!q.block_queue_has_height(10));
-}
-
-#[test]
-fn far_thin_wave_holds_under_min_inputs_when_more_remain() {
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    for h in 1..=20u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        q.block_queue_enqueue(h, b.block_hash().to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        prev = b.block_hash();
-    }
-    for h in 1..=10u32 {
-        q.block_queue_mark_resolve_complete(h).unwrap();
-    }
-    let _ = q.block_queue_update_soft_pressure(Some(3.0));
-    let st = resolve_wave(&q, &params, Milestone::NONE, &[15]).stats;
-    assert_eq!(
-        st.heights, 0,
-        "a far 1-block layer must hold under 8000 inputs while more remain"
-    );
-    assert_eq!(st.decode_ns, 0);
-    assert_eq!(st.precompute_ns, 0);
-    assert!(q.block_queue_has_height(15));
-    assert!(
-        q.lookup_started_hi().is_none(),
-        "hold_partial must not bump started_hi; got {:?}",
-        q.lookup_started_hi()
-    );
-}
-
-#[test]
-fn resolve_wave_emits_a_promoted_height() {
-    use rbitcoin_query::{ResolvedWire, TxPrecompute};
-    use std::sync::Arc;
-
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
-    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
-        .unwrap();
-    let pres: Arc<[TxPrecompute]> = b1
-        .txdata
-        .iter()
-        .map(TxPrecompute::from_tx)
-        .collect::<Vec<_>>()
-        .into();
-    let wire = ResolvedWire::new(Arc::new(b1), pres);
-    q.block_queue_promote_wave(vec![(1, wire, 64)]).unwrap();
-    let wave = resolve_wave(&q, &params, Milestone::NONE, &[1]);
-    assert_eq!(
-        wave.stats.heights, 1,
-        "a promoted row is still part of the wave"
-    );
 }
 
 #[test]

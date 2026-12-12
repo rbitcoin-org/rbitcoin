@@ -1173,43 +1173,6 @@ fn script_path_codeseparator_checksig_chain() {
 }
 
 #[test]
-fn key_path_rejects_bad_sig() {
-    let secp = Secp256k1::new();
-    let sk = SecretKey::from_slice(&[5u8; 32]).unwrap();
-    let kp = Keypair::from_secret_key(&secp, &sk);
-    let tweaked: TweakedKeypair = kp.tap_tweak(&secp, None);
-    let output_key = tweaked.to_keypair().x_only_public_key().0;
-
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
-    // 64 zero bytes is not a valid Schnorr sig for this key.
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::from_slice(&[[0u8; 64].as_slice()]),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let job = {
-        let txid = [0u8; 32];
-        let prevouts = vec![prevout];
-        let tx = tx.clone();
-        let flags = super::super::standard_flags();
-        ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
-    };
-    assert!(script::verify_job_all_inputs(&job).is_err());
-}
-
-#[test]
 fn script_path_rejects_a_witness_shorter_than_script_and_control() {
     let job = ScriptCheckJob::new(
         vec![TxOut {

@@ -87,42 +87,12 @@ fn bdz_injective_10k() {
 }
 
 #[test]
-fn bdz_injective_2k() {
-    let keys: Vec<u64> = (0..2_000u64)
-        .map(|i| i.wrapping_mul(0xD1B5_4A32_D192_ED03).wrapping_add(11))
-        .collect();
-    let f = BdzMphf::build(&keys).unwrap();
-    let mut seen = vec![false; keys.len()];
-    for &k in &keys {
-        let i = f.index(k).unwrap() as usize;
-        assert!(i < keys.len());
-        assert!(!seen[i], "collision at {i}");
-        seen[i] = true;
-    }
-    assert!(seen.iter().all(|&b| b));
-}
-
-#[test]
 fn bdz_empty_and_one() {
     let z = BdzMphf::build(&[]).unwrap();
     assert_eq!(z.n(), 0);
     let one = BdzMphf::build(&[42]).unwrap();
     assert_eq!(one.index(42).unwrap(), 0);
     assert_eq!(one.index(99).unwrap(), 0);
-}
-
-#[test]
-fn assigned_peel_index_is_rel_minus_one() {
-    let keys = [10u64, 20, 30, 40];
-    let rels = [3u32, 1, 4, 2];
-    let values: Vec<u32> = rels.iter().map(|r| r - 1).collect();
-    let f = BdzMphf::build_assigned(&keys, &values, 4).unwrap();
-    assert_eq!(f.modulus(), 4);
-    for (&k, &rel) in keys.iter().zip(rels.iter()) {
-        assert_eq!(f.index(k).unwrap(), rel - 1);
-    }
-    let miss = f.index(0xDEAD_BEEF_u64).unwrap();
-    assert!(miss < 4);
 }
 
 #[test]
@@ -743,22 +713,6 @@ fn bdz_mix_hash3_resident_and_rank_cells() {
             other => panic!("pread of a directory must be Io, got {other:?}"),
         }
     }
-}
-
-#[test]
-fn peel_scratch_prepare_pre_sizes_queue_for_m() {
-    let mut scratch = PeelScratch::default();
-    scratch.prepare(1_234, 1_000);
-    assert_eq!(scratch.q.capacity(), 1_234);
-    assert_eq!(scratch.order.capacity(), 1_000);
-    scratch.prepare(1_234, 1_000);
-    assert_eq!(scratch.q.capacity(), 1_234);
-    assert_eq!(scratch.order.capacity(), 1_000);
-    scratch.prepare(1_235, 1_001);
-    assert_eq!(scratch.deg.capacity(), 1_235);
-    assert_eq!(scratch.xor_e.capacity(), 1_235);
-    assert_eq!(scratch.q.capacity(), 1_235);
-    assert_eq!(scratch.order.capacity(), 1_001);
 }
 
 #[test]

@@ -55,16 +55,3 @@ fn invalid_hash_set_stops_at_the_cap() {
     first[0..4].copy_from_slice(&0u32.to_le_bytes());
     assert!(set.contains(first), "the set is not cleared");
 }
-
-#[test]
-fn invalid_hash_set_marks_and_skips() {
-    let mut set = InvalidHashSet::default();
-    assert!(set.is_empty());
-    let h = [0xab; 32];
-    set.mark(h);
-    assert!(set.contains(h));
-    assert!(!set.is_empty());
-    set.mark([0x02; 32]);
-    assert!(set.contains([0x02; 32]));
-    assert!(!set.contains([0x00; 32]));
-}

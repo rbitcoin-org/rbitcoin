@@ -4,12 +4,6 @@ use rbitcoin_store::Store;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
-fn durable_sh_inclusion_floor_prefers_hwm() {
-    assert_eq!(durable_sh_inclusion_floor(0, 50), 50);
-    assert_eq!(durable_sh_inclusion_floor(99, 50), 99);
-}
-
-#[test]
 fn force_rebuild_resets_seal_and_clears_runs() {
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)

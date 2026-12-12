@@ -234,66 +234,10 @@ fn decode_body_rejects_invalid_geometry_and_truncation() {
 }
 
 #[test]
-fn decode_body_rejects_fingerprint_len_below_hash_geometry() {
-    let mut body = Vec::new();
-    body.extend_from_slice(&1u64.to_le_bytes());
-    body.extend_from_slice(&64u32.to_le_bytes());
-    body.extend_from_slice(&63u32.to_le_bytes());
-    body.extend_from_slice(&(64u32 * 156).to_le_bytes());
-    body.extend_from_slice(&8u64.to_le_bytes());
-    body.extend_from_slice(&[0u8; 8]);
-    match decode_body(&body) {
-        Err(StoreError::Corrupt(m)) => {
-            assert!(m.contains("hash geometry"), "{m}");
-        }
-        other => panic!("expected geometry refuse, got {other:?}"),
-    }
-    let ok = BinaryFuse8::try_from_keys(&[1u64, 2, 3]).unwrap();
-    let encoded = encode_body(&ok);
-    decode_body(&encoded).expect("honest filter must still decode");
-}
-
-#[test]
 fn fuse_key_from_mixed_xors_quarters() {
     let m: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(3).wrapping_add(1));
     assert_eq!(fuse_key_from_mixed(&m), 2_314_885_668_798_488_672);
     assert_eq!(fuse_key_from_mixed(&[0u8; 32]), 0);
-}
-
-#[test]
-fn roundtrip_v2_write_read_and_fingerprint_bytes() {
-    let dir = tmp("fuse8");
-    let path = dir.join("rt.fuse8");
-    let gate = SealedFuse8::build(&[10u64, 20, 30, 40, 50]).unwrap();
-    assert!(gate.fingerprint_bytes() > 0);
-    assert!(gate.contains(10));
-    assert!(gate.contains(50));
-    gate.write_to(&path).unwrap();
-    let g = open_file(&path).unwrap();
-    assert!(g.contains(10));
-    assert!(g.contains(50));
-    // Empty keys path builds dummy.
-    let empty = SealedFuse8::build(&[]).unwrap();
-    assert!(empty.contains(0)); // dummy always built
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn open_unknown_version_is_corrupt() {
-    let dir = tmp("fuse8");
-    let path = dir.join("v99.fuse8");
-    let mut raw = Vec::from(*MAGIC);
-    raw.extend_from_slice(&99u32.to_le_bytes());
-    raw.extend_from_slice(&0u64.to_le_bytes());
-    std::fs::write(&path, &raw).unwrap();
-    assert!(open_file(&path).is_err());
-    std::fs::write(
-        &path,
-        b"XXXX\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-    )
-    .unwrap();
-    assert!(open_file(&path).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

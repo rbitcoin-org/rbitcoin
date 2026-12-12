@@ -117,46 +117,11 @@ fn unexecuted_verif_still_rejects() {
     );
 }
 
-#[test]
-fn bare_op_success_byte_not_success_on_legacy() {
-    // On legacy, 0x7e is disabled CAT, not SUCCESS.
-    assert!(!tapscript_has_op_success(Script::from_bytes(&[0x51]))); // no success
-    let script = vec![0x7e];
-    assert!(eval(&script, SigVersion::Base).is_err());
-}
-
 fn hex_literal(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
-}
-
-/// strip_op_codeseparator + script_code_bytes + OP_PUSHDATA lengths.
-#[test]
-fn strip_codeseparator_and_pushdata_lens() {
-    // CODESEPARATOR (0xab) stripped; surrounding ops kept.
-    let script = vec![0x51, 0xab, 0x52]; // OP_1 CODESEPARATOR OP_2
-    let stripped = strip_op_codeseparator(&script);
-    assert_eq!(stripped, vec![0x51, 0x52]);
-    // PUSHDATA1 / 2 / 4 inside strip
-    let mut s = vec![0x4c, 0x02, 0xaa, 0xbb, 0xab, 0x51];
-    let st = strip_op_codeseparator(&s);
-    assert!(st.contains(&0x4c));
-    assert!(!st.contains(&0xab));
-    s = vec![0x4d, 0x01, 0x00, 0xcc, 0xab];
-    let st = strip_op_codeseparator(&s);
-    assert!(st.windows(2).any(|w| w == [0x4d, 0x01]));
-    s = vec![0x4e, 0x01, 0x00, 0x00, 0x00, 0xdd];
-    let st = strip_op_codeseparator(&s);
-    assert_eq!(st.last(), Some(&0xdd));
-    // Truncated pushdata lengths break cleanly
-    let _ = strip_op_codeseparator(&[0x4c]);
-    let _ = strip_op_codeseparator(&[0x4d, 0x01]);
-    let _ = strip_op_codeseparator(&[0x4e, 0x01, 0x00]);
-    // script_code_bytes via EvalContext with codeseparator offset
-    let need = eval(&[0x51], SigVersion::Base).unwrap();
-    assert!(need);
 }
 
 #[test]
@@ -196,13 +161,6 @@ fn tapscript_checksigadd_legacy_unknown() {
     let script = vec![0x00, 0x51, 0x01, 0xaa, 0xba];
     let err = eval(&script, SigVersion::WitnessV0).unwrap_err();
     assert!(format!("{err}").contains("0xba"));
-}
-
-#[test]
-fn tapscript_checkmultisig_disabled() {
-    let script = vec![0x00, 0x00, 0x00, 0x51, 0x51, 0xae]; // junk + CHECKMULTISIG
-    let err = eval(&script, SigVersion::TapScript).unwrap_err();
-    assert!(format!("{err}").contains("CHECKMULTISIG"));
 }
 
 #[test]

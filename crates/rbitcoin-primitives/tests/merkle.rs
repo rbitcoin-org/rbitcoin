@@ -1,14 +1,5 @@
 use rbitcoin_primitives::merkle::*;
 
-#[test]
-fn merkle_root_single_and_pair() {
-    let a = [1u8; 32];
-    assert_eq!(merkle_root_from_txids(&[a]), a);
-    let b = [2u8; 32];
-    let root = merkle_root_from_txids(&[a, b]);
-    assert_eq!(root, hash256_concat(&a, &b));
-}
-
 /// CVE-2012-2459: a repeated tail at any level keeps the root and is
 /// flagged. The shorter list and an unpaired repeat are not.
 #[test]

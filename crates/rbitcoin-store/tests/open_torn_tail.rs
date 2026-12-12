@@ -299,15 +299,11 @@ fn witness_row(i: usize) -> std::ops::Range<usize> {
     FILE_HEADER_LEN + i * 12..FILE_HEADER_LEN + (i + 1) * 12
 }
 
-/// Witness row 100 reads zero; the 200 rows after it are intact.
+/// Witness row 100 reads zero with 200 intact rows after it, or rows 100..=300
+/// all read zero (where only the slot scan sees the loss).
 #[test]
 fn lost_synced_witness_row_with_rows_after_it_refuses() {
     lost_synced_witness_refuses(|ovf| ovf[witness_row(99)].fill(0));
-}
-
-/// Witness rows 100 to 300 read zero: only the slot scan sees the loss.
-#[test]
-fn lost_last_synced_witness_rows_refuse() {
     lost_synced_witness_refuses(|ovf| {
         let end = witness_row(299).end;
         ovf[witness_row(99).start..end].fill(0)
@@ -446,27 +442,16 @@ fn row(i: usize) -> std::ops::Range<usize> {
     FILE_HEADER_LEN + i * 16..FILE_HEADER_LEN + (i + 1) * 16
 }
 
-/// Row 100 reads zero; the 200 rows after it are intact.
+/// Synced overflow row losses refuse open: a zeroed row with intact rows after
+/// it, a zeroed final page with no intact tail, and an upward-damaged key
+/// jumping to the floor.
 #[test]
 fn lost_synced_overflow_row_with_rows_after_it_refuses() {
     lost_synced_overflow_refuses(|ovf| ovf[row(99)].fill(0));
-}
-
-/// The whole last page reads zero: no intact row follows the loss.
-#[test]
-fn lost_last_synced_overflow_page_refuses() {
     lost_synced_overflow_refuses(|ovf| {
         let end = row(299).end;
         ovf[PAGE..end].fill(0)
     });
-}
-
-/// Row 100's key reads 300, the floor: the prefix ends on it, and the rows
-/// it lost come after it. Only the dropped rows between it and the floor
-/// show the loss; a key that reads the very next row's passes (see
-/// `refuse_ovf_hole`).
-#[test]
-fn synced_overflow_key_damaged_upward_refuses() {
     lost_synced_overflow_refuses(|ovf| {
         let at = row(99).start;
         ovf[at..at + 8].copy_from_slice(&300u64.to_le_bytes());
