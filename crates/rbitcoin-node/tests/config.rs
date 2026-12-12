@@ -840,6 +840,29 @@ fn conf_keys_parse_and_error_paths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SHRINCSnet (PortlandHODL's post-quantum signet): its challenge and
+/// 150-second blocks give its message start, and `p2mr@1850` turns on P2MR
+/// and OP_CHECKSHRINCS* at the height where SHRINCSnet turns on HashCover.
+#[test]
+fn shrincsnet_params_from_signet_options() {
+    const CHALLENGE: &str =
+        "512103e315631984f5d5cbe7e95fe0cf05e9807e90a951c63fa4c01935e59286fb612551ae";
+    let mut cfg = NodeConfig::default();
+    cfg.network = Network::Signet;
+    cfg.apply_kv("signet_challenge", CHALLENGE).unwrap();
+    cfg.apply_kv("signet_block_time", "150").unwrap();
+    cfg.apply_kv("test_activation_height", "p2mr@1850").unwrap();
+    let p = cfg.chain_params().unwrap();
+    assert_eq!(p.btc.pow_target_spacing, 150);
+    let challenge = p.signet_challenge.as_ref().unwrap();
+    assert_eq!(
+        rbitcoin_consensus::signet_magic(challenge.as_script()),
+        [0x2d, 0xae, 0x4e, 0x98]
+    );
+    assert!(!p.p2mr_active_at(1849));
+    assert!(p.p2mr_active_at(1850));
+}
+
 #[test]
 fn testactivationheight_csv_overlay_on_chain_params() {
     let mut cfg = NodeConfig::default();
