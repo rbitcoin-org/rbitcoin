@@ -13,6 +13,7 @@ mod script_pool;
 mod shrincs;
 mod signet;
 mod silent_payments;
+mod tripwire;
 mod tx_precompute;
 mod versionbits;
 mod wire;

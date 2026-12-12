@@ -2246,6 +2246,10 @@ impl MempoolHub {
             let mut u = hub.unbroadcast.lock().unwrap();
             u.live.retain(|t| hub.contains(t));
         }
+        // Loaded spends were verified under tripped tripwires this open does
+        // not know; any OP_TRIPSIG or OP_TRIPSHRINCS spend leaves when the tip has some.
+        let tripped = hub.tip_tripwire_tripped();
+        let _ = hub.lock_write().set_tripwire_tripped(tripped);
         hub.reindex_live_scripthashes();
         hub.publish_fee_floor();
         Ok(Arc::new(hub))
@@ -3348,15 +3352,17 @@ impl MempoolHub {
             .collect();
         let skip = {
             let g = self.lock_read();
-            connects
-                .iter()
-                .filter(|p| {
+            // The mempool verified under the tip's tripped tripwires, which may
+            // not be the block's: an OP_TRIPSIG or OP_TRIPSHRINCS spend always runs again.
+            txs.iter()
+                .zip(&connects)
+                .filter(|(tx, p)| {
                     let id = Txid::from_byte_array(p.txid);
                     g.graph.get(&id).is_some_and(|e| {
                         e.wtxid.to_byte_array() == p.wtxid && !g.trust_kept.contains(&id)
-                    })
+                    }) && !rbitcoin_consensus::tripwire::spends_tripwire_script(tx)
                 })
-                .map(|p| p.txid)
+                .map(|(_, p)| p.txid)
                 .collect::<HashSet<_>>()
         };
         let v: Vec<_> = txs
@@ -3611,11 +3617,16 @@ impl MempoolHub {
             self.meter_tip_mtp.fetch_add(1, Ordering::Relaxed);
             median_time_past(self.query.as_ref(), Height(height)).ok()
         };
+        let tripped = match fk {
+            Some(fk) => self.query.tripwire_tripped_after_fk(fk, height),
+            None => Ok(0),
+        };
         let ctx = ChainTipCtx {
             height,
             mtp: mtp.unwrap_or(0),
+            tripwire_tripped: *tripped.as_ref().unwrap_or(&0),
         };
-        if mtp.is_some() && self.tip_height_and_fk() == (height, fk) {
+        if mtp.is_some() && tripped.is_ok() && self.tip_height_and_fk() == (height, fk) {
             if let Some(fk) = fk {
                 if let Ok(mut c) = self.tip_ctx.lock() {
                     *c = Some((fk, ctx));
@@ -3780,8 +3791,11 @@ impl MempoolHub {
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         let prep = self.prepare_admit_only(tx, utxo, spec, tested, stages, lock_us)?;
         let t_script = Instant::now();
-        let verified =
-            rbitcoin_consensus::verify_tx_scripts_unconfirmed(prep.prevouts.clone(), tx.clone());
+        let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed(
+            prep.prevouts.clone(),
+            tx.clone(),
+            prep.tripwire_tripped,
+        );
         let script_us = t_script.elapsed().as_micros() as u64;
         Self::apply_script_admit(prep, verified, script_us, &spec, stages)
     }
@@ -5271,6 +5285,7 @@ impl MempoolHub {
         let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu(
             prep.prevouts.clone(),
             tx.clone(),
+            prep.tripwire_tripped,
         )
         .await;
         let script_us = t_script.elapsed().as_micros() as u64;
@@ -6494,6 +6509,36 @@ impl MempoolHub {
     /// prioritisation deltas still drop, including a tx that already left
     /// the mempool and a block that removes nothing live.
     pub fn remove_for_block(&self, txids: &[Txid]) -> usize {
+        let n = self.remove_mined(txids);
+        self.sync_tripwire_tripped();
+        n
+    }
+
+    /// bip-tripwire (draft): give the pool the tip's tripped tripwires, which
+    /// evicts every OP_TRIPSIG or OP_TRIPSHRINCS spend when they changed.
+    pub fn sync_tripwire_tripped(&self) {
+        let tripped = self.tip_tripwire_tripped();
+        let gone = self.lock_write().set_tripwire_tripped(tripped);
+        if !gone.is_empty() {
+            self.unindex_evicted(&gone);
+            self.publish_fee_floor();
+        }
+    }
+
+    /// The tip's tripped tripwires alone: no MTP, so the tip-context cache
+    /// and its meter stay with admission. A read error counts as nothing
+    /// tripped, which only refuses OP_TRIPSIG or OP_TRIPSHRINCS spends that need a trip.
+    fn tip_tripwire_tripped(&self) -> u8 {
+        match self.tip_height_and_fk() {
+            (height, Some(fk)) => self
+                .query
+                .tripwire_tripped_after_fk(fk, height)
+                .unwrap_or(0),
+            (_, None) => 0,
+        }
+    }
+
+    fn remove_mined(&self, txids: &[Txid]) -> usize {
         if !self.pool_maintained() {
             self.drop_mined_fee_deltas(txids);
             return 0;
@@ -6541,12 +6586,18 @@ impl MempoolHub {
     /// Remove confirmed txids, then evict mempool txs that spend `spent`
     /// (block inputs that conflicted with the live set).
     pub fn remove_for_block_spent(&self, txids: &[Txid], spent: &[OutPoint]) -> usize {
+        let n = self.remove_mined_spent(txids, spent);
+        self.sync_tripwire_tripped();
+        n
+    }
+
+    fn remove_mined_spent(&self, txids: &[Txid], spent: &[OutPoint]) -> usize {
         if !self.pool_maintained() {
             self.drop_mined_fee_deltas(txids);
             return 0;
         }
         if spent.is_empty() {
-            return self.remove_for_block(txids);
+            return self.remove_mined(txids);
         }
         let utxo = self.utxo_provider();
         let (n, gone) = {
@@ -7023,6 +7074,7 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn reorg_evict(&self, mut between: impl FnMut(&Self)) {
+        self.sync_tripwire_tripped();
         let utxo = self.utxo_provider();
         let tip = self.chain_tip_ctx();
         loop {

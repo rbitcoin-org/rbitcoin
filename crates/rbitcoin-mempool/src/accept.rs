@@ -63,6 +63,8 @@ pub struct ChainTipCtx {
     pub height: u32,
     /// BIP113 median time past of the tip (locktime cutoff for time-form nLockTime).
     pub mtp: u32,
+    /// bip-tripwire (draft): the tripwires tripped for a child of the tip.
+    pub tripwire_tripped: u8,
 }
 
 /// Resolve prevouts for mempool acceptance (chain UTXO + in-mempool outputs).
@@ -549,11 +551,15 @@ pub fn first_missing_outpoint(
 /// confirm) so the caller stack — peer session or tokio — never runs the
 /// interpreter.
 #[doc(hidden)]
-pub fn verify_tx_scripts(tx: &Transaction, prevouts: Vec<TxOut>) -> Result<(), AcceptError> {
+pub fn verify_tx_scripts(
+    tx: &Transaction,
+    prevouts: Vec<TxOut>,
+    tripwire_tripped: u8,
+) -> Result<(), AcceptError> {
     if prevouts.len() != tx.input.len() {
         return Err(AcceptError::Script("prevout count mismatch".into()));
     }
-    rbitcoin_consensus::verify_tx_scripts_unconfirmed(prevouts, tx.clone())
+    rbitcoin_consensus::verify_tx_scripts_unconfirmed(prevouts, tx.clone(), tripwire_tripped)
         .map_err(|e| AcceptError::Script(e.to_string()))
 }
 
@@ -613,6 +619,9 @@ pub struct PreparedAdmit {
     pub sibling_eviction: SiblingEviction,
     /// From [`PrepareOpts::tested`]. The plan after script sees them too.
     pub tested: Option<Arc<TestedMembers>>,
+    /// The tip's tripped tripwires the scripts are verified under
+    /// ([`ChainTipCtx::tripwire_tripped`]).
+    pub tripwire_tripped: u8,
     /// Tip height of the latest structural check. The commit stores it on
     /// the graph entry, so the entry reports the tip its admit checked.
     entry_height: u32,
@@ -842,6 +851,9 @@ pub struct ActiveMempool {
     pub trust_kept: HashSet<Txid>,
     /// The chain enforces BIP 54 ([`Self::set_enforce_bip54`]).
     pub enforce_bip54: bool,
+    /// The tripped tripwires every live OP_TRIPSIG or OP_TRIPSHRINCS spend was verified under
+    /// ([`Self::set_tripwire_tripped`]).
+    tripwire_tripped: u8,
     /// Live members an admit committed and may still take back, with the
     /// admits that hold each one. See [`Self::is_tentative`].
     tentative: std::collections::HashMap<Txid, Vec<u64>>,
@@ -975,6 +987,30 @@ impl ActiveMempool {
         self.enforce_bip54 = enforce_bip54;
     }
 
+    /// bip-tripwire (draft): the tip's tripped tripwires are now `tripped`.
+    /// When they changed, every OP_TRIPSIG or OP_TRIPSHRINCS spend leaves with its
+    /// descendants, as in Core, since it was verified under the old ones.
+    /// Returns the txids removed.
+    pub fn set_tripwire_tripped(&mut self, tripped: u8) -> Vec<Txid> {
+        if tripped == self.tripwire_tripped {
+            return Vec::new();
+        }
+        self.tripwire_tripped = tripped;
+        let spends: Vec<Txid> = self
+            .bodies
+            .iter()
+            .filter(|(_, tx)| rbitcoin_consensus::tripwire::spends_tripwire_script(tx))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut gone = Vec::new();
+        for id in spends {
+            if self.graph.contains(&id) {
+                gone.extend(self.remove_txid_tree(&id, Removal::Committed(RemovalReason::Reorg)));
+            }
+        }
+        gone
+    }
+
     /// Overlay Core `-bytespersigop` (`0` disables sigop-adjusted size).
     pub fn set_bytes_per_sigop(&mut self, bytes_per_sigop: u64) {
         self.graph.set_bytes_per_sigop(bytes_per_sigop);
@@ -1069,6 +1105,7 @@ impl ActiveMempool {
             loaded_accept: ingested.accept_secs,
             trust_kept: ingested.trust_kept,
             enforce_bip54: false,
+            tripwire_tripped: 0,
             tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
         })
@@ -1369,7 +1406,7 @@ impl ActiveMempool {
         )?;
         self.last_accept_stages.utxo_us = prep.utxo_us;
         let t_script = Instant::now();
-        let script_res = verify_tx_scripts(tx, prep.prevouts.clone());
+        let script_res = verify_tx_scripts(tx, prep.prevouts.clone(), prep.tripwire_tripped);
         self.last_accept_stages.script_us = self
             .last_accept_stages
             .script_us
@@ -1570,6 +1607,7 @@ impl ActiveMempool {
             .map(AcceptError::mempool_reject_reason);
 
         let prep = PreparedAdmit {
+            tripwire_tripped: tip.tripwire_tripped,
             txid,
             wtxid,
             fee_sat,
@@ -1780,6 +1818,13 @@ impl ActiveMempool {
         trim: bool,
     ) -> Result<AcceptResult, AcceptError> {
         let tx: &Transaction = &body;
+        // The tip's tripped tripwires changed while the scripts ran, and the
+        // eviction for that change has already passed this transaction.
+        if prep.tripwire_tripped != self.tripwire_tripped
+            && rbitcoin_consensus::tripwire::spends_tripwire_script(tx)
+        {
+            return Err(AcceptError::Policy("tripwire-tip-changed"));
+        }
         // A full pool reuses the slot its eviction freed but still appends the
         // new payload. Reclaim the dead bytes before this admit appends, while
         // no slot from this commit is live yet.
@@ -2775,7 +2820,7 @@ impl ActiveMempool {
         )?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
-        if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone()) {
+        if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone(), prep.tripwire_tripped) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),
                 None => return Err(e),

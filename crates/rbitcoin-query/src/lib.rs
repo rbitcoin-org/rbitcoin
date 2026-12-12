@@ -76,6 +76,7 @@ pub mod regtest_pad;
 mod seqsigwit_keep;
 #[doc(hidden)]
 pub mod sp_read;
+pub mod tripwire;
 pub mod versionbits;
 
 pub use combined_stage::{load_creates_once, CombinedCreate};
@@ -690,6 +691,9 @@ pub struct Query {
     pub bip34_ancestor: std::sync::Mutex<Option<crate::chain_view::Bip34AncestorNote>>,
     /// Regtest `testdummy` state per period-end hash.
     pub versionbits: versionbits::VersionBitsCache,
+    /// bip-tripwire: the records of `tripwire.trips` whose header matches
+    /// (`tripwire::load_checked_trips`).
+    pub tripwire_trips: std::sync::Mutex<Vec<rbitcoin_store::tripwire_trips::TripRecord>>,
     /// Blocks this process connected and then disconnected (Core keeps
     /// `BLOCK_VALID_SCRIPTS` on them). A reconnect drops the hash.
     pub disconnected: std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
@@ -1165,6 +1169,7 @@ impl Query {
         // Open rebuilt or backfilled `tx.head` through every Class A create,
         // and nothing is queued: the drain starts there.
         let head_drained = store.txs.head_last_inserted_fk();
+        let tripwire_trips = tripwire::load_checked_trips(&store)?;
         let q = Self {
             store: Arc::new(store),
             spend_index: std::sync::atomic::AtomicBool::new(true),
@@ -1174,6 +1179,7 @@ impl Query {
             confirm_parents: confirm_parent_cache::ConfirmParentCache::new(),
             bip34_ancestor: std::sync::Mutex::new(None),
             versionbits: versionbits::VersionBitsCache::default(),
+            tripwire_trips: std::sync::Mutex::new(tripwire_trips),
             disconnected: std::sync::Mutex::new(std::collections::HashSet::new()),
             block_queue: Mutex::new(rbitcoin_store::BlockQueue::open_or_create(&store_path)?),
             bq_resolved: Mutex::new(HashMap::new()),
