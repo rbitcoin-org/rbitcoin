@@ -138,6 +138,24 @@ fn empty_and_pack_count_see_untagged_creates() {
     assert_eq!(m.pack_count(), 2, "tagged pin pack plus untagged creates");
 }
 
+/// The pin estimate falls to zero when every pack is pruned, but the maps
+/// keep the capacity they grew to; `map_bytes` meters that capacity.
+#[test]
+fn map_bytes_meter_the_capacity_a_prune_leaves() {
+    let mut m = InFlight::new();
+    let pins: Vec<CreatePin> = (1..=2_000).map(pin).collect();
+    m.note_pins(
+        pins.iter().enumerate().map(|(i, p)| (Fk(i as u64 + 1), p)),
+        Some(1),
+    );
+    let full = m.map_bytes();
+    let txid_map = rbitcoin_primitives::heap_bytes::hash_table_bytes::<[u8; 32], Fk>(2_000);
+    assert!(full >= txid_map, "{full} < {txid_map}");
+    m.prune_below_height(Some(2));
+    assert_eq!(m.size_snapshot().2, 0);
+    assert!(m.map_bytes() >= txid_map, "{}", m.map_bytes());
+}
+
 /// Noting the id that is already the window base replaces that pin.
 #[test]
 fn renoting_the_base_id_keeps_one_entry() {
@@ -343,4 +361,23 @@ fn min_out_id_follows_note_and_prune() {
     m.drop_from_height(3);
     assert_eq!(m.min_out_id(), None);
     assert!(m.get_out(50).is_none());
+}
+
+/// The estimate charges 40 B for each txid entry and each pin beside the
+/// pin's own bytes; the maps' heap past it leaves those out, so the two
+/// together count the pins once and the maps once.
+#[test]
+fn the_estimate_and_the_maps_past_it_count_each_entry_once() {
+    let mut m = InFlight::new();
+    let pins: Vec<CreatePin> = (1..=500).map(pin).collect();
+    m.note_pins(
+        pins.iter().enumerate().map(|(i, p)| (Fk(i as u64 + 1), p)),
+        Some(1),
+    );
+    let payload: u64 = pins
+        .iter()
+        .map(|p| rbitcoin_query::archive::create_pin_approx_bytes(p) as u64)
+        .sum();
+    let est = m.size_snapshot().2;
+    assert_eq!(est + m.map_bytes_past_estimate(), payload + m.map_bytes());
 }

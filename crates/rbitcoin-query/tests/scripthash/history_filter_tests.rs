@@ -121,6 +121,23 @@ fn after_absent_keeps_older_than_the_cursor_height() {
     );
 }
 
+/// `len == limit` is already a full page. `>=` would drop the last row.
+#[test]
+fn limit_equal_to_len_keeps_every_row() {
+    let items = vec![item(1, 1), item(2, 2), item(3, 3)];
+    let f = HistoryFilter {
+        from_height: 0,
+        to_height: None,
+        limit: Some(3),
+        after_txid: None,
+        order: HistoryOrder::HeightAsc,
+        after_absent_keeps_older: false,
+        after_height: None,
+    };
+    let got = apply_history_filter(&items, &f);
+    assert_eq!(got.rows.len(), 3);
+}
+
 fn joined_out(
     txid0: u8,
     create_h: u32,

@@ -510,6 +510,43 @@ fn resume_row(
     }
 }
 
+/// Eight explore tips fill the locator. `>=` to `<` keeps only the first.
+#[test]
+fn path_pin_eight_explore_tips_fill_the_locator() {
+    let mut st = IbdWorkState::new(Vec::new(), None, Some(0));
+    for n in 1u8..=8 {
+        st.reorg
+            .register_explore(std::iter::empty::<BlockHash>(), Some(h(n)));
+    }
+    let tips = work_path_tips(&st);
+    assert_eq!(tips.len(), 8, "{tips:?}");
+}
+
+/// The confirmed tip row is not a sibling. `&&` to `||` marks it as one.
+#[test]
+fn path_pin_the_tip_row_is_not_a_sibling_fork() {
+    let (dir, hub) = path_pin_hub("path-pin-tip-row");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let above = h(2);
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(0));
+    rbitcoin_ibd::ibd::path::install_resume(
+        &mut st,
+        &hub,
+        &[
+            resume_row(0, tip, BlockHash::from_byte_array([0u8; 32]), true),
+            resume_row(1, above, tip, false),
+        ],
+        false,
+    );
+    assert!(
+        st.reorg.need_getdata().is_empty(),
+        "{:?}",
+        st.reorg.need_getdata()
+    );
+    let _ = dir;
+}
+
 /// A different hash at the tip height is a sibling. `<=` to `>` misses it.
 #[test]
 fn path_pin_a_sibling_at_the_tip_height_is_a_fork() {
@@ -525,6 +562,19 @@ fn path_pin_a_sibling_at_the_tip_height_is_a_fork() {
         false,
     );
     assert_eq!(st.reorg.need_getdata(), vec![sib]);
+    let _ = dir;
+}
+
+/// A sibling that already has a body is not fetched. Delete `!` fetches it.
+#[test]
+fn path_pin_a_sibling_body_is_not_fetched_again() {
+    let (dir, hub) = path_pin_hub("path-pin-sib-body");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let sib = h(0x22);
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(0));
+    rbitcoin_ibd::ibd::path::install_resume(&mut st, &hub, &[resume_row(0, sib, tip, true)], false);
+    assert!(st.reorg.need_getdata().is_empty());
     let _ = dir;
 }
 
@@ -586,6 +636,24 @@ fn path_pin_an_invalid_occupant_yields() {
     let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(0));
     st.record_height(bad, 1);
     st.reorg.invalid.mark(bad.to_byte_array());
+    st.hash_height.insert(good, 1);
+    st.path_prev.insert(good, tip);
+    let found = rbitcoin_ibd::ibd::path::plant_find_valid_child(&st, &hub);
+    assert_eq!(found.map(|row| row.0), Some(good));
+    let _ = dir;
+}
+
+/// The height slot is rejected. Delete of the second `!` leaves it.
+#[test]
+fn path_pin_a_rejected_occupant_yields() {
+    let (dir, hub) = path_pin_hub("path-pin-rejected-slot");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let bad = h(0x43);
+    let good = h(0x44);
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(0));
+    st.record_height(bad, 1);
+    st.body.mark_rejected(bad);
     st.hash_height.insert(good, 1);
     st.path_prev.insert(good, tip);
     let found = rbitcoin_ibd::ibd::path::plant_find_valid_child(&st, &hub);
@@ -663,6 +731,23 @@ fn path_pin_an_invalid_header_is_not_appended() {
     let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(0));
     st.height_to_hash.insert(1, bad);
     st.reorg.invalid.mark(bad.to_byte_array());
+    assert_eq!(
+        rbitcoin_ibd::ibd::path::append_stored_headers(&mut st, &hub),
+        0
+    );
+    let _ = dir;
+}
+
+/// A rejected stored header is not appended. The second `||` to `&&` appends it.
+#[test]
+fn path_pin_a_rejected_header_is_not_appended() {
+    let (dir, hub) = path_pin_hub("path-pin-append-rejected");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let bad = h(0x49);
+    let mut st = IbdWorkState::new(Vec::new(), Some(tip), Some(0));
+    st.height_to_hash.insert(1, bad);
+    st.body.mark_rejected(bad);
     assert_eq!(
         rbitcoin_ibd::ibd::path::append_stored_headers(&mut st, &hub),
         0

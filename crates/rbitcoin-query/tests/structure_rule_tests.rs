@@ -934,6 +934,19 @@ fn script_sigop_count_and_last_push_helpers() {
 }
 
 #[test]
+fn last_script_push_rejects_a_non_push_and_a_short_pushdata() {
+    // OP_16 (0x60) is an empty push. The next opcode is not a push.
+    assert_eq!(last_script_push(&[0x60]), Some(&[][..]));
+    assert!(last_script_push(&[0x61]).is_none());
+    // PUSHDATA2 needs two length bytes. One byte, or a length past the script, is no redeem.
+    assert!(last_script_push(&[0x4d]).is_none());
+    assert!(last_script_push(&[0x4d, 0x01]).is_none());
+    assert!(last_script_push(&[0x4d, 0x02, 0x00, 0x11]).is_none());
+    // PUSHDATA4 needs four length bytes. Three is no redeem.
+    assert!(last_script_push(&[0x4e, 0x00, 0x00, 0x00]).is_none());
+}
+
+#[test]
 fn p3_default_milestone_heights() {
     use rbitcoin_consensus::default_milestone_height;
     use rbitcoin_primitives::Network;

@@ -859,6 +859,20 @@ fn warn_fault_without_keep_fails_the_wave() {
     );
 }
 
+#[test]
+fn park_delay_waits_until_go() {
+    let _gate = STEAL_TEST.lock().unwrap_or_else(|p| p.into_inner());
+    let arm = DelayParkArm::arm();
+    let entered = thread::spawn(maybe_delay_park);
+    wait_until("park delay was not entered", || {
+        DELAY_PARK_ENTERED.load(Ordering::SeqCst) != 0
+    });
+    thread::sleep(Duration::from_millis(50));
+    assert!(!entered.is_finished(), "park delay returned before go");
+    arm.go();
+    entered.join().expect("park delay");
+}
+
 static CPU_ORDER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 fn note_cpu_wave(_: &u32) -> Result<(), ConsensusError> {

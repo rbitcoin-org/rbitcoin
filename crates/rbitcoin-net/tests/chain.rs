@@ -650,6 +650,26 @@ fn generate_refuses_one_past_its_cap() {
     assert_eq!(fresh.tip_height(), None, "refusal must not mine");
 }
 
+/// A count equal to the production cap is not refused; one more is. This
+/// runs from `tests/`, where the net suite actually compiles.
+#[test]
+fn generate_cap_is_inclusive() {
+    assert!(ChainHub::refuse_over_cap(
+        ChainHub::GENERATE_MAX_BLOCKS,
+        ChainHub::GENERATE_MAX_BLOCKS
+    )
+    .is_ok());
+    let err = ChainHub::refuse_over_cap(
+        ChainHub::GENERATE_MAX_BLOCKS + 1,
+        ChainHub::GENERATE_MAX_BLOCKS,
+    )
+    .expect_err("one past the production cap");
+    assert!(
+        err.to_string().contains("nblocks too large (max 10000)"),
+        "{err}"
+    );
+}
+
 /// Block 1 on a real clock is still the pow limit (the min-difficulty gap).
 /// Block 2 takes the overlay. `0x1b7fffff` does not fit one nonce span, so
 /// generate returns instead of panicking inside the grind.
@@ -1860,6 +1880,39 @@ fn min_diff_limit_starts_after_two_spacings_and_walks_back() {
     let threshold = hub.anti_dos_work_threshold();
     let tip_work = hub.chain_work().unwrap();
     assert!(threshold <= tip_work);
+}
+
+#[test]
+fn reopened_chain_seeds_heights_between_genesis_and_the_tip() {
+    let (dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let mut prev = hub.tip_hash().unwrap();
+    let mut time = hub.tip_header().unwrap().time;
+    for h in 1..=3u32 {
+        time = time.saturating_add(1);
+        let b = mine(prev, time, h);
+        prev = b.block_hash();
+        hub.accept_block(b).unwrap();
+    }
+    let mid = hub
+        .query
+        .header_at_height(Height(1))
+        .unwrap()
+        .expect("height 1")
+        .1
+        .hash;
+    let mid = BlockHash::from_byte_array(mid);
+    drop(hub);
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).unwrap();
+    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !hub.has_block(&mid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        hub.has_block(&mid),
+        "reopening a height-3 chain fills the height between genesis and the tip"
+    );
 }
 
 #[test]
@@ -7161,6 +7214,15 @@ fn try_apply_held_store_fault_is_not_a_failed_block() {
 }
 
 #[test]
+fn header_inv_challenge_clears_once_the_walk_takes_it() {
+    let (_dir, hub) = tmp_hub();
+    hub.note_header_inv_challenge();
+    assert!(hub.header_inv_challenge_pending());
+    hub.clear_header_inv_challenge();
+    assert!(!hub.header_inv_challenge_pending());
+}
+
+#[test]
 fn accept_err_string_bags_classify_time_and_warn() {
     for needle in ["time-too-new", "timestamp too far in future"] {
         assert!(
@@ -7196,6 +7258,25 @@ fn accept_err_string_bags_classify_time_and_warn() {
     assert!(!accept_err_is_warn_and_apply(&NetError::Consensus(
         "high-hash".into()
     )));
+}
+
+/// `blocks_only` returns before maintenance. `||` to `&&` starts it when
+/// the tip has already left IBD.
+#[test]
+fn chain_pin_blocks_only_does_not_maintain_the_pool() {
+    let (dir, hub) = tmp_hub();
+    hub.confirm_empty_regtest(1).unwrap();
+    assert!(!hub.in_ibd(), "a fresh tip has left IBD");
+    hub.set_blocks_only(true);
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(dir.path().join("mp"), Arc::clone(&hub.query))
+            .unwrap();
+    assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+    hub.maintain_pool_after_ibd(true);
+    assert!(
+        !mp.pool_maintained(),
+        "blocksonly must not start pool maintenance"
+    );
 }
 
 /// A marked grandparent of another mark is under that mark. Deleting `!`
@@ -7356,6 +7437,23 @@ fn chain_pin_a_stuck_disconnect_keeps_the_confirmed_mark() {
         hub.is_connected(&tip),
         "the tip did not move, so the block stays connected"
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn generate_stops_before_the_fail_latch() {
+    let (_dir, hub) = tmp_hub();
+    let hub = Arc::new(hub);
+    hub.generate_fail_before.store(1, Ordering::Relaxed);
+    let err = hub
+        .mine(2, ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .expect_err("the latch stops the second block");
+    assert!(
+        err.to_string()
+            .contains("generate lost the tip during proof-of-work"),
+        "{err}"
+    );
+    assert_eq!(hub.tip_height(), Some(1));
 }
 
 #[test]

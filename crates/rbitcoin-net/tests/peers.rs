@@ -2028,6 +2028,41 @@ fn concurrent_tx_relay_newcomers_keep_the_inbound_share() {
 }
 
 #[test]
+fn second_dial_of_the_same_target_stacks() {
+    let hub = PeerHub::new();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
+    let target = DialTarget::Socket(addr);
+    let first = hub.dial_in_flight(&target);
+    let second = hub.dial_in_flight(&target);
+    let n = first
+        .counts
+        .lock()
+        .unwrap()
+        .get(&first.key)
+        .expect("in flight")
+        .n;
+    assert_eq!(n, 2, "two guards on one target count two dials");
+    drop((first, second));
+}
+
+#[test]
+fn try_evict_inbound_disconnects_one_peer() {
+    let hub = PeerHub::new();
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8333);
+    for i in 0..30u8 {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(i + 1, 1, 0, 1)), 8333);
+        hub.register_connecting(addr, bind, true, PeerConnType::Inbound);
+    }
+    let before = hub.snapshot().len();
+    assert!(hub.try_evict_inbound(), "an inbound peer is evicted");
+    assert_eq!(
+        hub.snapshot().len(),
+        before - 1,
+        "eviction disconnects that peer"
+    );
+}
+
+#[test]
 fn native_i2p_eviction_groups_remote_destinations_but_pauses_only_the_victim() {
     use rbitcoin_net::NetAddr;
     let hub = PeerHub::new();

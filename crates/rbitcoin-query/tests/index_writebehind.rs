@@ -724,3 +724,12 @@ fn tx_apply(
         outputs,
     }
 }
+
+/// Next past the tip is caught up. Equality is still behind.
+#[test]
+fn index_caught_up_neighborhood() {
+    assert!(index_caught_up(None, Some(10)));
+    assert!(index_caught_up(Some(4), None));
+    assert!(!index_caught_up(Some(5), Some(5)));
+    assert!(index_caught_up(Some(6), Some(5)));
+}

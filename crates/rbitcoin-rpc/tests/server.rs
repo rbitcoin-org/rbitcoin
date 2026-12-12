@@ -4493,6 +4493,36 @@ async fn http_longpoll_logs_the_request_once_before_it_waits() {
     assert_eq!(n, 1, "{lines:?}");
 }
 
+/// A plain `getblocktemplate` logs Core's request line once; other
+/// methods do not.
+#[test]
+fn exec_one_logs_the_getblocktemplate_request_line_only() {
+    let (ctx, _dir) = http_wait_ctx();
+    let needle = "ThreadRPCServer method=getblocktemplate";
+    rbitcoin_log::capture_logs(true);
+    let _ = exec_one(
+        &ctx,
+        &serde_json::json!({
+            "method": "getblocktemplate",
+            "params": [{ "rules": ["segwit"] }],
+            "id": 1
+        }),
+    );
+    let gbt = rbitcoin_log::take_logs();
+    let _ = exec_one(
+        &ctx,
+        &serde_json::json!({ "method": "getblockcount", "params": [], "id": 2 }),
+    );
+    let other = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(
+        gbt.iter().filter(|(_, l)| l == needle).count(),
+        1,
+        "{gbt:?}"
+    );
+    assert!(other.iter().all(|(_, l)| l != needle), "{other:?}");
+}
+
 /// The HTTP wait reads `height` as Core `getInt<int>`: a negative height is
 /// met at once, and one past `i32` does not wait, so the method answers
 /// `JSON integer out of range`.

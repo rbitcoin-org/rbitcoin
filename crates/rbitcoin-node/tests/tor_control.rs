@@ -458,3 +458,32 @@ fn reconnect_waits_grow_like_core() {
     }
     assert_eq!(wait, RECONNECT_MAX);
 }
+
+/// Neighborhood of cookie hex and AUTHENTICATE quoting. A live Tor
+/// control session already calls both.
+#[test]
+fn hex32_and_escape_quoted_neighborhood() {
+    use rbitcoin_node::tor_control::{escape_quoted, hex32};
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    let mixed = "0123456789Abcdef0123456789aBcdef0123456789abCdef0123456789abcDef";
+    assert_eq!(
+        hex32(lower, "nonce").unwrap(),
+        hex32(upper, "nonce").unwrap()
+    );
+    assert_eq!(
+        hex32(lower, "nonce").unwrap(),
+        hex32(mixed, "nonce").unwrap()
+    );
+    let a = hex32(
+        "A00000000000000000000000000000000000000000000000000000000000000a",
+        "nonce",
+    )
+    .unwrap();
+    assert_eq!(a[0], 0xa0);
+    assert_eq!(a[31], 0x0a);
+    let both = hex32(&"ff".repeat(32), "nonce").unwrap();
+    assert!(both.iter().all(|b| *b == 0xff));
+    assert_eq!(escape_quoted(r#"pw"x\y"#), r#"pw\"x\\y"#);
+    assert_eq!(escape_quoted("plain"), "plain");
+}

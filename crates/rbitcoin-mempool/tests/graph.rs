@@ -1074,3 +1074,18 @@ fn cluster_limits_use_raw_weight() {
     assert!(!g.cluster_would_exceed(&parents, 1, room));
     assert!(g.cluster_would_exceed(&parents, 1, room + 4));
 }
+
+/// Empty-pool cluster cap. `getmempoolinfo` on an empty pool does not
+/// report this constant. The first admit compares the new tx against it.
+#[test]
+fn empty_graph_reports_the_cluster_weight_cap() {
+    let g = TxGraph::new();
+    assert!(g.is_empty());
+    assert_eq!(g.total_weight(), 0);
+    assert_eq!(g.cluster_weight_limit(), MAX_CLUSTER_WEIGHT);
+    let tx = make_tx(None, 1, 9);
+    let mut g = g;
+    g.insert(entry_for(&tx, 1, 0), &tx);
+    assert!(!g.is_empty());
+    assert!(g.total_weight() > 1);
+}

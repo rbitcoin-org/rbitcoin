@@ -391,6 +391,27 @@ fn hygiene_drops_below_the_queue_and_keeps_the_indexed_walk() {
     );
 }
 
+/// The work maps' heap is metered from their capacity: the header maps
+/// grown to hold every header of a walk count once they hold them.
+#[test]
+fn structure_sizes_meter_the_work_maps() {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_primitives::heap_bytes::hash_table_bytes;
+    let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), None, None);
+    let empty = st.structure_sizes().map_bytes;
+    for i in 0..10_000u32 {
+        let mut b = [0u8; 32];
+        b[..4].copy_from_slice(&i.to_le_bytes());
+        let h = bitcoin::BlockHash::from_byte_array(b);
+        st.known_headers.insert(h);
+        st.hash_height.insert(h, i);
+    }
+    let grown = st.structure_sizes().map_bytes;
+    let maps = hash_table_bytes::<bitcoin::BlockHash, ()>(st.known_headers.capacity())
+        + hash_table_bytes::<bitcoin::BlockHash, u32>(st.hash_height.capacity());
+    assert!(grown - empty >= maps, "{grown} - {empty} < {maps}");
+}
+
 #[cfg(test)]
 mod height_index_pins {
     use super::*;
@@ -422,6 +443,31 @@ mod height_index_pins {
         assert_eq!(ix.values().count(), 2);
         assert_eq!(ix.get(&3), Some(&hash(2)));
         assert_eq!(ix.get(&5), Some(&hash(1)));
+    }
+
+    #[test]
+    fn remove_drops_the_occupant() {
+        let mut ix = index(&[(5, 1)]);
+        assert_eq!(ix.remove(&5), Some(hash(1)));
+        assert!(ix.is_empty());
+        assert_eq!(ix.len(), 0);
+        assert_eq!(ix.values().count(), 0);
+    }
+
+    #[test]
+    fn retain_drops_only_the_rejected_height() {
+        let mut ix = index(&[(5, 1), (7, 2)]);
+        ix.retain(|ht, _| *ht == 7);
+        assert_eq!(heights(&ix), vec![7]);
+        assert_eq!(ix.len(), 1);
+    }
+
+    /// Slots inside `(queue_tail, indexed_through]` stay. Hygiene uses that window.
+    #[test]
+    fn outside_the_indexed_window_is_the_only_band_visited() {
+        let mut ix = index(&[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]);
+        ix.retain_outside(2, Some(4), |_, _| false);
+        assert_eq!(heights(&ix), vec![3, 4]);
     }
 
     #[test]
@@ -460,6 +506,16 @@ mod work_path_pins {
 
     fn fresh() -> IbdWorkState {
         IbdWorkState::new(Vec::new(), None, None)
+    }
+
+    /// Assign still treats a retired holder as someone who was asked.
+    #[test]
+    fn retired_holder_stays_on_the_request() {
+        let mut req = InflightReq::new(2);
+        assert!(req.add_peer(7));
+        req.retire_peer(2);
+        assert_eq!(req.retired_ids().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(req.holder_ids().collect::<Vec<_>>(), vec![2, 7]);
     }
 
     /// Reorg gather moves a hash without erasing the height a sibling owns.

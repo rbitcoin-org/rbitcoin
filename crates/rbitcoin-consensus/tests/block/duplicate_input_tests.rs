@@ -5,7 +5,7 @@ use bitcoin::{
     Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
     TxMerkleNode, TxOut, Txid, Witness,
 };
-use rbitcoin_consensus::block::validate_block_structure;
+use rbitcoin_consensus::block::{validate_block_structure, JobPrevouts};
 use rbitcoin_consensus::{ChainParams, ConsensusError, ValidationContext, REGTEST_POW_BITS};
 
 fn ctx() -> ValidationContext<'static> {
@@ -111,6 +111,19 @@ fn duplicate_input_is_one_set_for_the_block() {
     }
     validate_block_structure(&block_with(vec![coinbase(), tx_with(input)]), &ctx())
         .expect("64 unique inputs");
+}
+
+#[test]
+fn job_prevouts_empty_follows_len() {
+    let empty = JobPrevouts::owned(Vec::new());
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    let one = JobPrevouts::owned(vec![TxOut {
+        value: Amount::from_sat(1),
+        script_pubkey: ScriptBuf::new(),
+    }]);
+    assert!(!one.is_empty());
+    assert_eq!(one.len(), 1);
 }
 
 /// CheckTransaction's output walk. `i64::MAX` still fits the wire `u64` and is

@@ -820,6 +820,30 @@ fn open_rejects_an_empty_hash_head_body() {
     cleanup_hh(&short);
 }
 
+/// Insert into a non-empty table walks `i += 1` per placed key.
+#[test]
+fn insert_many_after_the_first_key_places_the_rest() {
+    let path = tmp_path();
+    let h = HashHead::create_with_slots(&path, 64).unwrap();
+    let mut k0 = [0u8; 32];
+    k0[0] = 0x01;
+    h.insert(&k0, Fk(1)).unwrap();
+    let batch: Vec<_> = (2u64..6)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[0] = i as u8;
+            (key, Fk(i))
+        })
+        .collect();
+    h.insert_many(&batch).unwrap();
+    assert_eq!(h.occupied(), 5);
+    assert_eq!(h.get(&k0).unwrap(), Some(Fk(1)));
+    for (key, fk) in &batch {
+        assert_eq!(h.get(key).unwrap(), Some(*fk));
+    }
+    cleanup_hh(&path);
+}
+
 /// `flush` / `flush_async` call through to the table files. An injected
 /// failure must surface; a function replaced with `Ok(())` would swallow it.
 #[cfg(debug_assertions)]

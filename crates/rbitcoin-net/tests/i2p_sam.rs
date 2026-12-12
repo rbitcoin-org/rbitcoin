@@ -496,6 +496,52 @@ fn i2p_b64_round_trips_digits_dash_and_tilde() {
     }
 }
 
+async fn sam_reply(lines: &'static [&'static str]) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                for reply in lines {
+                    if read_line(&mut sock).await.is_err() {
+                        return;
+                    }
+                    if write_line(&mut sock, reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hello_requires_the_reply_prefix_and_result_ok() {
+    let ok = sam_reply(&["HELLO REPLY RESULT=OK VERSION=3.1"]).await;
+    let mut sock = TcpStream::connect(ok).await.unwrap();
+    hello(&mut sock, rbitcoin_net::i2p_sam::SamMode::Wallet)
+        .await
+        .unwrap();
+
+    let missing = sam_reply(&["HELLO REPLY RESULT=NOVERSION"]).await;
+    let mut sock = TcpStream::connect(missing).await.unwrap();
+    let err = hello(&mut sock, rbitcoin_net::i2p_sam::SamMode::Wallet)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("i2p sam hello"), "{err}");
+
+    let bare = sam_reply(&["RESULT=OK"]).await;
+    let mut sock = TcpStream::connect(bare).await.unwrap();
+    let err = hello(&mut sock, rbitcoin_net::i2p_sam::SamMode::Wallet)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("i2p sam hello"), "{err}");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn read_line_stops_at_16kib() {
     async fn once(n: usize) -> Result<usize, NetError> {
@@ -516,6 +562,62 @@ async fn read_line_stops_at_16kib() {
     assert_eq!(once(16 * 1024).await.unwrap(), 16 * 1024);
     assert!(once(16 * 1024 + 1).await.is_err());
     assert_eq!(once(16 + 1024 + 1).await.unwrap(), 16 + 1024 + 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_status_error_is_not_retried() {
+    let addr = sam_reply(&[
+        "HELLO REPLY RESULT=OK VERSION=3.1",
+        "STREAM STATUS RESULT=I2P_ERROR",
+    ])
+    .await;
+    let dialer = I2pDialer {
+        mode: rbitcoin_net::i2p_sam::SamMode::Wallet,
+        sam_addr: addr,
+        session_id: "once".into(),
+        destination: "dest".into(),
+        forward_port: None,
+        retry: SAM_RETRY_TEST,
+    };
+    let started = std::time::Instant::now();
+    let err = dialer.stream_connect("peer.b32.i2p").await.unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a SAM status error is returned, not slept on"
+    );
+    assert!(err.to_string().contains("i2p sam stream"), "{err}");
+
+    let forward_addr = sam_reply(&[
+        "HELLO REPLY RESULT=OK VERSION=3.1",
+        "STREAM STATUS RESULT=I2P_ERROR",
+    ])
+    .await;
+    let (control, _held) = {
+        let hold = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hold_addr = hold.local_addr().unwrap();
+        let accepted = tokio::spawn(async move {
+            let _ = hold.accept().await;
+        });
+        let control = TcpStream::connect(hold_addr).await.unwrap();
+        (control, accepted)
+    };
+    let mut sam = I2pSam {
+        mode: rbitcoin_net::i2p_sam::SamMode::Wallet,
+        sam_addr: forward_addr,
+        session_id: "fwd".into(),
+        destination: "dest".into(),
+        forward_port: None,
+        retry: SAM_RETRY_TEST,
+        _control: control,
+        _forward: None,
+    };
+    let started = std::time::Instant::now();
+    let err = sam.stream_forward(9).await.unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a forward status error is returned, not slept on"
+    );
+    assert!(err.to_string().contains("i2p sam forward"), "{err}");
 }
 
 #[test]

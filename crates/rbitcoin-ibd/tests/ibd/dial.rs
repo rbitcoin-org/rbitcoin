@@ -2309,6 +2309,47 @@ fn dial_result_banned_follows_the_ban_list() {
     );
 }
 
+/// A peer at a quarter of the median is the outlier. Between two outliers
+/// the slower one is kicked, including when a faster outlier has a lower id.
+#[test]
+fn relative_slow_pick_keeps_the_quarter_median_boundary() {
+    let boundary = [
+        samp(0, 200, true),
+        samp(1, 700, true),
+        samp(2, 800, true),
+        samp(3, 800, true),
+        samp(4, 800, true),
+        samp(5, 800, true),
+        samp(6, 900, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&boundary, 8), Some(0));
+
+    let slower = [
+        samp(3, 200, true),
+        samp(4, 100, true),
+        samp(0, 1_000, true),
+        samp(1, 1_000, true),
+        samp(2, 1_000, true),
+        samp(5, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&slower, 8), Some(4));
+
+    let faster_lower_id = [
+        samp(5, 100, true),
+        samp(1, 200, true),
+        samp(0, 1_000, true),
+        samp(2, 1_000, true),
+        samp(3, 1_000, true),
+        samp(4, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&faster_lower_id, 8), Some(5));
+}
+
 fn mature_with_cmd(
     id: usize,
     octet: u8,

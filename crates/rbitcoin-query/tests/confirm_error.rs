@@ -39,3 +39,18 @@ fn cancelled_stays_a_store_error() {
     assert_eq!(e.to_string(), "store: cancelled: stop");
     assert!(matches!(e.into_pool(), ConsensusError::Cancelled));
 }
+
+/// `Error::source` and `rules` keep the inner consensus error. Returning
+/// `None` from either arm loses the chain a caller matches.
+#[test]
+fn rules_error_exposes_the_consensus_source() {
+    use std::error::Error;
+    let inner = ConsensusError::PrevoutSpent;
+    let e = ConfirmError::Rules(inner.clone());
+    assert!(matches!(e.rules(), Some(ConsensusError::PrevoutSpent)));
+    let src = e.source().expect("rules source");
+    assert_eq!(src.to_string(), inner.to_string());
+    let store = ConfirmError::Store(StoreError::NotFound);
+    assert!(store.rules().is_none());
+    assert!(store.source().is_some(), "store errors still chain");
+}

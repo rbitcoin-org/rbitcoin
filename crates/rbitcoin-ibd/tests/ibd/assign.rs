@@ -2446,6 +2446,22 @@ fn held_pending_is_not_demoted() {
     assert!(!body.is_missing(&hash));
 }
 
+/// Same rate: the peer with the empty queue is asked first.
+#[test]
+fn tip_hole_rank_uses_that_peers_queue() {
+    let mut idle = dummy_slot(0);
+    let mut busy = dummy_slot(1);
+    seed_ewma(&mut idle, 1_000_000);
+    seed_ewma(&mut busy, 1_000_000);
+    for n in 0..5u32 {
+        busy.in_flight.insert(h(n));
+    }
+    assert_eq!(
+        rank_peers_for_tip_hole(&[idle, busy], &[0, 1], &HashSet::new())[0],
+        0
+    );
+}
+
 /// A dead slow owner does not earn an extra pre-hole racer.
 #[test]
 fn dead_slow_owner_is_not_an_extra_racer() {

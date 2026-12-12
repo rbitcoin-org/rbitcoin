@@ -93,4 +93,22 @@ mod sighash_script_code_tests {
         assert_eq!(code.as_ref(), &[0x76, 0xa9, 0x88, 0xac]);
         assert_ne!(code.as_ref(), spk.as_bytes());
     }
+
+    #[test]
+    fn other_signatures_hash_the_template_in_place() {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[9u8; 32]).unwrap();
+        let pk = PublicKey::new(sk.public_key(&secp));
+        let spk = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::hash(&pk.to_bytes()));
+        let raw = spk.as_bytes();
+        let typed: &[u8; 25] = raw.try_into().unwrap();
+        let ordinary = [0x30u8; 71];
+        let same = sighash_script_code(typed, &ordinary);
+        assert!(matches!(same, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(same.as_ref(), raw));
+        let mut miss = [0u8; 20];
+        miss[0] = 0x30;
+        let untouched = sighash_script_code(typed, &miss);
+        assert!(std::ptr::eq(untouched.as_ref(), raw));
+    }
 }

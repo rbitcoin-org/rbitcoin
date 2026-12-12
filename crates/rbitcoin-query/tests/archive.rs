@@ -2062,6 +2062,36 @@ fn append_or_index_tx_from_either_side() {
     assert!(c.index_tx);
 }
 
+/// Fee rows append only when both sides match packed. `||` would concat a
+/// mismatched right onto a matching left.
+#[test]
+fn append_fees_only_when_both_sides_match_packed() {
+    let mut left = size_plan(1, true);
+    left.tx_fees = vec![1];
+    let mut right = size_plan(2, true);
+    right.tx_fees = vec![2, 9];
+    right.packed.truncate(1);
+    left.append(right);
+    assert_eq!(left.tx_fees, vec![1], "mismatched right must not concat");
+}
+
+/// Records pins have no retained wire blob. `Some(0)` / `Some(1)` would
+/// pretend they share one.
+#[test]
+fn records_pin_has_no_retained_outs_addr() {
+    let pin = rbitcoin_query::CreatePinInner::records(
+        TxRecord {
+            txid: [0x11; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 0,
+        },
+        Vec::new(),
+    );
+    assert!(pin.retained_outs_addr().is_none());
+}
+
 /// Coinbase or a null prev txid is not an external parent.
 #[test]
 fn collect_plan_need_skips_coinbase_and_null_prev() {
@@ -2116,6 +2146,42 @@ fn stamp_txstat_refuses_when_either_side_mismatches() {
     let mut sizes_only = size_plan(2, true);
     sizes_only.tx_fees.clear();
     assert!(rbitcoin_query::archive::stamp_txstat_rows(&sizes_only).is_err());
+}
+
+/// Wire vout must match the edge. `&&` would accept a txid hit with a
+/// wrong vout.
+#[test]
+fn wire_edges_match_rejects_vout_mismatch() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Txid, Witness};
+    use rbitcoin_query::SpendEdge;
+    let prev = [7u8; 32];
+    let tx = Transaction {
+        version: TxVersion::ONE,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array(prev),
+                vout: 1,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::MAX,
+            witness: Witness::new(),
+        }],
+        output: vec![],
+    };
+    let mut edge = SpendEdge {
+        prev_txid: prev,
+        vout: 0,
+        spend_fk: Fk(9),
+        create_fk: Fk(8),
+        vin: 0,
+    };
+    assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_err());
+    edge.vout = 1;
+    assert!(rbitcoin_query::archive::wire_edges_match(&tx, Fk(9), &[edge]).is_ok());
 }
 
 fn bare_pin(tag: u8) -> rbitcoin_query::CreatePin {

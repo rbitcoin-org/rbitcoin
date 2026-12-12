@@ -3943,6 +3943,30 @@ fn startup_recomputes_unknown_sigops_with_configured_reserve() {
 }
 
 #[test]
+fn take_due_parent_getdata_one_flush_covers_max_ancestor_package() {
+    let dir = tmp();
+    let store_dir = tmp();
+    let q = Query::open_or_create_tiny(&store_dir).unwrap();
+    let hub = MempoolHub::open(&dir, Arc::new(q)).unwrap();
+    let mut missing = BTreeSet::new();
+    for i in 0u8..24 {
+        missing.insert(Txid::from_byte_array([i + 1; 32]));
+    }
+    let t0 = 1_000u64;
+    hub.schedule_orphan_parents(&missing, 1, false, t0);
+    let due = t0 + NONPREF_PEER_TX_DELAY_SECS + TXID_RELAY_DELAY_SECS;
+    let first = hub.take_due_parent_getdata(1, due);
+    assert_eq!(
+        first.len(),
+        24,
+        "24-orphan ancestor package must be one GetData"
+    );
+    assert!(hub.take_due_parent_getdata(1, due).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
+#[test]
 fn take_due_parent_getdata_caps_per_flush() {
     let dir = tmp();
     let store_dir = tmp();
@@ -4209,6 +4233,7 @@ fn resolve_tx_request_lets_other_peer_fetch_after_reject() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&store_dir);
 }
+
 #[test]
 fn accept_package_does_not_park_orphan_member() {
     let dir = tmp();

@@ -598,6 +598,14 @@ fn parse_spill_seq_is_six_digits() {
     assert_eq!(parse_spill_seq("00000a"), None);
 }
 
+#[test]
+fn fks_strictly_increasing_rejects_equal_pair() {
+    assert!(fks_strictly_increasing(&[1, 2, 9]));
+    assert!(!fks_strictly_increasing(&[1, 1]));
+    assert!(!fks_strictly_increasing(&[4, 3]));
+    assert!(fks_strictly_increasing(&[7]));
+}
+
 /// Linear merge neighborhood: both runs, equals collapse, leftover tail.
 #[test]
 fn merge_sorted_unique_fks_collapses_equals_and_tails() {

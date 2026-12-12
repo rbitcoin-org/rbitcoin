@@ -170,6 +170,13 @@ fn outspend_json_spent_includes_vin() {
 }
 
 #[test]
+fn bare_multisig_of_three_bytes_is_multisig() {
+    // `is_bare_multisig`: a script of length 3 ending in CHECKMULTISIG. Classification calls this.
+    let s = bitcoin::Script::from_bytes(&[0x51, 0x51, rbitcoin_primitives::OP_CHECKMULTISIG]);
+    assert!(rbitcoin_esplora::script_fields::is_bare_multisig(s));
+}
+
+#[test]
 fn summary_time_at_height_zero_and_no_position_below() {
     let (_dir, q) = temp_query();
     let _hash = seed_genesis(&q);

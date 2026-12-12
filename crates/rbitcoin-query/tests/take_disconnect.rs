@@ -21,6 +21,17 @@ fn take_disconnect_keeps_each_height_with_its_generation() {
     assert_eq!(got, [(1, 8), (2, 11)]);
 }
 
+/// A disconnect at 8 and one at 11 (after a reconnect) both land before the
+/// next poll. That poll reports 8, so the layers from 8 up are dropped.
+#[test]
+fn take_disconnect_reports_the_lowest_unseen_height() {
+    let (_dir, q) = tiny_query();
+    let mut seen = 0;
+    q.note_disconnect_height(8);
+    q.note_disconnect_height(11);
+    assert_eq!(drain(&q, &mut seen), [(2, 8)]);
+}
+
 /// A poller that missed more rising disconnects than the record keeps drops
 /// from 0. The record holds the last 16 here, generations 49 to 64 at
 /// heights 148 to 163. A long reorg steps down, and repeats at one height

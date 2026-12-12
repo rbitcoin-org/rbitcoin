@@ -802,6 +802,16 @@ fn rebuild_mark_recollects_then_clears() {
     );
 }
 
+/// Direct without shindex stores the flag off. The SH run worker is always
+/// disabled (`is_enabled` is false).
+#[test]
+fn direct_without_shindex_leaves_the_index_flag_off() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("shindex-off");
+    q.enter_direct_index_mode_sh(false).unwrap();
+    assert!(!q.sh_index_enabled());
+    assert!(!q.sh_run_enabled());
+}
+
 fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
     std::fs::create_dir_all(dst).unwrap();
     for ent in std::fs::read_dir(src).unwrap() {

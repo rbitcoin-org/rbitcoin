@@ -842,3 +842,19 @@ fn version_user_agent_rejects_oversize_before_allocating() {
         assert!(largest < 1024);
     }
 }
+
+#[test]
+fn skip_consumes_an_exact_tail() {
+    let mut data: &[u8] = &[1, 2, 3, 4];
+    assert!(skip(&mut data, 4));
+    assert!(data.is_empty());
+}
+
+#[test]
+fn walk_witness_allows_an_empty_element_that_fills_the_tail() {
+    let mut data: &[u8] = &[1, 0];
+    assert!(
+        matches!(walk_witness(&mut data), Bound::Fits),
+        "one empty element uses the last byte"
+    );
+}

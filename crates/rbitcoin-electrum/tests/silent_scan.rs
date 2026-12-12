@@ -684,6 +684,18 @@ impl SpChain {
     }
 }
 
+/// The fixture itself: a payment far below the tip is found by a direct scan.
+#[test]
+fn sp_chain_fixture_pays_the_synthetic_keys() {
+    let chain = SpChain::new("el-sp-fixture", 300, &[7]);
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let sub = parse_sub(&chain.sub(json!(0)), Network::Regtest, Some(300), &no_times).unwrap();
+    assert_eq!(sub.start, 0);
+    let hits = scan_hits(&chain.q, &params, &sub, 0, 300).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["height"], 7);
+}
+
 /// Frigate `"FROM-TO"`: a closed range of heights.
 #[test]
 fn range_start_is_a_closed_range() {

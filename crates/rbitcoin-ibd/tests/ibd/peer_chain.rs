@@ -307,6 +307,27 @@ fn a_reply_at_the_split_keeps_it_once_the_block_is_gone() {
     );
 }
 
+/// Agreeing at the recorded split clears it. Leaving on the next block
+/// records that height, so the peer still has the block below.
+#[test]
+fn agreeing_at_the_split_then_leaving_records_the_new_one() {
+    let ours = chain(4, 0x5c);
+    let side = chain(2, 0x77);
+    let path: HashMap<u32, BlockHash> = (1..).zip(ours.iter().map(|h| h.block_hash())).collect();
+    let mut peer = PeerChain::default();
+    peer.note_headers(&path, |_| None, 0, 2, &side[..1]);
+    let leaving = Header {
+        prev_blockhash: ours[1].block_hash(),
+        ..side[1]
+    };
+    peer.note_headers(&path, |_| None, 0, 2, &[ours[1], leaving]);
+    assert!(
+        !peer.left_path_by(&path, 2),
+        "it has this node's block at the old split"
+    );
+    assert!(peer.left_path_by(&path, 3));
+}
+
 /// A disagreement below a higher split moves the split down. Block fetch
 /// then skips that peer from the lower height.
 #[test]

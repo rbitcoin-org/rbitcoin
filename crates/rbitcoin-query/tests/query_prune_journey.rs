@@ -751,6 +751,7 @@ fn startup_refills_missing_window_then_cuts() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+
 /// The stem is already cut and the sidecar was lost. Window files still
 /// show the old drop. A wider keep must not treat those heights as present.
 #[test]
@@ -1033,6 +1034,7 @@ fn spill_write_syncs_the_window_dirent() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
 
 /// A confirm of several heights writes each file, then syncs the window
 /// directory once. The parent `store/` sync still follows that directory.
@@ -1318,6 +1320,7 @@ fn enabling_prune_at_keep_window_keeps_genesis() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+
 /// Tip 288 is one past the keep window. The stem cut drops genesis, so the
 /// watermark has to say so. A missing watermark lets reconstruct fail as
 /// pruned for a height the node still claims to have.
@@ -1557,6 +1560,35 @@ fn open_refuses_a_missing_keep_file_with_no_prune_height() {
     assert!(
         err.to_string().contains("window miss"),
         "{err}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+
+
+/// One witness read below the RAM cache takes the confirmed header once.
+/// The span and the hash come from that same row.
+#[test]
+fn pruned_witness_read_looks_up_the_height_header_once() {
+    let (dir, q) = temp_query("prune-one-header-read");
+    q.set_prune_seqsigwit(true).unwrap();
+    let witness = b"one-header";
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 1, witness, &mut hashes);
+    assert!(q.store().prune_seqsigwit_mode());
+    q.clear_seqsigwit_ram_window();
+    let fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let before = rbitcoin_query::header_lookup_count();
+    let ins = q
+        .seqsigwit_spill_inputs_with_count(fk, 1)
+        .unwrap()
+        .unwrap();
+    let after = rbitcoin_query::header_lookup_count();
+    assert_eq!(ins[0].witness, vec![witness.to_vec()]);
+    assert_eq!(
+        after - before,
+        1,
+        "one confirmed-header read per witness; before={before} after={after}"
     );
     let _ = std::fs::remove_dir_all(dir);
 }

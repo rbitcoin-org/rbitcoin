@@ -1854,6 +1854,15 @@ fn open_or_init_meta_reads_written_fields_and_rejects_bad_files() {
     );
 }
 
+/// Two new slot rows share one `pwrite` when they are adjacent. Separate
+/// writes leave the same bytes a reopen reads. The merge is the persist
+/// path for a burst of admits.
+#[test]
+fn adjacent_slot_records_touch_when_the_next_starts_at_the_end() {
+    assert!(Mempool::adjacent_slot_records(64, 64));
+    assert!(!Mempool::adjacent_slot_records(64, 112));
+}
+
 #[test]
 fn abandon_live_clears_every_slot_on_reopen() {
     let dir = tmp_dir();
@@ -1868,6 +1877,22 @@ fn abandon_live_clears_every_slot_on_reopen() {
     let mp = Mempool::open_or_create(&dir).unwrap();
     assert_eq!(mp.live_count(), 0);
     assert!(mp.load_live_txs().unwrap().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Free, live, and dead slot counts. No RPC returns the split. Eviction
+/// and compact both read it to decide whether a slot is reusable.
+#[test]
+fn slot_stats_counts_free_live_and_dead() {
+    let dir = tmp_dir();
+    let mut mp = Mempool::open_or_create(&dir).unwrap();
+    let cap = mp.meta().slot_cap;
+    let slot = put_live(&mut mp, &Txid::from_byte_array([0x91; 32]), 1, 400);
+    let (free, live, dead) = mp.slot_stats();
+    assert_eq!((free, live, dead), (cap - 1, 1, 0));
+    mp.mark_slot_dead(slot).unwrap();
+    let (free, live, dead) = mp.slot_stats();
+    assert_eq!((free, live, dead), (cap - 1, 0, 1));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1934,6 +1959,27 @@ fn live_accept_secs_reads_the_named_slot() {
     assert_eq!(mp.live_accept_secs(s0), Some(11));
     assert_eq!(mp.live_accept_secs(s1), Some(22));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The logical cap is the image's record count. Compaction reads that cap
+/// (`testing_set_slot_cap` in the admit path). One past the image is refused.
+#[test]
+fn slot_cap_matches_the_image_stride() {
+    let dir = tmp_dir();
+    let mut mp = Mempool::open_or_create(&dir).unwrap();
+    let fit = ((mp.slots.len() - SLOTS_HEADER) / SLOT_REC) as u32;
+    mp.testing_set_slot_cap(fit);
+    assert_eq!(mp.meta().slot_cap, fit);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[should_panic(expected = "slot image is shorter than cap")]
+fn slot_cap_refuses_one_past_the_image() {
+    let dir = tmp_dir();
+    let mut mp = Mempool::open_or_create(&dir).unwrap();
+    let fit = ((mp.slots.len() - SLOTS_HEADER) / SLOT_REC) as u32;
+    mp.testing_set_slot_cap(fit + 1);
 }
 
 /// The trust byte is slot 1's own record. Reopen of a warned tx reads it

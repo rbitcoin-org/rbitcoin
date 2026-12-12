@@ -811,6 +811,19 @@ fn open_or_create_keeps_an_index_whose_meta_cannot_be_stat() {
     assert_eq!(t.get_block(Height(5), 1).unwrap(), Some(vec![Some(tweak)]));
 }
 
+/// Neighborhood of `legacy_files_present` one-file vs both.
+#[test]
+fn sp_tweaks_legacy_files_present_either_file() {
+    let dir = tmp_dir();
+    fs::write(SpTweaksTable::idx_dir(&dir), b"old-idx").unwrap();
+    assert!(SpTweaksTable::legacy_files_present(&dir));
+    fs::remove_file(SpTweaksTable::idx_dir(&dir)).unwrap();
+    fs::write(SpTweaksTable::body_dir(&dir), b"old-body").unwrap();
+    assert!(SpTweaksTable::legacy_files_present(&dir));
+    fs::remove_file(SpTweaksTable::body_dir(&dir)).unwrap();
+    assert!(!SpTweaksTable::legacy_files_present(&dir));
+}
+
 const PAST_BODY: u32 = 16 << 20;
 
 fn put_heights(t: &SpTweaksTable, n: u32) {

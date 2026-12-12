@@ -221,6 +221,33 @@ fn note_archived_creates_from_pairs_does_not_need_store() {
     );
 }
 
+/// Load publishes the in-flight pins for the perf line after a prune and
+/// after a clear: the estimate and the maps' heap past it.
+#[test]
+fn load_publishes_the_pins_after_a_prune_and_a_clear() {
+    use rbitcoin_ibd::ibd::confirm::{ConfirmQueueDepths, LoadAheadState};
+    use rbitcoin_query::process_mem_stats::PinMeter;
+    static METER: PinMeter = PinMeter::new();
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("publish-pins");
+    hub.ensure_genesis().unwrap();
+    let mut st = LoadAheadState::new(&hub);
+    st.pins = &METER;
+    let p = test_pin(42);
+    st.in_flight.note_pins([(Fk(42), &p)], Some(1));
+    st.drop_inflight_below(Some(100), &hub, &ConfirmQueueDepths::new());
+    let published = (
+        st.in_flight.size_snapshot().2,
+        st.in_flight.map_bytes_past_estimate(),
+    );
+    assert_eq!(METER.load(), published);
+    assert!(published.1 > 0, "the maps keep their buckets after a prune");
+
+    st.in_flight.note_pins([(Fk(43), &test_pin(43))], Some(2));
+    st.clear_all(&hub);
+    assert_eq!(METER.load(), (0, 0));
+}
+
 fn bh(b: u8) -> BlockHash {
     BlockHash::from_byte_array([b; 32])
 }
@@ -2253,6 +2280,46 @@ fn write_cancel_and_script_reject_requeue() {
     );
 }
 
+/// The 5s cut is the gap between two publishes on the confirm thread.
+/// A wall-clock journey would sleep to tell `<` from `<=`. The operator
+/// sees the progress line; this passes the timestamp the thread would.
+/// A fresh thread owns the clock, so a later publish cannot sit in the future.
+#[test]
+fn confirm_progress_publishes_on_a_five_second_boundary() {
+    use rbitcoin_ibd::ibd::confirm::publish_confirm_progress_at;
+    use std::time::{Duration, Instant};
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("confirm-progress");
+    hub.ensure_genesis().unwrap();
+    let published = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let query = &hub.query;
+                let t0 = Instant::now();
+                publish_confirm_progress_at(query, t0);
+                let first = query.published_owned_sizes().h2h_keys;
+                assert_eq!(first, query.process_owned_size_snapshot().h2h_keys);
+                hub.confirm_empty_regtest(1).unwrap();
+                let live = query.process_owned_size_snapshot().h2h_keys;
+                assert_ne!(live, first, "a confirmed block grows the live height map");
+                publish_confirm_progress_at(query, t0 + Duration::from_secs(4));
+                assert_eq!(
+                    query.published_owned_sizes().h2h_keys,
+                    first,
+                    "four seconds does not publish again"
+                );
+                publish_confirm_progress_at(query, t0 + Duration::from_secs(5));
+                assert_eq!(
+                    query.published_owned_sizes().h2h_keys,
+                    live,
+                    "five seconds publishes again"
+                );
+            })
+            .join()
+    });
+    assert!(published.is_ok(), "progress clock panicked");
+}
+
 fn cover_parent_fence(hub: &rbitcoin_net::chain::ChainHub) {
     let max = hub.query.store().fence_max_connected_fk();
     if max > 0 {
@@ -2428,6 +2495,78 @@ fn unconnected_stale_body_returns_to_the_queue() {
     assert!(
         hub.query.block_queue_has_height(2),
         "an unconnected body is offered back"
+    );
+}
+
+/// A lone consensus load reject drops the block. `&&` becoming `||` treats
+/// that reject as a cascade and puts the body back. The confirm thread
+/// classifies the load error. A peer sees the block stay off the tip, which
+/// a cascade that immediately retries can also produce.
+#[test]
+fn load_consensus_rewind_drops_the_block() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::confirm::{
+        rewind_after_load_reject, ConfirmRejectClass, LoadAheadState,
+    };
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("load-rewind");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+        .header
+        .time;
+    let head = mine_empty_regtest(tip, time + 600, 1);
+    let feed = ConfirmFeed::new();
+    let mut st = LoadAheadState::new(&hub);
+    rewind_after_load_reject(
+        &feed,
+        &hub,
+        &mut st,
+        1,
+        ConfirmRejectClass::ConsensusInvalid,
+        false,
+        &[(1, head.block_hash(), &head, None)],
+    );
+    assert!(
+        !hub.query.block_queue_has_height(1),
+        "a one-block consensus reject drops the body"
+    );
+    assert!(!feed.single_block());
+}
+
+/// A stopped confirm does not wait out the parent deadline. Off-tip and
+/// on-tip both retry. Same stop arm as `parent_check_reads_the_tip`, on the
+/// real clock, bounded so a passing run stays under two seconds.
+#[test]
+fn stopped_parent_check_is_off_tip() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::confirm::{check_missing_parent, ParentCheck};
+    use std::time::{Duration, Instant};
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("parent-check-stop");
+    hub.ensure_genesis().unwrap();
+    let tip = hub.tip_hash().unwrap();
+    let time = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+        .header
+        .time;
+    let on_tip = mine_empty_regtest(tip, time + 600, 1);
+    let off = mine_empty_regtest(
+        bitcoin::BlockHash::from_byte_array([0x44; 32]),
+        time + 600,
+        1,
+    );
+    let feed = ConfirmFeed::new();
+    feed.request_stop();
+    let t0 = Instant::now();
+    assert_eq!(check_missing_parent(&hub, &feed, &off), ParentCheck::OffTip);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "a stopped feed does not wait out the parent deadline"
+    );
+    assert_eq!(
+        check_missing_parent(&hub, &feed, &on_tip),
+        ParentCheck::OffTip,
+        "confirm is stopping, so a tip parent is a retry"
     );
 }
 
@@ -3337,6 +3476,61 @@ fn next_accepted(
             }
         }
     }
+}
+
+#[test]
+fn hold_ends_at_the_stamped_millisecond() {
+    // The stamped millisecond is over. Lookup's hold uses this cut.
+    use rbitcoin_ibd::ibd::confirm::hold_active;
+    assert!(hold_active(4, 5));
+    assert!(!hold_active(5, 5));
+    assert!(!hold_active(6, 5));
+}
+
+#[test]
+fn unproven_lead_is_either_cap() {
+    // Neither cap, height only, byte only. Lookup charges on either one.
+    let feed = ConfirmFeed::new();
+    assert!(!feed.unproven_lead_active());
+    assert!(!feed.lead_charged_or_now(false));
+    assert!(feed.lead_charged_or_now(true));
+    feed.set_unproven_bounds(Some(1), 0, None);
+    assert!(feed.unproven_lead_active());
+    assert!(feed.lead_charged_or_now(false));
+    feed.set_unproven_bounds(None, 0, Some(8));
+    assert!(feed.unproven_lead_active());
+    assert!(feed.lead_charged_or_now(false));
+    feed.set_unproven_bounds(None, 0, None);
+    assert!(!feed.unproven_lead_active());
+}
+
+#[test]
+fn confirm_stage_stops_on_either_flag() {
+    // Stopped or cancelled ends the stage. Scripts publish while this is false.
+    use rbitcoin_ibd::ibd::confirm::confirm_stage_stopping;
+    assert!(confirm_stage_stopping(true, false));
+    assert!(confirm_stage_stopping(false, true));
+    assert!(!confirm_stage_stopping(false, false));
+}
+
+#[test]
+fn a_stale_write_drops_unless_the_session_already_counted_it() {
+    // Skip-stale, a stale plan, the tip hash, and a spent batch already connected.
+    use rbitcoin_ibd::ibd::confirm::{drop_stale_write, write_already_committed};
+    assert!(drop_stale_write(false, true));
+    assert!(!drop_stale_write(true, true));
+    assert!(!drop_stale_write(false, false));
+    assert!(write_already_committed(false, true, false));
+    assert!(write_already_committed(false, false, true));
+    assert!(!write_already_committed(false, false, false));
+    assert!(!write_already_committed(true, true, true));
+}
+
+#[test]
+fn lookup_waits_only_when_the_wave_did_nothing() {
+    use rbitcoin_ibd::ibd::confirm::lookup_should_wait;
+    assert!(lookup_should_wait(false));
+    assert!(!lookup_should_wait(true));
 }
 
 #[test]

@@ -11246,3 +11246,30 @@ fn allow_local_miner_signet_needs_op_true_challenge() {
     assert!(allow_local_miner(&ctx));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Neighborhood of `RpcActive` length and `ERR_DESERIALIZATION`.
+#[test]
+fn rpc_active_len_and_deserialization_code() {
+    assert_eq!(ERR_DESERIALIZATION, -22);
+    let mut active = RpcActive::default();
+    assert!(active.is_empty());
+    assert_eq!(active.len(), 0);
+    let _a = active.enter("a");
+    let _b = active.enter("b");
+    assert_eq!(active.len(), 2);
+    assert!(!active.is_empty());
+}
+
+/// Neighborhood of mixed named JSON-RPC: a named miss falls through to
+/// positional when `args` is present.
+#[test]
+fn rpc_params_named_miss_falls_through_to_positional() {
+    let mixed = RpcParams::from_json(&json!({"args": ["from-pos"], "verbose": true})).unwrap();
+    assert_eq!(
+        mixed.get(0, "hexstring").and_then(|v| v.as_str()),
+        Some("from-pos")
+    );
+    assert_eq!(mixed.opt_bool(1, "verbose").unwrap(), Some(true));
+    let named_only = RpcParams::named(json!({"verbose": true}).as_object().unwrap().clone());
+    assert!(named_only.get(0, "hexstring").is_none());
+}

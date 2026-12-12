@@ -93,3 +93,44 @@ fn asmap_exact_tail_match_returns_the_default_on_a_miss() {
     let m = AsMap::from_bytes(program(&parts)).expect("tail match");
     assert_eq!(m.interpret_ip16(&[0u8; 16]), 5);
 }
+
+#[test]
+fn asmap_return_of_three_decodes_as_three() {
+    let bytes = pack_le(&instr_return(3));
+    let mut pos = 0usize;
+    assert_eq!(decode_type(&mut pos, &bytes), RETURN);
+    assert_eq!(decode_asn(&mut pos, &bytes), 3);
+}
+
+#[test]
+fn asmap_sixteen_byte_matches_fill_the_address() {
+    let mut parts = Vec::new();
+    for _ in 0..16 {
+        parts.push(instr_match(&[false; 8]));
+    }
+    parts.push(instr_return(1));
+    assert!(AsMap::from_bytes(program(&parts)).is_some());
+}
+
+#[test]
+fn asmap_short_then_full_match_is_sane() {
+    let parts = [
+        instr_match(&[false; 6]),
+        instr_match(&[false; 8]),
+        instr_return(1),
+    ];
+    assert!(AsMap::from_bytes(program(&parts)).is_some());
+}
+
+#[test]
+fn asmap_jump_past_an_earlier_target_fails_sanity() {
+    let jump_bits = instr_jump(17);
+    let bytes = pack_le(&jump_bits);
+    let mut pos = 0usize;
+    let mut bits = 128i32;
+    let mut jumps = vec![(0usize, 10i32)];
+    assert!(
+        !sanity_jump(&mut pos, &bytes, &mut bits, &mut jumps),
+        "a jump onto or past the previous target is rejected"
+    );
+}

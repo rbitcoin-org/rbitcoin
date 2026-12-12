@@ -893,6 +893,50 @@ fn cmpct_reconstruct_stats_blocktxn_fetched_bytes() {
     );
 }
 
+#[test]
+fn cmpct_reconstruct_stats_extra_disjoint_from_mempool() {
+    let b1 = spend(13);
+    let block = sealed_block(vec![coinbase(), b1.clone()]);
+    let hsi = HeaderAndShortIds::from_block(&block, 8, 2, &[]).unwrap();
+    let recon = try_reconstruct(
+        &hsi,
+        &shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]),
+    )
+    .expect("extra fill");
+    let fill = CmpctFillSets {
+        mempool: Default::default(),
+        extra: [b1.compute_wtxid()].into_iter().collect(),
+        orphan: Default::default(),
+    };
+    let stats = reconstruct_stats(&hsi, &recon, &fill, &[]);
+    assert_eq!(stats.extra_n, 1);
+    assert_eq!(stats.extra_bytes, tx_wire_len(&b1));
+    assert_eq!(stats.mempool_n, 0);
+    assert_eq!(stats.fetched_n, 0);
+}
+
+#[test]
+fn cmpct_reconstruct_stats_orphan_bytes_sum() {
+    let b1 = spend(15);
+    let block = sealed_block(vec![coinbase(), b1.clone()]);
+    let hsi = HeaderAndShortIds::from_block(&block, 8, 2, &[]).unwrap();
+    let recon = try_reconstruct(
+        &hsi,
+        &shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]),
+    )
+    .expect("orphan fill");
+    let fill = CmpctFillSets {
+        mempool: Default::default(),
+        extra: Default::default(),
+        orphan: [b1.compute_wtxid()].into_iter().collect(),
+    };
+    let stats = reconstruct_stats(&hsi, &recon, &fill, &[]);
+    assert_eq!(stats.orphan_n, 1);
+    assert_eq!(stats.orphan_bytes, tx_wire_len(&b1));
+    assert_eq!(stats.extra_n, 0);
+    assert_eq!(stats.mempool_n, 0);
+}
+
 fn spend_padded(n: u8, pad: usize) -> Transaction {
     let mut tx = spend(n);
     tx.input[0].witness = Witness::from_slice(&[vec![n], vec![0u8; pad]]);

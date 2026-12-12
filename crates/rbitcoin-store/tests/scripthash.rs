@@ -5116,3 +5116,69 @@ fn new_extent_n_counts_pages_through_a_boundary_inside_the_extent() {
     assert_eq!(new_extent_n(1, 4, 1 + page), 2);
     assert_eq!(new_extent_n(page, 1, page * 2), 1);
 }
+
+#[test]
+fn sorted_main_shard_path_file_vs_dir() {
+    let dir = tmp();
+    let head = dir.join("scripthash.head");
+    std::fs::write(&head, b"x").unwrap();
+    assert_eq!(sorted_main_shard_path(&dir, 0, 1), head);
+    assert_eq!(sorted_main_shard_path(&dir, 1, 2), head.join("01"));
+}
+
+#[test]
+fn open_sealed_sorted_ovf_skips_five_digit_junk() {
+    let dir = tmp();
+    let ovf = dir.join("scripthash.ovf");
+    std::fs::create_dir_all(&ovf).unwrap();
+    std::fs::write(ovf.join("12345"), b"not-a-head").unwrap();
+    assert!(open_sealed_sorted_ovf(&dir).unwrap().is_empty());
+    std::fs::write(ovf.join("00zz00"), b"not-digits").unwrap();
+    assert!(open_sealed_sorted_ovf(&dir).unwrap().is_empty());
+}
+
+#[test]
+fn sharded_body_n_shards_two_hex_chars() {
+    let dir = tmp();
+    let body = dir.join("scripthash.body");
+    std::fs::create_dir_all(&body).unwrap();
+    std::fs::write(body.join("00"), b"x").unwrap();
+    std::fs::write(body.join("000"), b"x").unwrap();
+    std::fs::write(body.join("zz"), b"x").unwrap();
+    assert_eq!(sharded_body_n_shards(&dir).unwrap(), 1);
+}
+
+#[test]
+fn sh_page_span_max_is_64_mib() {
+    assert_eq!(SH_PAGE_SPAN_MAX, 64 * 1024 * 1024);
+}
+
+#[test]
+fn persist_all_allocs_writes_live_count() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    assert!(!t.has_sorted_main());
+    assert!(!t.has_index_occupancy());
+    {
+        let mut g = t.shard_alloc(0).lock().unwrap();
+        g.live_count = 9;
+    }
+    t.persist_all_allocs().unwrap();
+    assert!(t.has_index_occupancy(), "a live_count on disk is occupancy");
+    drop(t);
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    assert_eq!(t.entry_count(), 9);
+}
+
+#[test]
+fn pack_shard_session_publishes_a_bump_past_logical_len() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let body = t.shard_body(0);
+    let cur = body.logical_len();
+    let bump = cur + SH_PAGE_SIZE as u64;
+    t.shard_alloc(0).lock().unwrap().bump = bump;
+    let session = t.pack_shard_session(0).unwrap();
+    assert_eq!(body.logical_len(), bump);
+    drop(session);
+}
