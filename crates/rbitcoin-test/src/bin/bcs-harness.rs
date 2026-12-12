@@ -16,7 +16,8 @@
 //! `overflow` are Core's `SetCompact` conditions, computed here from `bits`:
 //! rbitcoin's decode has no such flags, and what it makes of those `bits`
 //! shows in `target`, `work` and `pow_check`. `signet_check` is
-//! `validate_signet_block_solution`, as block confirm calls it.
+//! `validate_signet_block_solution`, the same check block confirm runs with
+//! the txids it already has.
 //! `network_params` reads `ChainParams::for_network`, `magic_for_params` and
 //! the default port, and finds a network's script flag exceptions by asking
 //! `ScriptVerifyFlags::for_block` about each exception hash rbitcoin knows.

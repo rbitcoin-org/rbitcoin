@@ -53,16 +53,53 @@ fn resolve_wave_with(
     heights: &[u32],
     undrained: &mut UndrainedCreates,
 ) -> BqResolveWave {
+    resolve_wave_selected_at(
+        q,
+        params,
+        milestone,
+        heights,
+        q.lookup_taken_gen(),
+        undrained,
+    )
+}
+
+/// One wave whose heights were selected under re-arm generation `gen`.
+fn resolve_wave_selected_at(
+    q: &Query,
+    params: &ChainParams,
+    milestone: Milestone,
+    heights: &[u32],
+    gen: u32,
+    undrained: &mut UndrainedCreates,
+) -> BqResolveWave {
     confirm_bq_resolve_wave_capped(
         q,
         params,
         milestone,
         heights,
+        gen,
         BQ_RESOLVE_WAVE_MAX_BLOCKS,
         BQ_RESOLVE_WAVE_MAX_INPUTS,
         undrained,
     )
     .unwrap()
+}
+
+/// Genesis connected, then `n` empty blocks on the body queue. Returns their
+/// heights.
+fn queue_empty_chain(q: &Query, params: &ChainParams, n: u32) -> Vec<u32> {
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(q, params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let mut prev = genesis.block_hash();
+    let mut time = genesis.header.time;
+    for h in 1..=n {
+        time += 600;
+        let b = mine_empty_regtest(prev, time, h);
+        prev = b.block_hash();
+        q.block_queue_enqueue(h, prev.to_byte_array(), 1, &serialize(&b))
+            .unwrap();
+    }
+    (1..=n).collect()
 }
 
 /// Genesis connected, then block 1 and a block 2 that spends block 1's
@@ -575,6 +612,7 @@ fn a_forced_tag_collision_reads_the_parent_from_tx_head_and_warns() {
         &params,
         Milestone::NONE,
         &[2],
+        q.lookup_taken_gen(),
         BQ_RESOLVE_WAVE_MAX_BLOCKS,
         BQ_RESOLVE_WAVE_MAX_INPUTS,
         &mut undrained,
@@ -872,19 +910,7 @@ fn bq_resolve_wave_connect_precompute_omits_midstates() {
 fn resolve_wave_takes_nine_tiny_heights() {
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    let mut heights = Vec::new();
-    for h in 1..=9u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        q.block_queue_enqueue(h, b.block_hash().to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        prev = b.block_hash();
-        heights.push(h);
-    }
+    let heights = queue_empty_chain(&q, &params, 9);
     let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
     assert_eq!(
         wave.stats.heights, 9,
@@ -1345,22 +1371,37 @@ fn stamp_uses_inflight_when_confirmed_tip_leads_fence() {
 }
 
 #[test]
+fn wave_selected_before_a_disconnect_keeps_the_started_rewind() {
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let heights = queue_empty_chain(&q, &params, 4);
+    let gen = q.lookup_taken_gen();
+    q.note_disconnect_height(2);
+    assert_eq!(q.lookup_started_hi(), Some(1));
+    let wave = resolve_wave_selected_at(
+        &q,
+        &params,
+        Milestone::NONE,
+        &heights,
+        gen,
+        &mut UndrainedCreates::default(),
+    );
+    assert!(!take_wave_items_for_load(&q, &wave.items, gen).unwrap());
+    assert_eq!(
+        q.lookup_started_hi(),
+        Some(1),
+        "a wave selected before the disconnect must not undo its rewind"
+    );
+    let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
+    assert_eq!(wave.items.len(), 4);
+    assert_eq!(q.lookup_started_hi(), Some(4));
+}
+
+#[test]
 fn taken_hi_tracks_sent_load_batches_not_unsent_wave() {
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    let mut heights = Vec::new();
-    for h in 1..=4u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        prev = b.block_hash();
-        q.block_queue_enqueue(h, prev.to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        heights.push(h);
-    }
+    let heights = queue_empty_chain(&q, &params, 4);
     let df_before = q.drain_and_fence_hi();
     let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
     assert_eq!(wave.items.len(), 4);
@@ -1454,6 +1495,7 @@ fn wave_under_confirm_cancel_returns_cancelled_and_keeps_the_decode() {
         &params,
         Milestone::NONE,
         &[1],
+        q.lookup_taken_gen(),
         BQ_RESOLVE_WAVE_MAX_BLOCKS,
         BQ_RESOLVE_WAVE_MAX_INPUTS,
         &mut UndrainedCreates::default(),

@@ -353,7 +353,9 @@ When both decode, the witness form wins unless only the legacy form's scripts pa
 
 Every `asm` field in RPC JSON (`decodescript`, `decoderawtransaction`, verbose `getrawtransaction`, `getblock` verbosity 2 and 3, `gettxout`) is Core `ScriptToAsmStr`: a push of 4 bytes or fewer prints as a script number, a longer push as hex, a truncated push as `[error]`, and opcodes use Core `GetOpName` (`0`, `-1`, `1`..`16`, `OP_CHECKLOCKTIMEVERIFY`, `OP_UNKNOWN`). Only an input's `scriptSig.asm` names the sighash: a push that passes Core's STRICTENC signature check prints `[ALL]`, `[NONE|ANYONECANPAY]`, and so on in place of its last byte, unless the scriptSig is unspendable (a leading `OP_RETURN` or more than 10,000 bytes).
 
-Coinbase vin is Core-shaped `{coinbase, sequence}` (plus rbitcoin's `n`), with no `txid`/`vout`.
+Coinbase vin is Core-shaped `{coinbase, sequence}`, with no `txid`/`vout`. No input prints `n`.
+
+There is no top-level `hex`, as Core. `hash`, `size`, `vsize`, and `weight` come from Core's serialization, which writes the marker and flags only when some input has a witness, so a null tx is 10 bytes and its `hash` is its `txid`.
 
 ### `decodescript`
 
@@ -365,7 +367,7 @@ All networks. Core's object: `asm`, `desc`, Core-style `type`, and `address` whe
 
 ### `validateaddress`
 
-All networks. Valid: `isvalid`, `address`, `scriptPubKey`, `isscript`, `iswitness`, plus `witness_version` / `witness_program` when segwit except pay-to-anchor. P2TR and P2A set `isscript` true.
+All networks. Valid: `isvalid`, `address`, `scriptPubKey`, `isscript`, `iswitness`, plus `witness_version` / `witness_program` when segwit except pay-to-anchor. P2TR and P2A set `isscript` true. An unknown witness version (v2..v16 other than P2A) has no `isscript`, as Core.
 
 A base58 address may carry leading and trailing whitespace (Core `DecodeBase58`). Bech32 may not. Invalid (parse fail or wrong chain): `{isvalid: false}` only — no `error` / `error_locations`.
 
@@ -473,7 +475,7 @@ All networks. Exclusive walks of the live cluster graph. `verbose` reuses `getme
 
 ### `getmempoolfeeratediagram`
 
-All networks. Mining chunks as `{weight, fee}` points (decreasing modified feerate). A deprioritised child is its own point and is omitted while its fee is negative.
+All networks. Core's cumulative diagram: `{weight: 0, fee: 0}`, then one point per mining chunk, each holding the running sum of sigop-adjusted weight and modified fee, so the last point is the whole pool. Chunks follow Core's chunk order: higher exact modified feerate first, then the smaller equal-feerate prefix in the cluster's linearization, then the smaller maximum txid. A chunk with a zero or negative modified fee (a deprioritised child) is included, after every chunk that pays.
 
 ### `submitpackage`
 

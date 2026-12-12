@@ -943,6 +943,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
 
     let shutdown = node_shutdown(&node.hub.query);
+    spawn_alloc_purge(Arc::clone(&shutdown));
     let tor_ctl = shutdown
         .run_until_cancelled(crate::tor_control::TorControl::connect_if_configured(
             config.tor.control,
@@ -1385,10 +1386,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             warn!("node: tip entry interrupted — restart to resume");
         }
     } else if !shutdown.requested() {
-        warn!(
-            "node: catch-up not complete tip={:?} — skip tip mode; restart to resume IBD",
-            node.tip_height()
-        );
+        end_incomplete_catch_up(node.tip_height(), config.max_run_secs, &shutdown);
     }
 
     let mut seednode_now = false;
@@ -3649,6 +3647,30 @@ pub fn sh_tip_ready_gates(query: &Query) -> TipModeGates {
     }
 }
 
+/// Decommit freed mimalloc pages every [`crate::alloc_purge::ALLOC_PURGE_EVERY`].
+///
+/// Catch-up and tip follow both run on this runtime. The collect is
+/// `spawn_blocking` so a sweep does not stall peer tasks.
+fn spawn_alloc_purge(shutdown: Arc<Shutdown>) {
+    tokio::spawn(async move {
+        let mut cadence = crate::alloc_purge::AllocPurgeCadence::from_now(
+            crate::alloc_purge::ALLOC_PURGE_EVERY,
+            Instant::now(),
+        );
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(cadence.deadline())) => {
+                    if cadence.due(Instant::now()) {
+                        let _ = tokio::task::spawn_blocking(crate::alloc_purge::collect_allocator).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// The node's shutdown: signals stop it, and so does a failed Class A write
 /// or sync.
 ///
@@ -3841,6 +3863,21 @@ pub fn enter_tip_mode(
         query.scripthash_entry_count()
     );
     sh_tip_ready_gates(query)
+}
+
+/// A catch-up that ends unfinished, with no stop requested, fails the
+/// process so `Restart=on-failure` resumes IBD, as Core exits non-zero on a
+/// fatal error. A run capped by `max_run_secs` gives up on purpose and
+/// exits 0.
+#[doc(hidden)]
+pub fn end_incomplete_catch_up(tip: Option<u32>, max_run_secs: Option<u64>, shutdown: &Shutdown) {
+    if max_run_secs.is_some() {
+        warn!("node: catch-up not complete tip={tip:?} — skip tip mode; restart to resume IBD");
+        return;
+    }
+    shutdown.fail(NodeError::Init(format!(
+        "catch-up not complete tip={tip:?}; restart to resume IBD"
+    )));
 }
 
 /// No-peer policy for the startup catch-up. With tip indexes a give-up still

@@ -468,25 +468,25 @@ pub fn push_resolve_keys<S: BuildHasher>(
 /// [`BqResolveWave::undecodable`]. Marks each
 /// processed height resolve-complete even when some keys miss (same-batch /
 /// in-flight remainder is load's job). Connected-only (fence) resolve.
-/// `max_blocks` / `max_inputs` cap emit (remaining loadq). `undrained` is
-/// the calling lookup thread's set, carried from wave to wave.
+/// `max_blocks` / `max_inputs` cap emit (remaining loadq). `gen` is
+/// [`Query::lookup_taken_gen`] read before `heights` were selected. `undrained`
+/// is the calling lookup thread's set, carried from wave to wave.
+#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
     query: &Query,
     params: &ChainParams,
     milestone: Milestone,
     heights: &[u32],
+    gen: u32,
     max_blocks: usize,
     max_inputs: u32,
     undrained: &mut UndrainedCreates<S>,
 ) -> Result<BqResolveWave, ConfirmError> {
     let t0 = Instant::now();
-    // The caller read the generation before it selected heights and takes
-    // this wave's rows under that value. A re-arm between its read and this
-    // one fills the set under the new generation from the old selection,
-    // and the take then fails. The next wave starts at or below those
-    // heights, and a height walked again replaces itself and every height
-    // above it.
-    undrained.rearm(query.lookup_taken_gen());
+    // A re-arm after the caller read `gen` makes this wave's take fail. The
+    // next wave starts at or below those heights under the new generation,
+    // which empties the set first.
+    undrained.rearm(gen);
     let mut stats = BqResolveWaveStats::default();
     let mut done: Vec<u32> = Vec::new();
     let mut keys = WaveKeys::default();
@@ -652,7 +652,7 @@ pub fn confirm_bq_resolve_wave_capped<S: BuildHasher>(
     let t_head = Instant::now();
 
     if let Some(&hi) = selected.last() {
-        query.note_lookup_tiponly_start(hi);
+        query.note_lookup_tiponly_start(gen, hi);
     }
 
     if !need.is_empty() {

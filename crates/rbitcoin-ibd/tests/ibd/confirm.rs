@@ -1638,6 +1638,13 @@ fn isolate_clears_only_after_original_batch_last_height() {
         u32::MAX,
         "tip through the original batch last height clears isolate"
     );
+    feed.request_single_block(120);
+    feed.release_isolate_if_tip(107);
+    assert_eq!(
+        feed.isolate_until(),
+        120,
+        "a newer request survives a release at the old last height"
+    );
 
     let feed_n1 = ConfirmFeed::new();
     emit_confirm_reject(
@@ -4050,5 +4057,65 @@ fn write_batch_is_stale_on_height_or_epoch() {
     assert!(
         write_batch_is_stale_plan(&hub, &feed, 1),
         "tip+1 claimed before clear is stale"
+    );
+}
+
+/// The confirm write hands a finished batch to [`DropThread`] and moves on.
+/// Every value is freed on the other thread, and all of them are gone once
+/// the handle is dropped. One value waits behind the one being freed, and
+/// the hand-off of a third does not return until the first is freed.
+#[test]
+fn a_handed_over_value_is_freed_on_the_drop_thread() {
+    use rbitcoin_ibd::ibd::confirm::DropThread;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    struct Tell {
+        first: bool,
+        handed: Arc<AtomicUsize>,
+        seen: mpsc::Sender<(ThreadId, usize)>,
+    }
+    impl Drop for Tell {
+        fn drop(&mut self) {
+            // The first value holds the drop thread until the second
+            // hand-over returns, which the slot allows. Then it gives the
+            // sender time to hand over a third. A blocked sender cannot be
+            // seen, so that part waits for the return that must not come.
+            for (nth, wait) in [
+                (2, Duration::from_secs(10)),
+                (3, Duration::from_millis(100)),
+            ] {
+                let until = Instant::now() + wait;
+                while self.first
+                    && self.handed.load(Ordering::SeqCst) < nth
+                    && Instant::now() < until
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let handed = self.handed.load(Ordering::SeqCst);
+            let _ = self.seen.send((thread::current().id(), handed));
+        }
+    }
+    let (seen, rx) = mpsc::channel();
+    let handed = Arc::new(AtomicUsize::new(0));
+    let freed = DropThread::spawn();
+    for nth in 1..=3 {
+        freed.free(Tell {
+            first: nth == 1,
+            handed: handed.clone(),
+            seen: seen.clone(),
+        });
+        handed.store(nth, Ordering::SeqCst);
+    }
+    drop(freed);
+    let got: Vec<(ThreadId, usize)> = rx.try_iter().collect();
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|(id, _)| *id != thread::current().id()));
+    assert_eq!(
+        got[0].1, 2,
+        "while the first was being freed, the second hand-over returned and the third did not"
     );
 }

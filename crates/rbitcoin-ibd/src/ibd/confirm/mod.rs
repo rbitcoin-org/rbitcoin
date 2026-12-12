@@ -532,7 +532,13 @@ impl ConfirmFeed {
     pub fn release_isolate_if_tip(&self, tip: u32) {
         let until = self.isolate_until();
         if until != u32::MAX && tip >= until {
-            self.force_single_until.store(u32::MAX, Ordering::Release);
+            // A request stored after the load is newer than `until` and stays.
+            let _ = self.force_single_until.compare_exchange(
+                until,
+                u32::MAX,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -1073,8 +1079,8 @@ pub fn rearm_after_reject(
             feed.note_dropped_body(hash);
         }
     }
-    hub.query.set_lookup_taken_hi(hub.tip_height());
-    hub.query.set_lookup_started_hi(hub.tip_height());
+    let gen = hub.query.set_lookup_taken_hi(hub.tip_height());
+    hub.query.set_lookup_started_hi(gen, hub.tip_height());
     if requeue {
         offer_back(hub, prepared);
         feed.notify();
@@ -1194,8 +1200,8 @@ pub fn load_fail_rewind_wave(
     if drop_head && class == ConfirmRejectClass::ConsensusInvalid {
         feed.note_dropped_body(wave[0].1);
     }
-    hub.query.set_lookup_taken_hi(hub.tip_height());
-    hub.query.set_lookup_started_hi(hub.tip_height());
+    let gen = hub.query.set_lookup_taken_hi(hub.tip_height());
+    hub.query.set_lookup_started_hi(gen, hub.tip_height());
     offer_back(hub, prepared);
     feed.notify();
 }
@@ -2486,6 +2492,7 @@ pub fn spawn_confirm_engine(
             info!("ibd: confirm write on dedicated OS thread");
             let stats = hub_wb.query.confirm_stats_arc();
             let _detach = ConfirmWriteDetach { query: &hub_wb.query, feed: &feed_wb };
+            let freed = DropThread::spawn();
             // Non-contig leftover already note_write_recv'd; write it next iter.
             let mut leftover: Option<rbitcoin_query::ScriptOkBatch> = None;
             let mut pending_clear: Option<ArchivedBodyClear> = None;
@@ -2542,7 +2549,7 @@ pub fn spawn_confirm_engine(
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     },
                 };
-                let (batch, parts, next_left, clear) = drain_script_ok_write_queue(
+                let (mut batch, parts, next_left, clear) = drain_script_ok_write_queue(
                     &hub_wb.query,
                     first,
                     &write_rx,
@@ -2610,7 +2617,7 @@ pub fn spawn_confirm_engine(
                 // while the relay-on purge is choosing the tip it stripped.
                 let mp_hold = hub_wb.mempool().cloned();
                 let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
-                match write_batch_trusted(&hub_wb, batch) {
+                match write_batch_trusted(&hub_wb, &mut batch) {
                     Ok(_fks) => {
                         if let Err(e) =
                             hub_wb.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut())
@@ -2646,10 +2653,18 @@ pub fn spawn_confirm_engine(
                         feed_wb.finish_claim(heights_hashes.iter().map(|(h, _)| *h), batch_epoch);
                         let deq_ns = t_deq.elapsed().as_nanos() as u64;
                         rbitcoin_query::note_confirm(&stats.write_dequeue_ns, deq_ns);
+                        // A full slot parks this thread, so the template goes first.
+                        drop(template_hold);
+                        let t_free = Instant::now();
+                        freed.free(batch);
+                        rbitcoin_query::note_confirm(
+                            &stats.write_free_wait_ns,
+                            t_free.elapsed().as_nanos() as u64,
+                        );
                         let elapsed = t0.elapsed();
                         confirm_thr_stats::add_write_work(&stats, elapsed);
                     }
-                    Err((e, failed)) => {
+                    Err(e) => {
                         confirm_thr_stats::add_write_work(&stats, t0.elapsed());
                         let mut err = e;
                         let msg = err.to_string();
@@ -2722,7 +2737,7 @@ pub fn spawn_confirm_engine(
                                 let t_rearm = Instant::now();
                                 let wave: Vec<(u32, BlockHash, &bitcoin::Block)> = meta
                                     .iter()
-                                    .zip(failed.wire_blocks())
+                                    .zip(batch.wire_blocks())
                                     .map(|(&(h, ha), b)| (h, ha, b.as_ref()))
                                     .collect();
                                 requeue_on_uring_recover(
@@ -2795,7 +2810,7 @@ pub fn spawn_confirm_engine(
                         let t_rearm = Instant::now();
                         let wave: Vec<(u32, BlockHash, &bitcoin::Block)> = meta
                             .iter()
-                            .zip(failed.wire_blocks())
+                            .zip(batch.wire_blocks())
                             .map(|(&(h, ha), b)| (h, ha, b.as_ref()))
                             .collect();
                         apply_write_reject(&hub_wb, &feed_wb, class, &wave, &load_ahead_reset_wb);
@@ -3492,6 +3507,7 @@ pub fn spawn_confirm_engine(
                         &hub.params,
                         hub.milestone,
                         &wave_h,
+                        taken_gen,
                         max_blocks,
                         max_inputs,
                         &mut undrained,
@@ -3858,33 +3874,77 @@ pub fn take_unproven_lead_at(
     out
 }
 
-/// The write batch's error carries the batch so the caller can offer it back.
-#[allow(clippy::result_large_err)]
+/// The batch stays with the caller: a failed write offers its bodies back,
+/// and a finished one goes to the [`DropThread`].
 fn write_batch_trusted(
     hub: &rbitcoin_net::ChainHub,
-    batch: rbitcoin_query::ScriptOkBatch,
-) -> Result<
-    Vec<rbitcoin_primitives::Fk>,
-    (rbitcoin_query::ConfirmError, rbitcoin_query::ScriptOkBatch),
-> {
+    batch: &mut rbitcoin_query::ScriptOkBatch,
+) -> Result<Vec<rbitcoin_primitives::Fk>, rbitcoin_query::ConfirmError> {
     rbitcoin_query::confirm_run::waive_batch(hub.query.trust_peer(), || {
-        rbitcoin_query::confirm_write_phase_or_return(&hub.query, &hub.params, hub.milestone, batch)
+        rbitcoin_query::confirm_run::write::write_phase(
+            &hub.query,
+            &hub.params,
+            hub.milestone,
+            batch,
+        )
     })
 }
 
+/// Frees values on its own thread. The confirm write hands each finished
+/// batch here, so it starts the next batch without first freeing the last
+/// one's blocks and parent maps. One value waits in the slot behind the one
+/// being freed. A send that finds the slot full blocks until it empties, so
+/// at most three handed-over values are alive, the sender's included.
+/// Dropping this joins the thread, so nothing handed over outlives it.
+#[doc(hidden)]
+pub struct DropThread<T: Send + 'static> {
+    tx: Option<std::sync::mpsc::SyncSender<T>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> DropThread<T> {
+    pub fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<T>(1);
+        // A failed spawn drops `rx`, and then every send fails.
+        let join = std::thread::Builder::new()
+            .name("ibd-confirm-drop".into())
+            .spawn(move || while rx.recv().is_ok() {})
+            .ok();
+        Self { tx: Some(tx), join }
+    }
+
+    /// A failed send returns the value in its error, and it drops here.
+    pub fn free(&self, value: T) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(value);
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for DropThread<T> {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 /// One lookup batch: wait out a rotating-media write burst, then identity / `create.loc`.
+#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 fn lookup_bulk_wave(
     query: &rbitcoin_query::Query,
     params: &rbitcoin_consensus::ChainParams,
     milestone: rbitcoin_consensus::Milestone,
     heights: &[u32],
+    gen: u32,
     max_blocks: usize,
     max_inputs: u32,
     undrained: &mut rbitcoin_query::UndrainedCreates,
 ) -> Result<rbitcoin_query::BqResolveWave, rbitcoin_query::ConfirmError> {
     query.store().spindle_wait();
     rbitcoin_query::confirm_bq_resolve_wave_capped(
-        query, params, milestone, heights, max_blocks, max_inputs, undrained,
+        query, params, milestone, heights, gen, max_blocks, max_inputs, undrained,
     )
 }
 

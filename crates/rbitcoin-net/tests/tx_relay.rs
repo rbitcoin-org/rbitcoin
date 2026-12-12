@@ -311,6 +311,13 @@ fn reopen_keeps_accept_time_and_expiry() {
         Some(t0),
         "accept time must survive a restart"
     );
+    let tip = q.tip_height().expect("pad tip").0;
+    assert!(tip > 0);
+    assert_eq!(
+        hub2.accept_height_txid(&tid),
+        Some(tip),
+        "a loaded tx takes the tip at open"
+    );
     // Core gives a loaded tx a fresh entry sequence. A new peer starts at
     // last_inv_sequence 1, so it cannot getdata the tx before an INV.
     assert!(
@@ -529,6 +536,7 @@ fn tip_script_pres_skips_only_matching_wtxid() {
             sigop_cost: 0,
             slot: 0,
             seq: 0,
+            height: 0,
             parents: BTreeSet::new(),
             children: BTreeSet::new(),
         },
@@ -581,6 +589,7 @@ fn tip_script_pres_leaves_a_legacy_tx_on_connect() {
             sigop_cost: 0,
             slot: 0,
             seq: 0,
+            height: 0,
             parents: BTreeSet::new(),
             children: BTreeSet::new(),
         },
@@ -1584,22 +1593,34 @@ fn open_recomputes_unknown_sigops_and_drops_unresolvable() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// Open a hub over a pool whose live rows carry `(tx, fee, weight, sigop_cost)`.
+fn hub_with_live_rows(
+    q: &Arc<Query>,
+    rows: &[(&Transaction, u64, u64, u64)],
+) -> (std::path::PathBuf, Arc<MempoolHub>) {
+    let mp = tmp();
+    {
+        let mut store = rbitcoin_mempool::Mempool::open_or_create(&mp).unwrap();
+        for (tx, fee, weight, sigops) in rows {
+            let (tid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
+            store
+                .append_live_tx(tx, &tid, &wtxid, *fee, *weight, *sigops, 1_700_000_000, &[])
+                .unwrap();
+        }
+        store.flush().unwrap();
+    }
+    let hub = MempoolHub::open(&mp, Arc::clone(q)).unwrap();
+    (mp, hub)
+}
+
 #[test]
 fn sigop_adjusted_weight_feeds_cluster_and_confirm_memory() {
     let (_store, q, cbs) = pad_cbs(12);
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     // Sigop-adjusted weight: max(400, 100 * 20) until bps is 0.
-    let mp = tmp();
     let tx = spend_true(cbs[0], 1_000, spk.clone());
-    let (tid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
-    {
-        let mut store = rbitcoin_mempool::Mempool::open_or_create(&mp).unwrap();
-        store
-            .append_live_tx(&tx, &tid, &wtxid, 1_000, 400, 100, 1_700_000_000, &[])
-            .unwrap();
-        store.flush().unwrap();
-    }
-    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    let tid = tx.compute_txid();
+    let (mp, hub) = hub_with_live_rows(&q, &[(&tx, 1_000, 400, 100)]);
     assert_eq!(hub.get_live_adjusted_weight(&tid), Some(2_000));
     // Core `getmempoolcluster` `clusterweight` is sigop-adjusted.
     assert_eq!(hub.cluster_rpc(&tid).unwrap().0, 2_000);
@@ -1614,6 +1635,53 @@ fn sigop_adjusted_weight_feeds_cluster_and_confirm_memory() {
     hub.set_relay_enabled(true);
     assert_eq!(hub.remove_for_block(&[tid]), 1);
     assert_eq!(hub.confirm_memory_floor_sat_per_kvb(), Some(2_000));
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// Core `getmempoolfeeratediagram`: `(0, 0)`, then running totals of
+/// sigop-adjusted weight and modified fee over every chunk in Core's chunk
+/// order. `high` and `low` both truncate to 1980 sat/kvB; the cheaper one
+/// (1000 / 2020 WU) is the higher feerate and comes first. A parent and its
+/// child at the same feerate stay two chunks and come out in linearization
+/// order (equal-feerate prefix weight), the larger parent first. A chunk
+/// prioritised below zero is the last point.
+#[test]
+fn feerate_diagram_is_cumulative_in_core_chunk_order() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let high = spend_true(cbs[0], 1_000, spk.clone());
+    let low = spend_true(cbs[1], 1_089, spk.clone());
+    let parent = spend_true(cbs[2], 600, spk.clone());
+    let child = spend_vout(
+        OutPoint {
+            txid: parent.compute_txid(),
+            vout: 0,
+        },
+        parent.output[0].value.to_sat() - 200,
+    );
+    let neg = spend_true(cbs[3], 100, spk);
+    let (mp, hub) = hub_with_live_rows(
+        &q,
+        &[
+            (&low, 1_089, 2_200, 0),
+            (&high, 1_000, 400, 101),
+            (&parent, 600, 600, 0),
+            (&child, 200, 200, 0),
+            (&neg, 100, 400, 0),
+        ],
+    );
+    hub.prioritise_tx(neg.compute_txid(), -300);
+    assert_eq!(
+        hub.feerate_diagram(),
+        vec![
+            (0, 0),
+            (600, 600),
+            (800, 800),
+            (2_820, 1_800),
+            (5_020, 2_889),
+            (5_420, 2_689),
+        ]
+    );
     let _ = std::fs::remove_dir_all(&mp);
 }
 
@@ -2328,16 +2396,19 @@ fn onep_rollback_unindexes_slot_eviction() {
 }
 
 /// A child that fails after its parent replaced a conflict puts that
-/// conflict back, with its relay and scripthash rows. The failed parent
-/// leaves both indexes.
+/// conflict back, with its relay and scripthash rows and the height it
+/// first entered at. The failed parent leaves both indexes.
 #[test]
 fn child_failure_restores_the_replaced_conflict() {
+    use rbitcoin_consensus::{mine_regtest_paying, ChainParams, Milestone};
+    use rbitcoin_primitives::Height;
+    use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_store::script_hash;
     let (_store, q, cbs) = pad_cbs(2);
     let dir = tmp();
     let spk = ScriptBuf::from_bytes(vec![0x51]);
     let sh = script_hash(spk.as_bytes());
-    let hub = Arc::new(MempoolHub::open(&dir, q).unwrap());
+    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
     hub.set_relay_enabled(true);
     let victim = spend_true(cbs[0], 1_000, spk.clone());
     let victim_id = victim.compute_txid();
@@ -2345,6 +2416,28 @@ fn child_failure_restores_the_replaced_conflict() {
     assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
     assert!(hub.relay_indexed(&victim_id));
     assert!(hub.is_local_origin(&victim_id));
+    let entered = q.tip_height().unwrap().0;
+    assert_eq!(hub.accept_height_txid(&victim_id), Some(entered));
+
+    // An empty block between the victim's admit and the failed
+    // replacement, so the replacement is checked at the next tip.
+    let fk = q.tip_header_fk().unwrap().unwrap();
+    let rec = q.get_header(fk).unwrap();
+    let block = mine_regtest_paying(
+        bitcoin::BlockHash::from_byte_array(rec.hash),
+        rec.timestamp + 600,
+        entered + 1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![],
+    );
+    accept_and_connect_block(
+        &q,
+        &ChainParams::regtest(),
+        Height(entered + 1),
+        &block,
+        Milestone::NONE,
+    )
+    .expect("connect");
 
     let parent = spend_true(cbs[0], 50_000, spk);
     let parent_id = parent.compute_txid();
@@ -2364,6 +2457,11 @@ fn child_failure_restores_the_replaced_conflict() {
     assert!(
         hub.is_local_origin(&victim_id),
         "restoring the conflict keeps its local-origin mark"
+    );
+    assert_eq!(
+        hub.accept_height_txid(&victim_id),
+        Some(entered),
+        "restoring the conflict keeps the height it entered at"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4556,6 +4654,57 @@ fn broadcast_replaces_the_conflict_a_failed_package_restores() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Every member of one tentative admit takes the admit's accept time, as
+/// Core's `ProcessNewPackage` reads `GetTime()` once: a clock that ticks
+/// between two member commits does not split the package's relay age.
+#[test]
+fn package_members_share_one_accept_time() {
+    let (_store, q, cbs) = pad_cbs(4);
+    let dir = tmp();
+    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let start = 1_900_000_000u64;
+
+    // Members committed one by one, as `submitpackage` tries each alone.
+    hub.note_mock_now(start);
+    let admit = hub.begin_tentative();
+    let a = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    hub.accept_tx_defer_trim(&a, admit)
+        .expect("a pays for itself");
+    hub.note_mock_now(start + 1);
+    let b = spend_true(cbs[1], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    hub.accept_tx_defer_trim(&b, admit)
+        .expect("b pays for itself");
+    hub.settle(admit);
+    assert_eq!(hub.accept_time(&a.compute_wtxid()), Some(start));
+    assert_eq!(hub.accept_time(&b.compute_wtxid()), Some(start));
+
+    // A package admit whose clock ticks between its two commits.
+    hub.note_mock_now(start + 10);
+    let parent = spend_true(cbs[2], 1, ScriptBuf::from_bytes(vec![0x51]));
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        50_0000_0000 - 1 - 50_000,
+    );
+    hub.pause_after_tentative_commit
+        .store(true, Ordering::Release);
+    let hub_pkg = Arc::clone(&hub);
+    let (p, c) = (parent.clone(), child.clone());
+    let pkg = std::thread::spawn(move || block_on(hub_pkg.accept_package_async(vec![p, c])));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hub.tentative_commit_parked.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the package did not commit");
+        std::thread::yield_now();
+    }
+    hub.note_mock_now(start + 11);
+    hub.pause_after_tentative_commit
+        .store(false, Ordering::Release);
+    pkg.join().unwrap().expect("the package enters");
+    assert_eq!(hub.accept_time(&parent.compute_wtxid()), Some(start + 10));
+    assert_eq!(hub.accept_time(&child.compute_wtxid()), Some(start + 10));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A broadcast whose tx a package already removed waits for that admit to
 /// settle. The conflicts are not back yet, so re-admitting in that window
 /// would take their inputs and drop the restore.
@@ -5598,7 +5747,11 @@ fn submit_package_rpc_admits_cpfp_below_minrelay() {
     let at = hub
         .accept_time(&poor.compute_wtxid())
         .expect("package-admitted parent has an accept time");
-    assert!(hub.accept_time(&sponsored.compute_wtxid()).is_some());
+    assert_eq!(
+        hub.accept_time(&sponsored.compute_wtxid()),
+        Some(at),
+        "package members share one accept time"
+    );
     assert!(!hub.tx_inv_due(&poor.compute_wtxid()));
     hub.note_mock_now(at.saturating_add(30));
     assert!(hub.tx_inv_due(&poor.compute_wtxid()));
@@ -7147,7 +7300,7 @@ fn api_admits_wait_on_their_script_lane() {
                 .map(|r| r.unwrap().map(|_| ())),
             tokio::time::timeout(Duration::from_secs(10), package)
                 .await
-                .map(|r| r.unwrap().map(|_| ())),
+                .map(|r| r.unwrap().map(|_| ()).map_err(|r| r.error)),
             tokio::time::timeout(Duration::from_secs(10), member)
                 .await
                 .map(|r| r.unwrap().map(|_| ())),
@@ -8460,6 +8613,7 @@ fn cpfp_package_meters_the_chunk_once() {
             txids: Vec::new(),
             fee_sat,
             weight,
+            equal_feerate_prefix_weight: weight,
         }
         .fee_rate_sat_per_kvb()
     }
@@ -8607,6 +8761,7 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
             txids: Vec::new(),
             fee_sat,
             weight,
+            equal_feerate_prefix_weight: weight,
         }
         .fee_rate_sat_per_kvb()
     }
@@ -9869,6 +10024,180 @@ fn dropped_orphans_leave_a_debug_line() {
         .lock_read()
         .orphanage
         .contains_wtxid(&orphan.compute_wtxid()));
+}
+
+/// A node past IBD with a relaying mempool and one registered outbound peer,
+/// for the `on_tx` and `on_inv_wtxid` paths.
+struct RelayNode {
+    store: std::path::PathBuf,
+    mp_dir: std::path::PathBuf,
+    hub: rbitcoin_net::chain::ChainHub,
+    mp: Arc<MempoolHub>,
+    peer: Arc<rbitcoin_net::peers::LivePeer>,
+    /// Keeps the sessions registered.
+    _peers: Arc<rbitcoin_net::peers::PeerHub>,
+    cbs: Vec<Txid>,
+}
+
+fn relay_node_with_peer() -> RelayNode {
+    use bitcoin::p2p::address::Address;
+    use bitcoin::p2p::message_network::VersionMessage;
+    use bitcoin::p2p::ServiceFlags;
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_net::chain::ChainHub;
+    use rbitcoin_net::peers::{PeerConnType, PeerHub};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let q = match Arc::try_unwrap(q) {
+        Ok(q) => q,
+        Err(_) => panic!("pad query is not shared"),
+    };
+    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    hub.finished_ibd.store(true, Ordering::Release);
+    let mp_dir = tmp();
+    let mp = MempoolHub::open(&mp_dir, Arc::clone(&hub.query)).unwrap();
+    mp.set_relay_enabled(true);
+    if hub.attach_mempool(Arc::clone(&mp)).is_err() {
+        panic!("mempool already attached");
+    }
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 18444);
+    let ver = VersionMessage {
+        version: 70016,
+        services: ServiceFlags::NETWORK,
+        timestamp: 0,
+        receiver: Address::new(&addr, ServiceFlags::NONE),
+        sender: Address::new(&addr, ServiceFlags::NONE),
+        nonce: 1,
+        user_agent: "/rbitcoin:test/".into(),
+        start_height: 0,
+        relay: true,
+    };
+    let peers = PeerHub::new();
+    // A first session takes id 0, so the logged id is the sender's own.
+    let first = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4)), 18444);
+    let _ = peers.register(first, first, &ver, false, PeerConnType::OutboundFullRelay);
+    let peer = peers.register(addr, addr, &ver, false, PeerConnType::OutboundFullRelay);
+    assert_ne!(peer.id, 0);
+    RelayNode {
+        store,
+        mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers: peers,
+        cbs,
+    }
+}
+
+/// A received tx dropped unvalidated leaves a DEBUG line with the reason:
+/// a recent reject, and a tx already parked as an orphan. Neither is
+/// admitted or rejected again.
+#[test]
+fn a_tx_dropped_unvalidated_leaves_a_debug_line() {
+    use rbitcoin_net::peer::{on_tx, PeerFollowState};
+    let RelayNode {
+        store,
+        mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let (out_tx, _out_rx) = peer_out_channel();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let deliver = |tx: &Transaction| {
+        rt.block_on(async {
+            let mut follow = PeerFollowState::new();
+            on_tx(&hub, &out_tx, &mut follow, Some(&peer), tx)
+                .await
+                .unwrap();
+        })
+    };
+
+    let rejected = spend_true(cbs[0], 1_000, ScriptBuf::from_bytes(vec![0x51]));
+    mp.note_recent_reject(rejected.compute_wtxid());
+    let orphan = spend_vout(OutPoint::new(Txid::from_byte_array([0x25; 32]), 0), 1_000);
+    let err = mp
+        .admit_from(&orphan, TxOrigin::Relay(Some(peer.id)))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    deliver(&rejected);
+    deliver(&orphan);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(
+        txrelay_debug(&logs, "txrelay: skip "),
+        vec![
+            format!(
+                "txrelay: skip {} (wtxid={}) from peer={}: recently rejected",
+                rejected.compute_txid(),
+                rejected.compute_wtxid(),
+                peer.id
+            ),
+            format!(
+                "txrelay: skip {} (wtxid={}) from peer={}: already parked as an orphan",
+                orphan.compute_txid(),
+                orphan.compute_wtxid(),
+                peer.id
+            ),
+        ]
+    );
+    assert!(!mp.try_contains(&rejected.compute_txid()));
+    assert!(mp
+        .lock_read()
+        .orphanage
+        .contains_wtxid(&orphan.compute_wtxid()));
+    let _ = std::fs::remove_dir_all(&mp_dir);
+    let _ = std::fs::remove_dir_all(&store);
+}
+
+/// An announcement of a recent reject is not fetched and leaves a DEBUG line.
+/// An announcement of an unknown tx is fetched and leaves none.
+#[test]
+fn an_announced_recent_reject_leaves_a_debug_line() {
+    use rbitcoin_net::peer::on_inv_wtxid;
+    let RelayNode {
+        store,
+        mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        ..
+    } = relay_node_with_peer();
+    let rejected = Wtxid::from_byte_array([0x26; 32]);
+    let unknown = Wtxid::from_byte_array([0x27; 32]);
+    mp.note_recent_reject(rejected);
+
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let mut capped = false;
+    let skipped = on_inv_wtxid(&hub, Some(&peer), true, &rejected, &mut capped);
+    let fetched = on_inv_wtxid(&hub, Some(&peer), true, &unknown, &mut capped);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert_eq!(skipped, None);
+    assert_eq!(
+        fetched,
+        Some(bitcoin::p2p::message_blockdata::Inventory::WTx(unknown))
+    );
+    assert_eq!(
+        txrelay_debug(&logs, "txrelay: skip "),
+        vec![format!(
+            "txrelay: skip inv wtxid={rejected} from peer={}: recently rejected",
+            peer.id
+        )]
+    );
+    let _ = std::fs::remove_dir_all(&mp_dir);
+    let _ = std::fs::remove_dir_all(&store);
 }
 
 /// A parent the pool holds as invalid (for example `InputsDuplicate`) turns
