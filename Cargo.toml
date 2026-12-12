@@ -12,6 +12,7 @@ members = [
     "crates/rbitcoin-rpc",
     "crates/rbitcoin-electrum",
     "crates/rbitcoin-esplora",
+    "crates/rbitcoin-sl",
     "crates/rbitcoin-sv2",
     "crates/rbitcoin-cli",
     "crates/rbitcoin-node",
@@ -42,6 +43,7 @@ rbitcoin-ibd = { path = "crates/rbitcoin-ibd" }
 rbitcoin-rpc = { path = "crates/rbitcoin-rpc" }
 rbitcoin-electrum = { path = "crates/rbitcoin-electrum" }
 rbitcoin-esplora = { path = "crates/rbitcoin-esplora" }
+rbitcoin-sl = { path = "crates/rbitcoin-sl" }
 rbitcoin-sv2 = { path = "crates/rbitcoin-sv2" }
 rbitcoin-cli = { path = "crates/rbitcoin-cli" }
 rbitcoin-node = { path = "crates/rbitcoin-node" }
@@ -81,6 +83,8 @@ codec_sv2 = { version = "=8.1.0", features = ["noise_sv2"] }
 binary_sv2 = "=8.0.0"
 common_messages_sv2 = "=10.0.0"
 template_distribution_sv2 = "=8.0.0"
+# Stratum Local wire protocol & server helpers (zero default dependencies).
+stratum-local = { version = "0.3", default-features = false }
 
 # Fail the build on rustc warnings (unused imports, dead code, …).
 [workspace.lints.rust]

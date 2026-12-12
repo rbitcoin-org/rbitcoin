@@ -561,6 +561,26 @@ pub struct NodeConfig {
     /// [`rbitcoin_sv2::CONSTRAINTS_COOLDOWN`]. Not a conf key; tests that wait
     /// on the next budget set [`rbitcoin_sv2::CONSTRAINTS_COOLDOWN_TEST`].
     pub sv2_tp_constraints_cooldown: Duration,
+    /// Stratum Local Direct Framed TCP bind (`--sl-listen`). Default off.
+    pub sl_listen: Option<SocketAddr>,
+    /// Stratum Local Unix domain socket path (`--sl-ipc`). Default off.
+    #[cfg(unix)]
+    pub sl_ipc: Option<PathBuf>,
+    /// Optional payout address for Stratum Local Server-Managed Mode (`--sl-payout-address`).
+    /// When omitted, runs in Open Mode (`unallocatedSats = totalSats`).
+    pub sl_payout_address: Option<String>,
+    /// Server graffiti inserted into `MiningJob.templateGraffiti` (`--sl-graffiti`).
+    pub sl_graffiti: String,
+    /// Miner graffiti byte budget (`--sl-graffiti-budget`).
+    pub sl_graffiti_budget: u8,
+    /// Minimum session difficulty floor (`--sl-min-difficulty`, stored as `f64::to_bits`).
+    pub sl_min_difficulty_bits: u64,
+    /// Maximum dynamic coinbase weight reservation in WU (`--sl-max-coinbase-weight`).
+    pub sl_max_coinbase_weight: u32,
+    /// Fee gain (sats) before broadcasting a same-tip SL job (`--sl-fee-delta`).
+    pub sl_fee_delta: u64,
+    /// Poll interval for same-tip SL mempool updates (`--sl-template-interval`).
+    pub sl_template_interval: Duration,
     /// Skip script/prevout checks for blocks at or below this height (0 = off).
     pub milestone_height: u32,
     /// Set when conf or CLI applied `milestone` (including 0).
@@ -717,6 +737,16 @@ impl Default for NodeConfig {
             sv2_tp_template_interval: rbitcoin_sv2::TEMPLATE_INTERVAL,
             sv2_tp_netgroup_sessions: rbitcoin_sv2::MAX_SESSIONS_PER_NETGROUP,
             sv2_tp_constraints_cooldown: rbitcoin_sv2::CONSTRAINTS_COOLDOWN,
+            sl_listen: None,
+            #[cfg(unix)]
+            sl_ipc: None,
+            sl_payout_address: None,
+            sl_graffiti: "/rbitcoin/".to_owned(),
+            sl_graffiti_budget: rbitcoin_sl::DEFAULT_GRAFFITI_BUDGET,
+            sl_min_difficulty_bits: 1.0f64.to_bits(),
+            sl_max_coinbase_weight: rbitcoin_sl::DEFAULT_MAX_COINBASE_WEIGHT,
+            sl_fee_delta: rbitcoin_sl::DEFAULT_FEE_DELTA,
+            sl_template_interval: rbitcoin_sl::DEFAULT_TEMPLATE_INTERVAL,
             milestone_height: 0,
             milestone_explicit: false,
             inhibit_suspend: false,
@@ -1261,6 +1291,7 @@ impl NodeConfig {
             ("--electrum-listen", self.listen.electrum),
             ("--esplora-listen", self.listen.esplora_tcp_bind()),
             ("--health-listen", self.listen.health),
+            ("--sl-listen", self.sl_listen),
             ("--sv2-tp-listen", self.sv2_tp_listen),
         ];
         for (flag, addr) in listeners {
@@ -1920,6 +1951,64 @@ impl NodeConfig {
                         ))
                     })?
                     .into();
+            }
+            "sl_listen" => {
+                self.sl_listen = Some(
+                    val.parse()
+                        .map_err(|e| NodeError::Config(format!("conf sl_listen: {e}")))?,
+                );
+            }
+            #[cfg(unix)]
+            "sl_ipc" => {
+                if val.is_empty() {
+                    return Err(NodeError::Config("conf sl_ipc: empty path".into()));
+                }
+                self.sl_ipc = Some(PathBuf::from(val));
+            }
+            "sl_payout_address" => {
+                self.sl_payout_address = (!val.is_empty()).then(|| val.to_owned());
+            }
+            "sl_graffiti" => {
+                self.sl_graffiti = val.to_owned();
+            }
+            "sl_graffiti_budget" => {
+                self.sl_graffiti_budget = val.parse().map_err(|_| {
+                    NodeError::Config("conf sl_graffiti_budget: want bytes in 0..=255".into())
+                })?;
+            }
+            "sl_min_difficulty" => {
+                let d: f64 = val.parse().map_err(|_| {
+                    NodeError::Config("conf sl_min_difficulty: want positive number".into())
+                })?;
+                if !d.is_finite() || d <= 0.0 {
+                    return Err(NodeError::Config(
+                        "conf sl_min_difficulty: want positive number".into(),
+                    ));
+                }
+                self.sl_min_difficulty_bits = d.to_bits();
+            }
+            "sl_max_coinbase_weight" => {
+                let wu: u32 = val.parse().map_err(|_| {
+                    NodeError::Config("conf sl_max_coinbase_weight: want weight units".into())
+                })?;
+                self.sl_max_coinbase_weight = wu;
+            }
+            "sl_fee_delta" => {
+                self.sl_fee_delta = val
+                    .parse()
+                    .map_err(|_| NodeError::Config("conf sl_fee_delta: want sats".into()))?;
+            }
+            "sl_template_interval" => {
+                let secs: u64 = val
+                    .parse()
+                    .ok()
+                    .filter(|&s: &u64| (1..=86_400).contains(&s))
+                    .ok_or_else(|| {
+                        NodeError::Config(
+                            "conf sl_template_interval: want seconds in 1..=86400".into(),
+                        )
+                    })?;
+                self.sl_template_interval = Duration::from_secs(secs);
             }
             "rpc" => self.rpc.socket = conf_bool("rpc", val)?,
             "rpc_listen" => {

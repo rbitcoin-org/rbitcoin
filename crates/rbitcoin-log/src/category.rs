@@ -25,6 +25,7 @@ pub enum Category {
     /// Peer sessions, handshakes, dials, addr and compact-block relay.
     P2p,
     Query,
+    Sl,
     Store,
     Sv2,
     Tip,
@@ -35,7 +36,7 @@ pub enum Category {
 
 impl Category {
     /// Every category, sorted by name.
-    pub const ALL: [Category; 13] = [
+    pub const ALL: [Category; 14] = [
         Category::Api,
         Category::Electrum,
         Category::I2p,
@@ -44,6 +45,7 @@ impl Category {
         Category::Node,
         Category::P2p,
         Category::Query,
+        Category::Sl,
         Category::Store,
         Category::Sv2,
         Category::Tip,
@@ -61,6 +63,7 @@ impl Category {
             Category::Node => "node",
             Category::P2p => "p2p",
             Category::Query => "query",
+            Category::Sl => "sl",
             Category::Store => "store",
             Category::Sv2 => "sv2",
             Category::Tip => "tip",
