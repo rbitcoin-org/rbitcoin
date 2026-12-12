@@ -20,7 +20,8 @@ use serde_json::Value;
 const IMPLEMENTED: &[&str] = &["P2MR", "CHECKSHRINCS"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
-/// this tree runs can expect.
+/// this tree runs can expect. A Core error may map to more than one of ours:
+/// Core's PUSH_SIZE covers both an oversized witness item and an oversized push.
 const ERRORS: &[(&str, &str)] = &[
     ("Invalid Schnorr signature", "tapscript CHECKSIG failed"),
     (
@@ -41,6 +42,7 @@ const ERRORS: &[(&str, &str)] = &[
         "cleanstack",
     ),
     ("Push value size limit exceeded", "PUSH_SIZE"),
+    ("Push value size limit exceeded", "push too large"),
     ("Stack size limit exceeded", "stack size"),
     (
         "Stack size must be exactly one after execution",
@@ -57,10 +59,6 @@ const ERRORS: &[(&str, &str)] = &[
     (
         "Script failed an OP_CHECKSHRINCSVERIFY operation",
         "CHECKSHRINCSVERIFY",
-    ),
-    (
-        "Stack element over 520 bytes produced or left as the result",
-        "LARGE_ELEMENT",
     ),
     (
         "Too much signature validation relative to witness weight",
@@ -134,11 +132,15 @@ fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -
             Some(spend) => (spend, None),
             None => {
                 let core = entry["error"].as_str().expect("error");
-                let ours = ERRORS
+                let ours: Vec<&str> = ERRORS
                     .iter()
-                    .find(|(c, _)| core.starts_with(c))
-                    .unwrap_or_else(|| panic!("{comment}: no mapping for Core error {core:?}"))
-                    .1;
+                    .filter(|(c, _)| core.starts_with(c))
+                    .map(|(_, o)| *o)
+                    .collect();
+                assert!(
+                    !ours.is_empty(),
+                    "{comment}: no mapping for Core error {core:?}"
+                );
                 (&entry["failure"], Some(ours))
             }
         };
@@ -157,14 +159,14 @@ fn run_entries(flags_for: impl Fn(&str, &[&str]) -> Option<ScriptVerifyFlags>) -
         match (expected, got) {
             (None, Ok(())) => {}
             (None, Err(e)) => panic!("{comment}: valid spend rejected: {e:?}"),
-            (Some(want), Ok(())) => panic!("{comment}: invalid spend accepted, want {want}"),
+            (Some(want), Ok(())) => panic!("{comment}: invalid spend accepted, want {want:?}"),
             // The verifier appends ` txid=… vin=…` to the reason.
             (Some(want), Err(ConsensusError::Script(got)))
-                if got.split(" txid=").next() == Some(want) =>
+                if want.contains(&got.split(" txid=").next().unwrap_or_default()) =>
             {
                 outcome.rejected += 1;
             }
-            (Some(want), Err(e)) => panic!("{comment}: want {want}, got {e:?}"),
+            (Some(want), Err(e)) => panic!("{comment}: want {want:?}, got {e:?}"),
         }
         outcome.ran += 1;
     }

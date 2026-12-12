@@ -36,6 +36,10 @@ use rbitcoin_primitives::{scriptnum_decode_locktime, scriptnum_encode};
 pub const MAX_STACK_SIZE: usize = 1000;
 /// Push / witness stack item cap.
 pub const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
+/// Push / witness stack item cap in a tapscript that contains OP_CHECKSHRINCS*
+/// (bip-checkshrincs): the largest SHRINCS signature and its hash type fit.
+pub const MAX_SHRINCS_SCRIPT_ELEMENT_SIZE: usize = 6000;
+const _: () = assert!(crate::shrincs::signature_size(255) < MAX_SHRINCS_SCRIPT_ELEMENT_SIZE);
 
 /// Bytes a script push or witness element may hold.
 ///
@@ -46,7 +50,13 @@ pub struct ScriptElem<'a>(&'a [u8]);
 
 impl<'a> ScriptElem<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self, ConsensusError> {
-        if data.len() > MAX_SCRIPT_ELEMENT_SIZE {
+        Self::with_max(data, MAX_SCRIPT_ELEMENT_SIZE)
+    }
+
+    /// `new` with the script's element cap: `MAX_SHRINCS_SCRIPT_ELEMENT_SIZE`
+    /// in a tapscript with OP_CHECKSHRINCS*.
+    pub fn with_max(data: &'a [u8], max: usize) -> Result<Self, ConsensusError> {
+        if data.len() > max {
             return Err(ConsensusError::Script("push too large".into()));
         }
         Ok(Self(data))
@@ -362,10 +372,10 @@ pub const SHRINCS_TAPSCRIPT_PUBKEY_SIZE: usize = 48;
 pub enum TapscriptScan {
     /// An OP_SUCCESSx: the spend is valid before any limit.
     OpSuccess,
-    /// No OP_SUCCESSx. `large_elements` is set when the script has an
-    /// OP_CHECKSHRINCS* opcode, so its initial stack may hold elements over
-    /// 520 bytes (bip-checkshrincs).
-    Run { large_elements: bool },
+    /// No OP_SUCCESSx. `max_element` is the script's push and witness item
+    /// cap: `MAX_SHRINCS_SCRIPT_ELEMENT_SIZE` when the script has an
+    /// OP_CHECKSHRINCS* opcode (bip-checkshrincs), else `MAX_SCRIPT_ELEMENT_SIZE`.
+    Run { max_element: usize },
 }
 
 /// BIP342: scan tapscript for OP_SUCCESSx. With `checkshrincs`,
@@ -373,7 +383,7 @@ pub enum TapscriptScan {
 /// an `OP_SUCCESS` after a prefix that would blow a limit is still valid, and
 /// those limits must not run.
 pub fn tapscript_scan(script: &Script, checkshrincs: bool) -> TapscriptScan {
-    let mut large_elements = false;
+    let mut max_element = MAX_SCRIPT_ELEMENT_SIZE;
     let bytes = script.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -407,7 +417,7 @@ pub fn tapscript_scan(script: &Script, checkshrincs: bool) -> TapscriptScan {
                 i = i.saturating_add(5).saturating_add(n);
             }
             OP_CHECKSHRINCS..=OP_CHECKSHRINCSADD if checkshrincs => {
-                large_elements = true;
+                max_element = MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
                 i += 1;
             }
             _ => {
@@ -418,7 +428,7 @@ pub fn tapscript_scan(script: &Script, checkshrincs: bool) -> TapscriptScan {
             }
         }
     }
-    TapscriptScan::Run { large_elements }
+    TapscriptScan::Run { max_element }
 }
 
 pub struct EvalContext<'a> {
@@ -669,10 +679,6 @@ pub fn require_clean_true(stack: &[Vec<u8>]) -> Result<(), ConsensusError> {
     if stack.len() != 1 {
         return Err(ConsensusError::Script("cleanstack".into()));
     }
-    // A large element is only ever an opcode's input, never the result.
-    if stack[0].len() > MAX_SCRIPT_ELEMENT_SIZE {
-        return Err(ConsensusError::Script("LARGE_ELEMENT".into()));
-    }
     if !bitcoin::script::read_scriptbool(&stack[0]) {
         return Err(ConsensusError::Script("script false".into()));
     }
@@ -786,18 +792,16 @@ pub fn eval_script(
     let bytes = script.as_bytes();
     // BIP342: OP_SUCCESSx anywhere in tapscript → unconditional success *before*
     // size / stack limits (even unparseable tails pass).
+    let mut max_element = MAX_SCRIPT_ELEMENT_SIZE;
     if ctx.sig_version == SigVersion::TapScript {
-        let TapscriptScan::Run { large_elements } = tapscript_scan(script, ctx.checkshrincs) else {
+        let TapscriptScan::Run { max_element: m } = tapscript_scan(script, ctx.checkshrincs) else {
             return Ok(false);
         };
+        max_element = m;
         if stack.len() > MAX_STACK_SIZE {
             return Err(ConsensusError::Script("stack size".into()));
         }
-        if !large_elements
-            && stack
-                .iter()
-                .any(|item| item.len() > MAX_SCRIPT_ELEMENT_SIZE)
-        {
+        if stack.iter().any(|item| item.len() > max_element) {
             return Err(ConsensusError::Script("PUSH_SIZE".into()));
         }
     }
@@ -826,9 +830,10 @@ pub fn eval_script(
 
         match ins {
             Instruction::PushBytes(b) => {
-                // Core: MAX_SCRIPT_ELEMENT_SIZE even in unexecuted branches.
+                // Core: MAX_SCRIPT_ELEMENT_SIZE (6000 with OP_CHECKSHRINCS*) even
+                // in unexecuted branches.
                 let data = b.as_bytes();
-                let elem = ScriptElem::new(data)?;
+                let elem = ScriptElem::with_max(data, max_element)?;
                 // Core MINIMALDATA: CheckMinimalPush only when the push executes
                 // (unexecuted IF branches ignore non-minimal encodings).
                 if executing {
@@ -953,24 +958,24 @@ pub fn eval_script(
                     }
                     0x6e => {
                         require_n(stack, 2)?;
-                        let a = copy(&stack[stack.len() - 2])?;
-                        let b = copy(&stack[stack.len() - 1])?;
+                        let a = stack[stack.len() - 2].clone();
+                        let b = stack[stack.len() - 1].clone();
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                     }
                     0x6f => {
                         require_n(stack, 3)?;
-                        let a = copy(&stack[stack.len() - 3])?;
-                        let b = copy(&stack[stack.len() - 2])?;
-                        let c = copy(&stack[stack.len() - 1])?;
+                        let a = stack[stack.len() - 3].clone();
+                        let b = stack[stack.len() - 2].clone();
+                        let c = stack[stack.len() - 1].clone();
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                         push(stack, altstack.len(), c)?;
                     }
                     0x70 => {
                         require_n(stack, 4)?;
-                        let a = copy(&stack[stack.len() - 4])?;
-                        let b = copy(&stack[stack.len() - 3])?;
+                        let a = stack[stack.len() - 4].clone();
+                        let b = stack[stack.len() - 3].clone();
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                     }
@@ -994,7 +999,7 @@ pub fn eval_script(
                     0x73 => {
                         let top = stack_top(stack)?;
                         if bitcoin::script::read_scriptbool(top) {
-                            let v = copy(top)?;
+                            let v = top.clone();
                             push(stack, altstack.len(), v)?;
                         }
                     }
@@ -1006,7 +1011,7 @@ pub fn eval_script(
                         pop(stack)?;
                     }
                     0x76 => {
-                        let v = copy(stack_top(stack)?)?;
+                        let v = stack_top(stack)?.clone();
                         push(stack, altstack.len(), v)?;
                     }
                     0x77 => {
@@ -1017,7 +1022,7 @@ pub fn eval_script(
                     }
                     0x78 => {
                         require_n(stack, 2)?;
-                        let v = copy(&stack[stack.len() - 2])?;
+                        let v = stack[stack.len() - 2].clone();
                         push(stack, altstack.len(), v)?;
                     }
                     0x79 => {
@@ -1025,7 +1030,7 @@ pub fn eval_script(
                         if n < 0 || n as usize >= stack.len() {
                             return Err(ConsensusError::Script("OP_PICK".into()));
                         }
-                        let v = copy(&stack[stack.len() - 1 - n as usize])?;
+                        let v = stack[stack.len() - 1 - n as usize].clone();
                         push(stack, altstack.len(), v)?;
                     }
                     0x7a => {
@@ -1050,7 +1055,7 @@ pub fn eval_script(
                     }
                     0x7d => {
                         require_n(stack, 2)?;
-                        let v = copy(&stack[stack.len() - 1])?;
+                        let v = stack[stack.len() - 1].clone();
                         push(stack, altstack.len(), v)?;
                         let n = stack.len();
                         stack.swap(n - 3, n - 2);
@@ -1390,17 +1395,6 @@ fn push_sig_result(
         (TapSigResult::Valid, Some(_)) => Ok(()),
         (TapSigResult::Valid, None) => push(stack, alt_len, vec![0x01]),
     }
-}
-
-/// Clone `v` for a copy opcode. Only a tapscript with OP_CHECKSHRINCS* can
-/// hold an element over 520 bytes, from its initial stack, and no opcode may
-/// produce one (bip-checkshrincs). Every other opcode's output is at most
-/// 520 bytes.
-fn copy(v: &[u8]) -> Result<Vec<u8>, ConsensusError> {
-    if v.len() > MAX_SCRIPT_ELEMENT_SIZE {
-        return Err(ConsensusError::Script("LARGE_ELEMENT".into()));
-    }
-    Ok(v.to_vec())
 }
 
 /// bip-checkshrincs OP_CHECKSHRINCS*: a 48-byte SHRINCS key, in BIP342's
@@ -2053,7 +2047,7 @@ pub fn check_minimal_push(data: ScriptElem<'_>, opcode: u8) -> bool {
     if data.len() <= 255 {
         return opcode == OP_PUSHDATA1;
     }
-    // 256..=520. PUSHDATA4 cannot be minimal: the element type stops at 520.
+    // 256..=6000. PUSHDATA4 cannot be minimal: the element type stops at 6000.
     opcode == OP_PUSHDATA2
 }
 
