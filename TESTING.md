@@ -1137,9 +1137,13 @@ And a batch stored after one of its blocks failed is not planted and does not gr
 
 A fifth, on its own hub, because this node takes the forked peer's chain: once the fork height is confirmed and leaves the path, that peer is asked again, a peer that split where this node confirmed another block is not, and with no peer that holds a block by what it announced the header peer is asked too.
 
-A sixth, on its own hub, because a probe must say what a peer has: it asks after the path top alone.
-An empty reply there, or one from genesis that stops at the tip (this node's or Core's form), is asked again from the confirmed tip, where an empty reply is a chain that ends there.
-A reply on the top shows the path below it.
+A sixth, on its own hub, because a probe must say what a peer has: it asks after the path block below the top alone.
+A reply on that block starts with the top and shows the path, also from a peer whose chain ends at the top.
+One from genesis that stops at the tip (this node's or Core's form) is asked again from the confirmed tip, where an empty reply is a chain that ends there.
+With only the tip's child queued the probe asks from the tip at once.
+A peer on a sibling of the top shows the path below it and not the top.
+An empty reply, from a peer one block behind the top, is asked again from the confirmed tip.
+A peer whose chain ended and that then announces a later path block, or a block this node has not seen, is open to a probe again; a known block off the path does not reopen it.
 
 An announcement that crosses the probe leaves its ask open.
 The reply is not a walk answer, and one with a header the walk has not seen gets the walk's own ask.
