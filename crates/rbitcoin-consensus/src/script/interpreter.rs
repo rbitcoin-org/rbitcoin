@@ -1101,8 +1101,7 @@ pub fn eval_script(
                     }
                     0xaa => {
                         let v = pop(stack)?;
-                        use bitcoin::hashes::sha256d;
-                        let digest = sha256d::Hash::hash(&v).to_byte_array();
+                        let digest = rbitcoin_primitives::sha256::sha256d(&v);
                         push(stack, altstack.len(), digest.to_vec())?;
                     }
                     0xab => {
@@ -1790,10 +1789,9 @@ pub fn sighash_for_script(
             }
             let mut slot = ctx.cache.borrow_mut();
             let cache = slot.get_or_insert_with(|| SighashCache::new(ctx.tx));
-            let h = cache
-                .legacy_signature_hash(ctx.input_index.get(), script_code, ty_raw)
-                .map_err(|_| ConsensusError::Script("legacy sighash".into()))?;
-            let hash = h.to_byte_array();
+            let hash =
+                crypto::legacy_signature_hash(cache, ctx.input_index.get(), script_code, ty_raw)
+                    .ok_or_else(|| ConsensusError::Script("legacy sighash".into()))?;
             if ctx.const_scriptcode {
                 let mut memo = ctx.legacy_hash_memo.borrow_mut();
                 if memo.len() >= LEGACY_HASH_MEMO_SLOTS {
