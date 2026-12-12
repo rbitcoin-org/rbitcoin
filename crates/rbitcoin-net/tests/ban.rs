@@ -138,6 +138,29 @@ fn parse_ban_target_rejects_bad_and_broad() {
             "{broad}"
         );
     }
+    let pk = [7u8; 32];
+    let onion = format!("{}.onion", rbitcoin_net::netaddr::encode_onion_name(&pk));
+    for bad in [
+        format!("{onion}:not-a-port"),
+        format!("{onion}:"),
+        format!("{onion}:70000"),
+    ] {
+        assert_eq!(parse_ban_target(&bad), Err(BanParseError::Invalid), "{bad}");
+    }
+    let dest = [9u8; 32];
+    let i2p = format!(
+        "{}{}",
+        rbitcoin_net::netaddr::encode_i2p_name(&dest),
+        rbitcoin_net::netaddr::I2P_SUFFIX
+    );
+    assert_eq!(
+        parse_ban_target(&format!("{i2p}:not-a-port")),
+        Err(BanParseError::Invalid)
+    );
+    assert_eq!(
+        parse_ban_target(&format!("{i2p}:8333")),
+        Ok(BanTarget::I2p(dest))
+    );
 }
 
 #[test]
@@ -505,6 +528,27 @@ fn publication_refuses_a_hostname_endpoint_at_a_banned_address() {
     hub.unregister(provisional.id);
 }
 
+#[test]
+fn clear_banned_persists_the_empty_list() {
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ban-file-clear").unwrap();
+    let path = dir.path().join("banlist.json");
+    std::fs::write(
+        &path,
+        r#"{"banned_nets":[{"address":"203.0.113.0/24","ban_created":10,"banned_until":4000}]}"#,
+    )
+    .unwrap();
+    let hub = rbitcoin_net::PeerHub::new();
+    hub.set_mock_now(5_000);
+    hub.set_ban_file(path.clone());
+    assert!(hub.ban_list().1.is_empty(), "the expired row leaves memory");
+    assert_eq!(hub.ban_clear().unwrap(), 0);
+    let body = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        body.contains("\"banned_nets\":[]"),
+        "the clear rewrote the file without the expired row: {body}"
+    );
+}
+
 /// The error of a ban change that must fail.
 fn ban_err<T>(r: Result<T, BanUpdateError>) -> BanUpdateError {
     match r {
@@ -675,6 +719,29 @@ fn a_repeated_remove_repairs_a_pending_sync_and_reports_it() {
         hub.ban_remove(target).unwrap(),
         rbitcoin_net::ban::RemovedBan::RepairedSync
     ));
+    assert!(matches!(
+        hub.ban_remove(target).unwrap(),
+        rbitcoin_net::ban::RemovedBan::NotBanned
+    ));
+    rbitcoin_store::io_handle::disarm_thread_writes();
+}
+
+#[test]
+fn an_expired_add_whose_sync_is_pending_is_not_a_remove_repair() {
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ban-dir-sync-expired").unwrap();
+    let path = dir.path().join("banlist.json");
+    let hub = rbitcoin_net::PeerHub::new();
+    hub.set_mock_now(5_000);
+    hub.set_ban_file(path);
+    let target = parse_ban_target("203.0.113.0/24").unwrap();
+    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
+    let err = ban_err(hub.ban_add(target, 9_000, false));
+    assert!(matches!(err, BanUpdateError::Unsynced(_)), "{err:?}");
+    // The ban expires while its add's directory sync is still
+    // pending. Removing it now names no live ban: the pending change
+    // was the add, not a remove, so this is "not banned", not a
+    // repaired sync.
+    hub.set_mock_now(9_500);
     assert!(matches!(
         hub.ban_remove(target).unwrap(),
         rbitcoin_net::ban::RemovedBan::NotBanned

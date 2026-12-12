@@ -1,21 +1,27 @@
 //! A grow on a full disk fails at the allocation, not later on a page write.
 //!
 //! The injected tests need the debug-only `fallocate` hooks and run under a
-//! plain `cargo test`. The tmpfs mount test needs root and is `#[ignore]`.
+//! plain `cargo test`.
 
 #![cfg(target_os = "linux")]
 
+#[cfg(debug_assertions)]
 use rbitcoin_primitives::TableKind;
+#[cfg(debug_assertions)]
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::*;
+#[cfg(debug_assertions)]
 use rbitcoin_store::testutil::TempDir;
 
+#[cfg(debug_assertions)]
 const MIB: u64 = 1024 * 1024;
 
+#[cfg(debug_assertions)]
 fn disk_len(f: &TableFile) -> u64 {
     std::fs::metadata(f.path()).unwrap().len()
 }
 
+#[cfg(debug_assertions)]
 fn expect_enospc(r: Result<(), StoreError>) {
     match r.expect_err("the grow must fail") {
         StoreError::Io { source, .. } => {

@@ -499,6 +499,51 @@ fn same_block_coinbase_spend(
     block
 }
 
+/// A sigop-limit block warns at lookup. The applied line waits for the write.
+#[test]
+fn trust_peer_lookup_sigops_is_quiet_until_write() {
+    use rbitcoin_query::confirm_run::{
+        confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
+        confirm_write_phase, ScriptPreverified,
+    };
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("trust-peer-sigops-quiet");
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let mut block = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
+    block.txdata[0].output[0].script_pubkey = ScriptBuf::from_bytes(vec![0xac; 20_001]);
+    prepare_regtest_candidate(&mut block, genesis.block_hash(), genesis.header.time + 600);
+    let hash = block.block_hash();
+    q.set_trust_peer(true);
+    let ms = Milestone::NONE;
+    let items = [(Height(1), std::sync::Arc::new(block), None)];
+    capture_logs(false);
+    capture_logs(true);
+    let stamped = opt_in(|| confirm_wire_lookup_stamp(&q, &params, ms, &items, None))
+        .expect("sigops warns at lookup");
+    let looked = log_text();
+    assert!(
+        !looked.contains("trust-peer: applied"),
+        "lookup logged applied before connect: {looked}"
+    );
+    assert!(
+        !stamped.trust_warns.is_empty(),
+        "lookup dropped the sigop warn"
+    );
+    capture_logs(true);
+    let loaded = opt_in(|| {
+        confirm_wire_load_from_plan(&q, &params, ms, stamped, None, &ScriptPreverified::new())
+    })
+    .expect("load");
+    let scripts = opt_in(|| confirm_scripts_phase(loaded.batch)).expect("scripts");
+    opt_in(|| confirm_write_phase(&q, &params, ms, scripts.batch)).expect("connect");
+    let on = log_text();
+    let needle = format!("trust-peer: applied block {hash} height 1:");
+    assert!(on.contains("bad-blk-sigops"), "{on}");
+    assert!(on.contains(&needle), "{on}");
+    capture_logs(false);
+}
+
 /// A same-block coinbase spend of that whole output must not hide an excess
 /// coinbase. A zero-value spend would make `in == out == 0` and hide a fee
 /// reject.

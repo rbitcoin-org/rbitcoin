@@ -27,6 +27,9 @@ fn token_roundtrip() {
         .token
         .chars()
         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    let c = write_token_file(&dir.join("rpc.token-2")).unwrap();
+    assert_eq!(c.token.len(), 64);
+    assert_ne!(a.token, c.token, "fresh tokens must not repeat");
     let _ = fs::remove_dir_all(&dir);
 }
 

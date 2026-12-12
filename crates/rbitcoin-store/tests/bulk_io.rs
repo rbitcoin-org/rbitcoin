@@ -488,6 +488,8 @@ fn live_held_pread_batch_fail_is_not_recover_abort() {
         other => panic!("poisoned ring must stay fail-closed, got {other:?}"),
     }
     assert!(held_pread_after_inner(true, false).unwrap());
+    assert_eq!(empty_harvest_next(true), EmptyHarvest::Retry);
+    assert_eq!(empty_harvest_next(false), EmptyHarvest::Fail);
 }
 
 #[test]

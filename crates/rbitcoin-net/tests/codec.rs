@@ -615,6 +615,15 @@ fn take_len_bytes_exact_fit_is_fits_and_over_is_too_large() {
 
 #[test]
 fn cmpctblock_null_tx_prefills_reach_the_decoder() {
+    let mut short = vec![0u8; 88];
+    short.push(0);
+    short.push(1);
+    short.extend_from_slice(&[0u8; 10]);
+    let mut cur: &[u8] = &short;
+    assert!(
+        matches!(walk_cmpctblock(&mut cur), Bound::TooLarge(_)),
+        "one prefill needs an index byte and a ten-byte null tx"
+    );
     for prefills in 1..=3u8 {
         let mut payload = vec![0u8; 88];
         payload.push(0);

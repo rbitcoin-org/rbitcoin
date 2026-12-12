@@ -2,6 +2,7 @@ use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_store::fuse8_filter::SealedFuse8;
+#[cfg(debug_assertions)]
 use rbitcoin_store::hashhead::HeadScale;
 use rbitcoin_store::scripthash::unlink::new_extent_n;
 use rbitcoin_store::scripthash::*;

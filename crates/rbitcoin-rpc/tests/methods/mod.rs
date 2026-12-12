@@ -8508,6 +8508,34 @@ fn getmininginfo_reorg_mid_sample_keeps_one_branch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A reorg away and back during the `next` reads leaves the tip hash as it
+/// was, but those reads were the other branch's. The sample starts over.
+#[test]
+fn getmininginfo_reorg_away_and_back_restarts() {
+    let (ctx, dir, _hub, a3, b3) = period4_fork();
+    let b3_hash = b3.block_hash().to_string();
+    let b3_hex = block_hex(&b3);
+    let mut step = 0;
+    during_next_mininginfo(move |ctx: &RpcContext, point| match (step, point) {
+        (0, MininginfoPoint::BeforeNext) => {
+            step = 1;
+            dispatch(ctx, "invalidateblock", vec![json!(a3.to_string())]).unwrap();
+            let r = dispatch(ctx, "submitblock", vec![json!(b3_hex.clone())]).unwrap();
+            assert!(r.is_null(), "{r}");
+        }
+        (1, MininginfoPoint::BeforeRecheck) => {
+            step = 2;
+            dispatch(ctx, "reconsiderblock", vec![json!(a3.to_string())]).unwrap();
+            dispatch(ctx, "invalidateblock", vec![json!(b3_hash.clone())]).unwrap();
+        }
+        _ => {}
+    });
+    let info = dispatch(&ctx, "getmininginfo", vec![]).unwrap();
+    assert_eq!(info["bestblockhash"], a3.to_string(), "{info}");
+    assert_next_bits_extend_best(&ctx, &info);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A disconnect that drops the tip below the sampled height fails the reads
 /// at that height. That is a moved tip, so the answer is the new tip.
 #[test]

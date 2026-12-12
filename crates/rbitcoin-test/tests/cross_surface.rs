@@ -4880,11 +4880,7 @@ async fn outgoing_only_i2p_does_not_wait_for_sam_before_rpc_startup() {
 }
 
 fn unusable_p2p_key(path: &std::path::Path, case: &str) -> &'static str {
-    let contents = if case == "empty" {
-        ""
-    } else {
-        "private-fixture-key-DO-NOT-LOG"
-    };
+    let contents = "private-fixture-key-DO-NOT-LOG";
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, contents).unwrap();
     if case == "unreadable" {
@@ -4967,12 +4963,10 @@ async fn saved_p2p_key_error_policy(case: &str) {
             );
             logs
         };
-        if !contents.is_empty() {
-            assert!(
-                logs.lines().all(|line| !line.contains(contents)),
-                "{logs:?}"
-            );
-        }
+        assert!(
+            logs.lines().all(|line| !line.contains(contents)),
+            "{logs:?}"
+        );
         assert!(sam.take_log().is_empty(), "key policy must not contact SAM");
         #[cfg(unix)]
         {
