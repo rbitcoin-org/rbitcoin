@@ -380,6 +380,49 @@ pub const OP_CHECKSHRINCSADD: u8 = 0xd4;
 #[doc(hidden)]
 pub const SHRINCS_TAPSCRIPT_PUBKEY_SIZE: usize = 48;
 
+/// In tapscript, with bip-tripwire, OP_CHECKSIG* and OP_CHECKSHRINCS* never
+/// verify a key of this size: an empty signature fails the check, any other
+/// the script.
+const DEAD_KEY_SIZE: usize = 2;
+
+/// OP_TRIPSIG (bip-tripwire): OP_SUCCESS213 until the deployment.
+#[doc(hidden)]
+pub const OP_TRIPSIG: u8 = 0xd5;
+/// OP_TRIPSHRINCS (bip-tripwire): OP_SUCCESS214 until the deployment.
+#[doc(hidden)]
+pub const OP_TRIPSHRINCS: u8 = 0xd6;
+
+/// bip-tripwire: what OP_TRIPSIG and OP_TRIPSHRINCS put in place of a tripped
+/// key. In tapscript a key of this size never verifies: an empty signature
+/// fails the check, any other fails the script, in every signature opcode.
+#[doc(hidden)]
+pub const TRIPWIRE_DEAD_KEY: [u8; DEAD_KEY_SIZE] = [0xde, 0xad];
+
+/// bip-tripwire: the tripwire `trip_op` reads for a key of `len` bytes, as a
+/// bit of a tripped-tripwires mask, or 0 when it reads none. OP_TRIPSIG reads
+/// the OP_CHECKSIG tripwires of 32-, 48- and 64-byte keys, OP_TRIPSHRINCS the
+/// OP_CHECKSHRINCS tripwire of 48-byte keys.
+#[doc(hidden)]
+pub const fn tripwire_bit(trip_op: u8, len: usize) -> u8 {
+    match (trip_op, len) {
+        (OP_TRIPSIG, 32) => TRIPPED_SIG32,
+        (OP_TRIPSIG, 48) => TRIPPED_SIG48,
+        (OP_TRIPSIG, 64) => TRIPPED_SIG64,
+        (OP_TRIPSHRINCS, SHRINCS_TAPSCRIPT_PUBKEY_SIZE) => TRIPPED_SHRINCS,
+        _ => 0,
+    }
+}
+
+/// bip-tripwire: bits of a tripped-tripwires mask. The OP_CHECKSIG tripwire
+/// of 32-byte (BIP340) keys.
+pub const TRIPPED_SIG32: u8 = 1;
+/// bip-tripwire: the OP_CHECKSIG tripwire of 48-byte (bk383) keys.
+pub const TRIPPED_SIG48: u8 = 2;
+/// bip-tripwire: the OP_CHECKSIG tripwire of 64-byte (bk511) keys.
+pub const TRIPPED_SIG64: u8 = 4;
+/// bip-tripwire: the OP_CHECKSHRINCS tripwire of 48-byte (SHRINCS) keys.
+pub const TRIPPED_SHRINCS: u8 = 8;
+
 /// What the BIP342 decode walk found before the script runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TapscriptScan {
@@ -388,15 +431,22 @@ pub enum TapscriptScan {
     /// No OP_SUCCESSx. `max_element` is the script's push and witness item
     /// cap: `MAX_SHRINCS_SCRIPT_ELEMENT_SIZE` when the script has an
     /// OP_CHECKSHRINCS* opcode (bip-checkshrincs), else `MAX_SCRIPT_ELEMENT_SIZE`.
-    Run { max_element: usize },
+    /// `tripwire_script` is set when it has OP_TRIPSIG or OP_TRIPSHRINCS, so
+    /// whether it is valid depends on the tripped tripwires (bip-tripwire).
+    Run {
+        max_element: usize,
+        tripwire_script: bool,
+    },
 }
 
 /// BIP342: scan tapscript for OP_SUCCESSx. With `checkshrincs`,
-/// OP_CHECKSHRINCS* are opcodes, not OP_SUCCESSx. This stays a separate walk:
+/// OP_CHECKSHRINCS* are opcodes, not OP_SUCCESSx; with `tripwire`, so are
+/// OP_TRIPSIG and OP_TRIPSHRINCS. This stays a separate walk:
 /// an `OP_SUCCESS` after a prefix that would blow a limit is still valid, and
 /// those limits must not run.
-pub fn tapscript_scan(script: &Script, checkshrincs: bool) -> TapscriptScan {
+pub fn tapscript_scan(script: &Script, checkshrincs: bool, tripwire: bool) -> TapscriptScan {
     let mut max_element = MAX_SCRIPT_ELEMENT_SIZE;
+    let mut tripwire_script = false;
     let bytes = script.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -433,6 +483,10 @@ pub fn tapscript_scan(script: &Script, checkshrincs: bool) -> TapscriptScan {
                 max_element = MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
                 i += 1;
             }
+            OP_TRIPSIG | OP_TRIPSHRINCS if tripwire => {
+                tripwire_script = true;
+                i += 1;
+            }
             _ => {
                 if is_op_success(op) {
                     return TapscriptScan::OpSuccess;
@@ -441,7 +495,10 @@ pub fn tapscript_scan(script: &Script, checkshrincs: bool) -> TapscriptScan {
             }
         }
     }
-    TapscriptScan::Run { max_element }
+    TapscriptScan::Run {
+        max_element,
+        tripwire_script,
+    }
 }
 
 pub struct EvalContext<'a> {
@@ -506,6 +563,11 @@ pub struct EvalContext<'a> {
     /// bip-bk-tapscript: 48- and 64-byte keys in OP_CHECKSIG* are bk383 and
     /// bk511 keys.
     pub bkcurves: bool,
+    /// bip-tripwire: OP_TRIPSIG and OP_TRIPSHRINCS run in tapscript, and 2-byte
+    /// keys never verify.
+    pub tripwire: bool,
+    /// bip-tripwire: the tripwires tripped for this block (`TRIPPED_*`).
+    pub tripped: u8,
 }
 
 /// Placeholder row for a base sighash. Legacy `CHECKSIG` hashes through
@@ -628,6 +690,8 @@ impl<'a> EvalContext<'a> {
             tapscript: None,
             checkshrincs: false,
             bkcurves: false,
+            tripwire: false,
+            tripped: 0,
         }
     }
 
@@ -649,6 +713,8 @@ impl<'a> EvalContext<'a> {
         self.const_scriptcode = job.const_scriptcode;
         self.checkshrincs = job.checkshrincs_active;
         self.bkcurves = job.bkcurves_active;
+        self.tripwire = job.tripwire_active;
+        self.tripped = job.tripwire_tripped;
         if job.const_scriptcode {
             job.legacy_budget.arm();
             self.shared_legacy_budget = Some(&job.legacy_budget);
@@ -812,7 +878,9 @@ pub fn eval_script(
     // size / stack limits (even unparseable tails pass).
     let mut max_element = MAX_SCRIPT_ELEMENT_SIZE;
     if ctx.sig_version == SigVersion::TapScript {
-        let TapscriptScan::Run { max_element: m } = tapscript_scan(script, ctx.checkshrincs) else {
+        let TapscriptScan::Run { max_element: m, .. } =
+            tapscript_scan(script, ctx.checkshrincs, ctx.tripwire)
+        else {
             return Ok(false);
         };
         max_element = m;
@@ -1279,6 +1347,18 @@ pub fn eval_script(
                     {
                         op_sigadd(stack, altstack.len(), ctx, shrincs_sig_result)?;
                     }
+                    // bip-tripwire: a key whose tripwire, for this opcode's
+                    // signature opcodes, has tripped becomes the dead key.
+                    OP_TRIPSIG | OP_TRIPSHRINCS
+                        if ctx.sig_version == SigVersion::TapScript && ctx.tripwire =>
+                    {
+                        let top = stack
+                            .last_mut()
+                            .ok_or_else(|| ConsensusError::Script("stack empty".into()))?;
+                        if ctx.tripped & tripwire_bit(code, top.len()) != 0 {
+                            *top = TRIPWIRE_DEAD_KEY.to_vec();
+                        }
+                    }
                     _ => {
                         // OP_SUCCESS returned before this loop. Disabled opcodes
                         // already returned above.
@@ -1426,6 +1506,11 @@ pub fn shrincs_sig_result(
     pubkey: &[u8],
     ctx: &EvalContext<'_>,
 ) -> Result<TapSigResult, ConsensusError> {
+    // A 2-byte key never verifies (bip-tripwire): an empty signature fails
+    // the check, any other the script.
+    if ctx.tripwire && pubkey.len() == DEAD_KEY_SIZE {
+        return dead_key_result(sig);
+    }
     // Only a SHRINCS key is charged; other sizes cost nothing until a soft
     // fork defines them.
     if let Some(&indicator) = sig
@@ -1476,6 +1561,15 @@ pub fn shrincs_sig_result(
     crate::shrincs::verify(pubkey, &sighash, SHRINCS_CONTEXT, body)
         .map_err(|_| ConsensusError::Script("SHRINCS_SIG".into()))?;
     Ok(TapSigResult::Valid)
+}
+
+/// A signature check with a 2-byte key (bip-tripwire).
+fn dead_key_result(sig: &[u8]) -> Result<TapSigResult, ConsensusError> {
+    if sig.is_empty() {
+        Ok(TapSigResult::EmptySig)
+    } else {
+        Err(ConsensusError::Script("DEAD_KEY_SIG".into()))
+    }
 }
 
 /// bip-bk-tapscript: a non-empty signature on a bk key is 2L bytes, or
@@ -1533,6 +1627,11 @@ pub fn tapscript_sig_result(
     pubkey: &[u8],
     ctx: &EvalContext<'_>,
 ) -> Result<TapSigResult, ConsensusError> {
+    // bip-tripwire: a 2-byte key never verifies. An empty signature fails
+    // the check, any other the script.
+    if ctx.tripwire && pubkey.len() == DEAD_KEY_SIZE {
+        return dead_key_result(sig);
+    }
     // bk383 (48-byte) and bk511 (64-byte) keys (bip-bk-tapscript).
     let bk = match pubkey.len() {
         BK383_PUBKEY_LEN if ctx.bkcurves => Some((BK383_VALIDATION_WEIGHT, BK383_KEY_VERSION)),

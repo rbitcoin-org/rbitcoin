@@ -644,6 +644,12 @@ impl ChainParams {
         self.network == Network::Regtest
     }
 
+    /// bip-tripwire (draft) active? Deployed like bip-bk-tapscript in the
+    /// reference branch of Core: always active on regtest, never elsewhere.
+    pub fn tripwire_active(&self) -> bool {
+        self.network == Network::Regtest
+    }
+
     /// BIP 360 P2MR (draft) active? bip-checkshrincs activates with it: one
     /// deployment, `p2mr`, in the reference branch of Core.
     #[inline]

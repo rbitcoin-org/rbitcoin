@@ -13,6 +13,7 @@ use std::fs;
 const TIP_OK: ChainTipCtx = ChainTipCtx {
     height: 1_000_000,
     mtp: u32::MAX,
+    tripwire_tripped: 0,
 };
 
 fn tmp_dir() -> rbitcoin_store::testutil::TempDir {

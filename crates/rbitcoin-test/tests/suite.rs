@@ -12,6 +12,7 @@ mod jsonrpc;
 mod mine;
 mod outbound_refill_journey;
 mod scenarios;
+mod tripwire_journey;
 mod trust_peer_waiver_journey;
 
 /// Admit as an unattributed relay through

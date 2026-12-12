@@ -60,6 +60,7 @@ mod spender_table;
 mod store;
 mod store_secret;
 mod testutil;
+mod tripwire_trips;
 mod tx_head_mphf;
 mod tx_table;
 mod txid_body;

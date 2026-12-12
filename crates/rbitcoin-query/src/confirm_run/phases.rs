@@ -158,6 +158,8 @@ pub fn assemble_run(
     let mut prepared: Vec<Prepared> = Vec::with_capacity(metas.len());
     let mut tx_fees: Vec<u64> = Vec::new();
     let mut tx_sizes: Vec<(u32, u32)> = Vec::new();
+    // bip-tripwire: the lengths tripped for the next block of this run.
+    let mut tripped = 0u8;
 
     for (i, meta) in metas.into_iter().enumerate() {
         let block = &wire_blocks[i];
@@ -165,7 +167,14 @@ pub fn assemble_run(
         rbitcoin_consensus::note_block_height(height.0);
         // Once-computed at plan/structure — never rehash `block_hash()` here.
         let block_hash = meta.hash;
-        let ctx = ValidationContext::at(params, height, milestone);
+        let mut ctx = ValidationContext::at(params, height, milestone);
+        if i == 0 && height.0 >= 1 && params.tripwire_active() {
+            tripped = query.tripwire_tripped_after(
+                &block.header.prev_blockhash.to_byte_array(),
+                height.0 - 1,
+            )?;
+        }
+        ctx.tripwire_tripped = tripped;
 
         // Prev-block MTP: resolved **once** for header rule + BIP16 + BIP113.
         let prev_mtp: u32;
@@ -236,6 +245,11 @@ pub fn assemble_run(
             build_script_jobs,
             preverified,
         )?;
+        if meters.acc.trips != 0 {
+            // Durable before the tip that includes this block commits.
+            query.record_tripwire_trip(meta.header_fk, block_hash, height.0, meters.acc.trips)?;
+            tripped |= meters.acc.trips;
+        }
         meters.acc.flush(query.confirm_stats());
         crate::note_confirm(&query.confirm_stats().asm_prevout_ns, meters.prev_ns);
         crate::note_confirm(&query.confirm_stats().asm_job_ns, meters.job_ns);

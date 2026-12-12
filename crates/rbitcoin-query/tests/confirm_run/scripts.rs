@@ -48,7 +48,7 @@ fn empty_tx() -> bitcoin::Transaction {
 }
 
 fn held_script_wave() -> rbitcoin_consensus::script_pool::OwnedWave<ScriptCheckJob> {
-    let job = || ScriptCheckJob::new(Vec::new(), empty_tx(), ScriptVerifyFlags::unconfirmed());
+    let job = || ScriptCheckJob::new(Vec::new(), empty_tx(), ScriptVerifyFlags::unconfirmed(0));
     start_for_each_owned_held(vec![job(), job()], apply_script, false)
         .expect("held script")
         .expect("wave")
