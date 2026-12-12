@@ -2,7 +2,7 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, SelectBudget, Selected, TxEntry, TxGraph, MAX_BLOCK_SIGOPS_COST,
+    sigops_adjusted_weight, Chunk, SelectBudget, Selected, TxEntry, TxGraph, MAX_BLOCK_SIGOPS_COST,
 };
 use crate::orphanage::{OrphanSnapshot, Orphanage};
 use crate::packed::VinAux;
@@ -597,6 +597,14 @@ pub struct PreparedAdmit {
     /// Accept time to persist instead of now. Set when a failed replacement
     /// puts an already-admitted conflict back, so it keeps its own time.
     pub keep_accept_secs: Option<u64>,
+    /// Set when a failed replacement puts an already-admitted conflict back,
+    /// and for a tx a reorg puts back from a disconnected block. The weight
+    /// trim after its insert spares it when it is the worst chunk alone, so a
+    /// conflict is not lost to admissions that ran while it was out, and a
+    /// reorged parent is still in when its child arrives (#1923). The reorg
+    /// trims once after every tx. A new admit leaves this off and is trimmed
+    /// unprotected, as in Core.
+    pub restoring: bool,
     /// Warn-and-apply script faults. Logged only after [`ActiveMempool::finish_commit`]
     /// inserts the tx. Empty on the flag-off path.
     pub trust_warn: Option<Vec<String>>,
@@ -1352,6 +1360,33 @@ impl ActiveMempool {
         min_relay: Option<u64>,
         sibling_eviction: SiblingEviction,
     ) -> Result<AcceptResult, AcceptError> {
+        self.accept_tx_trim(
+            tx,
+            utxos,
+            tip,
+            fee_delta,
+            report_orphans,
+            min_relay,
+            sibling_eviction,
+            true,
+        )
+    }
+
+    /// [`Self::accept_tx_with`]. `trim` false inserts without trimming, as
+    /// [`Self::commit_after_script_defer_trim`] does: a package member, which
+    /// the package trims once after every member is in.
+    #[allow(clippy::too_many_arguments)]
+    fn accept_tx_trim(
+        &mut self,
+        tx: &Transaction,
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        fee_delta: i64,
+        report_orphans: bool,
+        min_relay: Option<u64>,
+        sibling_eviction: SiblingEviction,
+        trim: bool,
+    ) -> Result<AcceptResult, AcceptError> {
         // Local `accept_tx` stays strict. The session bit is on the hub admit.
         let waive = false;
         let mut prep = self.prepare_admit(
@@ -1383,7 +1418,7 @@ impl ActiveMempool {
                 }
             }
         }
-        self.commit_after_script(Arc::new(tx.clone()), prep)
+        self.finish_commit(Arc::new(tx.clone()), prep, trim)
     }
 
     #[doc(hidden)]
@@ -1580,6 +1615,7 @@ impl ActiveMempool {
             chain_coins,
             utxo_us,
             keep_accept_secs: None,
+            restoring: false,
             trust_warn: None,
             trust_structural,
             keep_mark: false,
@@ -1906,8 +1942,17 @@ impl ActiveMempool {
         self.bodies.insert(txid, Arc::clone(body));
         self.vin_aux.insert(txid, aux);
 
+        // Core `TrimToSize` does not spare the new tx: when it is the worst
+        // chunk, it goes and the admit fails as `mempool full` (#1923).
+        // Two are spared when they are the worst chunk alone: a restored
+        // conflict (see `PreparedAdmit::restoring`), and a replacement. Its
+        // conflicts are already unlinked and their deaths synced, so refusing
+        // it here would leave them to a restore after the lock is released,
+        // which may not get them back. The trim drops other chunks instead,
+        // and drops the spared tx only if it alone is still over the cap.
+        let spare = prep.restoring || !conflict_set.is_empty();
         if trim {
-            match self.evict_to_budget(Some(txid)) {
+            match self.evict_to_budget(spare.then_some(txid)) {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
@@ -1916,8 +1961,7 @@ impl ActiveMempool {
                 }
             }
         }
-        // A descendant of an evicted parent leaves with that tree.
-        // A lone protected tx stays.
+        // Evicted on its own, or with the tree of an evicted parent.
         if trim && !self.graph.contains(&txid) {
             self.last_evicted = evicted;
             self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
@@ -2375,7 +2419,8 @@ impl ActiveMempool {
 
     /// Remove lowest-feerate chunks until `total_weight <= max_weight`.
     ///
-    /// Prefer not to evict `protect` (the just-accepted tx). Returns every txid dropped.
+    /// `protect` (a spared insert) goes only when no other chunk is left to
+    /// drop. Returns every txid dropped.
     pub fn evict_to_budget(&mut self, protect: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
         self.evict_worst_chunks(protect, EvictUntil::WeightBudget)
     }
@@ -2412,14 +2457,39 @@ impl ActiveMempool {
     }
 
     /// Drop the worst chunk. Empty means stop. `pwrite`s DEAD without a sync.
+    ///
+    /// When `protect` is the worst chunk alone, the next worst chunk goes
+    /// instead, so a spared insert does not stop the trim with the pool over
+    /// its cap. Only when no other chunk is left does `protect` go too.
     #[doc(hidden)]
     pub fn evict_worst_chunk_once(&mut self, protect: Option<Txid>) -> Vec<Txid> {
-        let Some((_rep, chunk)) = self.graph.worst_chunk() else {
-            return Vec::new();
+        let spared = |ch: &Chunk| ch.txids.len() == 1 && protect == ch.txids.first().copied();
+        let other = self
+            .graph
+            .worst_chunks
+            .iter()
+            .find(|(_, ch)| !spared(ch))
+            .map(|(&key, ch)| (key, ch.clone()));
+        let own = protect.and_then(|p| self.spared_cluster_victim(&p));
+        let mut protect = protect;
+        let chunk = match (other, own) {
+            (Some((ok, o)), Some((sk, s))) => {
+                if sk < ok {
+                    s
+                } else {
+                    o
+                }
+            }
+            (Some((_, o)), None) => o,
+            (None, Some((_, s))) => s,
+            (None, None) => {
+                let Some((_rep, ch)) = self.graph.worst_chunk() else {
+                    return Vec::new();
+                };
+                protect = None;
+                ch
+            }
         };
-        if chunk.txids.len() == 1 && protect == chunk.txids.first().copied() {
-            return Vec::new();
-        }
         let evicted_rate = chunk.fee_rate_sat_per_kvb();
         self.note_evicted_feerate(evicted_rate);
         let mut gone = Vec::new();
@@ -2432,6 +2502,26 @@ impl ActiveMempool {
             }
         }
         gone
+    }
+
+    /// When `spared` is its cluster's tail chunk alone, the index holds only
+    /// that tail, so the cluster's earlier chunks (the other child of a fork)
+    /// are never offered. Return the worst of them that holds no ancestor of
+    /// `spared`, so evicting its tree leaves `spared` in, keyed like
+    /// [`TxGraph::worst_chunks`] to compare with the other clusters' tails.
+    fn spared_cluster_victim(&self, spared: &Txid) -> Option<((u64, Txid), Chunk)> {
+        let c = self.graph.cluster_of(spared)?;
+        if c.chunks.last()?.txids.as_slice() != std::slice::from_ref(spared) {
+            return None;
+        }
+        let rep = *c.members.iter().next()?;
+        let ancestors = self.graph.ancestor_set(spared)?;
+        // Exact chunk feerates never rise, so the last eligible one is worst.
+        c.chunks
+            .into_iter()
+            .rev()
+            .find(|ch| ch.txids.iter().all(|t| !ancestors.contains(t)))
+            .map(|ch| ((ch.fee_rate_sat_per_kvb(), rep), ch))
     }
 
     /// Count / weight / topo checks for an ancestor package (no graph lock).
@@ -2569,6 +2659,11 @@ impl ActiveMempool {
 
     /// Accept an ancestor package (CPFP): txs must be parent-before-child.
     ///
+    /// Members are inserted without a trim, then the pool is trimmed once
+    /// with no member protected (Core `LimitMempoolSize` after the package),
+    /// so a parent is not evicted before its child can pay for it. A member
+    /// that trim evicts fails the package as `mempool full`.
+    ///
     /// On any failure, already-accepted members of this package are rolled back.
     pub fn accept_package(
         &mut self,
@@ -2596,8 +2691,8 @@ impl ActiveMempool {
         // this walk cannot admit a later member and then roll it back as a
         // duplicate.
         for tx in txs {
-            // accept_tx_with (not top-level accept_tx) so stages are not reset per member.
-            match self.accept_tx_with(tx, utxos, tip, 0, true, member_min, member_eviction) {
+            // Not top-level accept_tx, so stages are not reset per member.
+            match self.accept_tx_trim(tx, utxos, tip, 0, true, member_min, member_eviction, false) {
                 Ok(r) => accepted.push(r),
                 Err(e) => {
                     self.restore_undone(utxos, tip);
@@ -2605,6 +2700,18 @@ impl ActiveMempool {
                     return Err(e);
                 }
             }
+        }
+        let gone = self.evict_to_budget(None)?;
+        if accepted.iter().any(|r| !self.graph.contains(&r.txid)) {
+            // Members still in go back out. Other txs the trim dropped stay
+            // dropped, as after a 1p1c pair that does not stay.
+            self.rollback_accepted_package(&accepted, utxos, tip);
+            let members: BTreeSet<Txid> = accepted.iter().map(|r| r.txid).collect();
+            self.last_evicted = gone.into_iter().filter(|t| !members.contains(t)).collect();
+            return Err(AcceptError::Policy("mempool full"));
+        }
+        if let Some(last) = accepted.last_mut() {
+            last.evicted.extend(gone);
         }
         let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
         for id in ids {
@@ -2688,10 +2795,7 @@ impl ActiveMempool {
         utxos: &impl UtxoProvider,
         tip: ChainTipCtx,
     ) {
-        let victims: Vec<Transaction> = accepted
-            .iter()
-            .flat_map(|r| r.replaced_txs.iter().cloned())
-            .collect();
+        let victims = Self::package_rollback_victims(accepted);
         let accept_secs: std::collections::HashMap<Txid, u64> = accepted
             .iter()
             .flat_map(|r| r.replaced_accept_secs.iter().map(|(t, s)| (*t, *s)))
@@ -2708,6 +2812,20 @@ impl ActiveMempool {
         self.forget_admits(accepted);
         let _ = self.store.sync_deaths();
         let _ = self.restore_victims(&victims, &accept_secs, utxos, tip, RestoreOrphans::Promote);
+    }
+
+    /// Conflicts a rolled-back package replaced, to put back. A member that a
+    /// later member replaced (two members spending one coin) is not one: the
+    /// package goes as a whole, so only conflicts that were in the pool
+    /// before it return.
+    pub fn package_rollback_victims(accepted: &[AcceptResult]) -> Vec<Transaction> {
+        let members: BTreeSet<Txid> = accepted.iter().map(|r| r.txid).collect();
+        accepted
+            .iter()
+            .flat_map(|r| r.replaced_txs.iter())
+            .filter(|tx| !members.contains(&tx.compute_txid()))
+            .cloned()
+            .collect()
     }
 
     /// Parents before children, so a restored descendant can see its in-set parent.
@@ -2775,6 +2893,7 @@ impl ActiveMempool {
         )?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
+        prep.restoring = true;
         if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone()) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),

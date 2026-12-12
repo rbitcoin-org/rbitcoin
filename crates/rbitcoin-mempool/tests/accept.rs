@@ -2948,6 +2948,263 @@ fn recent_invalid_keeps_the_oldest() {
     assert_eq!(mp.recent_invalid.len(), RECENT_INVALID_CAP);
 }
 
+/// Issue #1923: a parent and child at the same feerate are two chunks, as in
+/// Core, and the child is the worst one. With room for the parent alone, the
+/// child's admit evicts the child itself, as Core `TrimToSize` does: the
+/// parent stays, the child is refused as `mempool full`, and the pool is back
+/// within the cap. Sparing the new tx would keep it over the cap.
+#[test]
+fn equal_feerate_chain_evicts_only_the_tail_chunk() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let parent = spend_tx(ops[0], 95_000);
+    let child = spend_tx(out_of(&parent, 0), 90_000);
+    assert_eq!(parent.weight(), child.weight(), "same fee and weight");
+    let (p, c) = (parent.compute_txid(), child.compute_txid());
+
+    // The chunking at equal feerate: two chunks, the child last and worst.
+    let roomy_dir = tmp_dir();
+    let mut roomy = ActiveMempool::open_or_create(&roomy_dir).unwrap();
+    roomy.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    roomy.accept_tx(&child, &utxos, TIP_OK).unwrap();
+    let chunks: Vec<Vec<Txid>> = roomy
+        .graph
+        .cluster_of(&p)
+        .unwrap()
+        .chunks
+        .iter()
+        .map(|ch| ch.txids.clone())
+        .collect();
+    assert_eq!(chunks, vec![vec![p], vec![c]]);
+    assert_eq!(roomy.graph.worst_chunk().unwrap().1.txids, vec![c]);
+
+    mp.max_weight = parent.weight().to_wu();
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    let err = mp.accept_tx(&child, &utxos, TIP_OK).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool full")),
+        "{err:?}"
+    );
+    assert!(mp.graph.contains(&p), "parent stays");
+    assert!(!mp.graph.contains(&c), "the tail chunk is evicted");
+    assert!(
+        mp.graph.total_weight() <= mp.max_weight,
+        "back within the cap"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replacement that is the worst chunk alone in a full pool is not refused
+/// by its own trim. Its conflict is already unlinked by then, and a refusal
+/// would leave neither tx in the pool. The trim goes on past it and drops
+/// the next worst chunk, so the pool ends within its cap.
+#[test]
+fn replacement_is_spared_by_its_own_trim() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let better = spend_tx(ops[1], 50_000);
+    let old = spend_tx(ops[0], 99_000);
+    mp.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&old, &utxos, TIP_OK).unwrap();
+
+    // Heavier than `old`, at a feerate above `old` and below `better`, so it
+    // is the worst chunk. The cap fits it alone but not beside `better`.
+    let fat_wu = fat_spend(ops[0], 100_000, 0).weight().to_wu();
+    let replacement = fat_spend(ops[0], 100_000, fee_at_least(fat_wu, 20_000));
+    assert!(replacement.weight().to_wu() > old.weight().to_wu());
+    mp.max_weight = replacement.weight().to_wu() + better.weight().to_wu() - 1;
+    let r = mp
+        .accept_tx(&replacement, &utxos, TIP_OK)
+        .expect("the replacement is not refused by its own trim");
+    assert_eq!(r.replaced, vec![old.compute_txid()]);
+    assert_eq!(r.evicted, vec![better.compute_txid()]);
+    assert!(mp.graph.contains(&replacement.compute_txid()));
+    assert!(!mp.graph.contains(&old.compute_txid()));
+    assert!(!mp.graph.contains(&better.compute_txid()));
+    assert!(mp.graph.total_weight() <= mp.max_weight, "within the cap");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A conflict a failed replacement put back is spared by the weight trim
+/// when it is the worst chunk alone, so admissions that ran while it was out
+/// cannot cost it its place. The same tx as a new admit is trimmed, as in
+/// Core.
+#[test]
+fn restored_conflict_is_spared_by_the_weight_trim() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let better = spend_tx(ops[1], 90_000);
+    let restored = spend_tx(ops[0], 99_000);
+    mp.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    mp.max_weight = better.weight().to_wu();
+
+    // A new admit in the same state is the worst chunk and is refused.
+    let fresh_dir = tmp_dir();
+    let mut fresh = ActiveMempool::open_or_create(&fresh_dir).unwrap();
+    fresh.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    fresh.max_weight = better.weight().to_wu();
+    let err = fresh.accept_tx(&restored, &utxos, TIP_OK).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool full")),
+        "{err:?}"
+    );
+    assert!(!fresh.graph.contains(&restored.compute_txid()));
+
+    // Spared, it stays and the trim drops the next worst chunk instead.
+    mp.reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+        .expect("a restored conflict is not trimmed");
+    assert!(
+        mp.graph.contains(&restored.compute_txid()),
+        "restored stays"
+    );
+    assert!(!mp.graph.contains(&better.compute_txid()), "better goes");
+    assert!(mp.graph.total_weight() <= mp.max_weight, "within the cap");
+
+    // When nothing else is left to drop and it is still over the cap, it
+    // goes too.
+    let tight_dir = tmp_dir();
+    let mut tight = ActiveMempool::open_or_create(&tight_dir).unwrap();
+    tight.accept_tx(&better, &utxos, TIP_OK).unwrap();
+    tight.max_weight = restored.weight().to_wu() - 1;
+    let err = tight
+        .reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool full")),
+        "{err:?}"
+    );
+    assert!(!tight.graph.contains(&restored.compute_txid()));
+    assert!(
+        tight.graph.total_weight() <= tight.max_weight,
+        "within the cap"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fresh_dir);
+    let _ = std::fs::remove_dir_all(&tight_dir);
+}
+
+/// A restored child that is its cluster's tail is spared, and the index
+/// holds only that tail. Its sibling, an earlier chunk of the same cluster
+/// at 10 sat/vB, is still the next victim, not an unrelated 20 sat/vB tx.
+#[test]
+fn spared_tail_trim_takes_its_lower_feerate_sibling() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let wu = spend_tx(OutPoint::null(), 0).weight().to_wu();
+    let parent = fan_out(ops[0], &[40_000, 40_000]);
+    let sibling = spend_tx(out_of(&parent, 0), 40_000 - fee_at_least(wu, 10_000));
+    let restored = spend_tx(out_of(&parent, 1), 40_000 - fee_at_least(wu, 5_000));
+    let other = spend_tx(ops[1], 100_000 - fee_at_least(wu, 20_000));
+    for tx in [&parent, &sibling, &other] {
+        mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+    }
+    mp.max_weight = mp.graph.total_weight() + restored.weight().to_wu() - 1;
+
+    mp.reaccept_already_admitted(&restored, None, &utxos, TIP_OK)
+        .expect("a restored conflict is not trimmed");
+    assert!(
+        mp.graph.contains(&restored.compute_txid()),
+        "restored stays"
+    );
+    assert!(
+        !mp.graph.contains(&sibling.compute_txid()),
+        "the lower-feerate sibling goes"
+    );
+    assert!(
+        mp.graph.contains(&other.compute_txid()),
+        "the 20 sat/vB tx stays"
+    );
+    assert!(
+        mp.graph.contains(&parent.compute_txid()),
+        "the parent stays"
+    );
+    assert!(mp.graph.total_weight() <= mp.max_weight, "within the cap");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A package parent that is the worst chunk on its own is not trimmed
+/// before its child arrives. Members go in untrimmed, then one trim with no
+/// member protected drops the lone tx the CPFP pair outbids.
+#[test]
+fn package_parent_is_not_trimmed_before_its_child() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let other = spend_tx(ops[1], 95_000);
+    let parent = spend_tx(ops[0], 99_000);
+    let child = spend_tx(out_of(&parent, 0), 79_000);
+    mp.accept_tx(&other, &utxos, TIP_OK).unwrap();
+    // Room for the pair only. The parent alone pays less than `other`.
+    mp.max_weight = parent.weight().to_wu() + child.weight().to_wu();
+    let kept = mp
+        .accept_package(&[parent.clone(), child.clone()], &utxos, TIP_OK)
+        .expect("the child pays for its parent");
+    assert_eq!(kept.len(), 2);
+    assert!(mp.graph.contains(&parent.compute_txid()), "parent stays");
+    assert!(mp.graph.contains(&child.compute_txid()), "child stays");
+    assert!(!mp.graph.contains(&other.compute_txid()), "outbid tx goes");
+    assert_eq!(kept[1].evicted, vec![other.compute_txid()]);
+    assert!(mp.graph.total_weight() <= mp.max_weight);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two members that spend one coin: the later one replaces the earlier, the
+/// package fails, and the rollback does not put the replaced member back.
+/// Only conflicts that were in the pool before the package return.
+#[test]
+fn package_rollback_does_not_restore_a_member_another_member_replaced() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let first = spend_tx(ops[0], 99_000);
+    let second = spend_tx(ops[0], 90_000);
+    let err = mp
+        .accept_package(&[first.clone(), second.clone()], &utxos, TIP_OK)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool full")),
+        "{err:?}"
+    );
+    assert!(
+        !mp.graph.contains(&first.compute_txid()),
+        "first not restored"
+    );
+    assert!(!mp.graph.contains(&second.compute_txid()));
+    assert_eq!(mp.live_count(), 0, "the pool was empty and stays empty");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A package the final trim reaches fails as a whole: the member left in is
+/// rolled back, and the pool is within the cap.
+#[test]
+fn package_member_trimmed_fails_the_package() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let other = spend_tx(ops[1], 50_000);
+    let parent = spend_tx(ops[0], 99_000);
+    let child = spend_tx(out_of(&parent, 0), 95_000);
+    mp.accept_tx(&other, &utxos, TIP_OK).unwrap();
+    // Room for `other` and one member. The pair pays less than `other`.
+    mp.max_weight = other.weight().to_wu() + parent.weight().to_wu();
+    let err = mp
+        .accept_package(&[parent.clone(), child.clone()], &utxos, TIP_OK)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("mempool full")),
+        "{err:?}"
+    );
+    assert!(mp.graph.contains(&other.compute_txid()), "better tx stays");
+    assert!(!mp.graph.contains(&parent.compute_txid()));
+    assert!(!mp.graph.contains(&child.compute_txid()));
+    assert!(mp.graph.total_weight() <= mp.max_weight);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Free-slot eviction. A session reaches it only when the slot table is
 /// at `MAX_SLOT_CAP` (1_048_576) and every row is live. The pin pretends
 /// the table is already there. Weight-budget eviction is the full-pool

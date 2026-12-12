@@ -2472,6 +2472,7 @@ impl MempoolHub {
             w
         };
         self.inv_sizes.lock().unwrap().remove(&removed);
+        self.reorg_servable.lock().unwrap().remove(&removed);
     }
 
     /// Next accept generation (for peer `inv_gen_floor` at register).
@@ -4527,10 +4528,7 @@ impl MempoolHub {
     /// Drop the package members and return the conflicts they replaced.
     /// Does not put those conflicts back.
     fn unlink_package_accepted(&self, accepted: &[AcceptResult]) -> Vec<Transaction> {
-        let victims: Vec<Transaction> = accepted
-            .iter()
-            .flat_map(|r| r.replaced_txs.iter().cloned())
-            .collect();
+        let victims = rbitcoin_mempool::ActiveMempool::package_rollback_victims(accepted);
         let mut gone: Vec<Txid> = accepted
             .iter()
             .flat_map(|r| r.evicted.iter().copied())
@@ -4677,6 +4675,7 @@ impl MempoolHub {
             .await?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = keep_secs;
+        prep.restoring = true;
         let hub = Arc::clone(self);
         let tx_c = Arc::new(tx.clone());
         let committed = crate::reactor::off_pool_budgeted(move || {
@@ -4724,6 +4723,7 @@ impl MempoolHub {
         prep.keep_mark = waive;
         // Keep the time the hub already holds, so disk and RAM agree.
         prep.keep_accept_secs = self.accept_time_txid(&prep.txid);
+        prep.restoring = true;
         let sample = self.sample_chain_coins(tx, utxo);
         let body = Arc::new(tx.clone());
         let committed = {
@@ -6992,8 +6992,21 @@ impl MempoolHub {
             }
         }
         self.evict_after_reorg();
-        for (tx, prevouts) in &admitted {
-            self.index_txid(tx.compute_txid(), tx, prevouts);
+        // Core `LimitMempoolSize` after the reorg: each tx was spared its own
+        // trim, so the pool is trimmed once with every tx in, parents and
+        // children together.
+        self.trim_over_budget();
+        let live: Vec<bool> = {
+            let g = self.lock_read();
+            admitted
+                .iter()
+                .map(|(tx, _)| g.graph.contains(&tx.compute_txid()))
+                .collect()
+        };
+        for ((tx, prevouts), live) in admitted.iter().zip(live) {
+            if live {
+                self.index_txid(tx.compute_txid(), tx, prevouts);
+            }
         }
         admitted.len()
     }
@@ -7016,7 +7029,10 @@ impl MempoolHub {
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
         };
-        let prep = self.admit_staged(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
+        let mut prep = self.admit_staged(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
+        // Its own trim spares it, so a low-feerate parent is still in when its
+        // child is staged. `reorg_reaccept` trims once after every tx.
+        prep.restoring = true;
         let sample = self.sample_chain_coins(tx, utxo);
         let body = Arc::new(tx.clone());
         let committed = {

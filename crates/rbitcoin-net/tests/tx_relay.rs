@@ -697,6 +697,42 @@ fn reorg_reaccept_then_unindex_drops_relay() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// A reorged low-feerate parent is the worst chunk on its own in a full
+/// pool. Its own trim spares it, so its child is staged with the parent in,
+/// and the one trim after the reorg drops the tx the CPFP pair outbids.
+#[test]
+fn reorg_reaccept_keeps_a_cpfp_parent_for_its_child() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let filler = spend_true(cbs[1], 50_000, heavy);
+    let parent = spend_true(cbs[2], 100, ScriptBuf::from_bytes(vec![0x51]));
+    let child = spend_vout(
+        OutPoint {
+            txid: parent.compute_txid(),
+            vout: 0,
+        },
+        parent.output[0].value.to_sat() - 200_000,
+    );
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), filler.weight().to_wu()).unwrap();
+    hub.set_relay_enabled(true);
+    hub.admit(&filler).expect("filler");
+    {
+        let mut g = hub.lock_write();
+        g.max_weight = g.graph.total_weight();
+    }
+    assert_eq!(hub.reorg_reaccept(&[parent.clone(), child.clone()]), 2);
+    assert!(hub.try_contains(&parent.compute_txid()), "parent stays");
+    assert!(hub.try_contains(&child.compute_txid()), "child stays");
+    assert!(
+        !hub.try_contains(&filler.compute_txid()),
+        "the trim after the reorg drops the outbid filler"
+    );
+    {
+        let g = hub.lock_read();
+        assert!(g.graph.total_weight() <= g.max_weight, "within the cap");
+    }
+}
 /// A tx put back by `reorg_reaccept` reports the sigop-adjusted weight, not
 /// its raw weight: 100 legacy CHECKSIG ops cost 400 sigops, which is 8,000 WU
 /// at the default 20 bytes per sigop.

@@ -375,18 +375,13 @@ impl TxGraph {
             return;
         };
         self.drop_cluster_index(rep);
-        let mut best: Option<(u64, Chunk)> = None;
-        for ch in c.chunks {
+        // Exact chunk feerates never rise along the linearization, so the
+        // last chunk is the cluster's worst, and Core evicts it. Its floored
+        // sat/kvB can still be above an earlier chunk's (vbytes round up), so
+        // a min over that rate can pick an earlier chunk and, through
+        // `unlink_tree`, evict every chunk after it too.
+        if let Some(ch) = c.chunks.into_iter().last() {
             let rate = ch.fee_rate_sat_per_kvb();
-            let take = match &best {
-                None => true,
-                Some((br, _)) => rate < *br,
-            };
-            if take {
-                best = Some((rate, ch));
-            }
-        }
-        if let Some((rate, ch)) = best {
             self.worst_rep_rate.insert(rep, rate);
             self.worst_chunks.insert((rate, rep), ch);
         }
