@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 11349,
-  "old_index": 9667,
-  "old_name": "crates/rbitcoin-net/src/peers.rs:1820:51: replace > with >= in LivePeer::take_ping_send",
+  "new_skip": 11628,
+  "old_index": 10010,
+  "old_name": "crates/rbitcoin-net/src/peers.rs:5143:25: replace < with > in PeerHub::maybe_select_hb",
   "new_cap_used": true,
-  "run_id": "48989454689",
-  "new_len": 19784,
-  "new_remaining": 8435,
-  "old_len": 24603,
-  "old_remaining": 23952,
-  "completed_new": 0,
-  "completed_old": 651
+  "run_id": "49118190649",
+  "new_len": 19919,
+  "new_remaining": 8291,
+  "old_len": 24582,
+  "old_remaining": 24217,
+  "completed_new": 279,
+  "completed_old": 365
 }
