@@ -1186,8 +1186,8 @@ pub struct AdmitSpec {
 /// Who admits through [`MempoolHub::accept_with_utxo`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptPath {
-    /// Relay or a local submit: trims, pairs or parks an orphan, records a
-    /// failure, and may evict a TRUC sibling.
+    /// Relay or a local submit: trims, pairs an orphan (parks it only when
+    /// relayed), records a failure, and may evict a TRUC sibling.
     Relay,
     /// A `submitpackage` member. The caller trims afterwards, and an orphan
     /// comes back instead of being paired or parked.
@@ -3941,6 +3941,11 @@ impl MempoolHub {
                         self.meter_accept_wall(us, true);
                         return Ok(r);
                     }
+                    if matches!(origin, TxOrigin::Local) {
+                        let us = t0.elapsed().as_micros() as u64;
+                        self.meter_accept_stages(lock_us, stages);
+                        return self.finish_accept_err(us, e);
+                    }
                     let parked = {
                         let mut g = self.lock_write();
                         if announcers.is_empty() {
@@ -5264,6 +5269,15 @@ impl MempoolHub {
                     .await;
                 }
                 Ok(None) => {}
+            }
+            if matches!(origin, TxOrigin::Local) {
+                let hub = Arc::clone(self);
+                return crate::reactor::off_pool(move || {
+                    let us = t0.elapsed().as_micros() as u64;
+                    hub.meter_accept_stages(lock_us, stages);
+                    hub.finish_accept_err(us, e)
+                })
+                .await;
             }
             let hub = Arc::clone(self);
             let tx_p = tx;

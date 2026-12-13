@@ -4443,6 +4443,42 @@ fn local_submit_admits_a_parked_tx_whose_parent_is_pooled() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Core `sendrawtransaction` forgets a tx whose input is missing. A refused
+/// local submit is not parked, so it never enters the pool once its parent
+/// arrives.
+#[test]
+fn a_refused_local_orphan_is_not_parked() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let dir = tmp();
+    let hub = Arc::new(MempoolHub::open(&dir, Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    let parent = spend_true(cbs[10], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    let child = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9980_0000);
+    let sibling = spend_vout(OutPoint::new(parent.compute_txid(), 0), 49_9970_0000);
+    let parked = |tx: &Transaction| {
+        hub.lock_read()
+            .orphanage
+            .contains_wtxid(&tx.compute_wtxid())
+    };
+
+    let err = block_on(hub.broadcast_local_async(child.clone(), None))
+        .expect_err("the parent is unknown");
+    assert_eq!(
+        BroadcastReject::of(&err).message,
+        "bad-txns-inputs-missingorspent"
+    );
+    hub.admit_from(&sibling, TxOrigin::Local)
+        .expect_err("the parent is unknown");
+    assert!(!parked(&child), "broadcast_local_async parked the child");
+    assert!(!parked(&sibling), "a sync local admit parked the child");
+
+    hub.admit_from(&parent, TxOrigin::Relay(Some(4)))
+        .expect("the parent pays for itself");
+    assert!(!hub.try_contains(&child.compute_txid()));
+    assert!(!hub.try_contains(&sibling.compute_txid()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Core `MempoolAcceptedTx`: a relay admit erases the parked copy of the
 /// same wtxid, with the peer weight it held.
 #[test]
