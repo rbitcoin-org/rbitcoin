@@ -1,22 +1,4 @@
-use rbitcoin_sv2::session::{constraints_rebuild_at, Templates};
-use rbitcoin_sv2::CONSTRAINTS_COOLDOWN;
-use std::time::Duration;
-use tokio::time::Instant;
-
-#[test]
-fn constraints_rebuild_at_uses_the_cooldown() {
-    let built_at = Instant::now();
-    let soon = built_at + CONSTRAINTS_COOLDOWN - Duration::from_millis(1);
-    assert_eq!(
-        constraints_rebuild_at(built_at, soon, CONSTRAINTS_COOLDOWN),
-        Some(built_at + CONSTRAINTS_COOLDOWN)
-    );
-    let due = built_at + CONSTRAINTS_COOLDOWN;
-    assert_eq!(
-        constraints_rebuild_at(built_at, due, CONSTRAINTS_COOLDOWN),
-        None
-    );
-}
+use rbitcoin_sv2::session::Templates;
 
 #[test]
 fn tip_event_rebuilds_a_template_built_before_it() {

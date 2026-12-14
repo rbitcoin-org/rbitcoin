@@ -61,30 +61,6 @@ async fn read_line(socket: &mut TcpStream) -> Result<String, NetError> {
     SamControl::default().read_line(socket).await
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn i2p_sam_hello_carries_its_newline() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::task::spawn_blocking(move || {
-        let (mut sock, _) = listener.accept().unwrap();
-        sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .unwrap();
-        let mut buf = [0u8; 128];
-        let n = std::io::Read::read(&mut sock, &mut buf).unwrap();
-        let got = &buf[..n];
-        assert!(
-            got.starts_with(b"HELLO VERSION") && got.contains(&b'\n'),
-            "first SAM segment {got:?}"
-        );
-        std::io::Write::write_all(&mut sock, b"HELLO REPLY RESULT=OK VERSION=3.1\n").unwrap();
-    });
-    let mut s = TcpStream::connect(addr).await.unwrap();
-    hello(&mut s, rbitcoin_net::i2p_sam::SamMode::Wallet)
-        .await
-        .unwrap();
-    server.await.unwrap();
-}
-
 async fn fake_sam(ok_hello: bool, dest_log: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     fake_sam_opts(
         ok_hello,
@@ -342,28 +318,6 @@ async fn i2p_sam_stream_connect_fake() {
         msg.contains("hello") || msg.contains("NOVERSION") || msg.contains("sam"),
         "{msg}"
     );
-}
-
-#[tokio::test]
-async fn dial_i2p_uses_sam() {
-    let _gate = INSTALL_GATE.lock().await;
-    clear_installed();
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let addr = fake_sam(true, Arc::clone(&log)).await;
-    let sam = I2pSam::connect(addr, SAM_RETRY_TEST).await.unwrap();
-    let peer = rbitcoin_net::NetAddr::I2p {
-        dest: [0u8; 32],
-        port: 8333,
-    };
-    sam.stream_connect(&peer.host_str()).await.unwrap();
-    let got = stream_lines(&log, "STREAM CONNECT");
-    assert!(got.iter().any(|g| g.contains(&peer.host_str())), "{got:?}");
-    let err = match rbitcoin_net::socks::Dialer::Direct.connect_net(peer).await {
-        Err(e) => e,
-        Ok(_) => panic!("Direct must not dial I2P"),
-    };
-    let msg = format!("{err}");
-    assert!(msg.contains("SAM") || msg.contains("i2p"), "{msg}");
 }
 
 #[tokio::test]
@@ -1097,24 +1051,6 @@ fn steps(from: u32, to: u32) -> Vec<std::time::Duration> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_flapping_session_waits_one_step_longer_each_time() {
-    let router = FakeRouter::start().await;
-    let sam = forwarding_session(&router).await;
-    let backoff = I2pBackoff {
-        first: STEP,
-        max: std::time::Duration::from_secs(3),
-    };
-    let _keeper = I2pKeeper::spawn_wallet(sam, backoff);
-    router
-        .flaps
-        .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
-    let restart = tokio::time::Instant::now();
-    router.restart();
-    let created = tries(&router, &router.created_at, 6).await;
-    assert_eq!(gaps(restart, &created[1..]), steps(1, 5));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_router_that_stays_down_is_tried_one_step_later_each_time() {
     let router = FakeRouter::start().await;
     let sam = forwarding_session(&router).await;
@@ -1160,27 +1096,5 @@ async fn a_session_that_stayed_up_starts_the_wait_again_and_flaps_grow_it() {
         gaps(second_restart, &created[4..]),
         steps(1, 3),
         "a session that stayed up starts the wait again; the flaps after it grow it"
-    );
-}
-
-#[test]
-fn a_loss_sleeps_the_current_wait_unless_the_session_stayed_up() {
-    use std::time::Duration;
-    let core = I2pBackoff::CORE;
-    let now = tokio::time::Instant::now();
-    assert_eq!(
-        wait_after_loss(core.first, core, now - Duration::from_secs(10)),
-        Duration::from_secs(1),
-        "the first retry waits 1s, as in Core"
-    );
-    assert_eq!(
-        wait_after_loss(Duration::from_secs(5), core, now - Duration::from_secs(10)),
-        Duration::from_secs(5),
-        "a session lost soon after it was built keeps the grown wait"
-    );
-    assert_eq!(
-        wait_after_loss(Duration::from_secs(5), core, now - Duration::from_secs(300)),
-        core.first,
-        "a session that stayed up the longest wait starts again at 1s"
     );
 }

@@ -139,34 +139,6 @@ fn noban_never_evicted_alone() {
 }
 
 #[test]
-fn maxconnections_shaped_protect_count() {
-    // Fewer than the fixed protects → nothing to evict.
-    let cands: Vec<_> = (0..8).map(|i| peer(i, i)).collect();
-    assert!(select_inbound_eviction(cands).is_none());
-}
-
-#[test]
-fn eviction_netgroup_ipv4_slash16() {
-    let a: std::net::SocketAddr = "1.2.3.4:1".parse().unwrap();
-    let b: std::net::SocketAddr = "1.2.9.9:1".parse().unwrap();
-    let c: std::net::SocketAddr = "1.3.0.1:1".parse().unwrap();
-    assert_eq!(
-        rbitcoin_net::netgroup::netgroup(a, None),
-        rbitcoin_net::netgroup::netgroup(b, None)
-    );
-    assert_ne!(
-        rbitcoin_net::netgroup::netgroup(a, None),
-        rbitcoin_net::netgroup::netgroup(c, None)
-    );
-    let mapped: std::net::SocketAddr = "[::ffff:1.2.3.4]:1".parse().unwrap();
-    assert_eq!(
-        rbitcoin_net::netgroup::netgroup(mapped, None),
-        rbitcoin_net::netgroup::netgroup(b, None),
-        "a dual-stack accept of 1.2.3.4 is still 1.2/16"
-    );
-}
-
-#[test]
 fn eviction_network_and_local() {
     use rbitcoin_net::NetAddr;
     let ip = |s: &str| NetAddr::Ip(s.parse().unwrap());

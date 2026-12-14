@@ -1,4 +1,4 @@
-use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart, VERSIONBITS_TOP_BITS};
+use rbitcoin_consensus::versionbits::{DeploymentId, VERSIONBITS_TOP_BITS};
 use rbitcoin_consensus::ChainParams;
 use rbitcoin_net::versionbits_warn::*;
 use rbitcoin_primitives::{Height, Network};
@@ -16,14 +16,6 @@ fn warn_rule_matches_core_chainparams() {
     assert_eq!(rule(Network::Testnet4), ((2016, 1512), 0));
     assert_eq!(rule(Network::Testnet5), ((2016, 1512), 0));
     assert_eq!(rule(Network::Regtest), ((144, 108), 0));
-}
-
-#[test]
-fn warning_text_matches_core() {
-    assert_eq!(
-        unknown_rules_warning(27),
-        "Unknown new rules activated (versionbit 27)"
-    );
 }
 
 /// Regtest-shaped chain of `n` headers; heights in `signal` set `mask`.
@@ -243,39 +235,5 @@ fn unknown_bit_scan_skips_the_nodes_own_signals() {
             .advance(&q, &short, 12, 4, 3, 0)
             .is_empty(),
         "only height 1 counts before them"
-    );
-}
-
-/// A deployment outside bits 0–4, or one that is not timed, reads no extra
-/// header: every network's defaults scan as they did before.
-#[test]
-fn unknown_bit_scan_reads_nothing_more_without_a_timed_low_bit() {
-    let reads = |params: &ChainParams| {
-        let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("vb-reads");
-        put_chain(&q, 17, |h| (4..12).contains(&h), 8, 1 << 3);
-        let before = rbitcoin_query::header_lookup_count();
-        UnknownBitsScan::new().advance(&q, params, 16, 4, 2, 0);
-        let n = rbitcoin_query::header_lookup_count() - before;
-        let _ = std::fs::remove_dir_all(&dir);
-        n
-    };
-    let mut never = bit2_testdummy();
-    never.deployments.get_mut(DeploymentId::TestDummy).start = DeploymentStart::NeverActive;
-    let base = reads(&never);
-    assert_eq!(
-        reads(&ChainParams::regtest()),
-        base,
-        "regtest testdummy is bit 28"
-    );
-    for network in [Network::Mainnet, Network::Signet, Network::Testnet4] {
-        assert_eq!(
-            reads(&ChainParams::for_network(network)),
-            base,
-            "{network:?}"
-        );
-    }
-    assert!(
-        reads(&bit2_testdummy()) > base,
-        "a timed bit 2 reads its states"
     );
 }

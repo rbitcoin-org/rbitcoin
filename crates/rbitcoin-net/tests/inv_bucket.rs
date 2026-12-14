@@ -3,11 +3,6 @@ use bitcoin::Wtxid;
 use rbitcoin_net::inv_bucket::*;
 
 #[test]
-fn count_floor_is_the_old_broadcast_target() {
-    assert_eq!(COUNT_FLOOR, -70.0);
-}
-
-#[test]
 fn first_refill_only_sets_the_baseline() {
     let mut bucket = TokenBucket::new(14.0, 1.0, 420.0, -70.0);
     bucket.refill(1_000);

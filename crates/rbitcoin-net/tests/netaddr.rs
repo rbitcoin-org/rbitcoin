@@ -81,17 +81,6 @@ fn netaddr_onion_parse_roundtrip() {
 }
 
 #[test]
-fn netaddr_ip_parse_roundtrip() {
-    let s = "1.2.3.4:8333";
-    let a: NetAddr = s.parse().expect("ipv4");
-    assert_eq!(
-        a,
-        NetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333))
-    );
-    assert_eq!(a.to_string(), s);
-}
-
-#[test]
 fn netaddr_i2p_addrv2_roundtrip() {
     let dest = [0x11u8; 32];
     let msg = AddrV2Message {

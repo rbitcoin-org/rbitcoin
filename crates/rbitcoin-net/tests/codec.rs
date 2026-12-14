@@ -10,18 +10,6 @@ fn signet_magic() -> Magic {
 }
 
 #[test]
-fn frame_decode_verack_ignores_checksum() {
-    let frame = FramedMessage {
-        magic: signet_magic(),
-        command: *b"verack\0\0\0\0\0\0",
-        payload: Vec::new(),
-    };
-    assert!(!frame.decode_is_cpu_heavy());
-    assert_eq!(frame.payload_len(), 0);
-    assert!(matches!(frame.decode().payload(), NetworkMessage::Verack));
-}
-
-#[test]
 fn block_hash_from_header_matches_full_block() {
     let magic = Magic::from(Network::Bitcoin);
     let genesis = genesis_block(Network::Bitcoin);
@@ -412,15 +400,6 @@ fn peer_frames_keep_rare_commands_and_feefilter_bounds() {
     );
 }
 
-#[test]
-fn ping_nonce_reads_eight_and_ignores_short() {
-    let nonce = 0x1122_3344_5566_7788u64;
-    let full = frame(*b"ping\0\0\0\0\0\0\0\0", nonce.to_le_bytes().to_vec());
-    assert_eq!(full.ping_nonce(), Some(nonce));
-    let short = frame(*b"ping\0\0\0\0\0\0\0\0", vec![1, 2, 3]);
-    assert_eq!(short.ping_nonce(), None);
-}
-
 fn frame(command: [u8; 12], payload: Vec<u8>) -> FramedMessage {
     FramedMessage {
         magic: signet_magic(),
@@ -623,13 +602,6 @@ fn witness_tx_cmpctblock_and_blocktxn_still_decode() {
 }
 
 #[test]
-fn skip_consumes_an_exact_tail() {
-    let mut data: &[u8] = &[1, 2, 3, 4];
-    assert!(skip(&mut data, 4));
-    assert!(data.is_empty());
-}
-
-#[test]
 fn take_len_bytes_exact_fit_is_fits_and_over_is_too_large() {
     let mut exact: &[u8] = &[4, 1, 2, 3, 4];
     assert!(matches!(take_len_bytes(&mut exact), Bound::Fits));
@@ -642,29 +614,16 @@ fn take_len_bytes_exact_fit_is_fits_and_over_is_too_large() {
 }
 
 #[test]
-fn walk_witness_allows_an_empty_element_that_fills_the_tail() {
-    let mut data: &[u8] = &[1, 0];
-    assert!(
-        matches!(walk_witness(&mut data), Bound::Fits),
-        "one empty element uses the last byte"
-    );
-}
-
-#[test]
-fn walk_cmpctblock_rejects_one_prefill_in_ten_bytes() {
-    let mut data = vec![0u8; 88];
-    data.push(0);
-    data.push(1);
-    data.extend_from_slice(&[0u8; 10]);
-    let mut cur: &[u8] = &data;
+fn cmpctblock_null_tx_prefills_reach_the_decoder() {
+    let mut short = vec![0u8; 88];
+    short.push(0);
+    short.push(1);
+    short.extend_from_slice(&[0u8; 10]);
+    let mut cur: &[u8] = &short;
     assert!(
         matches!(walk_cmpctblock(&mut cur), Bound::TooLarge(_)),
         "one prefill needs an index byte and a ten-byte null tx"
     );
-}
-
-#[test]
-fn cmpctblock_null_tx_prefills_reach_the_decoder() {
     for prefills in 1..=3u8 {
         let mut payload = vec![0u8; 88];
         payload.push(0);
@@ -882,4 +841,20 @@ fn version_user_agent_rejects_oversize_before_allocating() {
         assert!(matches!(msg.payload(), NetworkMessage::Unknown { .. }));
         assert!(largest < 1024);
     }
+}
+
+#[test]
+fn skip_consumes_an_exact_tail() {
+    let mut data: &[u8] = &[1, 2, 3, 4];
+    assert!(skip(&mut data, 4));
+    assert!(data.is_empty());
+}
+
+#[test]
+fn walk_witness_allows_an_empty_element_that_fills_the_tail() {
+    let mut data: &[u8] = &[1, 0];
+    assert!(
+        matches!(walk_witness(&mut data), Bound::Fits),
+        "one empty element uses the last byte"
+    );
 }

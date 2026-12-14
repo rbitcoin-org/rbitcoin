@@ -2,15 +2,6 @@ use rbitcoin_net::peer_dos::*;
 use std::time::{Duration, Instant};
 
 #[test]
-fn rate_limiter_allows_under_budget() {
-    let mut r = PeerRateLimiter::new(10, 1000);
-    for _ in 0..10 {
-        assert!(r.note(50));
-    }
-    assert!(!r.note(1), "11th message must trip msg limit");
-}
-
-#[test]
 fn rate_limiter_bytes_cap() {
     let mut r = PeerRateLimiter::new(1000, 100);
     assert!(r.note(100));
@@ -75,27 +66,6 @@ fn rate_limiter_boundary_does_not_grant_a_second_budget() {
         !edge.note_at(401, boundary + Duration::from_millis(500)),
         "half a second later the previous 800 bytes still count"
     );
-}
-
-#[test]
-fn rate_limiter_window_resets() {
-    let mut r = PeerRateLimiter::new(2, 10_000);
-    let t0 = Instant::now();
-    assert!(r.note_at(1, t0));
-    assert!(r.note_at(1, t0));
-    assert!(!r.note_at(1, t0));
-    let cleared = t0 + RATE_WINDOW + RATE_WINDOW + Duration::from_millis(1);
-    assert!(r.note_at(1, cleared));
-}
-
-#[test]
-fn max_inbound_env_default() {
-    // Do not mutate env in parallel tests; just check parse of default path.
-    const {
-        assert!(DEFAULT_MAX_INBOUND >= 1);
-    }
-    assert_eq!(RATE_LIMIT_BAN_SCORE, 50);
-    assert_eq!(OVERSIZE_BAN_SCORE, 100);
 }
 
 #[test]

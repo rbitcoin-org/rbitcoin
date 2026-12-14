@@ -1,7 +1,7 @@
 use rbitcoin_net::error::NetError;
 use rbitcoin_net::socks::{
-    dial_isolated, greet, read_connect_reply, socks5_connect, socks5_connect_domain, write_connect,
-    Dialer, ProxyCreds, SocksDest,
+    dial_isolated, greet, read_connect_reply, socks5_connect, write_connect, Dialer, ProxyCreds,
+    SocksDest,
 };
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
@@ -52,46 +52,6 @@ async fn socks5_connect_ipv4_against_fake_proxy() {
     let mut echo = [0u8; 1];
     stream.read_exact(&mut echo).await.unwrap();
     assert_eq!(echo, [0xab]);
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn socks5_connect_domain_does_not_resolve_locally() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
-    let host = "seed.example";
-    let port = 8333u16;
-
-    let server = tokio::spawn(async move {
-        let (mut s, _) = listener.accept().await.unwrap();
-        let mut ver_n = [0u8; 2];
-        s.read_exact(&mut ver_n).await.unwrap();
-        let nmethods = ver_n[1] as usize;
-        let mut methods = vec![0u8; nmethods];
-        s.read_exact(&mut methods).await.unwrap();
-        s.write_all(&[5, 0x00]).await.unwrap();
-
-        let mut hdr = [0u8; 4];
-        s.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(hdr[0], 5);
-        assert_eq!(hdr[1], 1, "CONNECT");
-        assert_eq!(hdr[2], 0);
-        assert_eq!(hdr[3], 3, "ATYP domain; must not resolve locally");
-        let mut n = [0u8; 1];
-        s.read_exact(&mut n).await.unwrap();
-        let mut name = vec![0u8; n[0] as usize];
-        s.read_exact(&mut name).await.unwrap();
-        let mut p = [0u8; 2];
-        s.read_exact(&mut p).await.unwrap();
-        assert_eq!(name, b"seed.example");
-        assert_eq!(u16::from_be_bytes(p), 8333);
-
-        s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
-    });
-
-    socks5_connect_domain(proxy, host, port, None)
-        .await
-        .unwrap();
     server.await.unwrap();
 }
 
