@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
   "new_skip": 11999,
-  "old_index": 10757,
-  "old_name": "crates/rbitcoin-net/src/tx_relay.rs:6671:9: replace MempoolHub::orphan_stats -> (usize, u64) with (1, 1)",
+  "old_index": 11729,
+  "old_name": "crates/rbitcoin-node/src/lock.rs:30:5: replace lock_busy_msg -> String with String::new()",
   "new_cap_used": true,
   "run_id": "49315163210",
   "new_len": 20003,
   "new_remaining": 8004,
   "old_len": 24548,
-  "old_remaining": 24249,
-  "completed_new": 371,
-  "completed_old": 299
+  "old_remaining": 23576,
+  "completed_new": 0,
+  "completed_old": 972
 }

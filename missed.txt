@@ -5766,3 +5766,18 @@ MISSED   crates/rbitcoin-net/src/tx_relay.rs:6459:22: replace / with % in Mempoo
 MISSED   crates/rbitcoin-net/src/tx_relay.rs:6459:22: replace / with * in MempoolHub::index_accepted_package in 4s build + 18s test
 MISSED   crates/rbitcoin-net/src/tx_relay.rs:6560:20: replace > with == in MempoolHub::commit_generated_txids in 4s build + 19s test
 MISSED   crates/rbitcoin-net/src/tx_relay.rs:6661:11: replace + with * in MempoolHub::remove_for_block_spent in 4s build + 18s test
+# 49315163210 2 ba018abf12f2974e206aa0bb8ac35972d9d4daa3
+MISSED   crates/rbitcoin-net/src/tx_relay.rs:7673:34: replace == with != in MempoolHub::try_cmpct_avail in 9s build + 52s test
+MISSED   crates/rbitcoin-net/src/tx_relay.rs:8941:25: replace > with == in MempoolHub::push_confirm_memory in 91s build + 52s test
+MISSED   crates/rbitcoin-net/src/tx_relay.rs:8941:25: replace > with >= in MempoolHub::push_confirm_memory in 8s build + 52s test
+MISSED   crates/rbitcoin-node/src/cli.rs:168:16: delete ! in apply_operator_kvs in 3s build + 23s test
+MISSED   crates/rbitcoin-node/src/cli.rs:288:23: delete ! in cli_main in 3s build + 23s test
+MISSED   crates/rbitcoin-node/src/cli.rs:303:13: replace > with == in cli_main in 3s build + 24s test
+MISSED   crates/rbitcoin-node/src/cli.rs:649:9: delete match arm crate::error::NodeError::FutureTip | crate::error::NodeError::Init(_) in print_run_err in 3s build + 23s test
+MISSED   crates/rbitcoin-node/src/cli.rs:650:9: delete match arm crate::error::NodeError::Locked(_) in print_run_err in 3s build + 23s test
+MISSED   crates/rbitcoin-node/src/config.rs:52:19: replace > with >= in parse_btc_to_sat in 116s build + 23s test
+MISSED   crates/rbitcoin-node/src/config.rs:1452:32: delete ! in NodeConfig::ensure_datadir in 3s build + 24s test
+MISSED   crates/rbitcoin-node/src/config.rs:2211:22: replace < with == in NodeConfig::apply_kv in 3s build + 24s test
+MISSED   crates/rbitcoin-node/src/health.rs:239:9: replace <impl Drop for HealthHandle>::drop with () in 116s build + 24s test
+MISSED   crates/rbitcoin-node/src/health.rs:252:8: delete ! in run_health in 3s build + 23s test
+MISSED   crates/rbitcoin-node/src/inhibit.rs:71:9: replace <impl Drop for SuspendInhibit>::drop with () in 120s build + 24s test
