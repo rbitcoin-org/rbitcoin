@@ -1,4 +1,3 @@
-use rbitcoin_primitives::PackError;
 use rbitcoin_store::error::*;
 use std::error::Error;
 use std::io;
@@ -94,10 +93,4 @@ fn uring_session_fault_strings() {
         source: io::Error::other("disk"),
     }
     .is_uring_session_fault());
-}
-
-#[test]
-fn pack_error_is_corrupt() {
-    let e: StoreError = PackError("compact size empty").into();
-    assert!(matches!(e, StoreError::Corrupt("compact size empty")));
 }

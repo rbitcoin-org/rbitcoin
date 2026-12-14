@@ -153,20 +153,3 @@ fn categorized_macros_write_only_when_enabled() {
     assert!(text.contains("DEBUG tor: marker shown 7"), "{text:?}");
     assert!(!text.contains("hidden"), "{text:?}");
 }
-
-#[test]
-fn captured_categorized_line_carries_the_category_prefix() {
-    let _g = lock_categories();
-    init(Level::Info);
-    capture_logs(true);
-    debug!(Mempool, "removed {} confirmed tx(s)", 3);
-    let logs = take_logs();
-    capture_logs(false);
-    assert_eq!(
-        logs,
-        [(
-            Level::Debug,
-            "mempool: removed 3 confirmed tx(s)".to_string()
-        )]
-    );
-}

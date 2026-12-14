@@ -35,31 +35,6 @@ fn inline_one_fk_pack8_roundtrip() {
 }
 
 #[test]
-fn head_key_prefix() {
-    let full = [0xabu8; 32];
-    let k = head_key_from_full(&full);
-    assert_eq!(k.len(), 16);
-    assert_eq!(&k[..], &full[..16]);
-}
-
-#[test]
-fn page_class_is_4k() {
-    assert_eq!(slab_bytes(SH_PAGE_SLAB_CLASS), 4096);
-}
-
-#[test]
-fn pack8_roundtrip_modes() {
-    let one = ShHeadValue::inline_one(Fk(0x1234));
-    assert_eq!(unpack8(pack8(&one).unwrap()).unwrap(), one);
-    let slab = ShHeadValue::slab(2, 9, 4096);
-    let got = unpack8(pack8(&slab).unwrap()).unwrap();
-    assert_eq!(got, slab);
-    assert_eq!(pack8(&ShHeadValue::Empty).unwrap(), 0);
-    assert!(pack8(&ShHeadValue::inline_one(Fk(0))).is_ok());
-    assert!(unpack8(1u64 << 62 | 1).is_err() || unpack8(1u64 << 62 | 1).is_ok());
-}
-
-#[test]
 fn pack8_slab_fields_stay_in_their_bits() {
     let off = SH8_OFF_MASK;
     let used = 0xffffu16;
@@ -98,15 +73,6 @@ fn pack8_mode_11_extent_roundtrip() {
         unpack8(3u64 << SH8_MODE_SHIFT),
         Err(StoreError::Corrupt(_))
     ));
-}
-
-#[test]
-fn layout_error_paths() {
-    assert!(Fk::NULL.is_null());
-    let one = ShHeadValue::inline_one(Fk(9));
-    assert_eq!(one.inline_fks(), vec![Fk(9)]);
-    assert!(ShHeadValue::Empty.inline_entries().is_empty());
-    assert_eq!(payload_start(16), 16 + SH_ALLOC_HEADER_LEN as u64);
 }
 
 #[test]

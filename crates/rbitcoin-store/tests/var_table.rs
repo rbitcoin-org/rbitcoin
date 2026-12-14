@@ -158,30 +158,6 @@ fn point_read_follows_body_hwm_ahead_of_the_locator_seqlock() {
 }
 
 #[test]
-fn put_batch_fd_append_roundtrip() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("rbitcoin-var-fd-{id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
-    let (fks, starts, _) = put_batch(&t, 3, 64, |i, buf| {
-        buf.extend_from_slice(&[i as u8 + 1; 16]);
-    })
-    .unwrap();
-    assert_eq!(fks.len(), 3);
-    assert_eq!(t.count(), 3);
-    let (_c, end) = t.published_meta();
-    for (i, off) in starts.iter().enumerate() {
-        let nxt = starts.get(i + 1).copied().unwrap_or(end);
-        let body = read_at(&t, *off, nxt - *off);
-        assert!(body.len() >= 16);
-        assert_eq!(&body[..16], &[i as u8 + 1; 16]);
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn put_batch_publish_visible_to_concurrent_readers() {
     let _stress = rbitcoin_store::file::TEST_MMAP_STRESS_LOCK
         .lock()

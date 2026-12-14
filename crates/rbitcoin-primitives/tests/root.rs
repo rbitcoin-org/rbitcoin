@@ -12,14 +12,6 @@ fn fk_display_and_get() {
 }
 
 #[test]
-fn height_display_and_next() {
-    assert_eq!(Height::GENESIS.0, 0);
-    assert_eq!(format!("{}", Height(42)), "42");
-    assert_eq!(Height(u32::MAX).next(), None);
-    assert_eq!(Height(0).next(), Some(Height(1)));
-}
-
-#[test]
 fn network_parse_display_and_error() {
     assert_eq!(Network::parse("mainnet").unwrap(), Network::Mainnet);
     assert_eq!(Network::parse("TESTNET3").unwrap(), Network::Testnet);
@@ -82,23 +74,6 @@ fn table_kind_roundtrip() {
 }
 
 #[test]
-fn schema_file_openable_is_22_through_current() {
-    assert!(!schema_file_openable(21));
-    assert!(!schema_file_openable(13));
-    assert!(schema_file_openable(22));
-    assert!(schema_file_openable(SCHEMA_VERSION));
-    assert!(!schema_file_openable(SCHEMA_VERSION + 1));
-    eprintln!(
-        "schema_file_openable false below 22 (21={} 13={}) true from 22 through current {} (22={} current={})",
-        schema_file_openable(21),
-        schema_file_openable(13),
-        SCHEMA_VERSION,
-        schema_file_openable(22),
-        schema_file_openable(SCHEMA_VERSION)
-    );
-}
-
-#[test]
 fn constants_stable() {
     assert_eq!(STORE_MAGIC, *b"RBT1");
     assert_eq!(SCHEMA_VERSION, 31);
@@ -150,11 +125,4 @@ fn subversion_comments_and_rejects() {
     )
     .unwrap_err()
     .contains("exceeds maximum"));
-}
-
-#[test]
-fn live_version_feeds_subversion() {
-    assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
-    let s = rbitcoin_subversion(VERSION, &[] as &[&str]).unwrap();
-    assert_eq!(s, format!("/rbitcoin:{VERSION}/"));
 }

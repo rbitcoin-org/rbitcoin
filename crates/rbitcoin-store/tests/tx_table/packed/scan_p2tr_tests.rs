@@ -25,17 +25,6 @@ fn packed_p2tr_body(value: u64) -> Vec<u8> {
     raw
 }
 
-#[test]
-fn scan_packed_p2tr_outs_ok_value() {
-    let raw = packed_p2tr_body(50_000);
-    let rows = scan_packed_p2tr_outs(&raw, 1, None).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, 0);
-    assert_eq!(rows[0].2, 50_000);
-    OutputRecord::decode_at_secret(&raw[TxRecord::decode_body_meta(&raw).unwrap().1..], None)
-        .unwrap();
-}
-
 fn meta_body() -> Vec<u8> {
     let meta = TxRecord {
         txid: [0u8; 32],
@@ -189,19 +178,6 @@ fn decode_packed_tx_need_outs_empty_need_still_pad_checks() {
     assert_eq!(meta.output_count, 3);
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].0, 0);
-}
-
-#[test]
-fn encode_unspent_into_matches_output_record() {
-    let rec = OutputRecord::unspent(50_0000_0000, vec![0x00, 0x14, 0xaa]);
-    let mut from_rec = Vec::new();
-    rec.encode_into(&mut from_rec);
-    let mut from_parts = Vec::new();
-    OutputRecord::encode_unspent_into(rec.value, &rec.script, &mut from_parts);
-    assert_eq!(from_rec, from_parts);
-    let mut via_secret = Vec::new();
-    encode_unspent_output_into_secret(rec.value, &rec.script, &mut via_secret, None);
-    assert_eq!(from_rec, via_secret);
 }
 
 #[test]

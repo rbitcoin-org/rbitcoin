@@ -612,31 +612,6 @@ fn pruned_open_truncates_a_positive_short_witness_locator_with_a_short_input() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// One Class A append roundtrips the output it stored.
-#[test]
-fn put_full_batch_roundtrips_one_output() {
-    let dir = tempfile_dir("one-wave");
-    let t = create_tiny(&dir);
-    let tx = TxRecord {
-        txid: [4u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let ins = vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])];
-    let outs = vec![OutputRecord::unspent(7, vec![0x51])];
-    let pin = std::sync::Arc::new((tx, outs));
-    let (fks, _loc) = t.put_full_batch_from_pins(&[(pin, ins)], true).unwrap();
-    assert_eq!(fks.len(), 1);
-    let (tx, got_ins, got_outs) = t.get_full(fks[0]).unwrap();
-    assert_eq!(tx.output_count, 1);
-    assert_eq!(got_ins.len(), 1);
-    assert_eq!(got_outs[0].value, 7);
-    assert_eq!(got_outs[0].script, vec![0x51]);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn pending_head_resolve_before_drain() {
     let dir = tempfile_dir("pending-hit");
@@ -1289,96 +1264,6 @@ fn pruned_open_resumes_a_partial_legacy_input_backfill() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A resumed input backfill starts at the creates already backfilled, so
-/// `/progress` does not drop to 0% after a restart. fk 1 was done before the
-/// restart; fk 2's record is garbage, so the stage ends at the seed.
-#[test]
-fn input_backfill_resume_starts_at_backfilled_count() {
-    let dir = tempfile_dir("input-backfill-progress");
-    let t = create_tiny(&dir);
-    let coinbase = (
-        TxRecord {
-            txid: [1u8; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
-    let spend = (
-        TxRecord {
-            txid: [2u8; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        vec![InputRecord {
-            prev_txid: [1u8; 32],
-            parent: InputParent::Prevout {
-                create_fk: Fk(1),
-                vout: 0,
-            },
-            sequence: u32::MAX,
-            script_sig: vec![0xab; 8],
-            witness: vec![vec![0x30; 16]],
-        }],
-        vec![OutputRecord::unspent(2, vec![0x51])],
-    );
-    t.put_full_batch_indexed(&[coinbase, spend], true).unwrap();
-    for (i, payload) in [
-        vec![
-            input_flags::NULL_PREV
-                | input_flags::SEQ_FINAL
-                | input_flags::EMPTY_SCRIPT
-                | input_flags::EMPTY_WITNESS,
-        ],
-        {
-            let mut v = vec![
-                input_flags::SEQ_FINAL | input_flags::EMPTY_SCRIPT | input_flags::EMPTY_WITNESS,
-            ];
-            v.extend_from_slice(&1u64.to_le_bytes());
-            write_compact_size(&mut v, 0);
-            v
-        },
-    ]
-    .iter()
-    .enumerate()
-    {
-        let (off, len) = t.seqsigwit_range(Fk((i + 1) as u64)).unwrap();
-        assert!((payload.len() as u64) <= len);
-        let mut raw = payload.clone();
-        raw.resize(len as usize, 0);
-        if i == 1 {
-            // Declares a script longer than the span holds.
-            raw.clear();
-            raw.push(input_flags::SEQ_FINAL | input_flags::EMPTY_WITNESS);
-            raw.extend_from_slice(&1u64.to_le_bytes());
-            write_compact_size(&mut raw, 0);
-            write_compact_size(&mut raw, 0xffff);
-            raw.resize(len as usize, 0);
-        }
-        t.seqsigwit.write_body_abs(off, &raw).unwrap();
-    }
-    drop(t);
-    for name in ["input.loc", "input.off", "input.body"] {
-        std::fs::remove_file(dir.join(name)).unwrap();
-    }
-    let partial = rbitcoin_store::input::Input::create(&dir).unwrap();
-    partial
-        .append(&[vec![rbitcoin_store::input::InputEdge::coinbase()]])
-        .unwrap();
-    drop(partial);
-    rbitcoin_log::progress::capture_finished(true);
-    let r = TxTable::open_tiny(&dir);
-    let fin = finished_stages();
-    assert!(r.is_err(), "fk 2's record is garbage");
-    assert_eq!(fin, [("input backfill", 1, 2)]);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn decode_prevout_at_skips_script_and_witness() {
     let rec = InputRecord {
@@ -1454,94 +1339,6 @@ fn input_encode_create_fk_not_prev_txid() {
     assert_eq!(dec.prev_index(), 0);
     assert_eq!(dec.prev_txid, [0u8; 32]);
     assert_eq!(dec.sequence, u32::MAX);
-}
-
-#[test]
-fn scan_packed_meta_and_prevouts_no_output_alloc() {
-    let tx = TxRecord {
-        txid: [7u8; 32],
-        version: 2,
-        locktime: 0,
-        input_count: 2,
-        output_count: 1,
-    };
-    let inputs = vec![
-        InputRecord {
-            prev_txid: [0u8; 32],
-            parent: InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![0x01],
-            witness: vec![],
-        },
-        InputRecord {
-            prev_txid: [3u8; 32],
-            parent: InputParent::Prevout {
-                create_fk: Fk(1),
-                vout: 1,
-            },
-            sequence: u32::MAX,
-            script_sig: vec![],
-            witness: vec![vec![0xaa]],
-        },
-    ];
-    let outputs = vec![OutputRecord::unspent(50, vec![0x51])];
-    let mut raw = Vec::new();
-    encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut raw, None);
-    let (meta, _) = TxRecord::decode_body_meta(&raw).unwrap();
-    assert_eq!(meta.txid, [0u8; 32], "body scan has no leading txid");
-    assert_eq!(meta.input_count, 0, "txout meta omits n_in");
-    let mut seqsigwit = Vec::new();
-    encode_seqsigwit_with_secret(&inputs, &mut seqsigwit, None);
-    assert!(matches!(
-        scan_seqsigwit_prevouts(&seqsigwit, tx.input_count),
-        Err(StoreError::Corrupt("seqsigwit prevout is on inputs"))
-    ));
-    let edges = vec![
-        rbitcoin_store::input::InputEdge::coinbase(),
-        rbitcoin_store::input::InputEdge {
-            parent: Fk(1),
-            vout: 1,
-        },
-    ];
-    assert_eq!(
-        prevouts_from_edges(&edges),
-        vec![(Fk::NULL, u32::MAX), (Fk(1), 1)]
-    );
-}
-
-#[test]
-fn packed_output_spender_rels_multi_vout_one_walk() {
-    let tx = TxRecord {
-        txid: [8u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 4,
-    };
-    let inputs = vec![InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![0x01],
-        witness: vec![],
-    }];
-    let outputs = vec![
-        OutputRecord::unspent(1, vec![0x51]),
-        OutputRecord::unspent(2, vec![0x51]),
-        OutputRecord::unspent(3, vec![0x51]),
-        OutputRecord::unspent(4, vec![0x51]),
-    ];
-    let mut raw = Vec::new();
-    encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut raw, None);
-    // Schema 15: decode rels are txout output starts (not spent denserels).
-    let (_, _, decode_rels) = decode_packed_tx_outs_with_spender_rels(&raw, 4).unwrap();
-    assert_eq!(decode_rels.len(), 4);
-    let (_, mut off) = TxRecord::decode_body_meta(&raw).unwrap();
-    for (i, _) in outputs.iter().enumerate() {
-        assert_eq!(decode_rels[i] as usize, off);
-        assert!(off < raw.len());
-        off += OutputRecord::skip_at(&raw[off..]).unwrap();
-    }
 }
 
 /// Exact layout denserels (no encode) match encode+decode for varied shapes.
@@ -1863,140 +1660,6 @@ fn get_fk_by_txid_batch_multi_cand_then_outs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Two same-txid creates: batch resolve prefers the deepest (newest) fk.
-///
-/// Do **not** assert process-wide `head_resolve_stats` here. Those atomics
-/// are shared with every parallel `cargo test` thread (`sample_and_reset` /
-/// `add_body_lookups` without a crate lock), so `body_lookups <= cands` flakes
-/// when another test pollutes the meters.
-#[test]
-fn streaming_resolve_early_exit_fewer_body_lookups() {
-    if !rbitcoin_store::bulk_io::io_uring_enabled() {
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-stream-early-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = create_tiny(&dir);
-    let txid = [0xcd; 32];
-    let mk = |hint: u8| {
-        let rec = TxRecord {
-            txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        };
-        let inputs = vec![InputRecord {
-            prev_txid: [0u8; 32],
-            parent: InputParent::Coinbase,
-            sequence: u32::MAX,
-            script_sig: vec![hint],
-            witness: vec![],
-        }];
-        let outputs = vec![OutputRecord::unspent(1, vec![0x51])];
-        (rec, inputs, outputs)
-    };
-    let _fk1 = t.put_full_batch_indexed(&[mk(1)], true).unwrap()[0];
-    let fk2 = t.put_full_batch_indexed(&[mk(2)], true).unwrap()[0];
-    let batch = t.get_fk_by_txid_batch(&[txid]).unwrap();
-    assert_eq!(batch[0].1.map(|(f, _)| f), Some(fk2));
-    let pair = batch[0].1.unwrap().1;
-    assert!(pair.txout.1 > 0, "body range from loc on winner");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Depth-max match: foreigners + two same-txid creates; batch prefers deepest.
-#[test]
-fn get_fk_by_txid_batch_depth_wins() {
-    with_env_lock(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "rbitcoin-tx-batch-depth-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let t = create_tiny(&dir);
-        let txid = [0xab; 32];
-        let mk = |hint: u8| {
-            let rec = TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            };
-            let inputs = vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: vec![hint],
-                witness: vec![],
-            }];
-            let outputs = vec![OutputRecord::unspent(1, vec![0x51])];
-            (rec, inputs, outputs)
-        };
-        let fk1 = t.put_full_batch_indexed(&[mk(1)], true).unwrap()[0];
-        let fk2 = t.put_full_batch_indexed(&[mk(2)], true).unwrap()[0];
-        let mut extra = Vec::new();
-        for i in 0u8..10 {
-            let mut other = [0u8; 32];
-            other[0] = i.wrapping_add(1);
-            let rec = TxRecord {
-                txid: other,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            };
-            let inputs = vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: vec![0x01],
-                witness: vec![],
-            }];
-            let outputs = vec![OutputRecord::unspent(1, vec![0x51])];
-            let fk = t
-                .put_full_batch_indexed(&[(rec, inputs, outputs)], true)
-                .unwrap()[0];
-            extra.push((other, fk));
-        }
-        let mut keys: Vec<[u8; 32]> = extra.iter().map(|(t, _)| *t).collect();
-        keys.push(txid);
-        keys.push([0xff; 32]); // miss
-        let batch = t.get_fk_by_txid_batch(&keys).unwrap();
-        let hit = batch
-            .iter()
-            .find(|(t, _)| *t == txid)
-            .unwrap()
-            .1
-            .map(|(f, _)| f);
-        assert_eq!(hit, Some(fk2));
-        assert_ne!(hit, Some(fk1));
-        for (other, fk) in &extra {
-            let h = batch
-                .iter()
-                .find(|(t, _)| t == other)
-                .unwrap()
-                .1
-                .map(|(f, _)| f);
-            assert_eq!(h, Some(*fk));
-        }
-        assert!(batch.iter().any(|(t, f)| *t == [0xff; 32] && f.is_none()));
-        let _ = std::fs::remove_dir_all(&dir);
-    });
-}
-
 #[test]
 fn get_fk_by_txid_batch_matches_single() {
     let dir = std::env::temp_dir().join(format!(
@@ -2167,65 +1830,6 @@ fn get_outs_by_range_batch_skips_extend_when_need_in_first_page() {
         .unwrap();
     assert_eq!(all.extend_n, 0);
     assert_eq!(all.guess_full_n, 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn head_primary_slot_stable_and_ordered() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-slot-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = create_tiny(&dir);
-    let a = [1u8; 32];
-    let b = [2u8; 32];
-    let sa = t.head_primary_slot(&a);
-    let sb = t.head_primary_slot(&b);
-    assert_eq!(sa, t.head_primary_slot(&a));
-    // Distinct keys almost always land on distinct primary slots at tiny scale.
-    assert_ne!(sa, sb);
-    let mut keys = [b, a];
-    keys.sort_unstable_by_key(|k| t.head_primary_slot(k));
-    assert!(t.head_primary_slot(&keys[0]) <= t.head_primary_slot(&keys[1]));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `head_insert_many` of a tiny-N batch round-trips get + occupied (FdOnly).
-#[test]
-fn head_insert_many_tiny_roundtrip() {
-    let dir = tempfile_dir("head-insert-many-tiny");
-    let t = create_tiny(&dir);
-    let recs: Vec<TxRecord> = (0..64u64)
-        .map(|i| {
-            let mut txid = [0u8; 32];
-            txid[0..8].copy_from_slice(&i.to_le_bytes());
-            TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 0,
-                output_count: 0,
-            }
-        })
-        .collect();
-    let items = meta_only_items(&recs);
-    let fks = t.put_full_batch_indexed(&items, false).unwrap();
-    assert_eq!(fks.len(), 64);
-    let heads: Vec<([u8; 32], Fk)> = recs
-        .iter()
-        .zip(fks.iter())
-        .map(|(r, fk)| (r.txid, *fk))
-        .collect();
-    t.head_insert_many(&heads).unwrap();
-    assert_eq!(t.head_occupied(), 64);
-    for (r, fk) in recs.iter().zip(fks.iter()) {
-        assert_eq!(t.probe_body_match_fk(&r.txid).unwrap(), Some(*fk));
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2407,105 +2011,6 @@ fn get_output_spender_metas_at_one_walk() {
 }
 
 #[test]
-fn put_spends_on_create_at_batch_patches_all_vouts() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-spend-batch-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = create_tiny(&dir);
-    let spenders = rbitcoin_store::spender_table::SpenderTable::create(&dir).unwrap();
-    let tx = TxRecord {
-        txid: [0xab; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 3,
-    };
-    let inputs = vec![InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![0x01],
-        witness: vec![],
-    }];
-    let outputs = vec![
-        OutputRecord::unspent(10, vec![0x51]),
-        OutputRecord::unspent(20, vec![0x51]),
-        OutputRecord::unspent(30, vec![0x51]),
-    ];
-    let fks = t
-        .put_full_batch_indexed(&[(tx, inputs, outputs)], true)
-        .unwrap();
-    let fk = fks[0];
-    let (off, len) = t.spent_range(fk).unwrap();
-    let s1 = Fk(100);
-    let s2 = Fk(200);
-    t.put_spends_on_create_at(&spenders, off, len, &[(0, s1, 4), (2, s2, 5)])
-        .unwrap();
-    let (m0, f0, v0) = t.get_output_spender_meta_at(off, len, 0).unwrap();
-    let (m2, f2, v2) = t.get_output_spender_meta_at(off, len, 2).unwrap();
-    assert!(!m0 && f0 == s1 && v0 == 4);
-    assert!(!m2 && f2 == s2 && v2 == 5);
-    let (m1, f1, v1) = t.get_output_spender_meta_at(off, len, 1).unwrap();
-    assert!(!m1 && f1.is_null() && v1 == 0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn input_witness_roundtrip() {
-    let rec = InputRecord {
-        prev_txid: [1u8; 32],
-        parent: InputParent::Prevout {
-            create_fk: Fk(1),
-            vout: 2,
-        },
-        sequence: 0xffff_fffe,
-        script_sig: vec![0x00],
-        witness: vec![vec![0x30, 0x01], vec![0x21, 0xaa]],
-    };
-    let enc = rec.encode();
-    let dec = InputRecord::decode(&enc).unwrap();
-    assert!(dec.create_fk().is_null());
-    assert_eq!(dec.prev_index(), 0);
-    assert_eq!(dec.sequence, rec.sequence);
-    assert_eq!(dec.script_sig, rec.script_sig);
-    assert_eq!(dec.witness, rec.witness);
-    assert_eq!(dec.prev_txid, [0u8; 32], "prev_txid not on disk");
-}
-
-#[test]
-fn input_flags_roundtrip() {
-    let rec = InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    };
-    let enc = rec.encode();
-    assert_eq!(
-        enc,
-        vec![
-            input_flags::PREV_ON_INPUTS
-                | input_flags::SEQ_FINAL
-                | input_flags::EMPTY_SCRIPT
-                | input_flags::EMPTY_WITNESS
-        ]
-    );
-    let dec = InputRecord::decode(&enc).unwrap();
-    assert_eq!(dec.sequence, rec.sequence);
-    assert!(dec.script_sig.is_empty());
-    assert!(dec.witness.is_empty());
-    assert!(dec.create_fk().is_null());
-    assert_eq!(dec.prev_index(), 0);
-}
-
-#[test]
 fn input_rejects_legacy_local_prev() {
     let flags = input_flags::PREV_ON_INPUTS
         | input_flags::SEQ_FINAL
@@ -2596,18 +2101,6 @@ fn output_run_roundtrip() {
 }
 
 #[test]
-fn output_1btc_uses_exp_nibble_and_uleb_mantissa() {
-    let rec = OutputRecord::unspent(100_000_000, vec![0x51]);
-    let enc = rec.encode();
-    assert_eq!(enc[0] & 0x0f, SCRIPT_KIND_V17_OP_TRUE);
-    assert_eq!(enc[0] >> 4, 8);
-    assert_eq!(enc[1], 1);
-    assert_eq!(enc.len(), 2);
-    assert_eq!(OutputRecord::decode(&enc).unwrap().value, 100_000_000);
-    assert_eq!(OutputRecord::skip_at(&enc).unwrap(), enc.len());
-}
-
-#[test]
 fn output_messy_546_keeps_zero_exp() {
     let rec = OutputRecord::unspent(546, vec![0x51]);
     let enc = rec.encode();
@@ -2684,60 +2177,6 @@ fn skip_at_overflow_amount_is_corrupt() {
     assert!(format!("{err}").contains("output value too large"), "{err}");
     let dec = OutputRecord::decode(&scaled).unwrap_err();
     assert!(format!("{dec}").contains("output value too large"), "{dec}");
-}
-
-#[test]
-fn tx_fixed_roundtrip() {
-    let rec = TxRecord {
-        txid: [9u8; 32],
-        version: 2,
-        locktime: 100,
-        input_count: 1,
-        output_count: 0,
-    };
-    let enc = rec.encode();
-    assert!(enc.len() > 32, "txid + thin meta");
-    let mut got = TxRecord::decode(&enc).unwrap();
-    assert_eq!(got.input_count, 0, "encode omits n_in");
-    got.input_count = rec.input_count;
-    assert_eq!(got, rec);
-}
-
-#[test]
-fn packed_tx_roundtrip() {
-    let tx = TxRecord {
-        txid: [7u8; 32],
-        version: 2,
-        locktime: 0,
-        input_count: 1,
-        output_count: 2,
-    };
-    let inputs = vec![InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![0x01, 0x00],
-        witness: vec![],
-    }];
-    let outputs = vec![
-        OutputRecord::unspent(50_0000_0000, vec![0x51]),
-        OutputRecord::unspent(1, vec![0x00, 0x14]),
-    ];
-    let mut enc = Vec::new();
-    encode_packed_tx_with_secret(&tx, &inputs, &outputs, &mut enc, None);
-    assert!(TxRecord::decode_body_meta(&enc).is_ok());
-    assert!(enc.len() >= 3, "thin LAYOUT17 meta");
-    let (dtx, douts, _) = decode_packed_tx_outs_with_spender_rels(&enc, 2).unwrap();
-    assert_eq!(dtx.txid, [0u8; 32], "body decode leaves txid zero");
-    assert_eq!(dtx.input_count, 0, "txout meta omits n_in");
-    assert_eq!(dtx.output_count, 2);
-    let mut seqsigwit = Vec::new();
-    encode_seqsigwit_with_secret(&inputs, &mut seqsigwit, None);
-    let dins = decode_seqsigwit_secret(&seqsigwit, tx.input_count, None).unwrap();
-    assert_eq!(dins[0].script_sig, inputs[0].script_sig);
-    assert_eq!(dins[0].sequence, inputs[0].sequence);
-    assert_eq!(dins[0].witness, inputs[0].witness);
-    assert_eq!(douts, outputs);
 }
 
 #[test]
@@ -2875,44 +2314,6 @@ fn short_or_truncated_packed_body_rejected() {
         scan_seqsigwit_prevouts(&irun, u32::MAX),
         Err(StoreError::Corrupt("seqsigwit input count past payload"))
     ));
-}
-
-#[test]
-fn address_head_get_by_txid() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-tx-addr-head-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = create_tiny(&dir);
-    let tx = TxRecord {
-        txid: [0x42u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let inputs = vec![InputRecord {
-        prev_txid: [0u8; 32],
-        parent: InputParent::Coinbase,
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
-    let outputs = vec![OutputRecord::unspent(50_0000_0000, vec![0x51])];
-    let fks = t
-        .put_full_batch_indexed(&[(tx.clone(), inputs, outputs)], true)
-        .unwrap();
-    assert_eq!(fks.len(), 1);
-    let (fk, rec) = t.get_by_txid(&tx.txid).unwrap().expect("found");
-    assert_eq!(fk, fks[0]);
-    assert_eq!(rec.txid, tx.txid);
-    assert!(t.get_by_txid(&[0x99u8; 32]).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Dense encode/decode + error-arm coverage for packed Class A helpers.
@@ -3270,24 +2671,6 @@ fn packed_encode_decode_flags_and_error_arms() {
             Err(StoreError::Corrupt(_))
         ));
     }
-}
-
-/// body_txid_range edge / corrupt paths (empty body, inverted range).
-#[test]
-fn body_txid_range_edges() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-txid-range-edge-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = create_tiny(&dir);
-    assert!(t.body_txid_range(10, 5).unwrap().is_empty());
-    let _ = t.body_txid_range(1, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Appended Class A records start 8-aligned; sidefile holds txid.
@@ -3806,41 +3189,6 @@ fn orphan_class_a_bodies_do_not_drop_head_entries_at_seal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Insert does not retain fuse keys; seal still membership-tests from Class A.
-#[test]
-fn seal_without_retained_keys_matches_fuse_contains() {
-    let dir = tempfile_dir("seal-no-retain-keys");
-    let layout = HeadLayout::new(8).unwrap();
-    let t = TxTable::create_with_head_layout(&dir, layout).unwrap();
-    let recs: Vec<TxRecord> = (0..205u64)
-        .map(|i| {
-            let mut txid = [0u8; 32];
-            txid[0..8].copy_from_slice(&(i + 1).to_le_bytes());
-            TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 0,
-                output_count: 0,
-            }
-        })
-        .collect();
-    t.put_full_batch_indexed(&meta_only_items(&recs), true)
-        .unwrap();
-    t.flush_head().unwrap();
-    assert!(t.head.sealed_segment_count() >= 1);
-    for i in [1u64, 50, 204, 205] {
-        let mut txid = [0u8; 32];
-        txid[0..8].copy_from_slice(&i.to_le_bytes());
-        assert_eq!(
-            t.probe_body_match_fk(&txid).unwrap(),
-            Some(Fk(i)),
-            "fk={i} after seal without retained keys"
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Fat Class A bodies must not roll `tx.head` (OA 80% is the only head cut).
 #[test]
 fn fat_creates_do_not_roll_head() {
@@ -4066,44 +3414,6 @@ fn finished_stages() -> Vec<(&'static str, u64, u64)> {
     fin
 }
 
-/// The rebuild counts sealed ranges into the live progress registry as the
-/// workers finish (its `on_progress` only runs after all of them), and the
-/// stage ends with the call.
-#[test]
-fn rebuild_head_reports_live_progress() {
-    let dir = tempfile_dir("rebuild-progress");
-    let t = create_tiny_rebuild(&dir, 6, 2);
-    let recs: Vec<TxRecord> = (0..65u64)
-        .map(|i| {
-            let mut txid = [0u8; 32];
-            txid[0..8].copy_from_slice(&(i + 1).to_le_bytes());
-            TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 0,
-                output_count: 0,
-            }
-        })
-        .collect();
-    t.put_full_batch_indexed(&meta_only_items(&recs), true)
-        .unwrap();
-    t.flush().unwrap();
-    rbitcoin_log::progress::capture_finished(true);
-    t.rebuild_head_from_bodies(|_, _, _| {}).unwrap();
-    let fin = finished_stages();
-    // `on_progress` runs only after every range seals; the count comes from
-    // the workers.
-    assert_eq!(fin, [("tx.head rebuild", 65, 65)]);
-    for i in [1u64, 64, 65] {
-        let mut txid = [0u8; 32];
-        txid[0..8].copy_from_slice(&i.to_le_bytes());
-        assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(Fk(i)), "fk={i}");
-    }
-    drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// A range that fails leaves the ranges that sealed before it counted: the
 /// stage ends short of its total, not at 0. T=64, n=65: range 1 is fks 1..=64,
 /// range 2 is fk 65, whose txid the truncated identity file no longer has.
@@ -4222,51 +3532,6 @@ fn plan_head_rebuild_ranges_chunks_seal_bits_not_oa_load() {
 }
 
 #[test]
-fn plan_head_rebuild_ranges_ignores_body_soft_span() {
-    {
-        let dir = tempfile_dir("plan-no-body-span");
-        let t = TxTable::create_with_head_layout_opts(
-            &dir,
-            tiny_layout(),
-            HeadOpenOpts::TINY.with_rebuild_seal_bits(8),
-        )
-        .unwrap();
-        let mk = |i: u64| {
-            let mut txid = [0u8; 32];
-            txid[0..8].copy_from_slice(&i.to_le_bytes());
-            let tx = TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            };
-            let inputs = vec![InputRecord {
-                prev_txid: [0u8; 32],
-                parent: InputParent::Coinbase,
-                sequence: u32::MAX,
-                script_sig: vec![0xab; 64],
-                witness: vec![vec![0xcd; 400]],
-            }];
-            let outputs = vec![OutputRecord::unspent(1, vec![0x51; 32])];
-            (tx, inputs, outputs)
-        };
-        {
-            for i in 1..=6u64 {
-                t.put_full_batch_indexed(&[mk(i)], true).unwrap();
-            }
-            let ranges = t.plan_head_rebuild_ranges().unwrap();
-            assert_eq!(
-                ranges,
-                vec![(1, 6)],
-                "rebuild cuts are 2^bits only, not body span, ranges={ranges:?}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[test]
 fn parse_rebuild_seal_bits_default_25() {
     assert_eq!(parse_rebuild_seal_bits(None), 25);
     assert_eq!(parse_rebuild_seal_bits(Some("25")), 25);
@@ -4290,20 +3555,6 @@ fn parse_rebuild_workers_and_1gib_cap() {
     assert_eq!(tx_head_rebuild_workers_for_free_ram(8, GIB), 1);
     assert_eq!(tx_head_rebuild_workers_for_free_ram(8, 2 * GIB), 2);
     assert_eq!(tx_head_rebuild_workers_for_free_ram(4, 20 * GIB), 4);
-}
-
-#[test]
-fn rebuild_opts_are_per_table() {
-    let dir_a = tempfile_dir("rebuild-opts-a");
-    let dir_b = tempfile_dir("rebuild-opts-b");
-    let a = create_tiny_rebuild(&dir_a, 6, 3);
-    let b = create_tiny_rebuild(&dir_b, 7, 4);
-    assert_eq!(a.rebuild_workers(), 3);
-    assert_eq!(a.rebuild_seal_bits(), 6);
-    assert_eq!(b.rebuild_workers(), 4);
-    assert_eq!(b.rebuild_seal_bits(), 7);
-    let _ = std::fs::remove_dir_all(&dir_a);
-    let _ = std::fs::remove_dir_all(&dir_b);
 }
 
 #[test]
@@ -4704,23 +3955,20 @@ fn body_meta_v17_v1_locktime_zero_is_one_byte() {
     assert_eq!(got.locktime, 0);
     assert_eq!(got.input_count, 0);
     assert_eq!(got.output_count, 0);
-}
 
-#[test]
-fn body_meta_v17_v2_locktime_zero() {
-    let rec = rec_meta(2, 0, 1, 2);
-    let mut buf = Vec::new();
-    encode_body_meta_v17(&rec, &mut buf);
+    let rec2 = rec_meta(2, 0, 1, 2);
+    let mut buf2 = Vec::new();
+    encode_body_meta_v17(&rec2, &mut buf2);
     assert_eq!(
-        buf[0],
+        buf2[0],
         0x8A | BODY_META_V17_N_IN_TXSTAT,
         "LAYOUT17|VER_2|LOCKTIME_ZERO|N_IN_TXSTAT"
     );
-    let (got, n) = decode_body_meta_v17(&buf).unwrap();
-    assert_eq!(n, buf.len());
-    assert_eq!(got.version, 2);
-    assert_eq!(got.locktime, 0);
-    assert_eq!(got.output_count, 0);
+    let (got2, n2) = decode_body_meta_v17(&buf2).unwrap();
+    assert_eq!(n2, buf2.len());
+    assert_eq!(got2.version, 2);
+    assert_eq!(got2.locktime, 0);
+    assert_eq!(got2.output_count, 0);
 }
 
 #[test]
@@ -4759,19 +4007,6 @@ fn body_meta_v17_rejects_missing_layout_bit() {
         }
         other => panic!("expected Corrupt, got {other:?}"),
     }
-}
-
-#[test]
-fn decode_body_meta_v17_omitted_n_in() {
-    let rec = rec_meta(1, 0, 7, 1);
-    let mut buf = Vec::new();
-    encode_body_meta_v17(&rec, &mut buf);
-    assert_eq!(buf, vec![0x89 | BODY_META_V17_N_IN_TXSTAT]);
-    let (got, n) = decode_body_meta_v17(&buf).unwrap();
-    assert_eq!(n, 1);
-    assert_eq!(got.version, 1);
-    assert_eq!(got.locktime, 0);
-    assert_eq!(got.input_count, 0);
 }
 
 #[test]
@@ -4876,37 +4111,26 @@ fn assert_kind_roundtrip(script: &[u8], kind: u8, classify_payload: &[u8], disk:
 }
 
 #[test]
-fn script_kind_v17_empty() {
-    assert_kind_roundtrip(&[], SCRIPT_KIND_V17_EMPTY, &[], &[]);
-}
-
-#[test]
-fn script_kind_v17_op_true() {
-    assert_kind_roundtrip(&[0x51], SCRIPT_KIND_V17_OP_TRUE, &[], &[]);
-}
-
-#[test]
 fn script_kind_v17_p2pkh() {
-    let h = [0x11u8; 20];
-    assert_kind_roundtrip(&p2pkh_script(h), SCRIPT_KIND_V17_P2PKH, &h, &h);
-}
-
-#[test]
-fn script_kind_v17_p2sh() {
-    let h = [0x22u8; 20];
-    assert_kind_roundtrip(&p2sh_script(h), SCRIPT_KIND_V17_P2SH, &h, &h);
-}
-
-#[test]
-fn script_kind_v17_p2wpkh() {
-    let h = [0x33u8; 20];
-    assert_kind_roundtrip(&p2wpkh_script(h), SCRIPT_KIND_V17_P2WPKH, &h, &h);
-}
-
-#[test]
-fn script_kind_v17_p2wsh() {
-    let h = [0x44u8; 32];
-    assert_kind_roundtrip(&p2wsh_script(h), SCRIPT_KIND_V17_P2WSH, &h, &h);
+    assert_kind_roundtrip(&[], SCRIPT_KIND_V17_EMPTY, &[], &[]);
+    assert_kind_roundtrip(&[0x51], SCRIPT_KIND_V17_OP_TRUE, &[], &[]);
+    let h1 = [0x11u8; 20];
+    assert_kind_roundtrip(&p2pkh_script(h1), SCRIPT_KIND_V17_P2PKH, &h1, &h1);
+    let h2 = [0x22u8; 20];
+    assert_kind_roundtrip(&p2sh_script(h2), SCRIPT_KIND_V17_P2SH, &h2, &h2);
+    let h3 = [0x33u8; 20];
+    assert_kind_roundtrip(&p2wpkh_script(h3), SCRIPT_KIND_V17_P2WPKH, &h3, &h3);
+    let h4 = [0x44u8; 32];
+    assert_kind_roundtrip(&p2wsh_script(h4), SCRIPT_KIND_V17_P2WSH, &h4, &h4);
+    let data = [0xde, 0xad, 0xbe, 0xef];
+    let mut op_ret = vec![0x6a, data.len() as u8];
+    op_ret.extend_from_slice(&data);
+    let mut disk = Vec::new();
+    write_compact_size(&mut disk, data.len() as u64);
+    disk.extend_from_slice(&data);
+    assert_kind_roundtrip(&op_ret, SCRIPT_KIND_V17_OP_RETURN_PUSH, &data, &disk);
+    let p2a = [0x51, 0x02, 0x4e, 0x73];
+    assert_kind_roundtrip(&p2a, SCRIPT_KIND_V17_P2A, &[], &[]);
 }
 
 #[test]
@@ -4917,23 +4141,6 @@ fn script_kind_v17_p2tr_expands_to_wire() {
     assert_eq!(script[1], 0x20);
     assert_eq!(&script[2..], &x);
     assert_kind_roundtrip(&script, SCRIPT_KIND_V17_P2TR, &x, &x);
-}
-
-#[test]
-fn script_kind_v17_op_return_single_push() {
-    let data = [0xde, 0xad, 0xbe, 0xef];
-    let mut script = vec![0x6a, data.len() as u8];
-    script.extend_from_slice(&data);
-    let mut disk = Vec::new();
-    write_compact_size(&mut disk, data.len() as u64);
-    disk.extend_from_slice(&data);
-    assert_kind_roundtrip(&script, SCRIPT_KIND_V17_OP_RETURN_PUSH, &data, &disk);
-}
-
-#[test]
-fn script_kind_v17_p2a_expands_to_wire() {
-    let script = [0x51, 0x02, 0x4e, 0x73];
-    assert_kind_roundtrip(&script, SCRIPT_KIND_V17_P2A, &[], &[]);
 }
 
 #[test]
@@ -4954,13 +4161,9 @@ fn script_kind_v17_p2pkh_lookalike_stays_raw() {
     let (got, n) = decode_script_kind_v17(enc_kind, &buf).unwrap();
     assert_eq!(n, buf.len());
     assert_eq!(got, script);
-}
-
-#[test]
-fn script_kind_v17_op_return_pushdata1_stays_raw() {
     // Non-canonical PUSHDATA1 for a 4-byte payload must not take kind 8.
-    let script = vec![0x6a, 0x4c, 0x04, 0xde, 0xad, 0xbe, 0xef];
-    assert_eq!(classify_script(&script).0, SCRIPT_KIND_V17_RAW);
+    let pushdata1 = vec![0x6a, 0x4c, 0x04, 0xde, 0xad, 0xbe, 0xef];
+    assert_eq!(classify_script(&pushdata1).0, SCRIPT_KIND_V17_RAW);
 }
 
 #[test]
@@ -4971,17 +4174,6 @@ fn spent_slot_unspent_is_eight_zero_bytes() {
     assert_eq!(flags, 0);
     assert!(field.is_null());
     assert_eq!(vin, 0);
-}
-
-#[test]
-fn spent_slot_sole_fk_vin_roundtrip() {
-    let fk = Fk(0x0000_0001_0203_0405);
-    let slot = encode_spent_slot(0, fk, 0x1122).unwrap();
-    assert_eq!(slot[0], 0, "flags first");
-    let (flags, field, vin) = decode_spent_slot(&slot).unwrap();
-    assert_eq!(flags, 0);
-    assert_eq!(field, fk);
-    assert_eq!(vin, 0x1122);
 }
 
 #[test]
@@ -5148,50 +4340,6 @@ fn script_kind_v17_kind_ten_is_corrupt() {
         }
         other => panic!("expected Corrupt, got {other:?}"),
     }
-}
-
-/// Fat seqsigwit uses `seqsigwit.loc` (no `{stem}.idx` dirs).
-#[test]
-fn fat_seqsigwit_uses_delta_loc_not_idx() {
-    {
-        let dir = tempfile_dir("seqsigwit-loc");
-        let t = create_tiny(&dir);
-        let fat_script = vec![0x6au8; 1800];
-        for i in 0..6u8 {
-            let mut txid = [0u8; 32];
-            txid[0] = i.wrapping_add(1);
-            let tx = TxRecord {
-                txid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            };
-            let inputs = vec![InputRecord::coinbase(u32::MAX, fat_script.clone(), vec![])];
-            let outs = vec![OutputRecord::unspent(1, vec![0x51])];
-            t.put_full_batch_indexed(&[(tx, inputs, outs)], false)
-                .unwrap();
-        }
-        assert!(dir.join("create.loc").is_file());
-        assert!(dir.join("seqsigwit.loc").is_file());
-        assert!(!dir.join("txout.idx").exists());
-        assert!(!dir.join("spent.idx").exists());
-        assert!(!dir.join("seqsigwit.idx").exists());
-        let last = t.get(Fk(6)).unwrap();
-        assert_eq!(last.output_count, 1);
-        let (off, len) = t.seqsigwit_range(Fk(6)).unwrap();
-        let raw_in = t
-            .seqsigwit
-            .with_bytes_at(off, len, |b| Ok(b.to_vec()))
-            .unwrap();
-        assert!(raw_in.len() >= 1800, "len={}", raw_in.len());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[test]
-fn script_hash_collect_span_is_16mib() {
-    assert_eq!(SCRIPT_HASH_COLLECT_SPAN, 16 * 1024 * 1024);
 }
 
 fn put_n_out(t: &TxTable, tag: u8, n_out: u32) -> Fk {

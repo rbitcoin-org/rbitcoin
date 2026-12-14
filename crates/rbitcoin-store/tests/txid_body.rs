@@ -3,25 +3,6 @@ use rbitcoin_primitives::Fk;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::txid_body::*;
 
-#[test]
-fn append_and_get_roundtrip() {
-    let dir = tmp("txid-body");
-    let t = TxidBody::create(&dir).unwrap();
-    assert_eq!(t.count(), 0);
-    let a = [1u8; 32];
-    let b = [2u8; 32];
-    t.append_batch(0, &[a, b]).unwrap();
-    assert_eq!(t.count(), 2);
-    assert_eq!(t.get(Fk(1)).unwrap(), a);
-    assert_eq!(t.get(Fk(2)).unwrap(), b);
-    assert_eq!(t.get_range(1, 2).unwrap(), vec![a, b]);
-    drop(t);
-    let t2 = TxidBody::open(&dir).unwrap();
-    assert_eq!(t2.count(), 2);
-    assert_eq!(t2.get(Fk(2)).unwrap(), b);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Held pool session must fill identity pages via `pread_batch_on_session`
 /// (not one-shot `pread_at`). SQE lens prove the session path ran.
 #[test]

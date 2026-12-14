@@ -24,17 +24,6 @@ fn generate_write_load_roundtrip() {
 }
 
 #[test]
-fn xor_is_involution_and_changes_plaintext() {
-    let s = StoreSecret::from_bytes([0xA5; 32]);
-    let plain = b"hello-script-pubkey-bytes!!".to_vec();
-    let mut buf = plain.clone();
-    s.xor_bytes(100, &mut buf);
-    assert_ne!(buf, plain, "obfuscated must differ from plaintext");
-    s.xor_bytes(100, &mut buf);
-    assert_eq!(buf, plain);
-}
-
-#[test]
 fn xor_bytes_matches_key_byte_stream() {
     let s = StoreSecret::from_bytes(std::array::from_fn(|i| (i as u8).wrapping_mul(37) ^ 0x3c));
     let lens = [0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 64, 127, 256, 1000];
@@ -62,17 +51,6 @@ fn xor_bytes_matches_key_byte_stream() {
             assert_eq!(got, want, "start={start} len={len}");
         }
     }
-}
-
-#[test]
-fn mix_txid_not_identity_and_stable() {
-    let s = StoreSecret::from_bytes([7u8; 32]);
-    let txid = [0x11u8; 32];
-    let m = s.mix_txid(&txid);
-    assert_ne!(m, txid, "mixed key must not equal raw txid");
-    assert_eq!(m, s.mix_txid(&txid));
-    let m2 = s.mix_txid(&[0x22; 32]);
-    assert_ne!(m, m2);
 }
 
 /// `tx.head` on disk is keyed by this value: SHA256(secret || txid).

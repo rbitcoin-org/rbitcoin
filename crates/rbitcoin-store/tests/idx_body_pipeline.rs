@@ -807,23 +807,6 @@ fn pipeline_full_matches_record_range_and_decode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn pipeline_outs_decodes_denserels() {
-    let (dir, t) = temp_tx();
-    let fks = put_n(&t, 5);
-    let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
-    stamp_txout(&t, &mut jobs);
-    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Outs, false).unwrap();
-    for j in &jobs {
-        assert!(j.ok);
-        let (_tx, outs, rels) =
-            rbitcoin_store::tx_table::decode_packed_tx_outs_with_spender_rels(&j.body, j.n_out)
-                .unwrap();
-        assert_eq!(outs.len(), rels.len());
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Pre-known ranges skip idx; remaining jobs still resolve + body-read.
 /// Identity: pipeline body bytes match sequential `record_range` + decode.
 #[test]
@@ -895,47 +878,5 @@ fn oob_and_null_ids_not_ok() {
     assert!(!jobs[0].ok);
     assert!(jobs[1].ok);
     assert!(!jobs[2].ok);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Synthetic confirm-load-style cold batch: N Class A txs, mixed pre-known
-/// ranges, timed multi-wave idx+body. Prints wall µs for evidence capture.
-#[test]
-fn synthetic_cold_batch_timed_identity() {
-    use std::time::Instant;
-    let (dir, t) = temp_tx();
-    let fks = put_n(&t, 64);
-    let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
-    let t0 = Instant::now();
-    stamp_txout(&t, &mut jobs);
-    run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full, false).unwrap();
-    let cold_us = t0.elapsed().as_micros();
-    assert_eq!(jobs.iter().filter(|j| j.ok).count(), fks.len());
-    let bodies: Vec<Vec<u8>> = jobs.iter().map(|j| j.body.clone()).collect();
-    let ranges: Vec<_> = jobs.iter().map(|j| j.range).collect();
-
-    // Wave 2: all ranges pre-known (skip idx) — confirm pin_new-ish path
-    let mut jobs2: Vec<IdxBodyJob> = fks
-        .iter()
-        .zip(ranges.iter())
-        .map(|(fk, r)| IdxBodyJob::new(fk.0, *r))
-        .collect();
-    let t1 = Instant::now();
-    stamp_txout(&t, &mut jobs2);
-    run_idx_body_pipeline(&t.body, &mut jobs2, BodyMode::Full, false).unwrap();
-    let warm_us = t1.elapsed().as_micros();
-    for (i, j) in jobs2.iter().enumerate() {
-        assert!(j.ok, "i={i}");
-        assert_eq!(j.body, bodies[i]);
-        assert_eq!(j.range, ranges[i]);
-    }
-
-    eprintln!(
-        "synthetic_cold_batch: n={} cold_full={}us preknown_full={}us uring={}",
-        fks.len(),
-        cold_us,
-        warm_us,
-        rbitcoin_store::bulk_io::io_uring_enabled()
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

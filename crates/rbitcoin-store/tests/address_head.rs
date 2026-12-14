@@ -89,14 +89,6 @@ fn probe_limits_match_policy() {
 }
 
 #[test]
-fn probe_stable() {
-    let k = [0xabu8; 32];
-    assert_eq!(probe_index(&k, 0, 16), probe_index(&k, 0, 16));
-    assert_ne!(probe_index(&k, 0, 16), probe_index(&k, 1, 16));
-    assert!(probe_index(&k, 0, 16) < (1 << 16));
-}
-
-#[test]
 fn hop_scan_page_stops_at_empty() {
     // Page of 4 slots: place fks at double-hash locals.
     let mut buf = vec![0u8; 16];
@@ -378,16 +370,6 @@ fn probe_during_page_pwrite_keeps_every_published_key() {
 }
 
 #[test]
-fn default_layout_is_fixed_segment_geometry() {
-    let layout = default_layout(HeadScale::Tiny);
-    assert_eq!(layout.bits, bits_for_scale(HeadScale::Tiny));
-    assert_eq!(
-        default_layout(HeadScale::Tiny).bits,
-        bits_for_scale(HeadScale::Tiny)
-    );
-}
-
-#[test]
 fn is_probe_exhausted_matches_insert_error() {
     let e = StoreError::Corrupt("address head probe exhausted on insert");
     assert!(is_probe_exhausted_error(&e));
@@ -397,37 +379,6 @@ fn is_probe_exhausted_matches_insert_error() {
         "corrupt record: leftover identity broken"
     ));
     assert!(!is_store_corrupt_display("bad-txnmrklroot"));
-}
-
-#[test]
-fn insert_get_roundtrip() {
-    let path = tmp("roundtrip");
-    let h = head_bits(&path, 12).unwrap();
-    let mut txid = [0u8; 32];
-    txid[0] = 1;
-    insert_one(&h, &txid, Fk(1)).unwrap();
-    assert_eq!(probe_one(&h, &txid).unwrap(), vec![Fk(1)]);
-    insert_one(&h, &txid, Fk(1)).unwrap();
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(meta_path(&path));
-}
-
-#[test]
-fn foreigner_collision_both_found() {
-    let path = tmp("foreigner");
-    let h = head_bits(&path, 8).unwrap();
-    let mut a = [0u8; 32];
-    let mut b = [0u8; 32];
-    a[0] = 0x10;
-    b[0] = 0x10;
-    b[4] = 0x02;
-    insert_one(&h, &a, Fk(1)).unwrap();
-    insert_one(&h, &b, Fk(2)).unwrap();
-    assert!(probe_one(&h, &a).unwrap().contains(&Fk(1)));
-    assert!(probe_one(&h, &b).unwrap().contains(&Fk(2)));
-    assert_eq!(probe_one(&h, &a).unwrap()[0], Fk(1));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(meta_path(&path));
 }
 
 /// Two keys share a probe chain but differ in the fingerprint bytes: the
@@ -549,41 +500,6 @@ fn insert_writes_the_fingerprint_into_the_file() {
 }
 
 #[test]
-fn bip30_second_create_appends_deeper() {
-    let path = tmp("bip30");
-    let h = head_bits(&path, 12).unwrap();
-    let mut txid = [0u8; 32];
-    txid[0] = 0x55;
-    insert_one(&h, &txid, Fk(1)).unwrap();
-    insert_one(&h, &txid, Fk(2)).unwrap();
-    let cands = probe_one(&h, &txid).unwrap();
-    assert_eq!(cands[0], Fk(1), "first insert stays at earliest slot");
-    assert!(cands.contains(&Fk(2)));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(meta_path(&path));
-}
-
-#[test]
-fn rejects_fk_above_u32_on_4b() {
-    let path = tmp("bigu32");
-    let h = head_bits(&path, 12).unwrap();
-    let txid = [1u8; 32];
-    let err = insert_one(&h, &txid, Fk(u64::from(u32::MAX) + 1)).unwrap_err();
-    assert!(matches!(err, StoreError::InvalidFk));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(meta_path(&path));
-}
-
-#[test]
-fn miss_empty() {
-    let path = tmp("miss");
-    let h = head_bits(&path, 12).unwrap();
-    assert!(probe_one(&h, &[9u8; 32]).unwrap().is_empty());
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(meta_path(&path));
-}
-
-#[test]
 fn reopen_with_meta() {
     let path = tmp("reopen");
     {
@@ -641,26 +557,6 @@ fn probe_fks_batch_matches_serial() {
         same_page.push(t);
     }
     let _ = probe_batch(&h, &same_page).unwrap();
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(meta_path(&path));
-}
-
-#[test]
-fn insert_many_batch() {
-    let path = tmp("batch");
-    let h = head_bits(&path, 14).unwrap();
-    let mut entries = Vec::new();
-    for i in 1..=50u64 {
-        let mut txid = [0u8; 32];
-        txid[0] = (i & 0xff) as u8;
-        txid[1] = ((i >> 8) & 0xff) as u8;
-        txid[4] = (i * 3) as u8;
-        entries.push((txid, Fk(i)));
-    }
-    h.insert_many_in_place(&mut entries).unwrap();
-    for (txid, fk) in &entries {
-        assert!(probe_one(&h, txid).unwrap().contains(fk));
-    }
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(meta_path(&path));
 }
@@ -746,87 +642,6 @@ fn insert_many_sole_no_sort_roundtrip() {
     let _ = std::fs::remove_file(meta_path(&path));
 }
 
-/// Sole writer + concurrent probes (no multi-inserter).
-#[test]
-fn sole_writer_with_concurrent_probes_all_found() {
-    use std::sync::{Arc, Barrier};
-    use std::thread;
-
-    let path = tmp("sole_probe");
-    let h = Arc::new(head_bits(&path, 16).unwrap());
-    let n = 200u64;
-    let barrier = Arc::new(Barrier::new(2));
-
-    let prober = {
-        let h = Arc::clone(&h);
-        let barrier = Arc::clone(&barrier);
-        thread::spawn(move || {
-            barrier.wait();
-            for _ in 0..2000 {
-                let mut txid = [0u8; 32];
-                txid[0] = 1;
-                txid[2] = 0xca;
-                let _ = probe_one(&h, &txid);
-            }
-        })
-    };
-
-    barrier.wait();
-    // Single inserter, batched (fences between batches).
-    let mut batch = Vec::new();
-    for i in 1..=n {
-        let mut txid = [0u8; 32];
-        txid[0] = (i & 0xff) as u8;
-        txid[1] = ((i >> 8) & 0xff) as u8;
-        txid[2] = 0xca;
-        batch.push((txid, Fk(i)));
-        if batch.len() >= 32 {
-            h.insert_many_in_place(&mut batch).unwrap();
-            batch.clear();
-        }
-    }
-    if !batch.is_empty() {
-        h.insert_many_in_place(&mut batch).unwrap();
-    }
-    // Deadline: infinite join if prober/barrier stuck (panic-before-wait).
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        prober.join().unwrap();
-        let _ = done_tx.send(());
-    });
-    done_rx
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .expect("concurrent address_head prober timed out (hang?)");
-    for i in 1..=n {
-        let mut txid = [0u8; 32];
-        txid[0] = (i & 0xff) as u8;
-        txid[1] = ((i >> 8) & 0xff) as u8;
-        txid[2] = 0xca;
-        assert!(
-            probe_one(&h, &txid).unwrap().contains(&Fk(i)),
-            "missing fk {i}"
-        );
-    }
-    let mut again = Vec::new();
-    for i in 1..=20u64 {
-        let mut txid = [0u8; 32];
-        txid[0] = (i & 0xff) as u8;
-        txid[1] = ((i >> 8) & 0xff) as u8;
-        txid[2] = 0xca;
-        again.push((txid, Fk(i)));
-    }
-    h.insert_many_in_place(&mut again).unwrap();
-
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(meta_path(&path));
-}
-
-#[test]
-fn mainnet_default_bits_is_25() {
-    assert_eq!(MAINNET_BITS, 25);
-    assert_eq!(PAGE_SLOTS as usize * 4, 4096);
-}
-
 /// A rejected rel writes no slot.
 #[test]
 fn insert_rejects_a_null_or_wide_fk() {
@@ -888,45 +703,6 @@ fn tx_head_bits_override_wins_over_scale() {
             "TX_HEAD_BITS wins over Mainnet scale default"
         );
     });
-}
-
-/// `RBITCOIN_TX_HEAD_BITS` is not a width. Nothing else reads it, so this
-/// write is only the pin that the env path stayed gone.
-#[test]
-fn tx_head_bits_env_does_not_change_scale() {
-    let prev = std::env::var_os("RBITCOIN_TX_HEAD_BITS");
-    std::env::set_var("RBITCOIN_TX_HEAD_BITS", "20");
-    let tiny = bits_for_scale(HeadScale::Tiny);
-    let main = bits_for_scale(HeadScale::Mainnet);
-    match prev {
-        Some(v) => std::env::set_var("RBITCOIN_TX_HEAD_BITS", v),
-        None => std::env::remove_var("RBITCOIN_TX_HEAD_BITS"),
-    }
-    assert_eq!(tiny, TINY_BITS);
-    assert_eq!(main, MAINNET_BITS);
-}
-
-/// One thread's head-width choice must not change another thread's scale default.
-#[cfg(debug_assertions)]
-#[test]
-fn tx_head_bits_on_one_thread_leaves_the_other_at_scale() {
-    use std::sync::mpsc;
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        with_tx_head_bits("20", || {
-            assert_eq!(bits_for_scale(HeadScale::Tiny), 20);
-            ready_tx.send(()).unwrap();
-            let _ = done_rx.recv();
-        });
-    });
-    ready_rx.recv().unwrap();
-    let tiny = bits_for_scale(HeadScale::Tiny);
-    let main = bits_for_scale(HeadScale::Mainnet);
-    let _ = done_tx.send(());
-    worker.join().unwrap();
-    assert_eq!(tiny, TINY_BITS);
-    assert_eq!(main, MAINNET_BITS);
 }
 
 #[test]

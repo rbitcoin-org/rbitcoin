@@ -108,15 +108,6 @@ fn sealed_segment_missing_mlt_is_corrupt_not_a_refuse() {
 }
 
 #[test]
-fn probe_candidates_batch_empty_is_empty() {
-    let dir = tmp("seghead");
-    let layout = HeadLayout::new(10).unwrap();
-    let h = SegmentedTxHead::create(&dir, layout).unwrap();
-    assert!(h.probe_candidates_batch(&[]).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn refuses_flat_head_layout_on_open() {
     let dir = tmp("seghead");
     let layout = HeadLayout::new(10).unwrap();

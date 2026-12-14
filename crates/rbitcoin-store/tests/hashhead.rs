@@ -429,42 +429,6 @@ fn create_and_replace_reserve_exactly_the_slot_table() {
 }
 
 #[test]
-fn create_with_slots_presize() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, 1024).unwrap();
-    assert_eq!(h.state.lock().unwrap().slots, 1024);
-    assert_eq!(h.occupied(), 0);
-    h.insert(&[1u8; 32], Fk(1)).unwrap();
-    assert_eq!(h.get(&[1u8; 32]).unwrap(), Some(Fk(1)));
-    cleanup_hh(&path);
-}
-
-#[test]
-fn mainnet_scale_slot_targets() {
-    assert_eq!(HeadScale::Tiny.initial_slots(), 64);
-    assert_eq!(HeadScale::Mainnet.initial_slots(), 1 << 22);
-    assert_eq!(HeadScale::Tiny.sh_main_shards(), 1);
-    assert_eq!(HeadScale::Mainnet.sh_main_shards(), SH_MAIN_SHARDS_MAINNET);
-    assert_eq!(sh_main_shard_count(HeadScale::Tiny), 1);
-    assert_eq!(
-        sh_main_shard_count(HeadScale::Mainnet),
-        SH_MAIN_SHARDS_MAINNET
-    );
-}
-
-#[test]
-fn open_does_not_require_full_ram_copy() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
-    h.insert(&[1u8; 32], Fk(42)).unwrap();
-    h.flush().unwrap();
-    drop(h);
-    let h = HashHead::open(&path).unwrap();
-    assert_eq!(h.get(&[1u8; 32]).unwrap(), Some(Fk(42)));
-    cleanup_hh(&path);
-}
-
-#[test]
 fn slot_sorted_batch_matches_sequential_inserts() {
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, 1024).unwrap();

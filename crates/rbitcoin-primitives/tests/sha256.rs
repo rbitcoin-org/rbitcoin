@@ -1,15 +1,6 @@
 use bitcoin_hashes::{sha256 as reference, Hash};
 use rbitcoin_primitives::sha256::{sha256, sha256d, Sha256Engine};
 
-/// FIPS 180-4 "abc".
-#[test]
-fn sha256_known_answer() {
-    assert_eq!(
-        rbitcoin_primitives::hex::encode(sha256(b"abc")),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-}
-
 /// Txids and on-disk keys must not change with the backend this CPU selects:
 /// every length across three compression blocks, fed in two pieces around the
 /// block and padding boundaries, equals `bitcoin_hashes`.

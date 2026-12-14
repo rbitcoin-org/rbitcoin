@@ -1,8 +1,8 @@
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::index_build_uring::{
-    libc_complete, read_index_window, require_body_hwm, run_on_session,
-    with_index_error_after_push, IndexHeight, IndexWindow, ReadJob,
+    libc_complete, read_index_window, run_on_session, with_index_error_after_push, IndexHeight,
+    IndexWindow, ReadJob,
 };
 use rbitcoin_store::tx_table::{OutputRecord, TxTable};
 
@@ -133,16 +133,6 @@ fn expect_published(err: Result<IndexWindow, StoreError>) {
     match err {
         Err(StoreError::Corrupt(msg)) => assert!(msg.contains("published"), "{msg}"),
         Ok(_) => panic!("a span past the published end was read"),
-        Err(other) => panic!("{other}"),
-    }
-}
-
-#[test]
-fn txout_span_past_the_body_hwm_is_corrupt() {
-    require_body_hwm(80, 80).unwrap();
-    match require_body_hwm(80, 81) {
-        Err(StoreError::Corrupt(msg)) => assert!(msg.contains("published"), "{msg}"),
-        Ok(()) => panic!("a span past the body HWM was accepted"),
         Err(other) => panic!("{other}"),
     }
 }

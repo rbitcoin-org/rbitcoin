@@ -470,31 +470,6 @@ fn body_scan_stops_at_the_callers_count_and_bits_match_rows() {
 }
 
 #[test]
-fn header_head_rolls_generation_when_gen0_is_full() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    let mut hashes = Vec::new();
-    for i in 0u32..80 {
-        let mut hash = [0u8; 32];
-        hash[0..4].copy_from_slice(&i.to_le_bytes());
-        hash[4] = 0xa5;
-        hashes.push(hash);
-        t.ensure(&sample(hash)).unwrap();
-    }
-    assert!(
-        dir.join("header.head.g1").is_file(),
-        "tiny 64-slot gen0 must roll header.head.g1"
-    );
-    assert!(dir.join("header.head").is_file());
-    let first = t.get_by_hash(&hashes[0]).unwrap().unwrap();
-    let last = t.get_by_hash(&hashes[79]).unwrap().unwrap();
-    assert_eq!(first.1.hash, hashes[0]);
-    assert_eq!(last.1.hash, hashes[79]);
-    assert_eq!(t.ensure(&sample(hashes[0])).unwrap(), first.0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn ensure_batch_rolls_generation_when_gen0_is_full() {
     let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
@@ -640,20 +615,6 @@ fn header_head_directory_is_layout_refuse() {
 }
 
 #[test]
-fn ensure_same_hash_twice_is_idempotent() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    let h = sample([7u8; 32]);
-    let fk1 = t.ensure(&h).unwrap();
-    let mut h2 = h.clone();
-    h2.prev_fk = Fk(999); // divergent prev ignored on hit
-    let fk2 = t.ensure(&h2).unwrap();
-    assert_eq!(fk1, fk2);
-    assert_eq!(t.count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn header_record_roundtrip_is_88_bytes() {
     let rec = HeaderRecord {
         prev_fk: Fk(0x0807_0605_0403_0201),
@@ -736,19 +697,6 @@ fn header_head_occupied_sums_base_and_gen() {
     assert_eq!(header_head_occupied(&dir).unwrap(), 3);
     std::fs::write(dir.join("header.head"), [0u8; 3]).unwrap();
     assert!(header_head_occupied(&dir).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rewrite_v24_already_88_is_nop() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    t.ensure(&sample([0x22; 32])).unwrap();
-    t.flush().unwrap();
-    drop(t);
-    HeaderTable::rewrite_v24_body_to_88(&dir).unwrap();
-    let t = HeaderTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.count(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

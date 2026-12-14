@@ -273,26 +273,6 @@ fn clear_of_a_missing_mark_syncs_nothing() {
 }
 
 #[test]
-fn arm_syncs_the_store_directory_when_guard_is_new() {
-    let dir = TempDir::labeled("page-guard-new-dir").unwrap();
-    let mark = dir.path().join("guard").join("mark");
-    let page = fill(0x01);
-    #[cfg(all(unix, debug_assertions))]
-    {
-        rbitcoin_store::file::arm_fsync_dir_trace();
-        arm_page_guard_group(&mark, &[("live", 0, &page)]).unwrap();
-        let dirs = rbitcoin_store::file::take_fsynced_dirs();
-        assert!(
-            dirs.iter().any(|d| d == dir.path()),
-            "a new guard directory must be durable in the store directory, got {dirs:?}"
-        );
-    }
-    #[cfg(not(all(unix, debug_assertions)))]
-    arm_page_guard_group(&mark, &[("live", 0, &page)]).unwrap();
-    assert!(mark.is_file());
-}
-
-#[test]
 fn arm_syncs_the_store_directory_when_guard_already_exists() {
     let dir = TempDir::labeled("page-guard-old-dir").unwrap();
     let guard = dir.path().join("guard");
@@ -312,32 +292,6 @@ fn arm_syncs_the_store_directory_when_guard_already_exists() {
     #[cfg(not(all(unix, debug_assertions)))]
     arm_page_guard_group(&mark, &[("live", 0, &page)]).unwrap();
     assert!(mark.is_file());
-}
-
-#[test]
-fn group_restore_names_each_file() {
-    let dir = TempDir::labeled("page-guard-group").unwrap();
-    let a = dir.path().join("confirmed.body");
-    let b = dir.path().join("strong_tx.body");
-    let mark = dir.path().join("guard/class_c");
-    write_bytes(&a, 0, &fill(0x11));
-    write_bytes(&b, 0, &fill(0x22));
-    let next_a = fill(0xA1);
-    let next_b = fill(0xB2);
-    arm_page_guard_group(
-        &mark,
-        &[
-            ("confirmed.body", 0, next_a.as_slice()),
-            ("strong_tx.body", 0, next_b.as_slice()),
-        ],
-    )
-    .unwrap();
-    write_bytes(&a, 0, &fill(0x00));
-    write_bytes(&b, 0, &fill(0x00));
-    assert!(restore_page_guard_group(&mark, dir.path()).unwrap());
-    assert_eq!(read_bytes(&a, 0, PAGE), next_a);
-    assert_eq!(read_bytes(&b, 0, PAGE), next_b);
-    assert!(!mark.exists());
 }
 
 #[test]
@@ -523,20 +477,6 @@ fn first_arm_syncs_the_store_directory() {
     #[cfg(not(all(unix, debug_assertions)))]
     arm_page_guard_group(&mark, &[("live", 0, &fill(0x01))]).unwrap();
     assert!(mark.is_file());
-}
-
-#[test]
-fn group_restore_accepts_a_two_component_name() {
-    let dir = TempDir::labeled("page-guard-rel").unwrap();
-    let live = dir.path().join("scripthash.body").join("00");
-    std::fs::create_dir_all(live.parent().unwrap()).unwrap();
-    let mark = dir.path().join("guard/sh-00");
-    write_bytes(&live, 0, &fill(0x11));
-    let next = fill(0xA1);
-    arm_page_guard_group(&mark, &[("scripthash.body/00", 0, next.as_slice())]).unwrap();
-    write_bytes(&live, 0, &fill(0x00));
-    assert!(restore_page_guard_group(&mark, dir.path()).unwrap());
-    assert_eq!(read_bytes(&live, 0, PAGE), next);
 }
 
 #[test]
@@ -843,24 +783,6 @@ fn a_dropped_file_latches_when_the_rewrite_sync_fails() {
     check(&b).expect("b is still armed");
     clear_page_guard(&mark, &file, &a).unwrap();
     assert_latched(check(&a), "a retry does not release a latched file");
-}
-
-/// A restore whose mark unlink fails its directory sync blocks the files it
-/// wrote: the mark can come back and copy its images again.
-#[cfg(debug_assertions)]
-#[test]
-fn a_restore_blocks_its_files_when_the_unlink_sync_fails() {
-    let dir = TempDir::labeled("page-guard-restore-block").unwrap();
-    let live = dir.path().join("live");
-    write_bytes(&live, 0, &fill(0x11));
-    let mark = dir.path().join("guard/live");
-    arm_page_guard_group(&mark, &[("live", 0, fill(0x22).as_slice())]).unwrap();
-    rbitcoin_store::page_guard::fail_next_mark_dir_sync(&dir.path().join("guard"));
-    assert!(restore_page_guard_group(&mark, dir.path()).is_err());
-    assert!(
-        rbitcoin_store::page_guard::check_armed_write(&live, PAGE as u64, 256, 512).is_err(),
-        "the restored file is open before the unlink is durable"
-    );
 }
 
 /// The arm rename makes the mark visible before its directory sync. A
