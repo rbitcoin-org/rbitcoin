@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 11628,
-  "old_index": 10470,
-  "old_name": "crates/rbitcoin-net/src/tx_relay.rs:595:13: delete match arm 1 in QueryUtxoProvider<'a>::coinbase_flag",
+  "new_skip": 11999,
+  "old_index": 10757,
+  "old_name": "crates/rbitcoin-net/src/tx_relay.rs:6671:9: replace MempoolHub::orphan_stats -> (usize, u64) with (1, 1)",
   "new_cap_used": true,
-  "run_id": "49118190649",
-  "new_len": 19919,
-  "new_remaining": 8291,
-  "old_len": 24582,
-  "old_remaining": 24122,
-  "completed_new": 0,
-  "completed_old": 460
+  "run_id": "49315163210",
+  "new_len": 20003,
+  "new_remaining": 8004,
+  "old_len": 24548,
+  "old_remaining": 24249,
+  "completed_new": 371,
+  "completed_old": 299
 }
