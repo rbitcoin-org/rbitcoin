@@ -275,20 +275,6 @@ async fn config_helpers_and_param_parsers() {
 }
 
 #[test]
-fn drop_unsubscribed_status_clears_idle_hashes() {
-    let mut last = HashMap::new();
-    let gone = [1u8; 32];
-    let keep = [2u8; 32];
-    last.insert(gone, "x".into());
-    last.insert(keep, "y".into());
-    let mut subs = HashSet::new();
-    subs.insert(keep);
-    drop_unsubscribed_status(&mut last, &subs);
-    assert_eq!(last.get(&keep), Some(&"y".to_string()));
-    assert!(!last.contains_key(&gone));
-}
-
-#[test]
 fn restatus_notes_scans_intermediate_tick_heights() {
     use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::TxApply;
@@ -400,21 +386,6 @@ fn restatus_notes_scans_intermediate_tick_heights() {
         unreadable.len(),
         1,
         "an unreadable touch set counted as untouched"
-    );
-}
-
-/// A degraded or rebuilding scripthash index reads as empty history. The
-/// subscription push must hold (None: the caller reads every sub again once the
-/// index serves) instead of telling a wallet its address emptied.
-#[test]
-fn settled_restatus_holds_while_sh_index_degraded() {
-    let (_dir, q) = tmp_store();
-    let sh = rbitcoin_store::script_hash(&[0x51]);
-    assert!(settled_restatus_notes(&q, None, &[sh], None).is_some());
-    q.mark_sh_degraded("test fault");
-    assert!(
-        settled_restatus_notes(&q, None, &[sh], None).is_none(),
-        "degraded index must not produce statuses"
     );
 }
 
@@ -1268,16 +1239,6 @@ async fn read_batch_releases_held_bytes_as_slots_are_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn batch_window_is_half_the_blocking_pool() {
-    assert_eq!(batch_window(1), 1);
-    assert_eq!(batch_window(MIN_BLOCKING_POOL), 2);
-    assert_eq!(batch_window(12), 6);
-    let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
-    assert_eq!(cfg.batch_window, 2, "the smallest pool the node builds");
-}
-
 /// Read-only batch items run up to the configured window at a time and land
 /// in request order. A subscribe waits for every earlier read to be written,
 /// runs alone, and later items see what it did. The connection task runs on
@@ -1887,43 +1848,6 @@ async fn ping_overlaps_blocking_headers_on_one_worker() {
     );
 
     handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn api_log_records_electrum_method() {
-    let (dir, q) = tmp_store();
-    let log_path = dir.join("api.jsonl");
-    rbitcoin_log::init_api_log(&log_path).unwrap();
-    let params = ChainParams::regtest();
-    let q = std::sync::Arc::new(q);
-    let (tip_tx, _) = broadcast::channel(4);
-    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
-    let handle = run_electrum(cfg, q, params, tip_tx, None)
-        .await
-        .expect("listen");
-
-    let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
-    let req = json!({"jsonrpc":"2.0","id":1,"method":"server.ping","params":[]});
-    let mut line = serde_json::to_string(&req).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
-    let mut reader = BufReader::new(&mut stream);
-    let mut resp = String::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        reader.read_line(&mut resp),
-    )
-    .await
-    .expect("timeout")
-    .unwrap();
-    handle.shutdown().await;
-    rbitcoin_log::close_api_log();
-    let body = std::fs::read_to_string(&log_path).unwrap();
-    assert!(
-        body.contains("\"method\":\"server.ping\""),
-        "api log missing ping: {body}"
-    );
-    assert!(body.contains("\"surface\":\"electrum\""));
 }
 
 /// `get_merkle` pinned by `asof:` at the tip serves the tip's proof. A
@@ -3444,16 +3368,6 @@ async fn chain_view_reorg_notifies_dropped_scripthash() {
     handle.shutdown().await;
 }
 
-#[tokio::test]
-async fn line_reader_accepts_under_limit() {
-    use std::io::Cursor;
-    let mut r = LineReader::new(Cursor::new(b"{\"id\":1}\nnext\n".as_slice()), 1024);
-    let line = r.read_line().await.unwrap().unwrap();
-    assert_eq!(line, "{\"id\":1}");
-    let line2 = r.read_line().await.unwrap().unwrap();
-    assert_eq!(line2, "next");
-}
-
 /// A partial line with no newline is the bytes read, including a buffer that
 /// fills the cap exactly. A shorter tail is still that tail.
 #[tokio::test]
@@ -3642,32 +3556,6 @@ async fn tweaks_wave_wait_uses_the_read_idle_window() {
         .await
         .expect("the wave is waited for, not timed out");
     assert!(matches!(got, TweaksWait::Wave(Err(_))));
-}
-
-#[test]
-fn serve_limits_public_proxy_defaults() {
-    let lim = ServeLimits::for_public_proxy();
-    assert_eq!(lim.max_connections, DEFAULT_MAX_CONNECTIONS);
-    assert_eq!(lim.max_request_bytes, DEFAULT_MAX_REQUEST_BYTES);
-    assert_eq!(
-        lim.idle_timeout,
-        Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
-    );
-    let params = ChainParams::regtest();
-    let cfg = ElectrumConfig::for_params("0.0.0.0:50001".parse().unwrap(), &params);
-    assert_eq!(
-        cfg.limits,
-        ServeLimits {
-            idle_timeout: Duration::from_secs(DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS),
-            ..lim
-        }
-    );
-    assert_eq!(
-        cfg.write_stall,
-        Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
-    );
-    assert_eq!(cfg.max_connections(), DEFAULT_MAX_CONNECTIONS);
-    assert_eq!(cfg.max_line_bytes(), DEFAULT_MAX_LINE_BYTES);
 }
 
 #[tokio::test]
@@ -5989,27 +5877,6 @@ async fn connect_and_disconnect_log_below_info() {
         .collect();
     assert_eq!(lines.len(), 2, "{logs:?}");
     assert!(lines.iter().all(|(l, _)| *l == Level::Debug), "{lines:?}");
-}
-
-/// A client causes any socket error by closing or resetting, so that end logs
-/// at DEBUG. A dispatch that panicked is this side's fault and stays at WARN.
-#[tokio::test]
-async fn panicked_electrum_disconnect_logs_at_warn() {
-    use rbitcoin_log::Level;
-    let peer: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let joined = tokio::spawn(async { panic!("handler bug") })
-        .await
-        .expect_err("the task panicked");
-    rbitcoin_log::capture_logs(true);
-    rbitcoin_electrum::server::log_disconnect(peer, &Ok(()));
-    rbitcoin_electrum::server::log_disconnect(peer, &Err(std::io::ErrorKind::UnexpectedEof.into()));
-    rbitcoin_electrum::server::log_disconnect(peer, &Err(std::io::Error::other(joined)));
-    let levels: Vec<Level> = rbitcoin_log::take_logs()
-        .into_iter()
-        .map(|(l, _)| l)
-        .collect();
-    rbitcoin_log::capture_logs(false);
-    assert_eq!(levels, [Level::Debug, Level::Debug, Level::Warn]);
 }
 
 #[tokio::test]

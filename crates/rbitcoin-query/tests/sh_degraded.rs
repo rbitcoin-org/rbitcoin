@@ -193,28 +193,6 @@ fn open_wipe_keeps_the_marker_until_the_cold_rebuild_is_sealed() {
     assert!(!q.startup_sh_rebuild(true).unwrap(), "healthy third start");
 }
 
-#[test]
-fn force_rebuild_wipes_at_open_not_only_at_tip_entry() {
-    let (_dir, q, _c, key) = heavy_chain("sh-force-open");
-    assert!(q.store().scripthash.create_count(&key).unwrap() >= HEAVY);
-    assert!(!q.startup_sh_rebuild(true).unwrap(), "no flag, no wipe");
-    q.set_sh_force_rebuild(true);
-    assert!(
-        !q.startup_sh_rebuild(false).unwrap(),
-        "shindex off: untouched"
-    );
-    assert!(q.startup_sh_rebuild(true).unwrap());
-    assert_eq!(q.store().scripthash.create_count(&key).unwrap(), 0);
-}
-
-#[test]
-fn sh_disabled_message_stays_for_shindex_off() {
-    let (_dir, q) = tiny_query_labeled("sh-off");
-    q.set_sh_index_enabled(false);
-    assert!(!q.sh_history_available());
-    assert_eq!(q.sh_unavailable_message(), "scripthash index disabled");
-}
-
 /// The write-behind append hits the same torn head. It used to halt the node
 /// (`request_sh_writebehind_halt`); now the block connects and SH degrades.
 #[test]

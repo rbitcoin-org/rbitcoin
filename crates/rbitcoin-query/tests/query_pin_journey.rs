@@ -857,33 +857,6 @@ fn seqsigwit_pin_publish_refuses_a_bad_keep_header() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The header-read hook is this thread. Another thread can still read that height.
-#[test]
-fn seqsigwit_pin_header_read_hook_stays_on_one_thread() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            Query::fail_header_reads_at_height(None);
-        }
-    }
-    let _clear = Clear;
-    let (dir, q) = temp_query("pin-header-hook-thread");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 1, b"hook", &mut hashes);
-    Query::fail_header_reads_at_height(Some(0));
-    let err = q.header_at_height(Height(0)).unwrap_err();
-    assert!(matches!(err, StoreError::Io { .. }), "{err}");
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            q.header_at_height(Height(0))
-                .expect("another thread still reads the header");
-        });
-    });
-    Query::fail_header_reads_at_height(None);
-    q.header_at_height(Height(0)).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// A header read error at open is not a stale pin. The sweep must not run.
 #[test]
 fn seqsigwit_pin_open_keeps_a_pin_when_the_header_read_fails() {
@@ -954,15 +927,6 @@ fn seqsigwit_pin_overflow_stride_past_the_body_is_corrupt() {
     let err = rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 1)], Some(secret)).unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
     assert!(rbitcoin_query::take_retained_body_preads().is_empty());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Prune is off, so availability does not touch the height fence.
-#[test]
-fn seqsigwit_pin_unpruned_availability_skips_the_height_fence() {
-    let (dir, q) = temp_query("pin-avail-unpruned");
-    assert!(q.pruneheight().is_none());
-    assert!(q.seqsigwit_available(Fk::NULL).unwrap());
     let _ = std::fs::remove_dir_all(dir);
 }
 

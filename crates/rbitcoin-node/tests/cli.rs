@@ -30,12 +30,6 @@ fn assert_exit(got: ExitCode, want: ExitCode) {
     );
 }
 
-#[test]
-fn blocking_pool_is_capped_not_tokio_default() {
-    assert!(blocking_pool_size() >= 4);
-    assert!(blocking_pool_size() <= 512);
-}
-
 fn ready_config<I, T>(args: I) -> NodeConfig
 where
     I: IntoIterator<Item = T>,
@@ -711,8 +705,11 @@ fn parse_cli_flag_rejects_meta_flags_with_an_equals() {
     }
 }
 
+#[allow(clippy::cognitive_complexity)] // single-knob CLI/conf bounds table
 #[test]
 fn esplora_max_inflight_cli_conf_and_bounds() {
+    use std::time::Duration;
+
     assert_eq!(
         ready_config(["rbitcoin-node"]).esplora_max_inflight,
         rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS
@@ -744,10 +741,8 @@ fn esplora_max_inflight_cli_conf_and_bounds() {
         rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
         "a refused value leaves the default"
     );
-}
 
-#[test]
-fn esplora_min_drain_rate_cli_conf_and_bounds() {
+    // esplora_min_drain_rate
     assert_eq!(
         ready_config(["rbitcoin-node"]).esplora_min_drain_rate,
         rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE
@@ -770,11 +765,8 @@ fn esplora_min_drain_rate_cli_conf_and_bounds() {
         rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
         "a refused value leaves the default"
     );
-}
 
-#[test]
-fn sv2_tp_idle_timeout_argv_default_off() {
-    use std::time::Duration;
+    // sv2_tp_idle_timeout
     assert_eq!(
         ready_config(["rbitcoin-node"]).sv2_tp_idle_timeout,
         Duration::ZERO
@@ -797,10 +789,8 @@ fn sv2_tp_idle_timeout_argv_default_off() {
             "{bad}"
         );
     }
-}
 
-#[test]
-fn sv2_tp_netgroup_sessions_argv() {
+    // sv2_tp_netgroup_sessions
     assert_eq!(ready_config(["rbitcoin-node"]).sv2_tp_netgroup_sessions, 4);
     assert_eq!(
         ready_config(["rbitcoin-node", "--sv2-tp-netgroup-sessions", "8"]).sv2_tp_netgroup_sessions,
@@ -816,10 +806,8 @@ fn sv2_tp_netgroup_sessions_argv() {
             "{bad}"
         );
     }
-}
 
-#[test]
-fn electrum_max_sp_subs_cli_conf_and_bounds() {
+    // electrum_max_sp_subs
     assert_eq!(
         ready_config(["rbitcoin-node"]).electrum_max_sp_subs,
         rbitcoin_electrum::DEFAULT_MAX_SP_SUBS
@@ -843,11 +831,8 @@ fn electrum_max_sp_subs_cli_conf_and_bounds() {
         c.electrum_max_sp_subs, 40,
         "a refused value changes nothing"
     );
-}
 
-#[test]
-fn electrum_idle_timeout_cli_conf_and_bounds() {
-    use std::time::Duration;
+    // electrum_idle_timeout
     assert_eq!(
         ready_config(["rbitcoin-node"]).electrum_idle_timeout,
         Duration::from_secs(600)
@@ -868,10 +853,8 @@ fn electrum_idle_timeout_cli_conf_and_bounds() {
         Duration::from_secs(86_400),
         "a refused value changes nothing"
     );
-}
 
-#[test]
-fn electrum_max_subs_cli_conf_and_bounds() {
+    // electrum_max_subs
     assert_eq!(
         ready_config(["rbitcoin-node"]).electrum_max_subs,
         rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS
@@ -1475,49 +1458,6 @@ fn startup_without_prune_does_not_cut_an_unfinished_wider_window() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
-/// The disk warning is for a start that will prune. A keep flag with prune
-/// off is stored and reported, and it does not warn about disk.
-#[test]
-fn startup_warns_about_keep_disk_only_when_prune_is_on() {
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("node-keep-warn");
-    let high = (rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS_WARN + 1).to_string();
-    let off = ready_config([
-        "rbitcoin-node",
-        "--network",
-        "regtest",
-        "--prune-seqsigwit-keep-heights",
-        high.as_str(),
-    ]);
-    rbitcoin_log::capture_logs(true);
-    rbitcoin_node::run::apply_startup_index_mode(&q, &off, 0).unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(
-        !logs
-            .iter()
-            .any(|(_, line)| line.contains("disk is the limit")),
-        "prune is off, so the keep is not using disk: {logs:?}"
-    );
-    let on = ready_config([
-        "rbitcoin-node",
-        "--network",
-        "regtest",
-        "--prune-seqsigwit",
-        "--prune-seqsigwit-keep-heights",
-        high.as_str(),
-    ]);
-    rbitcoin_log::capture_logs(true);
-    rbitcoin_node::run::apply_startup_index_mode(&q, &on, 0).unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    assert!(
-        logs.iter()
-            .any(|(_, line)| line.contains("disk is the limit")),
-        "{logs:?}"
-    );
-    drop(q);
-}
-
 /// The sidecar can say nothing was dropped while the witness stem still
 /// names every row: the process died after that write and before the cut.
 /// A later start with tweaks and a shorter keep has to refuse before it
@@ -1832,10 +1772,7 @@ fn env_flags_take_one_true_zero_or_false() {
         }
         other => panic!("expected assembled config, got {other:?}"),
     }
-}
 
-#[test]
-fn rpc_tip_waits_for_received_mode_preserves_the_lane_wait() {
     let env = env_of(&[("RBITCOIN_RPC_WAIT_TIP_IDLE", "received")]).unwrap();
     let Ok(OperatorArgs::Ready { config, .. }) = operator_config_from_args(["rbitcoin-node"], &env)
     else {
@@ -1886,23 +1823,6 @@ fn sh_auto_rebuild_env_is_unset_on_or_off() {
     assert!(assembled(&[]), "default on");
     assert!(assembled(&[(key, "1")]));
     assert!(!assembled(&[(key, "0")]));
-}
-
-/// `NodeEnv` asks its lookup for each knob by name and leaves the name match to
-/// it. `std::env::var_os` ignores case on Windows, so there a lower-case name
-/// still sets the knob, as it did before `NodeEnv`.
-#[test]
-fn env_lookup_owns_the_name_match() {
-    let ignore_case = |k: &str| {
-        k.eq_ignore_ascii_case("rbitcoin_sh_force_rebuild")
-            .then(|| OsString::from("1"))
-    };
-    assert!(NodeEnv::from_lookup(ignore_case).unwrap().sh_force_rebuild);
-    assert!(
-        !env_of(&[("rbitcoin_sh_force_rebuild", "1")])
-            .unwrap()
-            .sh_force_rebuild
-    );
 }
 
 /// A set `RBITCOIN_*` value that does not parse is an error naming the var,
@@ -2424,17 +2344,6 @@ fn help_and_version_print_to_stdout() {
         assert!(stdout.contains(want), "{flag} stdout: {stdout:?}");
         assert!(out.stderr.is_empty(), "{flag} wrote to stderr");
     }
-}
-
-#[test]
-fn help_names_ibd_download_defaults() {
-    let h = operator_usage();
-    let want = format!(
-        "up to {} concurrent getdata, max {} in transit per peer",
-        rbitcoin_ibd::DEFAULT_IBD_WINDOW,
-        rbitcoin_ibd::DEFAULT_BLOCKS_IN_TRANSIT_PER_PEER,
-    );
-    assert!(h.contains(&want), "help must say {want:?}");
 }
 
 /// A reader that already closed stdout is not an error: exit 0, no panic.

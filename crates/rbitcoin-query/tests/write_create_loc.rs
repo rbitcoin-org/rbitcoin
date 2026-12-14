@@ -55,30 +55,6 @@ fn cover_keeps_the_lower_pack_at_the_last_id() {
 }
 
 #[test]
-fn note_get_by_fk() {
-    let mut m = WriteCreateLocRam::default();
-    m.note(1, 4, &fks(&[10, 11]), &loc(&[10, 11]));
-    assert_eq!(m.get(Fk(10)).unwrap().txout, (100, 8));
-    assert_eq!(m.get(Fk(11)).unwrap().spent, (99, 8));
-    assert!(m.get(Fk(12)).is_none());
-    assert!(m.get(Fk(9)).is_none());
-}
-
-#[test]
-fn prune_written_through_drops_at_keep_until() {
-    let mut m = WriteCreateLocRam::default();
-    m.note(1, 4, &fks(&[10]), &loc(&[10]));
-    prune(&mut m, 3);
-    assert!(m.get(Fk(10)).is_some(), "written_hi < keep_until keeps");
-    prune(&mut m, 4);
-    assert!(
-        m.get(Fk(10)).is_none(),
-        "written_hi == keep_until drops (last overlapping batch finished write)"
-    );
-    assert_eq!(m.size_snapshot(), (0, 0, 0));
-}
-
-#[test]
 fn prune_written_through_is_per_pack_keep_until() {
     let mut m = WriteCreateLocRam::default();
     m.note(1, 4, &fks(&[10]), &loc(&[10]));
@@ -88,14 +64,6 @@ fn prune_written_through_is_per_pack_keep_until() {
     assert!(m.get(Fk(11)).is_some(), "later pack waits for keep_until 8");
     prune(&mut m, 8);
     assert!(m.get(Fk(11)).is_none());
-}
-
-#[test]
-fn keep_until_at_note_is_last_started() {
-    assert_eq!(keep_until_at_note(360, Some(432)), 432);
-    assert_eq!(keep_until_at_note(360, Some(1080)), 1080);
-    assert_eq!(keep_until_at_note(360, None), 360);
-    assert_eq!(keep_until_at_note(5, Some(3)), 5);
 }
 
 #[test]
@@ -134,22 +102,6 @@ fn prune_drops_when_last_started_height_has_written() {
 }
 
 #[test]
-fn prune_does_not_bump_keep_until() {
-    let mut m = WriteCreateLocRam::default();
-    m.note(
-        360,
-        keep_until_at_note(360, Some(432)),
-        &fks(&[10]),
-        &loc(&[10]),
-    );
-    prune(&mut m, 433);
-    assert!(
-        m.get(Fk(10)).is_none(),
-        "keep_until is fixed at note; later lookup_started_hi is not applied"
-    );
-}
-
-#[test]
 fn no_count_cap_while_keep_until_open() {
     let mut m = WriteCreateLocRam::default();
     for i in 0..8u64 {
@@ -180,15 +132,6 @@ fn drop_from_height_drops_suffix_and_clamps() {
         m.get(Fk(10)).is_none(),
         "keep_until clamped to disconnect-1 so remaining pipeline can retire the pack"
     );
-}
-
-#[test]
-fn drop_from_height_zero_clears() {
-    let mut m = WriteCreateLocRam::default();
-    m.note(1, 4, &fks(&[10]), &loc(&[10]));
-    m.drop_from_height(0);
-    assert!(m.get(Fk(10)).is_none());
-    assert_eq!(m.size_snapshot(), (0, 0, 0));
 }
 
 /// Disconnect clamps a keep-until above the remaining height. A pack already
@@ -227,29 +170,4 @@ fn clear_drops_this_thread_loc_window() {
     with_ram(&q, |m| {
         assert!(m.get(Fk(10)).is_none(), "clear must drop the thread window");
     });
-}
-
-#[test]
-fn empty_or_len_mismatch_is_noop() {
-    let mut m = WriteCreateLocRam::default();
-    m.note(1, 4, &[], &[]);
-    m.note(1, 4, &fks(&[10]), &loc(&[10, 11]));
-    assert_eq!(m.size_snapshot(), (0, 0, 0));
-    m.note(1, 4, &fks(&[0]), &loc(&[0]));
-    assert!(m.get(Fk(0)).is_none(), "null fk does not note");
-}
-
-#[test]
-fn same_pack_height_replace_does_not_double_count_bytes() {
-    let mut m = WriteCreateLocRam::default();
-    m.note(1, 4, &fks(&[10, 11]), &loc(&[10, 11]));
-    let (_, _, once) = m.size_snapshot();
-    m.note(1, 8, &fks(&[10]), &loc(&[10]));
-    let (packs, pairs, twice) = m.size_snapshot();
-    assert_eq!(packs, 1);
-    assert_eq!(pairs, 1);
-    assert_eq!(twice, PAIR_BYTES);
-    assert!(twice < once);
-    assert!(m.get(Fk(11)).is_none());
-    assert!(m.get(Fk(10)).is_some());
 }

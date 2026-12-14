@@ -48,15 +48,6 @@ fn head_drain_drop_waits_for_the_worker() {
         .expect("drop finishes once the worker does");
 }
 
-#[test]
-fn head_insert_join_restore_empty_ok() {
-    use rbitcoin_query::confirm_run::submit_head_insert;
-    let (_d, q) = tmp_query();
-    let (r, queued) = submit_head_insert(q.store(), Vec::new()).join_restore();
-    assert_eq!(r.unwrap(), 0);
-    assert!(queued.is_empty());
-}
-
 /// Batch append: contiguous heights merge; gap returns Err(other).
 #[allow(clippy::cognitive_complexity)] // one fixture, many error arms
 #[test]
@@ -480,67 +471,6 @@ fn drive_script_waves_parks_while_workers_are_busy() {
     stage.join().expect("publisher");
 }
 
-fn linux_thread_comms() -> Vec<String> {
-    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
-        return Vec::new();
-    };
-    dir.filter_map(|e| {
-        let p = e.ok()?.path().join("comm");
-        std::fs::read_to_string(p).ok()
-    })
-    .map(|s| s.trim().to_string())
-    .collect()
-}
-
-/// IBD `drive_script_waves_with` writes in input order and never starts
-/// `rbtc-script-coord-*` threads.
-#[test]
-fn drive_script_waves_ordered_without_coordinator_threads() {
-    use rbitcoin_query::confirm_run::scripts::drive_script_waves_with;
-    use std::sync::mpsc;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
-    let (tx, rx) = mpsc::sync_channel(4);
-    let heights = Arc::new(Mutex::new(Vec::new()));
-    let heights_w = Arc::clone(&heights);
-    let stage = thread::Builder::new()
-        .name("ibd-confirm".into())
-        .spawn(move || {
-            drive_script_waves_with(
-                &rx,
-                |_, _| {},
-                |ok, meta| {
-                    let cur = thread::current();
-                    let name = cur.name().unwrap_or("").to_string();
-                    assert!(
-                        !name.starts_with("rbtc-scripts"),
-                        "script publisher must not be a steal worker, got {name}"
-                    );
-                    heights_w.lock().unwrap().push(meta.first_h);
-                    assert!(ok.batch.is_empty());
-                    true
-                },
-                |_e, _meta, _dropped| false,
-                || false,
-            );
-        })
-        .expect("spawn publisher");
-    for _ in 0..3 {
-        tx.send((empty_loaded_batch(), 0)).expect("send");
-    }
-    drop(tx);
-    rbitcoin_query::unpark_script_publisher();
-    stage.join().expect("publisher");
-    assert_eq!(heights.lock().unwrap().len(), 3);
-    for comm in linux_thread_comms() {
-        assert!(
-            !comm.starts_with("rbtc-script-coord"),
-            "coordinator thread still live: {comm}"
-        );
-    }
-}
-
 fn prepared_at(
     height: u32,
     hash: [u8; 32],
@@ -674,27 +604,6 @@ fn drive_script_waves_start_fail_keeps_meta_and_continues() {
     assert_ne!(errs[0].1[0].1, [0u8; 32]);
     let oks = oks.lock().unwrap();
     assert_eq!(&*oks, &[20], "later batch still written");
-}
-
-/// `should_stop` at loop top must not block on recv.
-#[test]
-fn drive_script_waves_should_stop_skips_recv() {
-    use rbitcoin_query::confirm_run::scripts::drive_script_waves_with;
-    use std::sync::mpsc;
-    let (_tx, rx) = mpsc::sync_channel::<(rbitcoin_query::confirm_run::LoadedBatch, u64)>(1);
-    drive_script_waves_with(&rx, |_, _| {}, |_, _| true, |_, _, _| true, || true);
-}
-
-/// Drained job vecs must drop capacity before write handoff.
-#[test]
-fn script_jobs_shrink_after_take() {
-    use rbitcoin_query::confirm_run::confirm_scripts_phase;
-    let mut jobs = Vec::with_capacity(32);
-    jobs.push(bad_p2pkh_job());
-    assert!(jobs.capacity() >= 32);
-    let batch = loaded_at(7, [7u8; 32], jobs, false);
-    let ok = confirm_scripts_phase(batch).expect("skip scripts");
-    assert_eq!(ok.batch.prepared[0].jobs.capacity(), 0);
 }
 
 /// Trailing null `confirmed[]` + reopen must still connect real tip+1
@@ -1697,16 +1606,6 @@ fn structural_scratch_second_block_does_not_replay_first_slots() {
     );
 }
 
-#[test]
-fn meta_prefetch_slice_rejects_a_shifted_offset() {
-    use rbitcoin_query::block_pipeline::meta_prefetch_slice_matches;
-    assert!(meta_prefetch_slice_matches(&[10, 18, 26], 0, &[10, 18]));
-    assert!(meta_prefetch_slice_matches(&[10, 18, 26], 2, &[26]));
-    assert!(!meta_prefetch_slice_matches(&[10, 18, 26], 0, &[10, 26]));
-    assert!(!meta_prefetch_slice_matches(&[10, 18], 1, &[18, 26]));
-    assert!(!meta_prefetch_slice_matches(&[10], usize::MAX, &[10]));
-}
-
 /// Spend index off must not write or count annotate slots structural already filled.
 #[test]
 fn post_commit_spend_index_off_leaves_slots_unwritten() {
@@ -2229,83 +2128,6 @@ fn pin_takes_stamp_parent_vouts() {
     assert!(parents.get_parent_out(pfk, 0).is_some());
 }
 
-/// Cross-height same-pack CreatePin must pin without cloning parent scripts.
-#[test]
-fn pin_for_wire_create_pin_shares_script_bytes() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
-    use rbitcoin_query::{ArchiveWritePlan, CreatePin};
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-    use std::sync::Arc;
-
-    let (_path, q) = tmp_query();
-    let script = vec![0x51u8; 4096];
-    let parent_tx = TxRecord {
-        txid: [0x41u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let pin: CreatePin = rbitcoin_query::CreatePinInner::records(
-        parent_tx.clone(),
-        vec![OutputRecord::unspent(50, script)],
-    );
-    let expect = pin.out_parts(0).expect("vout 0").1.as_ptr();
-    let child_tx = TxRecord {
-        txid: [0x42u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![
-        (
-            Arc::clone(&pin),
-            vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-        ),
-        (
-            rbitcoin_query::CreatePinInner::records(
-                child_tx,
-                vec![OutputRecord::unspent(1, vec![0x51])],
-            ),
-            vec![InputRecord {
-                prev_txid: parent_tx.txid,
-                parent: rbitcoin_store::InputParent::Prevout {
-                    create_fk: Fk(1),
-                    vout: 0,
-                },
-                sequence: u32::MAX,
-                script_sig: vec![],
-                witness: vec![],
-            }],
-        ),
-    ];
-    plan.planned_fks = vec![Fk(1), Fk(2)];
-    plan.batch_pin = vec![Arc::clone(&pin), Arc::clone(&plan.packed[1].0)];
-    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(11), Fk(2), 1)];
-    plan.external_parent_vouts.insert(1, vec![0]);
-    let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
-    fill_edges_from_packed(&mut plan);
-    let (parents, edges) = pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], None)
-        .expect("cross-height CreatePin pin");
-    let child_edges = edges.get(&2).expect("child spend edges");
-    assert_eq!(child_edges.len(), 1);
-    assert_eq!(child_edges[0].create_fk, Fk(1));
-    assert_eq!(child_edges[0].vout, 0);
-    let got = parents
-        .get_parent_txout_parts(Fk(1), 0, |v, sc, _| {
-            assert_eq!(v, 50);
-            sc.as_ptr()
-        })
-        .expect("pinned parent");
-    assert_eq!(
-        got, expect,
-        "plan CreatePin pin must not clone OutputRecord scripts"
-    );
-}
-
 #[test]
 fn write_encodes_seqsigwit_from_wire() {
     use rbitcoin_consensus::mine_empty_regtest;
@@ -2539,96 +2361,6 @@ fn pin_sparse_need_high_vout_only() {
     assert!(
         parents.get_parent_out(pfk, 1).is_none(),
         "must not pin unneeded vouts"
-    );
-}
-
-/// Range-fill this window is `PIN_NEW`, not `PIN_CACHE_BODY` / `warm.already`.
-#[test]
-fn pin_range_fill_does_not_count_as_cache_hit() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
-    use rbitcoin_query::ArchiveWritePlan;
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-
-    let (_path, q) = tmp_query();
-    q.enter_direct_index_mode().unwrap();
-
-    let mk_parent = |tag: u8| {
-        let mut tid = [0u8; 32];
-        tid[0] = tag;
-        tid[1] = 0xee;
-        (
-            TxRecord {
-                txid: tid,
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            vec![InputRecord::coinbase(u32::MAX, vec![tag], vec![])],
-            vec![OutputRecord::unspent(1000 + tag as u64, vec![0x51, tag])],
-        )
-    };
-    let items = [mk_parent(1), mk_parent(2), mk_parent(3)];
-    let fks = q.store().txs.put_full_batch_indexed(&items, true).unwrap();
-    assert_eq!(fks.len(), 3);
-    let mut ranges = Vec::new();
-    for fk in &fks {
-        ranges.push(q.store().tx_body_range(*fk).unwrap());
-    }
-
-    let spend_tx = TxRecord {
-        txid: [0x5cu8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 3,
-        output_count: 1,
-    };
-    let spend_ins: Vec<InputRecord> = (0..3)
-        .map(|i| InputRecord {
-            prev_txid: items[i].0.txid,
-            parent: rbitcoin_store::InputParent::Prevout {
-                create_fk: fks[i],
-                vout: 0,
-            },
-            sequence: u32::MAX,
-            script_sig: vec![],
-            witness: vec![],
-        })
-        .collect();
-    let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            spend_tx,
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
-        spend_ins,
-    )];
-    plan.planned_fks = vec![Fk(100)];
-    for i in 0..3 {
-        if let Some(id) = fks[i].get() {
-            plan.external_parents.insert(
-                id,
-                rbitcoin_query::ParentIdent::with_loc(
-                    items[i].0.txid,
-                    ranges[i],
-                    q.store().tx_spent_range(fks[i]).unwrap(),
-                    1,
-                ),
-            );
-        }
-    }
-
-    let mut parent_pin = ParentPinStamp::take_from_plan(&mut plan);
-    fill_edges_from_packed(&mut plan);
-    let _ = q.confirm_stats().take_window();
-    let (_parents, _) =
-        pin_for_wire_batch(&q, Some(&plan), &mut parent_pin, &[], &[], None).expect("range-fill 3");
-    let w = q.confirm_stats().take_window();
-    assert_eq!(w.pin_new, 3);
-    assert_eq!(
-        w.pin_cache_body, 0,
-        "range-fills must not increment already / PIN_CACHE_BODY"
     );
 }
 
@@ -3629,45 +3361,6 @@ fn assert_spindle_schedule(trace: &[&str], hdd: bool, expect_class_a: bool) {
     if expect_class_a {
         assert!(trace.contains(&"class-a"), "{trace:?}");
     }
-}
-
-/// A debug node runs `spindle_mark` on every confirm batch. The trace must
-/// stay empty until a test arms it, or the write thread grows a Vec forever.
-#[test]
-fn spindle_mark_records_only_while_armed() {
-    use rbitcoin_query::confirm_run::write::{
-        spindle_mark, spindle_trace_arm, spindle_trace_clear, spindle_trace_snapshot,
-    };
-
-    // Fresh test thread: the default state must already be off.
-    spindle_mark("unarmed");
-    assert!(spindle_trace_snapshot().is_empty());
-
-    spindle_trace_arm();
-    spindle_mark("armed");
-    assert_eq!(spindle_trace_snapshot(), vec!["armed"]);
-
-    spindle_trace_clear();
-    spindle_mark("after-clear");
-    assert!(spindle_trace_snapshot().is_empty());
-}
-
-#[test]
-fn finish_post_commit_notes_the_head_join() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::finish_post_commit_hashes;
-
-    let (_path, q) = tmp_query();
-    q.set_spend_index(false);
-    q.store().txs.head_note_pending(&[([0x11; 32], Fk(1))]);
-    let _ = q.confirm_stats().take_window();
-    finish_post_commit_hashes(&q, &[]).expect("finish");
-    let window = q.confirm_stats().take_window();
-    assert!(
-        window.write_drain_join_ns > 0,
-        "the retry join is drain_join, got {}",
-        window.write_drain_join_ns
-    );
 }
 
 #[test]

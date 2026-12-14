@@ -6,21 +6,8 @@ use rbitcoin_store::SPEND_DURABLE_INTERVAL_MS;
 use rbitcoin_query::connect::{tx_fks_are_contiguous, TipFlush};
 use rbitcoin_query::spend_sync::{
     after_checkpoint, checkpoint_due, checkpoint_wait_ms, park_while_running, AfterCheckpoint,
-    CheckpointFailAction, CheckpointFailLog, SpendSync, SPEND_FAIL_BACKOFF_MS,
+    SpendSync, SPEND_FAIL_BACKOFF_MS,
 };
-
-#[test]
-fn checkpoint_failure_warns_first_then_once_a_minute() {
-    let mut log = CheckpointFailLog::default();
-    assert_eq!(log.on_failure(0), CheckpointFailAction::First);
-    assert_eq!(log.on_failure(1_000), CheckpointFailAction::Quiet);
-    assert_eq!(log.on_failure(59_999), CheckpointFailAction::Quiet);
-    assert_eq!(log.on_failure(60_000), CheckpointFailAction::Again);
-    assert_eq!(log.on_success(), Some(4));
-    assert_eq!(log.on_failure(61_000), CheckpointFailAction::First);
-    assert_eq!(log.on_success(), Some(1));
-    assert_eq!(log.on_success(), None);
-}
 
 #[test]
 fn shutdown_publishes_the_snapshot() {

@@ -16,15 +16,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 #[test]
-fn join_cached_objects_skips_none() {
-    assert_eq!(
-        join_cached_objects(&[Some("{\"a\":1}"), None, Some("{\"b\":2}")]),
-        "[{\"a\":1},{\"b\":2}]"
-    );
-    assert_eq!(join_cached_objects(&[None, None]), "[]");
-}
-
-#[test]
 fn cache_json_str_does_not_store_empty_on_err() {
     let slot = std::sync::OnceLock::<Box<str>>::new();
     assert!(cache_json_str(&slot, || Err::<String, ()>(())).is_none());

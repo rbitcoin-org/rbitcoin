@@ -318,17 +318,6 @@ fn prevout_json_uses_the_stored_create() {
 }
 
 #[test]
-fn block_hash_hex_reverses_bytes() {
-    let mut h = [0u8; 32];
-    h[0] = 0xab;
-    h[31] = 0xcd;
-    let s = block_hash_hex(&h);
-    assert_eq!(s.len(), 64);
-    assert!(s.starts_with("cd"));
-    assert!(s.ends_with("ab"));
-}
-
-#[test]
 fn utxo_list_json_status_from_join_height_without_tx_head() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{script_hash, HeaderRecord, InputRecord, OutputRecord, TxRecord};

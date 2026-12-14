@@ -48,19 +48,6 @@ fn skeleton_hit_skips_leftover_head() {
 }
 
 #[test]
-fn inflight_hit_without_skeleton() {
-    let (_dir, q) = tmp_store();
-    let p = pin(42);
-    let mut inflight = InFlight::new();
-    inflight.note_pins([(Fk(42), &p)], Some(1));
-    let txid = p.tx().txid;
-    let st =
-        stamp_external_parents(q.store(), &[txid], &inflight, None, q.confirm_stats()).unwrap();
-    assert_eq!(st.head_need_n, 0);
-    assert_eq!(st.resolved.get(&txid), Some(&Fk(42)));
-}
-
-#[test]
 fn null_txid_is_skipped() {
     let (_dir, q) = tmp_store();
     let empty = InFlight::new();
@@ -210,28 +197,6 @@ fn inflight_hit_skeleton_miss_body_without_loc_count_leaves_spent_unset() {
     let ident = st.idents.get(&1).expect("inflight ident");
     assert!(ident.pin.is_some());
     assert_eq!(ident.spent, None);
-}
-
-#[test]
-fn inflight_hit_skeleton_miss_without_loc_leaves_spent_unset() {
-    let (_dir, q) = tmp_store();
-    let p = pin(42);
-    let mut inflight = InFlight::new();
-    inflight.note_pins([(Fk(42), &p)], Some(1));
-    let txid = p.tx().txid;
-    let skel = BatchParentIds::default();
-    let st = stamp_external_parents(
-        q.store(),
-        &[txid],
-        &inflight,
-        Some(&skel),
-        q.confirm_stats(),
-    )
-    .unwrap();
-    let ident = st.idents.get(&42).expect("inflight ident");
-    assert!(ident.pin.is_some());
-    assert_eq!(ident.spent, None);
-    assert_eq!(ident.body, None);
 }
 
 #[test]

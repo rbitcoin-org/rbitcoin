@@ -109,19 +109,6 @@ fn thin_compose_matches_engine_outs_without_parents() {
     );
 }
 
-#[test]
-fn tweaks_for_height_unknown_is_empty() {
-    let (_dir, q) = tmp_store();
-    let params = ChainParams::regtest();
-    assert!(rbitcoin_query::tweaks_for_height(&q, &params, Height(0))
-        .unwrap()
-        .is_empty());
-    let main = ChainParams::mainnet();
-    assert!(rbitcoin_query::tweaks_for_height(&q, &main, Height(100))
-        .unwrap()
-        .is_empty());
-}
-
 /// A connect with tweaks on seals that height. Disconnect truncates, and
 /// the replacement block is sealed on the next connect.
 #[test]

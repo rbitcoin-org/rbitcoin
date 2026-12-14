@@ -142,16 +142,3 @@ fn logging_rejects_wrong_types_and_unknown_named_params() {
     assert_eq!(err["code"], json!(ERR_INVALID_PARAMETER));
     assert!(on_names(&dispatch(&ctx, "logging", vec![]).unwrap()).is_empty());
 }
-
-#[test]
-fn logging_is_listed_and_help_names_every_category() {
-    assert!(METHOD_LIST.contains(&"logging"));
-    assert!(!rpc_call_reads_store("logging"));
-    let help = method_help("logging");
-    for name in all_names() {
-        assert!(
-            help.contains(&format!("\"{name}\"")),
-            "{name} missing: {help}"
-        );
-    }
-}

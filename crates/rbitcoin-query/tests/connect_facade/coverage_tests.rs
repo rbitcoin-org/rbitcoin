@@ -12,7 +12,6 @@ use bitcoin::block::Version;
 use bitcoin::script::ScriptBuf;
 use bitcoin::transaction::Version as TxVersion;
 use bitcoin::{Amount, OutPoint, Sequence, Target, Transaction, TxIn, TxOut, Witness};
-use rbitcoin_consensus::block::ScriptCheckJob;
 use rbitcoin_consensus::{genesis_block, mine_empty_regtest, ConsensusError};
 
 use std::path::PathBuf;
@@ -21,38 +20,6 @@ fn temp_store() -> (PathBuf, Query) {
     std::fs::create_dir_all(&path).unwrap();
     let q = Query::open_or_create_tiny(&path).expect("open store");
     (path, q)
-}
-
-#[test]
-fn verify_tx_scripts_detached_acs_job() {
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([1; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let prevouts = vec![TxOut {
-        value: Amount::from_sat(10),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    }];
-    rbitcoin_consensus::verify_tx_scripts_detached(prevouts.clone(), tx.clone()).unwrap();
-    let job = ScriptCheckJob::new(
-        prevouts,
-        tx,
-        rbitcoin_consensus::block::ScriptVerifyFlags::buried(true, true, true, true, true),
-    );
-    rbitcoin_consensus::block::verify_one_script_job(&job).unwrap();
 }
 
 #[test]

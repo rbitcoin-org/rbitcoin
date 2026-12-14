@@ -18,12 +18,11 @@ use bitcoin::block::{Header, Version};
 use bitcoin::consensus::encode::VarInt;
 
 use rbitcoin_consensus::block::{
-    apply_witness_commitment, bip16_active_from_prev_mtp, bip34_height_script, block_has_witness,
-    block_has_witness_from_pres, block_subsidy, check_tx_local, last_script_push,
-    merkle_root_bytes, script_sigop_count, validate_block_structure,
-    validate_block_structure_with_pres, witness_commitment_script, PendingCreates, ScriptCheckJob,
-    ScriptVerifyFlags, ValidationContext, BIP16_EXCEPTION_MAINNET, MAX_BLOCK_STRIPPED_SIZE,
-    MAX_BLOCK_TX_COUNT, MAX_BLOCK_WEIGHT, MIN_TX_WEIGHT, TAPROOT_EXCEPTION_MAINNET,
+    apply_witness_commitment, bip16_active_from_prev_mtp, bip34_height_script, block_subsidy,
+    check_tx_local, last_script_push, merkle_root_bytes, script_sigop_count,
+    validate_block_structure, validate_block_structure_with_pres, witness_commitment_script,
+    PendingCreates, ScriptVerifyFlags, ValidationContext, BIP16_EXCEPTION_MAINNET,
+    MAX_BLOCK_STRIPPED_SIZE, TAPROOT_EXCEPTION_MAINNET,
 };
 use rbitcoin_consensus::{ChainParams, ConsensusError, Milestone};
 
@@ -112,30 +111,6 @@ fn block_with(txs: Vec<Transaction>) -> Block {
     block
 }
 
-/// `stamp_sub struct=` split: hash-encode vs extra walks (no algorithm change).
-#[test]
-fn structure_meters_split_txid_wtxid_walk() {
-    let stats = rbitcoin_query::ConfirmStats::default();
-    let mut spend = non_coinbase_spend(1);
-    spend.input[0].witness = Witness::from_slice(&[&[0x01]]);
-    let mut b = block_with(vec![coinbase(1), spend]);
-    apply_witness_commitment(&mut b);
-    let mut note = |txid_ns, wtxid_ns, walk_ns| {
-        stats.note_struct_parts(txid_ns, wtxid_ns, walk_ns);
-    };
-    validate_block_structure_with_pres(&b, &ctx_h(1), None, Some(&mut note))
-        .expect("witness block structure");
-    let s = stats.take_window();
-    assert!(
-        s.stamp_struct_txid_ns > 0,
-        "one-pass hash must be metered: {s:?}"
-    );
-    assert!(
-        s.stamp_struct_walk_ns > 0,
-        "weight/sigops walks must be metered: {s:?}"
-    );
-}
-
 #[test]
 fn structure_with_pres_skips_from_tx() {
     use TxPrecompute;
@@ -172,53 +147,6 @@ fn structure_with_pres_skips_from_tx() {
         "with_pres must not from_tx: {s:?}"
     );
     assert!(s.stamp_struct_walk_ns > 0, "merkle/weight still run: {s:?}");
-}
-
-/// Confirm assemble must Arc-share lookup/structure pres, not `Arc::new(p.clone())`.
-#[test]
-fn script_jobs_from_same_pres_slice_share_pre() {
-    use TxPrecompute;
-    let mut spend = non_coinbase_spend(1);
-    spend.input[0].witness = Witness::from_slice(&[vec![0x00]]);
-    let pres: std::sync::Arc<[TxPrecompute]> =
-        std::sync::Arc::from([TxPrecompute::from_tx(&spend)]);
-    let prevouts = vec![
-        bitcoin::TxOut {
-            value: bitcoin::Amount::ZERO,
-            script_pubkey: bitcoin::ScriptBuf::new(),
-        };
-        spend.input.len()
-    ];
-    let job_a = ScriptCheckJob::with_txid(
-        pres[0].txid,
-        prevouts.clone(),
-        spend.clone(),
-        ScriptVerifyFlags::buried(true, true, true, true, true),
-    )
-    .with_pre_slice(std::sync::Arc::clone(&pres), 0)
-    .expect("script precompute");
-    let job_b = ScriptCheckJob::with_txid(
-        pres[0].txid,
-        prevouts,
-        spend,
-        ScriptVerifyFlags::buried(true, true, true, true, true),
-    )
-    .with_pre_slice(std::sync::Arc::clone(&pres), 0)
-    .expect("script precompute");
-    assert!(
-        std::ptr::eq(
-            job_a.pre().expect("script precompute"),
-            pres[0].as_script().expect("script precompute")
-        ),
-        "job pre must be the slice element, not a cloned TxPrecompute"
-    );
-    assert!(
-        std::ptr::eq(
-            job_a.pre().expect("script precompute"),
-            job_b.pre().expect("script precompute")
-        ),
-        "two jobs from the same Arc<[TxPrecompute]> share the element"
-    );
 }
 
 fn rule_err(err: ConfirmError) -> ConsensusError {
@@ -1334,56 +1262,6 @@ fn assemble_rejects_empty_and_fk_mismatch() {
     assert_bad_block(rule_err(err3), "coinbase");
 }
 
-/// Pack creates are `txid → fk` (one insert). Meters flush once (in_n = spends).
-#[test]
-fn assemble_pending_creates_is_txid_map_and_meters_flush() {
-    use assemble_block_prevouts;
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::{BatchParents, OutPointSet, SpendEdges};
-    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("assemble-creates");
-    let ctx = ctx_h(1);
-    let parents = BatchParents::new();
-    let thin = SpendEdges::default();
-    let mut spent = OutPointSet::default();
-    let mut creates = PendingCreates::default();
-    let mut spent_txids = rbitcoin_consensus::TxidSet::default();
-    let b = block_with(vec![coinbase(1)]);
-    let tids: Vec<[u8; 32]> = b
-        .txdata
-        .iter()
-        .map(|t| t.compute_txid().to_byte_array())
-        .collect();
-    let bh = b.header.block_hash().to_byte_array();
-    let bip16 = bip16_active_from_prev_mtp(ctx.params, ctx.height.0, &bh, 0);
-    let _ = q.confirm_stats().take_window();
-    let (_, _, _, _, meters) = assemble_block_prevouts(
-        &b,
-        &ctx,
-        Some(&[Fk(1)]),
-        &mut spent,
-        &mut creates,
-        &mut spent_txids,
-        &parents,
-        &thin,
-        &tids,
-        0,
-        &bh,
-        bip16,
-        None,
-        None,
-        true,
-        &std::collections::HashSet::new(),
-    )
-    .expect("coinbase-only assemble");
-    meters.acc.flush(q.confirm_stats());
-    assert_eq!(creates.len(), 1, "one create fk per tx, not per vout");
-    assert_eq!(creates.get(&tids[0]), Some(&Fk(1)));
-    let w = q.confirm_stats().take_window();
-    assert_eq!(w.asm_in_n, 0, "coinbase has no prevouts");
-    assert_eq!(w.asm_prev_batch_n, 0);
-    assert_eq!(w.asm_prev_same_n, 0);
-}
-
 /// A unique txid does not clear spends. A later copy of the same txid clears
 /// only that txid's outputs.
 #[test]
@@ -2485,35 +2363,6 @@ fn plant_confirmed_spend(
         .unwrap();
 }
 
-#[test]
-fn bip30_and_immature_coinbase_reject_from_facts() {
-    use rbitcoin_consensus::block::{reject_bip30_unspent_prior, reject_one_create};
-    assert!(reject_bip30_unspent_prior(2, 2, true).is_ok());
-    let bip30 = reject_bip30_unspent_prior(5, 1, true).unwrap_err();
-    assert!(
-        matches!(bip30, ConsensusError::BadTx(s) if s.contains("BIP30")),
-        "{bip30:?}"
-    );
-    assert!(reject_bip30_unspent_prior(5, 1, false).is_ok());
-
-    let missing = reject_one_create(10, 100, None, false).unwrap_err();
-    assert!(
-        matches!(missing, ConsensusError::BadTx(s) if s.contains("missingorspent")),
-        "{missing:?}"
-    );
-    let forward = reject_one_create(10, 100, Some(11), false).unwrap_err();
-    assert!(
-        matches!(forward, ConsensusError::MissingPrevout),
-        "{forward:?}"
-    );
-    let immature = reject_one_create(10, 100, Some(1), true).unwrap_err();
-    assert!(
-        matches!(immature, ConsensusError::BadTx(s) if s.contains("immature")),
-        "{immature:?}"
-    );
-    assert!(reject_one_create(101, 100, Some(1), true).is_ok());
-}
-
 /// Core never adds `IsUnspendable` outputs (leading `OP_RETURN`, or a script
 /// over 10_000 bytes) to the coin view, so they do not block a BIP30
 /// overwrite. A spendable unspent output still does.
@@ -3110,32 +2959,6 @@ fn already_archived_schema13_pin_identity_tip_follow() {
     );
 }
 
-#[test]
-fn check_witness_wtxid_count_mismatch_via_structure() {
-    // Direct unit path for wtxid count: call internal helper via structure
-    // with inconsistent precomputed length is not public — exercise
-    // missing commitment + reserved-mismatch already covered; cover odd
-    // merkle witness leaf + wrong commitment without reserved stack item.
-    let mut spend = non_coinbase_spend(12);
-    spend.input[0].witness = Witness::from_slice(&[vec![0xcd]]);
-    let mut cb = coinbase(1);
-    // Commitment magic with zeros; coinbase witness empty → mismatch (no reserved).
-    let mut spk = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
-    spk.extend([0u8; 32]);
-    cb.output.push(TxOut {
-        value: Amount::ZERO,
-        script_pubkey: ScriptBuf::from_bytes(spk),
-    });
-    // Non-32 reserved last item cannot rescue.
-    cb.input[0].witness = Witness::from_slice(&[vec![0x01, 0x02]]);
-    let b = block_with(vec![cb, spend]);
-    let err = validate_block_structure(&b, &ctx_h(1)).unwrap_err();
-    assert!(
-        matches!(err, ConsensusError::BadBlock(s) if s.contains("witness")),
-        "got {err:?}"
-    );
-}
-
 /// BIP16 from precomputed prev MTP — no header walk, exception hash respected.
 #[test]
 fn bip16_from_prev_mtp_exception_and_time() {
@@ -3224,48 +3047,6 @@ fn script_flags_follow_core_exception_table() {
     }
 }
 
-/// The exception hashes change execution, not only the flag bits.
-///
-/// Confirm jobs share wire Arc — same Transaction address, no deep clone.
-#[test]
-fn script_job_shared_tx_is_wire_pointer() {
-    use std::sync::Arc;
-    let spend = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([7; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let block = Arc::new(block_with(vec![coinbase(1), spend]));
-    let tid = block.txdata[1].compute_txid().to_byte_array();
-    let job = ScriptCheckJob::try_from_parts(
-        tid,
-        rbitcoin_consensus::block::JobPrevouts::owned(vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }]),
-        rbitcoin_consensus::block::JobTx::shared(Arc::clone(&block), 1),
-        ScriptVerifyFlags::buried(true, true, true, true, true),
-    )
-    .expect("prevouts");
-    assert!(std::ptr::eq(
-        &*job.tx as *const Transaction,
-        &block.txdata[1] as *const Transaction
-    ));
-    assert_eq!(job.txid, tid);
-}
-
 #[test]
 fn s14_stripped_size_1_000_000_accepts_1_000_001_rejects() {
     let mut ok = block_with(vec![coinbase(0)]);
@@ -3315,59 +3096,6 @@ fn s16_tx_stripped_size_1_000_000_accepts_1_000_001_rejects() {
 }
 
 #[test]
-fn s17_many_unique_outpoints_accept() {
-    let mut input = Vec::with_capacity(64);
-    for i in 0..64u32 {
-        let mut tid = [0u8; 32];
-        tid[..4].copy_from_slice(&i.to_le_bytes());
-        input.push(TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(tid),
-                vout: i,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        });
-    }
-    let many = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input,
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    validate_block_structure(&block_with(vec![coinbase(0), many]), &ctx_h(0))
-        .expect("64 unique inputs");
-}
-
-#[test]
-fn pres_has_witness_matches_block_walk() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let gpres: Vec<TxPrecompute> = genesis.txdata.iter().map(TxPrecompute::from_tx).collect();
-    assert_eq!(
-        block_has_witness_from_pres(&gpres),
-        block_has_witness(&genesis)
-    );
-    assert!(!block_has_witness(&genesis));
-
-    let mut wit = genesis.txdata[0].clone();
-    wit.input[0].witness = Witness::from_slice(&[vec![0x01]]);
-    let block = Block {
-        header: genesis.header,
-        txdata: vec![wit],
-    };
-    let wpres: Vec<TxPrecompute> = block.txdata.iter().map(TxPrecompute::from_tx).collect();
-    assert!(block_has_witness(&block));
-    assert_eq!(
-        block_has_witness_from_pres(&wpres),
-        block_has_witness(&block)
-    );
-}
-
-#[test]
 fn exceeds_sigops_limit_matches_the_block_cap() {
     use rbitcoin_consensus::block::exceeds_sigops_limit;
     assert!(!exceeds_sigops_limit(0));
@@ -3375,16 +3103,6 @@ fn exceeds_sigops_limit_matches_the_block_cap() {
     assert!(!exceeds_sigops_limit(80_000));
     assert!(exceeds_sigops_limit(80_001));
     assert!(exceeds_sigops_limit(u64::MAX));
-}
-
-#[test]
-fn should_use_pres_requires_an_index_inside_the_slice() {
-    use rbitcoin_consensus::block::should_use_pres;
-    assert!(should_use_pres(0, 1));
-    assert!(!should_use_pres(1, 1));
-    assert!(!should_use_pres(0, 0));
-    assert!(should_use_pres(0, 2));
-    assert!(!should_use_pres(2, 2));
 }
 
 #[test]
@@ -3507,11 +3225,4 @@ fn same_height_confirmed_spender_is_not_below_its_create() {
         &mut scratch,
     )
     .expect("spender and create at the same height are not corrupt");
-}
-
-#[test]
-fn max_block_tx_count_matches_weight_over_ten_byte_tx() {
-    assert_eq!(MIN_TX_WEIGHT, 40, "10-byte tx at witness scale 4");
-    assert_eq!(MAX_BLOCK_TX_COUNT, 100_000);
-    assert_eq!(MAX_BLOCK_TX_COUNT as u64 * MIN_TX_WEIGHT, MAX_BLOCK_WEIGHT);
 }

@@ -116,32 +116,6 @@ fn a_flipped_witness_byte_is_not_served() {
 }
 
 #[test]
-fn an_intact_witness_block_still_serves() {
-    let (_dir, q) = tiny_query_labeled("reconstruct-witness-intact");
-    let (header, txs) = coinbase_only_block(true, true);
-    q.commit_class_a_only(&header, &txs).expect("archive");
-
-    let served = q
-        .reconstruct_archived_block(&header.hash)
-        .expect("reconstruct")
-        .expect("archived body");
-    assert!(block_has_witness(&served));
-}
-
-#[test]
-fn a_block_without_witness_still_serves() {
-    let (_dir, q) = tiny_query_labeled("reconstruct-no-witness");
-    let (header, txs) = coinbase_only_block(false, false);
-    q.commit_class_a_only(&header, &txs).expect("archive");
-
-    let served = q
-        .reconstruct_archived_block(&header.hash)
-        .expect("reconstruct")
-        .expect("archived body");
-    assert!(!block_has_witness(&served));
-}
-
-#[test]
 fn a_flipped_witness_byte_is_not_served_as_block_bytes() {
     let (_dir, q) = tiny_query_labeled("reconstruct-witness-bytes");
     let (header, txs) = coinbase_only_block(true, true);

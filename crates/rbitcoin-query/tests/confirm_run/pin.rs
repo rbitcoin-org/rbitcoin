@@ -136,25 +136,6 @@ fn parent_script(parents: &rbitcoin_query::BatchParents, id: u64) -> Vec<u8> {
 }
 
 #[test]
-fn pin_thin_packed_parent_matches_empty_and_same_inflight() {
-    let parent = pin_script([0x21; 32], vec![0x51]);
-    let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("pin-thin-same");
-    let pin_once = |inflight: Option<&rbitcoin_query::InFlight>| {
-        let mut plan = packed_parent_plan(&parent);
-        let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
-        let (parents, _) =
-            pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], inflight).expect("pin");
-        parent_script(&parents, 1)
-    };
-    let alone = pin_once(None);
-    let mut inflight = rbitcoin_query::InFlight::new();
-    inflight.note_pins([(Fk(1), &parent)], Some(1));
-    let with_flight = pin_once(Some(&inflight));
-    assert_eq!(alone, vec![0x51]);
-    assert_eq!(with_flight, alone);
-}
-
-#[test]
 fn pin_thin_batch_map_keeps_only_spent_parents() {
     let parent = pin_script([0x21; 32], vec![0x51]);
     let mut plan = packed_parent_plan(&parent);

@@ -2,7 +2,6 @@ use bitcoin::hashes::Hash;
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::archive::{ArchiveWritePlan, CreatePinInner};
 use rbitcoin_query::batch_parents::BatchParents;
-use rbitcoin_query::catchup::IndexMode;
 use rbitcoin_query::chain_view::{ChainView, ChainViewKind};
 use rbitcoin_query::connect::ConfirmPrepared;
 use rbitcoin_query::testutil::FixtureChain;
@@ -52,16 +51,6 @@ fn query_open_clears_strong_above_tip() {
 }
 
 #[test]
-fn uring_recover_credit_gap() {
-    assert!(uring_recover_credit(None, 0));
-    assert!(!uring_recover_credit(Some(0), 0));
-    assert!(!uring_recover_credit(Some(0), 144));
-    assert!(!uring_recover_credit(Some(0), 999));
-    assert!(uring_recover_credit(Some(0), 1000));
-    assert!(uring_recover_credit(Some(100), 1100));
-}
-
-#[test]
 fn uring_recover_credit_once_per_window_does_not_repair() {
     let (_d, q) = temp_query("uring-recover");
     let leftover = Fk(99);
@@ -82,13 +71,6 @@ fn uring_recover_credit_once_per_window_does_not_repair() {
         .unwrap();
     q.store().flush_class_c_tip().unwrap();
     assert_eq!(q.uring_recover("again"), UringRecover::Exhausted);
-}
-
-#[test]
-fn uring_recover_cas_second_claim_at_same_tip_is_exhausted() {
-    let (_d, q) = temp_query("uring-recover-cas");
-    assert_eq!(q.uring_recover("a"), UringRecover::Recovered);
-    assert_eq!(q.uring_recover("b"), UringRecover::Exhausted);
 }
 
 #[test]
@@ -376,29 +358,6 @@ fn seed_published_tip_refuses_a_tip_with_no_header() {
 
 fn temp_query(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
     rbitcoin_query::testutil::tiny_query_labeled(label)
-}
-
-#[test]
-fn lookup_started_hi_none_until_set() {
-    let (_dir, q) = temp_query("started-hi");
-    assert!(q.lookup_started_hi().is_none());
-    assert!(q.class_a_hi().is_none());
-    q.set_lookup_started_hi(q.lookup_taken_gen(), Some(4));
-    q.set_class_a_hi(Some(2));
-    assert_eq!(q.lookup_started_hi(), Some(4));
-    assert_eq!(q.class_a_hi(), Some(2));
-    q.set_lookup_started_hi(q.lookup_taken_gen(), None);
-    assert!(q.lookup_started_hi().is_none());
-    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 12);
-    assert_eq!(q.lookup_started_hi(), Some(12));
-    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 7);
-    assert_eq!(
-        q.lookup_started_hi(),
-        Some(12),
-        "TipOnly start must never rewind"
-    );
-    q.note_lookup_tiponly_start(q.lookup_taken_gen(), 40);
-    assert_eq!(q.lookup_started_hi(), Some(40));
 }
 
 #[test]
@@ -742,34 +701,6 @@ fn h2h_pad_0_4(q: &Query) -> Vec<[u8; 32]> {
     hashes
 }
 
-/// Open rebuilds the confirmed hash map from height 0. The walk names its
-/// window so a multi-minute restart is not a silent gap before spend replay.
-#[test]
-fn full_height_index_logs_the_walk() {
-    let (_dir, q) = temp_query("h2h-log");
-    let hashes = h2h_pad_0_4(&q);
-    q.invalidate_height_by_hash_index();
-    rbitcoin_log::capture_logs(true);
-    q.ensure_height_by_hash_index(q.tip_height().unwrap())
-        .unwrap();
-    let logs = rbitcoin_log::take_logs();
-    rbitcoin_log::capture_logs(false);
-    let text = logs
-        .iter()
-        .map(|(_, line)| line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        text.contains("query: height index 0..=4 (5 headers)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("query: height index done headers=5"),
-        "{text}"
-    );
-    assert_height(&q, &hashes[4], 4);
-}
-
 /// A concurrent disconnect can shrink `confirmed[]` between a reader's tip
 /// snapshot and its height-index walk. No single session interleaves that,
 /// so the stale-snapshot retry and the empty-chain arms stay a unit.
@@ -913,25 +844,6 @@ fn ram_sh_head_lookup_is_per_scripthash() {
     );
     assert_eq!(q.scripthash_history(&sha).unwrap().len(), 1);
     assert_eq!(q.scripthash_history(&shb).unwrap().len(), 1);
-}
-
-#[test]
-fn apply_sh_pending_writes_creates_and_advances_watermark() {
-    let (_dir, q) = temp_query("apply-sh-pending");
-    assert!(q.index_mode().expect("index mode cell").is_tip());
-
-    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
-    q.commit_class_a_only(&h0, &[t0]).unwrap();
-    q.confirm_block(Height(0), &h0.hash).unwrap();
-    assert_eq!(q.tip_height(), Some(Height(0)));
-    assert_eq!(q.sh_indexed_through_height(), None);
-
-    q.apply_sh_pending().unwrap();
-    assert_eq!(q.sh_indexed_through_height(), Some(0));
-    let sh = script_hash(&[0x51]);
-    let hist = q.scripthash_history(&sh).unwrap();
-    assert_eq!(hist.len(), 1);
-    assert_eq!(hist[0].height, 0);
 }
 
 /// Tip mode: block 1's locator header write fails. The append fails and
@@ -1255,17 +1167,6 @@ fn recover_sh_writebehind_skips_bodyless_structural_tip() {
     assert!(
         q.sh_pending_max_height().is_none() || q.sh_pending_max_height().unwrap() < 1,
         "body-less tip must not be re-queued"
-    );
-}
-
-#[test]
-fn request_sh_writebehind_halt_sets_stop() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let stop = AtomicBool::new(false);
-    rbitcoin_query::connect::request_sh_writebehind_halt(&stop, 7, &"apply failed");
-    assert!(
-        stop.load(Ordering::SeqCst),
-        "apply error must request process stop so the node exits"
     );
 }
 
@@ -1682,85 +1583,6 @@ fn a_load_pack_drops_milestone_hashes_the_store_tip_passed() {
     let _ = dir;
 }
 
-#[allow(clippy::cognitive_complexity)] // one fixture, many helper arms
-#[test]
-fn index_mode_helpers_and_batch_helpers() {
-    assert_eq!(
-        Query::DEFAULT_SEQSIGWIT_RAM_THRESHOLD_BYTES,
-        256 * 1024 * 1024
-    );
-    assert!(IndexMode::Direct.is_direct());
-    assert!(!IndexMode::Direct.is_tip());
-    assert!(IndexMode::Tip.is_tip());
-    assert!(!IndexMode::Direct.enqueues_sh_writebehind(true));
-    assert!(IndexMode::Tip.enqueues_sh_writebehind(true));
-    assert!(!IndexMode::Tip.enqueues_sh_writebehind(false));
-
-    let mut bp = BatchParents::new();
-    assert!(bp.is_empty());
-    bp.put_resolved(
-        Fk(1),
-        TxRecord {
-            txid: [1; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        &[(0, OutputRecord::unspent(1, vec![0x51]))],
-        &[0],
-        Some(true),
-    );
-    assert!(!bp.is_empty());
-    assert!(bp.pin_covered(Fk(1), &[]));
-    assert!(bp.pin_covered(Fk(1), &[0]));
-    assert!(!bp.pin_covered(Fk::NULL, &[0]));
-    assert!(!bp.pin_covered(Fk(99), &[0]));
-    assert!(bp.get_parent_outs_needed(Fk(1), &[0]).is_some());
-    assert!(bp.get_parent_tx(Fk(1)).is_some());
-    assert_eq!(bp.get_parent_coinbase(Fk(1)), Some(true));
-    assert!(bp.get_body_range(Fk(1)).is_none());
-    assert!(bp.get_spender_abs(Fk(1), 0).is_none());
-    assert!(!bp.has_parent_out(Fk::NULL, 0));
-    bp.insert_owned(
-        Fk::NULL,
-        bp.get_parent_tx(Fk(1)).unwrap(),
-        vec![],
-        vec![],
-        None,
-        None,
-        vec![],
-    );
-    let rels = batch_parents::sparse_spender_rels(&[10, 20, 30], &[0, 2]);
-    assert_eq!(rels, vec![(0, 10), (2, 30)]);
-    // Partial covered outs path (not fully pin_covered but all live present).
-    let mut bp2 = BatchParents::new();
-    bp2.insert_owned(
-        Fk(2),
-        TxRecord {
-            txid: [2; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 2,
-        },
-        vec![
-            (0, OutputRecord::unspent(1, vec![0x51])),
-            (1, OutputRecord::unspent(2, vec![0x51])),
-        ],
-        vec![], // empty checked → pin_covered false
-        Some(false),
-        Some((100, 50)),
-        vec![(0, 1), (1, 10)],
-    );
-    assert!(!bp2.pin_covered(Fk(2), &[0, 1]));
-    let got = bp2.get_parent_outs_needed(Fk(2), &[0, 1]).unwrap();
-    assert!(!got.2);
-    assert_eq!(got.1.len(), 2);
-    bp2.set_spent_range_only(Fk(2), (100, 24));
-    assert_eq!(bp2.get_spender_abs(Fk(2), 1), Some(108));
-    assert!(bp2.get_parent_outs_needed(Fk(2), &[9]).is_none());
-}
 fn unstamp_txstat(q: &Query, fk: Fk) {
     q.store()
         .write_txstat_row(

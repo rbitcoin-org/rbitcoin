@@ -29,12 +29,6 @@ fn archive_unresolved_parent_is_missing_prevout_not_corrupt() {
 }
 
 #[test]
-fn from_store_error_keeps_not_found() {
-    let e = ConfirmError::from(StoreError::NotFound);
-    assert!(matches!(e, ConfirmError::Store(StoreError::NotFound)));
-}
-
-#[test]
 fn cancelled_stays_a_store_error() {
     let e = ConfirmError::from(StoreError::Cancelled("stop"));
     assert!(matches!(

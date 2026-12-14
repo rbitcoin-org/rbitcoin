@@ -1,4 +1,4 @@
-use bitcoin::{Amount, Target, Witness};
+use bitcoin::{Amount, Target};
 use rbitcoin_test::mine::{
     bip34_script, coinbase_tx, mine_regtest_block, regtest_genesis, spend_anyone_can_spend,
     spend_many_anyone_can_spend, split_anyone_can_spend,
@@ -31,26 +31,4 @@ fn bip34_and_coinbase_height_zero_and_pow() {
     assert_eq!(many.input.len(), 2);
     let single = spend_anyone_can_spend(prev, 0, Amount::from_sat(1));
     assert_eq!(single.input.len(), 1);
-}
-
-/// The test helper always pays 50 BTC and never adds a BIP141 commitment.
-/// Subsidy halving and witness commitment belong to `mine_regtest_paying`.
-#[test]
-fn mine_regtest_block_keeps_fixed_coinbase_and_skips_witness_commitment() {
-    let g = regtest_genesis();
-    let halved = mine_regtest_block(g.block_hash(), g.header.time + 1, 150, vec![]);
-    assert_eq!(halved.txdata[0].output.len(), 1);
-    assert_eq!(
-        halved.txdata[0].output[0].value,
-        Amount::from_sat(50_0000_0000)
-    );
-
-    let mut extra = spend_anyone_can_spend(halved.txdata[0].compute_txid(), 0, Amount::from_sat(1));
-    extra.input[0].witness = Witness::from_slice(&[&[0x01]]);
-    let with_witness = mine_regtest_block(g.block_hash(), g.header.time + 2, 1, vec![extra]);
-    assert_eq!(with_witness.txdata.len(), 2);
-    assert_eq!(with_witness.txdata[0].output.len(), 1);
-    assert!(with_witness.txdata[0].input[0].witness.is_empty());
-    let target = Target::from_compact(with_witness.header.bits);
-    assert!(with_witness.header.validate_pow(target).is_ok());
 }

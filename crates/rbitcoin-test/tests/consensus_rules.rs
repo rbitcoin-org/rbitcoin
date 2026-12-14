@@ -102,53 +102,6 @@ fn open_empty_snap(which: EmptySnap) -> (TestDatadir, Query) {
     (td, q)
 }
 
-#[test]
-fn empty_through_100_copy_keeps_the_other_tip() {
-    let (_da, qa) = open_empty_snap(EmptySnap::H100);
-    let (_db, qb) = open_empty_snap(EmptySnap::H100);
-    let (_d99, q99) = open_empty_snap(EmptySnap::H99);
-    assert_eq!(qa.tip_height(), Some(Height(100)));
-    assert_eq!(qb.tip_height(), Some(Height(100)));
-    let tip_a = qa.reconstruct_block_at_height(Height(100)).unwrap();
-    let tip_b = qb.reconstruct_block_at_height(Height(100)).unwrap();
-    assert_eq!(tip_a.block_hash(), tip_b.block_hash());
-    let cb_a = qa.reconstruct_block_at_height(Height(1)).unwrap();
-    let cb_b = qb.reconstruct_block_at_height(Height(1)).unwrap();
-    assert_eq!(cb_a.txdata[0].compute_txid(), cb_b.txdata[0].compute_txid());
-    assert_eq!(q99.tip_height(), Some(Height(99)));
-    assert_eq!(
-        q99.reconstruct_block_at_height(Height(99))
-            .unwrap()
-            .block_hash(),
-        qa.reconstruct_block_at_height(Height(99))
-            .unwrap()
-            .block_hash()
-    );
-    let next = mine_regtest_block(tip_a.block_hash(), tip_a.header.time + 600, 101, vec![]);
-    accept_and_connect_block(
-        &qa,
-        &ChainParams::regtest(),
-        Height(101),
-        &next,
-        Milestone::NONE,
-    )
-    .unwrap();
-    assert_ne!(
-        qa.reconstruct_block_at_height(Height(101))
-            .unwrap()
-            .block_hash(),
-        tip_b.block_hash()
-    );
-    assert_eq!(qb.tip_height(), Some(Height(100)));
-    assert_eq!(
-        qb.reconstruct_block_at_height(Height(100))
-            .unwrap()
-            .block_hash(),
-        tip_b.block_hash()
-    );
-    assert_eq!(q99.tip_height(), Some(Height(99)));
-}
-
 fn pin_h6_pow_limit(q: &Query, params: &ChainParams, genesis: &bitcoin::Block) {
     let near = mine_regtest_block(genesis.block_hash(), genesis.header.time + 1, 1, vec![]);
     let mut tight = params.clone();

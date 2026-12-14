@@ -1,10 +1,9 @@
 use rbitcoin_node::error::*;
 use rbitcoin_primitives::ParseNetworkError;
 use rbitcoin_store::StoreError;
-use std::path::PathBuf;
-
 use std::error::Error;
 use std::io;
+use std::path::PathBuf;
 
 #[test]
 fn display_source_and_from() {
