@@ -40,6 +40,11 @@ PRIMITIVES_PLATFORM_FILTERS=()
 RPC_PLATFORM_FILTERS=()
 ESPLORA_PLATFORM_FILTERS=()
 NET_PLATFORM_FILTERS=()
+# The hard-link check reads the link count from the OS (nlink, or the
+# Windows file handle).
+NODE_PLATFORM_FILTERS=(
+  assumehot::refuses_a_store_that_shares_files_with_another
+)
 # Windows OVERLAPPED + concurrent grow can `pread short` and abort the
 # process (STATUS_STACK_BUFFER_OVERRUN). Same-thread fuse roundtrip, seal
 # roll, and query confirm still run. CI_OS_SMOKE_UNAME overrides uname
@@ -71,6 +76,7 @@ if [[ "${CI_OS_SMOKE_DRY_RUN:-}" == "1" ]]; then
   echo "rpc=${RPC_PLATFORM_FILTERS[*]:-}"
   echo "esplora=${ESPLORA_PLATFORM_FILTERS[*]:-}"
   echo "net=${NET_PLATFORM_FILTERS[*]:-}"
+  echo "node=${NODE_PLATFORM_FILTERS[*]}"
   echo "skip=${STORE_PLATFORM_SKIPS[*]:-}"
   exit 0
 fi
@@ -124,6 +130,11 @@ done
 for f in ${NET_PLATFORM_FILTERS[@]+"${NET_PLATFORM_FILTERS[@]}"}; do
   assert_filter_matches rbitcoin-net "$f"
   cargo test -p rbitcoin-net --test suite -- "$f"
+done
+
+for f in "${NODE_PLATFORM_FILTERS[@]}"; do
+  assert_filter_matches rbitcoin-node "$f"
+  cargo test -p rbitcoin-node --test suite -- "$f"
 done
 
 cargo build -p rbitcoin-node -p rbitcoin-cli

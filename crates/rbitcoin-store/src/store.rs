@@ -179,6 +179,9 @@ pub struct StoreLayout {
     pub head_scale: HeadScale,
     pub tx_head_rebuild_seal_bits: Option<u32>,
     pub tx_head_rebuild_workers: Option<usize>,
+    /// An `--assumehot` adoption is past its re-key: the secret is still
+    /// `store.secret.next`, and no open without this flag finds one.
+    pub adopting: bool,
 }
 
 impl StoreLayout {
@@ -189,6 +192,7 @@ impl StoreLayout {
             head_scale: HeadScale::Mainnet,
             tx_head_rebuild_seal_bits: None,
             tx_head_rebuild_workers: None,
+            adopting: false,
         }
     }
 
@@ -199,6 +203,7 @@ impl StoreLayout {
             head_scale: HeadScale::Tiny,
             tx_head_rebuild_seal_bits: None,
             tx_head_rebuild_workers: None,
+            adopting: false,
         }
     }
 
@@ -214,6 +219,12 @@ impl StoreLayout {
 
     pub fn with_rebuild_workers(mut self, n: usize) -> Self {
         self.tx_head_rebuild_workers = Some(n);
+        self
+    }
+
+    /// Open a store `--assumehot` re-keyed and has not finished adopting.
+    pub fn adopting(mut self) -> Self {
+        self.adopting = true;
         self
     }
 
@@ -738,6 +749,10 @@ impl Store {
             return Err(StoreError::NotDirectory(path));
         }
         let meta_ver = check_meta(&path)?;
+        if !layout.adopting {
+            // Before any write: a store mid-adoption opens only for it.
+            crate::assumehot::refuse_unflagged_open(&path)?;
+        }
         restore_open_marks(&layout)?;
         open_layout_refuse_old(&path, meta_ver)?;
         open_layout_rewrite_spend_delta(&path, meta_ver)?;
@@ -762,6 +777,7 @@ impl Store {
             Some(crate::tx_table::OpenedFromStore {
                 committed,
                 schema: meta_ver,
+                adopting: layout.adopting,
             }),
         )?;
         finish_spend_delta_adoption(&path, meta_ver, &confirmed, hole_cut)?;

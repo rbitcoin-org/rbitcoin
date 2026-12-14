@@ -150,6 +150,114 @@ Reuse `logging include ["store"]` to turn the detail on at a lower level.
 
 After 60 failed checkpoints in a row (the sync thread retries about once a second at the cap), that wait returns a store error and confirm stops instead of stalling.
 
+## Adopt a copied store (`--assumehot`)
+
+`--assumehot BLOCKHASH` starts a new node from another node's `store/`
+instead of from IBD. You trust the copy's chain through `BLOCKHASH` the way
+`assumevalid` trusts scripts: this node checks proof of work, merkle roots,
+witness commitments, input order, and on signet each block solution, but it
+does not run scripts or check amounts for the copied blocks. Only adopt a
+store you got from a node you trust.
+
+1. Stop the source node. Copy only its `store/` into a new, empty datadir,
+   as real files: `cp -R` or `rsync` without `--link-dest`. The re-key
+   writes the copied tables in place, so hard links (`cp -al`) or a
+   symlinked `store/` would change the source node's files too.
+   Do not copy `onion/`, `i2p/`, `peers`, or `mempool/`.
+2. Start with `--assumehot BLOCKHASH`. Name a block on the copy's best chain.
+   Add `--health-listen` to follow the adoption at `GET /progress` on that
+   listener (`127.0.0.1:9332` by default); no other listener is up until it
+   finishes.
+3. When the adoption finishes, keep the flag or drop it on later starts.
+   With the flag kept, a start checks that the block is still on the best
+   chain and does nothing else. `store/assumehot.done` records the block
+   and the nonce kept in `assumehot.nonce` beside `store/`; a start that
+   names another block is refused.
+4. A datadir whose adoption stopped partway still holds `store/assumehot`.
+   Restart it with the same `--assumehot BLOCKHASH` to resume (see below).
+   The flag is refused on a datadir that has started before without
+   `store/assumehot` and without a finished adoption of its own. That
+   covers one that ran as a normal node, and one that started without the
+   flag on a copy of an adopted node's `store/`: that copy's
+   `assumehot.done` names another datadir's nonce.
+
+Copying a whole datadir, adopted or not, copies its store secret and its
+onion and i2p identities, with or without the flag. Copy only `store/`.
+A `store/` copied from a node that was itself adopted is adopted again
+under a new secret.
+
+The start refuses:
+
+- an old schema;
+- a `--datadir-cold` split, or `--datadir-cold` set on this start;
+- a pruned store (`seqsigwit.prune` or `seqsigwit.window/`);
+- a table that is missing, shorter than its header says, or whose header
+  names another table kind, and a `spent.body` whose header is not a spent
+  table's;
+- a symlinked `store/`, or `meta`, a table, `spent.body`, or `store.secret`
+  that is a symlink or has more than one hard link;
+- a `guard/class_c` that names a file other than the four Class C tables
+  (`confirmed.body`, `header_txs_first.body`, `header_txs_count.body`,
+  `strong_tx.body`), or a `store/assumehot` that is not a regular file;
+- a copy taken mid-adoption: `store.secret.old`, `store.secret.next`,
+  `assumehot.ahead`, `assumehot.seal`, or an `assumehot` marker this
+  datadir did not start;
+- a `confirmed.body.ahead` or `header_txs_*.body.ahead` page image from an
+  older build, which open refuses too;
+- a `tear_guard/` or `{stem}.kept` page image from a pre-0.10 master build,
+  which open refuses too. Start the source once with 0.10, stop it, and copy
+  its `store/` again;
+- the source's `onion/`, `i2p/`, or `peers` beside `store/`, or a
+  `mempool/` that is not empty. Other files there (a conf, logs, an RPC
+  token, `lost+found`) are left alone;
+- another network's genesis, two stored headers with one hash, a hash
+  not on the copy's best chain, or a block above the copy's `tip_seal`
+  (the source stopped mid-flush, and its own open drops that block).
+
+These are checked before the reset and the re-key. A refused start leaves
+only the writes any open of the copy makes: the restore of torn pages from
+`guard/class_c`, after the hard-link checks.
+
+What the start does, in order. `GET /progress` on the `--health-listen`
+listener shows the running stage.
+
+| Step | What it does |
+|------|--------------|
+| Reset | Moves the copied `store.secret` aside to `store.secret.old` first, so a start stopped in the reset leaves a store no release opens without the flag. Then deletes everything in `store/` except the 17 Class A and Class C tables it checks, `spent.body` (cut to its header), and the adoption's own files (`assumehot`, `assumehot.ahead`, `store.secret.old`, `store.secret.next`). `tip_seal` moves to `assumehot.seal`, so a restart that names another block is held to the same seal; the finish removes it. `guard/` goes too: its `class_c` images were restored before the reset, and its other marks guard files the reset rebuilds. The heads, spends, strong bits, and txstat are reset or rebuilt; filters and tweaks are removed; the scripthash index is rebuilt under `--sh-index`. |
+| Re-key (`assumehot rekey`) | Writes a new key to `store.secret.next`, then XORs every script and witness region of `txout.body` and `seqsigwit.body` with the old key and then the new one. |
+| Walk (`assumehot walk`) | Reads from genesis to `BLOCKHASH`. Checks each header hash, proof of work, and difficulty, and each block's txids, merkle root, and witness commitment. Each input must spend an output created earlier on that chain. Every other stored header gets the same header checks on its own parent, and is refused if it fails. Its body gets the same body and input checks on its own chain; a body that fails is dropped, as a running node drops one that fails its merkle check, and IBD fetches that block again if it needs it. |
+| Cut | Moves the tip down to `BLOCKHASH` if the copy ran further. The blocks above it stay as a checked side branch. |
+| Replay | Writes the spends for heights 1 through `BLOCKHASH`. |
+
+`store/assumehot` names the block and the step, and holds a nonce that
+`assumehot.nonce` beside `store/` repeats. A marker whose nonce this datadir
+does not hold came with the copy, and is refused. The marker is written
+first and removed last. `assumehot.nonce` stays after that, and
+`store/assumehot.done` records it. A start that finds the marker resumes:
+the re-key resumes at the chunk it stopped in, and the walk starts again
+from genesis. Before it writes again, a resumed re-key refuses a
+`txout.body`, `seqsigwit.body`, or `spent.body` that has gained a hard link
+or become a symlink, such as from a `cp -al` backup taken during the stop. Restart with `--assumehot BLOCKHASH`. A start without the
+flag is refused and names the hash to pass. Before the reset, the copied
+key moves to `store.secret.old`; the re-key writes the new one to
+`store.secret.next`. Until the finish there is no `store.secret`, so an
+older release refuses the store too. Do not wipe such a store: restart
+with the flag. The finish renames `store.secret.next` to `store.secret`
+and then removes the marker. A crash between the two leaves a finished
+store that this release still opens only with the flag; the next start
+with it runs the replay again and removes the marker. The node never serves
+a copy the walk has not finished.
+
+A source may hold transactions no stored header names: a running node
+keeps them when it drops a body that failed its checks. The adoption keeps
+them too. Only a transaction on the best chain can be spent from, so their
+bytes reach no spend.
+
+Until the walk finishes, a restart may name a different block on the
+copy's best chain, and the adoption goes on through that one. Once the walk
+has passed (step `replay`), only the same hash is accepted. To name another
+block then, copy the source's `store/` again into a new, empty datadir.
+
 ## Schema upgrade
 
 Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 31`).

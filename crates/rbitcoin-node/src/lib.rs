@@ -3,6 +3,8 @@
 #[doc(hidden)]
 pub mod alloc_purge;
 #[doc(hidden)]
+pub mod assumehot;
+#[doc(hidden)]
 pub mod cli;
 #[doc(hidden)]
 pub mod config;

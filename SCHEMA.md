@@ -220,9 +220,16 @@ itself changed.
 
 ```text
 <datadir>/
+  assumehot.nonce                # `--assumehot`: the 16 B nonce in store/assumehot, and then in store/assumehot.done; kept after the adoption finishes
   store/
     meta                         # store magic + schema version
     store.secret                 # 32 B CSPRNG secret (scripts/witness XOR, head mix)
+    assumehot                    # `--assumehot` adoption marker: magic `rbtchot2`, step u8, block hash, height u32 LE (u32::MAX = not walked yet), 16 B nonce `<datadir>/assumehot.nonce` repeats; removed when adoption finishes. No SCHEMA_VERSION bump
+    assumehot.done               # `--assumehot` finished: magic `rbtchdn1`, block hash, the 16 B nonce of the datadir that finished. Read only when the datadir is not on its first start, and only if `<datadir>/assumehot.nonce` matches; a fresh adoption's reset removes a copied one. No SCHEMA_VERSION bump
+    assumehot.ahead              # re-key write-ahead image: magic `rbtcrky1`, stem, first fk, next fk, offset, SHA-256, bytes; one chunk at a time. No SCHEMA_VERSION bump
+    assumehot.seal               # the copy's `tip_seal`, moved aside by the `--assumehot` reset; every start of that adoption refuses a block past it. Removed when adoption finishes. No SCHEMA_VERSION bump
+    store.secret.old             # the copied secret while the `--assumehot` re-key runs. No SCHEMA_VERSION bump
+    store.secret.next            # the new secret from the re-key until the adoption finishes, when it becomes `store.secret`. Only an adopting open reads it, so no `store.secret` exists mid-adoption. No SCHEMA_VERSION bump
     tip_seal                     # soft tip seal after a complete Class C barrier. No SCHEMA_VERSION bump
     header.body / header.head    # Class A headers + hash index (overflow: header.head.gN; each gen has a .mlt multi-list sidecar)
     header.adopt                     # IBD checkpoint list + milestone hash (not a header-chain copy)

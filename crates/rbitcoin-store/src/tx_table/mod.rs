@@ -886,7 +886,10 @@ const PRE_0_10_CLASS_A_STEMS: [&str; 16] = [
 /// A datadir a pre-0.10 master build left a Class A tear guard in may hold
 /// the only copy of a page. 0.10 replays it; this binary refuses instead of
 /// reading a zeroed page and calling it a create. The files stay on disk.
-fn refuse_pre_0_10_class_a_images(dir: &Path, seqsigwit_dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn refuse_pre_0_10_class_a_images(
+    dir: &Path,
+    seqsigwit_dir: &Path,
+) -> Result<(), StoreError> {
     for name in ["tear_guard", "tear_guard.plan", "tear_guard.plan.tmp"] {
         let path = dir.join(name);
         if path.try_exists().map_err(|e| StoreError::io(&path, e))? {
@@ -1815,6 +1818,9 @@ pub struct OpenedFromStore {
     pub committed: u64,
     /// The schema `meta` held before this open rewrote it.
     pub schema: u16,
+    /// [`crate::StoreLayout::adopting`]: load the secret `--assumehot` holds
+    /// back from `store.secret` until the adoption finishes.
+    pub adopting: bool,
 }
 
 impl TxTable {
@@ -1832,6 +1838,10 @@ impl TxTable {
         opts: HeadOpenOpts,
         store: Option<OpenedFromStore>,
     ) -> Result<Self, StoreError> {
+        if store.is_none() {
+            // Before any write: `Store::open_layout` checks before its own.
+            crate::assumehot::refuse_unflagged_open(dir)?;
+        }
         refuse_pre_0_10_class_a_images(dir, seqsigwit_dir)?;
         crate::store::rename_legacy_inwit_files(dir)?;
         crate::store::rename_legacy_input_files(dir)?;
@@ -2021,7 +2031,11 @@ impl TxTable {
                 }
             }
         };
-        let secret = crate::store_secret::StoreSecret::load_existing(dir)?;
+        let secret = match store {
+            Some(s) if s.adopting => crate::assumehot::adopting_secret(dir)?,
+            // A store mid-adoption was refused before the first write.
+            Some(_) | None => crate::store_secret::StoreSecret::load_existing(dir)?,
+        };
         let spend_pages = open_spend_delta(dir, &spent, store.map(|s| s.schema))?;
         let t = Self {
             body,

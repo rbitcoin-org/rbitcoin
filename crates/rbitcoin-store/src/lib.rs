@@ -8,6 +8,8 @@ pub mod address_head;
 #[doc(hidden)]
 pub mod array_table;
 #[doc(hidden)]
+pub mod assumehot;
+#[doc(hidden)]
 pub mod bdz;
 #[doc(hidden)]
 pub mod binary_fuse8;

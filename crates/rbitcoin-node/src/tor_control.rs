@@ -309,7 +309,7 @@ impl TorKeeper {
         virt: u16,
     ) -> Result<(), NodeError> {
         self.add(Onion {
-            key_path: datadir.join("onion").join("p2p.priv"),
+            key_path: datadir.join(crate::config::ONION_DIR).join("p2p.priv"),
             virt,
             target,
             kind: OnionKind::P2p,
@@ -328,7 +328,9 @@ impl TorKeeper {
         added: OnionAdded,
     ) -> Result<(), NodeError> {
         self.add(Onion {
-            key_path: datadir.join("onion").join(format!("{name}.priv")),
+            key_path: datadir
+                .join(crate::config::ONION_DIR)
+                .join(format!("{name}.priv")),
             virt: bound.port(),
             target: SocketAddr::from(([127, 0, 0, 1], bound.port())),
             kind: OnionKind::Wallet,

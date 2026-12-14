@@ -86,6 +86,7 @@ Clean smoke:
 | `--i2p-sam [HOST:PORT]` | `i2p_sam=` | unset — no SAM; omit ADDR → `127.0.0.1:7656` |
 | `--i2p-accept-incoming` | `i2p_accept_incoming=` | **off** — native SAM acceptance with persistent `{datadir}/i2p/p2p.priv`; works with `--listen=0` and requires positive inbound capacity |
 | `--milestone HEIGHT` | `milestone=` | mainnet anchor at 966143; testnet3 anchor at 5128859; signet 0; testnet4 0; testnet5 0; explicit height is height-only |
+| `--assumehot BLOCKHASH` | `assumehot=` | unset — adopt a copied `store/` in place through BLOCKHASH ([Adopt a copied store](storage.md#adopt-a-copied-store---assumehot)). Kept after the adoption, every start checks that the block is still on the best chain |
 | `--max-outbound N` | `max_outbound=` | 16 normal automatic full-relay peers; steady tip-follow can temporarily hold one extra for a missing network (see Outbound diversity below) |
 | `--max-inbound N` | `max_inbound=` | 200 inbound sessions. Peers that relay transactions hold at most half; the rest are for block-relay-only peers. **0** = no inbound slots (outbound-only) |
 | `--mempool-size-mb N` | `mempool_size_mb=` | **300** → 300e6 WU (`N × 1_000_000` weight, not MiB) |
