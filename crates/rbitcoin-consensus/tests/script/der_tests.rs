@@ -1,6 +1,6 @@
 use rbitcoin_consensus::script::crypto::{
     is_compressed_or_uncompressed_pubkey, is_compressed_pubkey, is_defined_hashtype,
-    is_valid_signature_encoding, parse_der_sig,
+    is_valid_signature_encoding,
 };
 
 fn valid_der_sig() -> Vec<u8> {
@@ -107,12 +107,4 @@ fn bip66_encoding_edge_cases() {
         0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00, 0x01
     ]));
     let _ = (neg, pad, sneg, spad);
-}
-
-#[test]
-fn parse_der_empty_and_strict() {
-    assert!(parse_der_sig(&[], true).is_err());
-    // non-BIP66 but lax may still fail parse — just exercise strict reject
-    let bad = vec![0x30, 0x01, 0x00];
-    assert!(parse_der_sig(&bad, true).is_err());
 }

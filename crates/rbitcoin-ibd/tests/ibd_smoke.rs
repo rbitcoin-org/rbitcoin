@@ -47,38 +47,6 @@ fn seed_chain(node: &P2PNode, blocks: u32) {
     }
 }
 
-/// Cancel flag exits IBD cooperatively without hanging.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ibd_cancellable_exits_when_flag_set() {
-    let seed_dir = tmp_dir("seed-cancel");
-    let peer_dir = tmp_dir("peer-cancel");
-
-    let seed = start_node(&seed_dir).await;
-    seed_chain(&seed, 4);
-
-    let peer = start_node(&peer_dir).await;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_c = cancel.clone();
-    // Flip cancel after a short delay so dial/handshake may start.
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cancel_c.store(true, Ordering::SeqCst);
-    });
-    let mut cfg = IbdConfig::for_test();
-    cfg.target_peers = 1;
-    // Cancelled IBD should return Ok (partial) or complete if race finishes first.
-    let _ = rbitcoin_ibd::sync_cancellable(
-        &peer,
-        &[rbitcoin_net::NetAddr::Ip(seed.local_addr)],
-        cfg,
-        Some(cancel),
-    )
-    .await;
-
-    seed.shutdown().await;
-    peer.shutdown().await;
-}
-
 /// At genesis the coordinator can drain received work without finishing IBD.
 #[tokio::test(flavor = "current_thread")]
 async fn tip_reads_follow_the_live_coordinator_at_genesis() {

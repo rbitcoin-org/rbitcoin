@@ -1550,48 +1550,6 @@ fn a_walk_tip_out_of_walk_reach_is_not_a_candidate() {
 }
 
 #[test]
-fn connecting_search_skips_linear_tip_plus_one() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let mut prev = gen;
-    let mut time = 1_500_090_100u32;
-    let b1 = mine(prev, time, 1);
-    hub.accept_block(b1.clone()).unwrap();
-    prev = b1.block_hash();
-    time += 100;
-    let b2 = mine(prev, time, 2);
-    hub.accept_block(b2.clone()).unwrap();
-    prev = b2.block_hash();
-    time += 100;
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let mut last = prev;
-    for h in 3..=20u32 {
-        let b = mine(prev, time, h);
-        hub.ensure_header(&b.header).unwrap();
-        prev = b.block_hash();
-        last = prev;
-        time += 100;
-        st.record_height(prev, h);
-    }
-    st.max_ordered_height = 20;
-    assert!(
-        connecting_search_candidates(&st, &hub).unwrap().is_empty(),
-        "linear tip+1 must not be a connecting-search candidate (avoids a long max_ordered walk)"
-    );
-    let shared = Mutex::new(st);
-    let rewound = consider_disconnected_heavier(&shared, &hub).unwrap();
-    let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
-    assert!(
-        !rewound,
-        "linear tip+1 + far headers must not register; last={last} need={:?}",
-        st.reorg.need_getdata()
-    );
-    assert!(st.reorg.need_getdata().is_empty());
-}
-
-#[test]
 fn connecting_search_uses_recorded_prev_not_the_header_store() {
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();

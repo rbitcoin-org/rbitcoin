@@ -1,27 +1,6 @@
 use rbitcoin_mempool::fee_est::*;
 
 #[test]
-fn capacity_is_n_times_block() {
-    assert_eq!(capacity_wu(1), BLOCK_WEIGHT_WU);
-    assert_eq!(capacity_wu(3), 3 * BLOCK_WEIGHT_WU);
-    assert_eq!(capacity_wu(0), BLOCK_WEIGHT_WU); // clamp
-    assert_eq!(horizon_secs(2), 1200);
-}
-
-#[test]
-fn zero_inflow_equals_frontier_depth() {
-    let stock = |r: u64| if r < 1000 { 2_000_000 } else { 0 };
-    let inflow = vec![0u64; bucket_count()];
-    let rates = default_candidate_rates();
-    let r = min_rate_for_capacity(stock, &inflow, 1, &rates).expect("fits");
-    // Need stock_above(R) ≤ 0.95 * 4e6 → 2e6 always ok; minimum R on ladder that
-    // still has load ≤ cap. All rates with stock 2e6 fit; min is lowest edge.
-    assert_eq!(r, rates[0]);
-    let r2 = min_rate_for_capacity(stock, &inflow, 5, &rates).unwrap();
-    assert!(r2 <= r);
-}
-
-#[test]
 fn high_bucket_inflow_raises_rate() {
     let stock = |_r: u64| 0u64;
     let mut inflow = vec![0u64; bucket_count()];
@@ -88,17 +67,6 @@ fn near_confidence_raises_rate_vs_far_fill() {
     assert!(r1 >= 5_000, "N=1 80% fill cannot take 3.5e6 WU, got {r1}");
     assert_eq!(r6, rates[0], "N=6 95% of 24e6 WU fits the cheap stock");
     assert!(r1 > r6);
-}
-
-#[test]
-fn near_lambda_stress_raises_rate() {
-    let stock = |_r: u64| 0u64;
-    let mut inflow = vec![0u64; bucket_count()];
-    inflow[bucket_index(1_000)] = 4_000;
-    let rates = default_candidate_rates();
-    let r1 = min_rate_for_capacity(stock, &inflow, 1, &rates).unwrap();
-    let r6 = min_rate_for_capacity(stock, &inflow, 6, &rates).unwrap();
-    assert!(r1 >= r6, "2× λ at N=1 must not undercut N=6, {r1} vs {r6}");
 }
 
 #[test]

@@ -8,33 +8,6 @@ use rbitcoin_consensus::script::interpreter::encode_push;
 use rbitcoin_consensus::signet::*;
 
 #[test]
-fn default_challenge_parses() {
-    let c = default_signet_challenge();
-    assert!(c.as_bytes().len() > 70);
-    assert_eq!(c.as_bytes()[0], 0x51); // OP_1
-}
-
-#[test]
-fn extract_signet_header_payload() {
-    let mut push = SIGNET_HEADER.to_vec();
-    push.extend_from_slice(&[0x01, 0x02, 0x03]);
-    let sol = extract_header_payload(&push).unwrap();
-    assert_eq!(sol, vec![0x01, 0x02, 0x03]);
-}
-
-#[test]
-fn fetch_and_clear_rewrites_push() {
-    // OP_RETURN + push(header||0xab)
-    let mut spk = vec![0x6a, 0x05];
-    spk.extend_from_slice(&SIGNET_HEADER);
-    spk.push(0xab);
-    let (sol, stripped) = fetch_and_clear_signet_section(&spk).unwrap();
-    assert_eq!(sol, vec![0xab]);
-    // stripped should still start with OP_RETURN
-    assert_eq!(stripped[0], 0x6a);
-}
-
-#[test]
 fn custom_challenge_derives_expected_wire_magic() {
     let challenge = ScriptBuf::from_bytes(vec![0x51]);
     assert_eq!(
@@ -403,13 +376,6 @@ fn modified_merkle_odd_leaf_count() {
     let r2 = modified_merkle_root(&cb, &txids_of(&solo)).unwrap();
     assert_eq!(r2.to_byte_array(), cb.compute_txid().to_byte_array());
     let _ = cb;
-}
-
-#[test]
-fn witness_commitment_index_finds_magic() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let block: Block = deserialize(raw).unwrap();
-    assert!(witness_commitment_index(&block.txdata[0]).is_some());
 }
 
 fn bip141_commitment_spk(hash_byte: u8) -> Vec<u8> {

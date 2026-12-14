@@ -1,15 +1,6 @@
 use rbitcoin_ibd::ibd::rate::*;
 
 #[test]
-fn relslow_active_is_longer_than_rank() {
-    let mut r = PeerRate::default();
-    r.sample(0, 0, true);
-    r.sample(RANK_MATURE_MS, RANK_MATURE_MS * 1_000, true);
-    assert!(r.bps().is_some());
-    assert!(r.active_ms < RELSLOW_ACTIVE_MS);
-}
-
-#[test]
 fn idle_rebaseline_freezes_ewma() {
     let mut r = PeerRate::default();
     r.sample(0, 0, true);

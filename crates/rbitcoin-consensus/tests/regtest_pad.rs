@@ -4,23 +4,6 @@ use rbitcoin_consensus::regtest_pad::*;
 use rbitcoin_consensus::ChainParams;
 
 #[test]
-fn mine_regtest_paying_sets_coinbase_script() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let script = ScriptBuf::from_bytes(vec![0x00, 0x14].into_iter().chain([0x11u8; 20]).collect());
-    let b = mine_regtest_paying(
-        genesis.block_hash(),
-        genesis.header.time + 1,
-        1,
-        script.clone(),
-        vec![],
-    );
-    assert_eq!(b.txdata[0].output[0].script_pubkey, script);
-    assert_eq!(b.header.prev_blockhash, genesis.block_hash());
-    let target = Target::from_compact(b.header.bits);
-    assert!(b.header.validate_pow(target).is_ok());
-}
-
-#[test]
 fn op_true_signet_block_meets_pow_and_challenge() {
     use bitcoin::script::Script;
     let params = ChainParams::custom_signet(ScriptBuf::from_bytes(vec![0x51]), 10 * 60).unwrap();

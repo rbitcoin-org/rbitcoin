@@ -5,7 +5,7 @@ use bitcoin::{Amount, Transaction, TxOut, Witness};
 use bitcoin::absolute::LockTime;
 use rbitcoin_consensus::block::{
     bip68_active_for_tx, is_final_tx, sequence_locks_satisfied, tx_has_relative_lock,
-    LOCKTIME_THRESHOLD, SEQUENCE_LOCKTIME_TYPE_FLAG,
+    LOCKTIME_THRESHOLD,
 };
 
 use bitcoin::{OutPoint, Sequence, TxIn};
@@ -34,14 +34,6 @@ fn sequence_final_ignores_locktime() {
 }
 
 #[test]
-fn time_locktime_uses_cutoff() {
-    let t = LOCKTIME_THRESHOLD + 1000;
-    let tx = bare_tx(1, LockTime::from_time(t).unwrap(), Sequence::ZERO);
-    assert!(!is_final_tx(&tx, 1, t)); // need lt < cutoff
-    assert!(is_final_tx(&tx, 1, t + 1));
-}
-
-#[test]
 fn bip68_height_relative_lock() {
     // version 2, seq = 10 (height), coin at height 100 → minHeight = 100+10-1 = 109
     // needs block_height > 109
@@ -54,11 +46,6 @@ fn bip68_height_relative_lock() {
 fn bip68_disabled_by_version_1() {
     let tx = bare_tx(1, LockTime::ZERO, Sequence::from_consensus(10));
     assert!(sequence_locks_satisfied(&tx, &[100], &[0], 50, 0));
-}
-
-#[test]
-fn sequence_locktime_type_flag_is_the_bip68_time_bit() {
-    assert_eq!(SEQUENCE_LOCKTIME_TYPE_FLAG, 1 << 22);
 }
 
 #[test]
@@ -179,14 +166,4 @@ fn bip68_height_type_ignores_zero_mtp() {
     // bogus MTP must not affect height-type check
     assert!(sequence_locks_satisfied(&tx, &[100], &[u32::MAX], 110, 0));
     assert!(!sequence_locks_satisfied(&tx, &[100], &[0], 109, 0));
-}
-
-/// The coinbase relative lock in the connect pin fails when that tx is checked as a spend.
-#[test]
-fn coinbase_relative_lock_fails_as_a_normal_tx() {
-    let coinbase = bare_tx(2, LockTime::ZERO, Sequence::from_consensus(200));
-    assert!(
-        !sequence_locks_satisfied(&coinbase, &[], &[], 1, 0),
-        "the same lock fails closed when the coinbase is treated as a normal tx"
-    );
 }

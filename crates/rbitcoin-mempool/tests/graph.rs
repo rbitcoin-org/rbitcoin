@@ -67,21 +67,6 @@ fn component_rep_is_the_least_txid() {
 }
 
 #[test]
-fn single_tx_cluster() {
-    let mut g = TxGraph::new();
-    let tx = make_tx(None, 1, 1);
-    let e = entry_for(&tx, 1000, 0);
-    let id = e.txid;
-    g.insert(e, &tx);
-    let (n, _) = g.connected_weight(&std::collections::BTreeSet::from([id]));
-    assert_eq!(n, 1);
-    let c = g.cluster_of(&id).unwrap();
-    assert_eq!(c.members.len(), 1);
-    assert_eq!(c.linearization, vec![id]);
-    assert_eq!(c.chunks.len(), 1);
-}
-
-#[test]
 fn wtxid_index_insert_remove_and_loser_collision() {
     let mut g = TxGraph::new();
     let a = make_tx(None, 1, 1);

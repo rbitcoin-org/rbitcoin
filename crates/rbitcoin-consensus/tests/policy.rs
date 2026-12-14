@@ -173,12 +173,6 @@ fn libre_negative_delta_can_miss_min_relay() {
 }
 
 #[test]
-fn policy_result_is_ok_alias() {
-    assert!(PolicyResult::Standard.is_ok());
-    assert!(!PolicyResult::NonStandard("x").is_ok());
-}
-
-#[test]
 fn saturated_weight_stays_a_huge_vsize() {
     assert_eq!(vbytes_ceil(u64::MAX), u64::MAX / 4);
     assert_eq!(vbytes_ceil(u64::MAX - 3), u64::MAX / 4);

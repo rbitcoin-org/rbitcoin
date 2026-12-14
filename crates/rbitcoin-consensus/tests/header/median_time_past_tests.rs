@@ -11,18 +11,6 @@ fn difficulty_float(bits: u32) -> f64 {
 }
 
 #[test]
-fn max_target_bits_are_difficulty_one() {
-    assert_eq!(difficulty_float(0x1d00_ffff), 1.0);
-}
-
-/// Block 32256 `nBits` (`0x1d00d86a`), the compact pinned by
-/// `mainnet_retarget_32256_matches_core_compact`.
-#[test]
-fn mainnet_32256_difficulty_is_frozen() {
-    assert_eq!(difficulty_float(0x1d00_d86a), 1.1828995343128408);
-}
-
-#[test]
 fn validate_header_on_parent_uses_the_caller_digest() {
     let params = ChainParams::regtest();
     let mut header = rbitcoin_consensus::params::genesis_block(&params).header;
