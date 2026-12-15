@@ -3,6 +3,11 @@ use rbitcoin_store::error::StoreError;
 use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::txstat::*;
 
+fn published_len(path: &std::path::Path) -> u64 {
+    let bytes = std::fs::read(path).unwrap();
+    u64::from_le_bytes(bytes[8..16].try_into().unwrap())
+}
+
 fn tiny(fee: u64, base: u32, wit: u32) -> TxStatRow {
     TxStatRow {
         fee_sat: fee,
@@ -288,4 +293,58 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
     );
     rbitcoin_store::io_handle::arm_fail_sync(t.body.io_handle(), 1);
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
+}
+
+/// `header_blob_roundtrip` and `leftover_txfixed_body_unlinked_on_open` already
+/// enter the blob helpers and `TxStat::open`. These cells are the ceiling, the
+/// overflow record checks, the header pad, and the open count.
+#[test]
+fn txstat_neighborhood_splits_blob_ceiling_and_open_count() {
+    let ceiling = TXSTAT_BLOB_CEILING;
+    assert_eq!(checked_blob_len(2_000_000, u64::MAX).unwrap(), 2_000_000);
+    assert_eq!(checked_blob_len(ceiling, u64::MAX).unwrap(), ceiling);
+    assert!(checked_blob_len(ceiling + 1, u64::MAX).is_err());
+    assert!(checked_blob_len(4, 3).is_err());
+    assert_eq!(checked_blob_len(4, 4).unwrap(), 4);
+
+    assert!(!tiny(1, 10, 0).has_witness());
+    assert!(tiny(1, 10, 1).has_witness());
+
+    assert!(encode_ovf_blob(&[(1, vec![0u8; 255])]).is_ok());
+    assert!(encode_ovf_blob(&[(1, vec![0u8; 256])]).is_err());
+
+    let two = encode_ovf_blob(&[(1, vec![0x11]), (2, vec![0x22])]).unwrap();
+    assert_eq!(
+        decode_ovf_blob(&two).unwrap(),
+        vec![(1, vec![0x11]), (2, vec![0x22])]
+    );
+    let mut short = two.clone();
+    short.extend_from_slice(&[0x00, 0x00]);
+    let err = decode_ovf_blob(&short).unwrap_err();
+    assert!(format!("{err}").contains("short"), "{err}");
+    let mut exact = encode_ovf_blob(&[(1, vec![0x11])]).unwrap();
+    exact.extend_from_slice(&[0x00, 0x00, 0x01]);
+    let err = decode_ovf_blob(&exact).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+    assert!(!format!("{err}").contains("short"), "{err}");
+    let err = decode_ovf_blob(&[0, 0, 2, 0xaa]).unwrap_err();
+    assert!(format!("{err}").contains("overflow tail"), "{err}");
+
+    let dir = TempDir::labeled("txstat-open-count").unwrap();
+    {
+        let t = TxStat::create(&dir).unwrap();
+        assert_eq!(published_len(&dir.join("txstat.body")), TXSTAT_BODY_HEADER);
+        assert_eq!(published_len(&dir.join("txstat.blk")), BLK_HEADER);
+        t.extend_or_truncate_to(4).unwrap();
+    }
+    let t = TxStat::open(&dir).unwrap();
+    assert_eq!(t.count(), 4);
+
+    let bare = TempDir::labeled("txstat-open-pad").unwrap();
+    {
+        let opened = TxStat::open(&bare).unwrap();
+        assert_eq!(opened.count(), 0);
+    }
+    assert_eq!(published_len(&bare.join("txstat.body")), TXSTAT_BODY_HEADER);
+    assert_eq!(published_len(&bare.join("txstat.blk")), BLK_HEADER);
 }
