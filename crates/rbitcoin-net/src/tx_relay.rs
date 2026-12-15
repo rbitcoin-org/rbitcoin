@@ -7063,26 +7063,30 @@ impl MempoolHub {
 
     /// Re-admit txs after reorg disconnect (best-effort), parents first.
     ///
-    /// The pool is trimmed once after the whole block is back, as Core
-    /// `MaybeUpdateMempoolForReorg` bypasses the size limit and then calls
-    /// `LimitMempoolSize`. A cheap parent is not dropped before its child.
+    /// As Core `MaybeUpdateMempoolForReorg`: the whole block comes back with
+    /// the size limit bypassed, then what the new tip made non-final or
+    /// immature leaves, then the pool is trimmed once. A cheap parent is not
+    /// dropped before its child. Only what stays is indexed, relayed, and
+    /// given its orphans, and the count is of those.
     pub fn reorg_reaccept(&self, txs: &[Transaction]) -> usize {
         let utxo = self.utxo_provider();
         let batch = self.begin_tentative();
         let mut admitted: Vec<(&Transaction, Vec<TxOut>)> = Vec::new();
         for tx in txs.iter().filter(|t| !t.is_coinbase()) {
             if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo, batch) {
-                let w = tx.compute_wtxid();
-                self.reorg_servable.lock().unwrap().insert(w);
-                self.insert_relay_maps(tx.compute_txid(), w, 0, self.relay_now_secs());
-                self.enqueue_inv(w, tx.total_size() as u32);
                 admitted.push((tx, prevouts));
             }
         }
-        self.trim_over_budget();
         self.evict_after_reorg();
+        self.trim_over_budget();
+        admitted.retain(|(tx, _)| self.contains(&tx.compute_txid()));
         for (tx, prevouts) in &admitted {
-            self.index_txid(tx.compute_txid(), tx, prevouts);
+            let (txid, w) = (tx.compute_txid(), tx.compute_wtxid());
+            self.reorg_servable.lock().unwrap().insert(w);
+            self.insert_relay_maps(txid, w, 0, self.relay_now_secs());
+            self.enqueue_inv(w, tx.total_size() as u32);
+            self.index_txid(txid, tx, prevouts);
+            self.promote_orphans_staged(txid, &utxo);
         }
         admitted.len()
     }
@@ -7124,7 +7128,6 @@ impl MempoolHub {
                 return Err(e);
             }
         };
-        self.promote_orphans_staged(tx.compute_txid(), utxo);
         Ok(prevouts)
     }
 

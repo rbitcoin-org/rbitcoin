@@ -729,6 +729,91 @@ fn reorg_reaccept_trims_after_the_whole_block() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// A parked orphan of a returning parent is promoted after the trim. Its
+/// ordinary admit trims at once, which would drop the cheap parent before
+/// the block child that pays for it is back.
+#[test]
+fn reorg_reaccept_promotes_orphans_after_the_trim() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mut parent = spend_true(cbs[2], 0, spk.clone());
+    let half = parent.output[0].value.to_sat() / 2;
+    parent.output = vec![pay_true(half), pay_true(half)];
+    let mp = tmp();
+    let budget = parent.weight().to_wu() + wu;
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), budget).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    parent.output[0].value = Amount::from_sat(half - 2 * unit);
+    let parent_id = parent.compute_txid();
+    let residents = [
+        spend_true(cbs[0], 10 * unit, spk.clone()),
+        spend_true(cbs[1], 20 * unit, spk),
+    ];
+    for tx in &residents {
+        assert!(hub.admit(tx).is_ok(), "resident fits");
+    }
+    let orphan = spend_vout(OutPoint::new(parent_id, 1), half - unit);
+    let err = hub
+        .admit_from(&orphan, TxOrigin::Relay(Some(4)))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
+    let child = spend_vout(OutPoint::new(parent_id, 0), half - 100 * unit);
+    assert_eq!(hub.reorg_reaccept(&[parent, child.clone()]), 2);
+    assert!(hub.contains(&parent_id));
+    assert!(hub.contains(&child.compute_txid()));
+    assert!(hub.lock_read().graph.total_weight() <= budget);
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// A returning tx the trim drops is not counted and leaves no scripthash or
+/// reorg-serve row behind.
+#[test]
+fn reorg_reaccept_forgets_a_tx_the_trim_drops() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let resident = spend_true(cbs[0], 10 * unit, spk.clone());
+    assert!(hub.admit(&resident).is_ok(), "resident fits");
+    let back = spend_true(cbs[1], unit, spk);
+    let id = back.compute_txid();
+    assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&back)), 0);
+    assert!(!hub.contains(&id));
+    assert!(hub.contains(&resident.compute_txid()));
+    assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&id));
+    assert!(!hub.is_reorg_servable(&back.compute_wtxid()));
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// Core drops what the rewind made immature before it limits the size. A
+/// returning tx is not trimmed to make room for a resident that leaves anyway.
+#[test]
+fn reorg_reaccept_drops_immature_residents_before_the_trim() {
+    let (store, q, cbs) = copy_maturity_pad(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let resident = spend_true(cbs[11], 10 * unit, spk.clone());
+    assert!(hub.admit(&resident).is_ok(), "resident fits");
+    // Two blocks back, the youngest pad coinbase is immature again.
+    q.disconnect_tip().unwrap();
+    q.disconnect_tip().unwrap();
+    let back = spend_true(cbs[0], unit, spk);
+    assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&back)), 1);
+    assert!(hub.contains(&back.compute_txid()));
+    assert!(!hub.contains(&resident.compute_txid()));
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}
+
 /// The cheapest tx in a full pool is `mempool full`. It never entered the
 /// pool, so the resident stays and the block template does not change.
 #[test]
