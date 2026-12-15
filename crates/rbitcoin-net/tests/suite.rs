@@ -54,6 +54,7 @@ mod perf_meter;
 mod reactor;
 mod root;
 mod seeds;
+mod seeds_attempt;
 mod service;
 mod socks;
 mod test_accept;
