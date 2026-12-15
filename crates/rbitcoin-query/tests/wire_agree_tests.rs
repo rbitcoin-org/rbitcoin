@@ -83,3 +83,21 @@ fn block_wire_walk_agrees_with_decode() {
         }
     }
 }
+
+/// The edge and the wire prevout disagree when only the vout differs.
+#[test]
+fn wire_edges_reject_a_vout_that_does_not_match() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_query::archive::wire_edges_match;
+    use rbitcoin_query::SpendEdge;
+    let tx = legacy_1in();
+    let edge = SpendEdge {
+        prev_txid: [0x11; 32],
+        vout: 1,
+        spend_fk: Fk(2),
+        create_fk: Fk(3),
+        vin: 0,
+    };
+    let err = wire_edges_match(&tx, Fk(2), &[edge]).unwrap_err();
+    assert!(format!("{err}").contains("prevout"), "{err}");
+}
