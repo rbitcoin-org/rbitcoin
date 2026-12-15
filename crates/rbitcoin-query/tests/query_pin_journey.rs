@@ -158,6 +158,49 @@ fn seqsigwit_pin_bad_n_tx_does_not_allocate_the_locator() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A zero-transaction image has no locator checkpoint. `n_tx == 0` must not
+/// read checkpoint index `u32::MAX`.
+#[test]
+fn read_slots_empty_image_skips_checkpoint_zero() {
+    let hash = [0x71u8; 32];
+    let image = rbitcoin_query::build_image(&hash, &[]).unwrap();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ssw-empty-pin").unwrap();
+    let path = dir.path().join("empty.ssw");
+    std::fs::write(&path, &image).unwrap();
+    let got = rbitcoin_query::read_slots(&path, &hash, 0, &[], None).unwrap();
+    assert_eq!(got, Some(Vec::new()));
+}
+
+/// Slots 0 and 2 leave a body gap. The second slot must not use the first span.
+#[test]
+fn read_slots_gapped_slots_do_not_take_the_earlier_span() {
+    let hash = [0x72u8; 32];
+    let payloads: Vec<Vec<u8>> = [b"gap-a".as_slice(), b"gap-b".as_slice(), b"gap-c".as_slice()]
+        .into_iter()
+        .map(|witness| {
+            let ins = [InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: vec![],
+                witness: vec![witness.to_vec()],
+            }];
+            let mut enc = Vec::new();
+            rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
+            enc
+        })
+        .collect();
+    let image = rbitcoin_query::build_image(&hash, &payloads).unwrap();
+    let dir = rbitcoin_query::testutil::TempDir::labeled("ssw-gap-pin").unwrap();
+    let path = dir.path().join("gap.ssw");
+    std::fs::write(&path, &image).unwrap();
+    let got = rbitcoin_query::read_slots(&path, &hash, 3, &[(0, 1), (2, 1)], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"gap-a".to_vec()]);
+    assert_eq!(got[1][0].witness, vec![b"gap-c".to_vec()]);
+}
+
 fn legacy_bin(q: &Query, height: u32) -> Vec<u8> {
     let mut raw = Vec::new();
     for fk in q.block_tx_fks(Height(height)).unwrap() {
