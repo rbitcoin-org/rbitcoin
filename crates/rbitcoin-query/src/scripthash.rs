@@ -104,6 +104,30 @@ fn note_sh_page_scan(_query: &Query) {}
 
 #[cfg(debug_assertions)]
 thread_local! {
+    static SH_PAGE_BODY: std::cell::Cell<Option<ShPageScanHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// One-shot hook before a newest page decodes its rows' bodies, after its
+/// spend read. Tests use it to check which turn that decode runs under.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_sh_page_body_hook_for_test(hook: Option<ShPageScanHook>) {
+    SH_PAGE_BODY.with(|slot| slot.set(hook));
+}
+
+#[cfg(debug_assertions)]
+fn note_sh_page_body(query: &Query) {
+    if let Some(hook) = SH_PAGE_BODY.with(|slot| slot.take()) {
+        hook(query);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn note_sh_page_body(_query: &Query) {}
+
+#[cfg(debug_assertions)]
+thread_local! {
     static BLOCK_TOUCH_READ: std::cell::Cell<Option<ShPageScanHook>> =
         const { std::cell::Cell::new(None) };
 }
@@ -154,6 +178,44 @@ impl Drop for MaxShCreatesLifted {
 /// Class A expand / spend-join wave. Bounds decoded `txout` pages in RAM.
 #[doc(hidden)]
 pub const SH_JOIN_WAVE: usize = 4096;
+/// Decoded outputs one unpaged expand wave holds at most, counting every
+/// output of each create (`create.loc` `n_out`), so a wave's decode is
+/// bounded by outputs and not only by creates. A create with more outputs
+/// than this is a wave of its own.
+#[doc(hidden)]
+pub const SH_JOIN_WAVE_OUTPUTS: u64 = 16_384;
+
+/// The outputs paying one script that an unpaged read has expanded so far.
+///
+/// The read is admitted on its create count, which is a lower bound: every
+/// create pays the script at least once, and one create can pay it many
+/// times. Each expanded wave adds its outputs here, and the read refuses
+/// past `--max-sh-creates` outputs and takes the heavy turn past
+/// `--heavy-sh-creates` outputs, so what one read holds is bounded by
+/// outputs, not by transactions.
+struct UnpagedOutputs<'q> {
+    outputs: u64,
+    heavy_held: bool,
+    // Debug drops the probe before the turn, as the unpaged join does.
+    #[cfg(debug_assertions)]
+    _probe: Option<ShJoinProbeGuard<'q>>,
+    _turn: Option<JoinAdmit>,
+    _query: std::marker::PhantomData<&'q Query>,
+}
+
+impl UnpagedOutputs<'_> {
+    /// A count for a read already admitted heavy (`heavy_held`) or light.
+    fn new(heavy_held: bool) -> Self {
+        Self {
+            outputs: 0,
+            heavy_held,
+            #[cfg(debug_assertions)]
+            _probe: None,
+            _turn: None,
+            _query: std::marker::PhantomData,
+        }
+    }
+}
 /// Electrum Cash catch-up. About eight weeks at 144 blocks a day.
 #[doc(hidden)]
 pub const MAX_HISTORY_WINDOW: u32 = 8_064;
@@ -627,6 +689,26 @@ impl std::fmt::Display for ShJoinNeed {
 }
 
 impl Query {
+    /// Load and decode the output bodies of `fks` in one
+    /// [`super::load_creates_once`] call. Every scripthash create decode goes
+    /// through here, so the debug meter `sh_decode_wave_peak` sees
+    /// the most outputs any one decode held.
+    fn load_sh_create_wave(&self, fks: &[Fk]) -> Result<Vec<super::CombinedCreate>, QueryError> {
+        let loaded = super::load_creates_once(&self.store, fks, IdxBodyMode::Outs)?;
+        #[cfg(debug_assertions)]
+        {
+            let decoded: usize = loaded
+                .iter()
+                .filter_map(|c| c.decoded_outs.as_ref().map(|(_, outs, _)| outs.len()))
+                .sum();
+            self.sh_decode_wave_peak.fetch_max(
+                u64::try_from(decoded).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        Ok(loaded)
+    }
+
     /// Expand confirmed-strong create fks in one idx→body wave (`load_creates_once`).
     #[doc(hidden)]
     pub fn expand_create_fks_wave(
@@ -638,7 +720,7 @@ impl Query {
         if fks.is_empty() {
             return Ok(Vec::new());
         }
-        let loaded = super::load_creates_once(&self.store, fks, IdxBodyMode::Outs)?;
+        let loaded = self.load_sh_create_wave(fks)?;
         if loaded.len() != fks.len() {
             return Err(StoreError::Corrupt(
                 "invariant: SH create body missing after load",
@@ -820,6 +902,7 @@ impl Query {
         } else {
             Some(self.unpaged_join_admit(scripthash)?)
         };
+        let mut counted = UnpagedOutputs::new(admit.as_ref().is_some_and(|a| a.heavy));
         #[cfg(debug_assertions)]
         let _probe = admit.as_ref().map(|a| self.sh_join_probe.enter(a.heavy));
         // Release builds have no probe. Moving the guard into `_admit` keeps
@@ -854,13 +937,9 @@ impl Query {
         let (out, class_a_us, spends_us) = if paging {
             self.join_page_waves(scripthash, &fks, need, view, page.expect("paging"))?
         } else {
-            let mut creates = Vec::new();
-            let mut class_a_us = 0u128;
-            for wave in fks.chunks(SH_JOIN_WAVE) {
-                let t_a = std::time::Instant::now();
-                creates.extend(self.expand_create_fks_wave(scripthash, wave, need)?);
-                class_a_us = class_a_us.saturating_add(t_a.elapsed().as_micros());
-            }
+            let t_a = std::time::Instant::now();
+            let creates = self.expand_creates_counted(scripthash, &fks, need, &mut counted)?;
+            let class_a_us = t_a.elapsed().as_micros();
             let t_s = std::time::Instant::now();
             // The whole unpaged join is this one spend-slot batch. A
             // height-ascending page flushes one peek group at a time in
@@ -920,6 +999,172 @@ impl Query {
             return Err(StoreError::ShCreatesCap { creates, cap });
         }
         self.heavy_turn(creates)
+    }
+
+    /// Add `n` expanded outputs to `counted`: refuse past `--max-sh-creates`
+    /// outputs (unless this thread holds [`MaxShCreatesLifted`]), and take the
+    /// heavy turn past `--heavy-sh-creates` outputs when the read was
+    /// admitted light ([`Self::take_heavy_turn`]).
+    fn count_unpaged_outputs<'q>(
+        &'q self,
+        counted: &mut UnpagedOutputs<'q>,
+        n: usize,
+    ) -> Result<(), QueryError> {
+        counted.outputs = counted
+            .outputs
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        let cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
+            0
+        } else {
+            self.max_sh_creates()
+        };
+        if cap > 0 && counted.outputs > u64::from(cap) {
+            return Err(StoreError::ShOutputsCap {
+                outputs: u32::try_from(counted.outputs).unwrap_or(u32::MAX),
+                cap,
+            });
+        }
+        let heavy = self.heavy_sh_creates();
+        if heavy > 0 && counted.outputs > u64::from(heavy) && !counted.heavy_held {
+            let turn = self.take_heavy_turn()?;
+            #[cfg(debug_assertions)]
+            {
+                counted._probe = self.sh_join_probe.enter(true);
+            }
+            counted._turn = Some(turn);
+            counted.heavy_held = true;
+        }
+        Ok(())
+    }
+
+    /// Outputs one unpaged decode wave may hold: [`SH_JOIN_WAVE_OUTPUTS`],
+    /// further bounded by `--max-sh-creates` when a cap applies. A lifted
+    /// ([`MaxShCreatesLifted`]) or unset cap leaves only the wave ceiling, so
+    /// an uncapped read still decodes in output-bounded waves.
+    fn sh_join_wave_budget(&self) -> u64 {
+        let cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
+            0
+        } else {
+            self.max_sh_creates()
+        };
+        if cap > 0 {
+            SH_JOIN_WAVE_OUTPUTS.min(u64::from(cap))
+        } else {
+            SH_JOIN_WAVE_OUTPUTS
+        }
+    }
+
+    /// Split `fks` into decode waves of at most [`SH_JOIN_WAVE`] creates and
+    /// [`Self::sh_join_wave_budget`] outputs, and run `wave` on each. A
+    /// create's `n_out` is read from `create.loc` metadata without decoding
+    /// the body; a create whose `n_out` alone exceeds the budget is a wave of
+    /// its own (its whole output body decodes at once). `inspect` runs per
+    /// create before its wave is decoded.
+    fn for_each_create_wave(
+        &self,
+        fks: &[Fk],
+        mut inspect: impl FnMut(u64) -> Result<(), QueryError>,
+        mut wave: impl FnMut(&[Fk]) -> Result<(), QueryError>,
+    ) -> Result<(), QueryError> {
+        let wave_budget = self.sh_join_wave_budget();
+        for chunk in fks.chunks(SH_JOIN_WAVE) {
+            let locs = self.store.tx_create_loc_range_batch(chunk)?;
+            if locs.len() != chunk.len() {
+                return Err(StoreError::Corrupt("invariant: SH create loc batch length"));
+            }
+            let mut start = 0usize;
+            let mut decoded = 0u64;
+            for (i, loc) in locs.iter().enumerate() {
+                let n_out = loc.map_or(1, |l| u64::from(l.n_out));
+                inspect(n_out)?;
+                if i > start && decoded.saturating_add(n_out) > wave_budget {
+                    wave(&chunk[start..i])?;
+                    start = i;
+                    decoded = 0;
+                }
+                decoded = decoded.saturating_add(n_out);
+            }
+            wave(&chunk[start..])?;
+        }
+        Ok(())
+    }
+
+    /// Expand `fks` in the waves of [`Self::for_each_create_wave`], one
+    /// [`Self::expand_create_fks_wave`] call per wave. `inspect` runs per
+    /// create before its wave is decoded; `on_wave` runs after each decoded
+    /// wave.
+    fn expand_create_fks_waved(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        inspect: impl FnMut(u64) -> Result<(), QueryError>,
+        mut on_wave: impl FnMut(&[ScriptHashOutpoint]) -> Result<(), QueryError>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        let mut creates = Vec::new();
+        self.for_each_create_wave(fks, inspect, |chunk| {
+            let wave = self.expand_create_fks_wave(scripthash, chunk, need)?;
+            on_wave(&wave)?;
+            creates.extend(wave);
+            Ok(())
+        })?;
+        Ok(creates)
+    }
+
+    /// Decode `fks` in output-bounded waves ([`Self::expand_create_fks_waved`])
+    /// with no counting and no refusal, for a read that is served whatever
+    /// its outputs: a newest-first page no longer than its limit, and the
+    /// Esplora history walk ([`ShHistoryWalk`]). Only the refusal and the
+    /// heavy escalation are left out; the decode is bounded as the counted
+    /// read's is.
+    fn expand_create_fks_waved_uncounted(
+        &self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        self.expand_create_fks_waved(scripthash, fks, need, |_| Ok(()), |_| Ok(()))
+    }
+
+    /// Expand `fks` for a counted unpaged read: decode in output-bounded
+    /// waves ([`Self::expand_create_fks_waved`]), refuse before decoding a
+    /// create whose `n_out` alone exceeds the cap, and after each wave count
+    /// the outputs paying the script ([`Self::count_unpaged_outputs`]). The
+    /// refusal comes before the next wave is decoded, so a refused read
+    /// holds at most one wave past the cap.
+    fn expand_creates_counted<'q>(
+        &'q self,
+        scripthash: &[u8; 32],
+        fks: &[Fk],
+        need: ShJoinNeed,
+        counted: &mut UnpagedOutputs<'q>,
+    ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
+        // A create's whole output body decodes in one `expand_create_fks_wave`
+        // call, so a single create with a large `n_out` would hold that many
+        // decoded outputs at once however few pay the script. Refuse before
+        // decoding a create whose `n_out` alone exceeds the cap
+        // ([`StoreError::ShTxOutputsCap`]), so no decode of a counted read
+        // holds more than `--max-sh-creates` outputs.
+        let decode_cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
+            0
+        } else {
+            self.max_sh_creates()
+        };
+        self.expand_create_fks_waved(
+            scripthash,
+            fks,
+            need,
+            |n_out| {
+                if decode_cap > 0 && n_out > u64::from(decode_cap) {
+                    return Err(StoreError::ShTxOutputsCap {
+                        outputs: u32::try_from(n_out).unwrap_or(u32::MAX),
+                        cap: decode_cap,
+                    });
+                }
+                Ok(())
+            },
+            |wave| self.count_unpaged_outputs(counted, wave.len()),
+        )
     }
 
     /// The node's single heavy turn when `creates` is above
@@ -1654,6 +1899,23 @@ impl Query {
         high: u32,
         view: &ChainView,
     ) -> Result<Vec<SpendHit>, QueryError> {
+        self.spends_of_creates_admitted(scripthash, creates, high, view, None)
+    }
+
+    /// [`Self::spends_of_retained_creates`] for a read that holds an unpaged
+    /// admit (`counted` is `Some`): its expanded outputs count against
+    /// `--max-sh-creates` and `--heavy-sh-creates` as the unpaged join's do.
+    /// `counted` belongs to the enclosing read, so a heavy turn taken here
+    /// stays held until that read returns. `None` counts nothing, for a page
+    /// no longer than its limit.
+    fn spends_of_creates_admitted<'q>(
+        &'q self,
+        scripthash: &[u8; 32],
+        creates: &[(u32, Fk)],
+        high: u32,
+        view: &ChainView,
+        counted: Option<&mut UnpagedOutputs<'q>>,
+    ) -> Result<Vec<SpendHit>, QueryError> {
         if creates.is_empty() || !self.spend_index_enabled() {
             return Ok(Vec::new());
         }
@@ -1662,10 +1924,11 @@ impl Query {
             create_identity: false,
             spender_identity: true,
         };
-        let mut outs = Vec::new();
-        for wave in fks.chunks(SH_JOIN_WAVE) {
-            outs.extend(self.expand_create_fks_wave(scripthash, wave, need)?);
-        }
+        let outs = if let Some(counted) = counted {
+            self.expand_creates_counted(scripthash, &fks, need, counted)?
+        } else {
+            self.expand_create_fks_waved_uncounted(scripthash, &fks, need)?
+        };
         let mut hits = Vec::new();
         for row in self.join_spends_wave(&outs, need, view)? {
             for spender in row.spenders {
@@ -1692,30 +1955,40 @@ impl Query {
         if fks.is_empty() {
             return Ok(HashMap::new());
         }
-        let loaded = super::load_creates_once(&self.store, fks, IdxBodyMode::Outs)?;
+        // The bodies decode in the waves the spend read uses, so no decode
+        // holds more than one wave of outputs. Their outputs were counted by
+        // that read, if it counts, so nothing is counted or refused here; a
+        // heavy turn it took is held by the caller until the page returns.
         let mut matched = HashMap::new();
-        for create in loaded {
-            let Some((_tx, outs, _rels)) = &create.decoded_outs else {
-                return Err(StoreError::Corrupt(
-                    "invariant: SH create missing decoded outs",
-                ));
-            };
-            let mut rows = Vec::new();
-            for (vout, o) in outs.iter().enumerate() {
-                if script_hash(&o.script) != *scripthash {
-                    continue;
+        self.for_each_create_wave(
+            fks,
+            |_| Ok(()),
+            |chunk| {
+                for create in self.load_sh_create_wave(chunk)? {
+                    let Some((_tx, outs, _rels)) = &create.decoded_outs else {
+                        return Err(StoreError::Corrupt(
+                            "invariant: SH create missing decoded outs",
+                        ));
+                    };
+                    let mut rows = Vec::new();
+                    for (vout, o) in outs.iter().enumerate() {
+                        if script_hash(&o.script) != *scripthash {
+                            continue;
+                        }
+                        // An unspendable output keeps its row (the tx stays
+                        // on the page) but funds no coin.
+                        let value = if rbitcoin_consensus::policy::is_unspendable(&o.script) {
+                            0
+                        } else {
+                            o.value as i64
+                        };
+                        rows.push((vout as u32, value));
+                    }
+                    matched.insert(create.fk, rows);
                 }
-                // An unspendable output keeps its row (the tx stays on the
-                // page) but funds no coin.
-                let value = if rbitcoin_consensus::policy::is_unspendable(&o.script) {
-                    0
-                } else {
-                    o.value as i64
-                };
-                rows.push((vout as u32, value));
-            }
-            matched.insert(create.fk, rows);
-        }
+                Ok(())
+            },
+        )?;
         for fk in fks {
             if !matched.contains_key(fk) {
                 return Err(StoreError::Corrupt(
@@ -1742,27 +2015,43 @@ impl Query {
         view: &ChainView,
     ) -> Result<Vec<SpendHit>, QueryError> {
         let admit = self.unpaged_join_admit(scripthash)?;
+        let mut counted = UnpagedOutputs::new(admit.heavy);
         // Debug drops the probe before `admit`, so a released heavy turn is
         // not counted as still running. The turn covers the inner read.
         #[cfg(debug_assertions)]
         let _probe = self.sh_join_probe.enter(admit.heavy);
         #[cfg(not(debug_assertions))]
         let _admit = admit;
-        self.spends_for_newest_page_inner(scripthash, members, window, high, view)
+        self.spends_for_newest_page_inner(
+            scripthash,
+            members,
+            window,
+            high,
+            view,
+            Some(&mut counted),
+        )
     }
 
     /// [`Self::spends_for_newest_page`] for a caller that already holds the
-    /// admit a full page needs.
-    fn spends_for_newest_page_inner(
-        &self,
+    /// admit a full page needs (`counted` is `Some`, the read's own output
+    /// count), or none for a list no longer than the page.
+    fn spends_for_newest_page_inner<'q>(
+        &'q self,
         scripthash: &[u8; 32],
         members: &[Fk],
         window: &NewestWindow,
         high: u32,
         view: &ChainView,
+        counted: Option<&mut UnpagedOutputs<'q>>,
     ) -> Result<Vec<SpendHit>, QueryError> {
         let Some(low) = window.bound else {
-            return self.spends_of_retained_creates(scripthash, &window.creates, high, view);
+            return self.spends_of_creates_admitted(
+                scripthash,
+                &window.creates,
+                high,
+                view,
+                counted,
+            );
         };
         note_sh_page_scan(self);
         let mut creates = window.creates.clone();
@@ -1788,7 +2077,8 @@ impl Query {
                 }
             }
         }
-        let mut hits = self.spends_of_retained_creates(scripthash, &creates, high, view)?;
+        let mut hits =
+            self.spends_of_creates_admitted(scripthash, &creates, high, view, counted)?;
         hits.retain(|hit| hit.height >= low);
         Ok(hits)
     }
@@ -1835,6 +2125,9 @@ impl Query {
         }
         let window = self.newest_create_window(&postings, k, scan.high, scan.strict, view)?;
         let full = window.bound.is_some();
+        // The read's own output count: a heavy turn its spend read takes
+        // stays held through the body decode below, until the page returns.
+        let mut counted = admit.as_ref().map(|a| UnpagedOutputs::new(a.heavy));
         // Debug drops the probe before `admit`, so a released heavy turn is
         // not counted as still running. The turn covers the body load below.
         #[cfg(debug_assertions)]
@@ -1846,14 +2139,21 @@ impl Query {
         } else {
             Vec::new()
         };
-        let hits =
-            self.spends_for_newest_page_inner(scripthash, &members, &window, scan.high, view)?;
+        let hits = self.spends_for_newest_page_inner(
+            scripthash,
+            &members,
+            &window,
+            scan.high,
+            view,
+            counted.as_mut(),
+        )?;
         let mut decode = window.creates.iter().map(|(_, fk)| *fk).collect::<Vec<_>>();
         for hit in &hits {
             decode.push(hit.parent);
         }
         decode.sort_unstable_by_key(|fk| fk.0);
         decode.dedup();
+        note_sh_page_body(self);
         let matched = self.sh_matched_outs(scripthash, &decode)?;
         let mut net: HashMap<Fk, i64> = HashMap::new();
         let mut height_of: HashMap<Fk, u32> = HashMap::new();
@@ -1982,6 +2282,7 @@ impl Query {
         // The window needs every create to decide whether a spend in it
         // pays the script. Take the unpaged cap and heavy turn for that read.
         let admit = self.unpaged_join_admit(scripthash)?;
+        let mut counted = UnpagedOutputs::new(admit.heavy);
         #[cfg(debug_assertions)]
         let _probe = self.sh_join_probe.enter(admit.heavy);
         #[cfg(not(debug_assertions))]
@@ -2010,7 +2311,9 @@ impl Query {
             .map(|(fk, h)| (h.unwrap_or(0), *fk))
             .filter(|(h, _)| *h <= high)
             .collect();
-        for hit in self.spends_of_retained_creates(scripthash, &below, high, view)? {
+        for hit in
+            self.spends_of_creates_admitted(scripthash, &below, high, view, Some(&mut counted))?
+        {
             if hit.height >= from {
                 height_of.entry(hit.spender).or_insert(hit.height);
             }
@@ -2557,7 +2860,12 @@ impl ShHistoryWalk {
         self.next = end;
         let frontier = creates.get(end).map(|(h, _)| *h);
         self.creates = Some(creates);
-        let created = q.expand_create_fks_wave(&self.scripthash, &fks, ShJoinNeed::HISTORY)?;
+        // One step's creates decode in output-bounded waves: a wave holds at
+        // most the wave budget of decoded outputs, except a create with more
+        // outputs than the budget, which the walk does not refuse and decodes
+        // alone.
+        let created =
+            q.expand_create_fks_waved_uncounted(&self.scripthash, &fks, ShJoinNeed::HISTORY)?;
         for rec in q.join_spends_wave(&created, ShJoinNeed::HISTORY, &self.view)? {
             self.held
                 .insert((rec.out.create_height, rec.out.txid), rec.out.create_tx_fk);
