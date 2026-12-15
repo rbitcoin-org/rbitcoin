@@ -2130,6 +2130,7 @@ impl TxTable {
         if upgrading_to_cold {
             t.migrate_legacy_bodies_to_cold(has_seqsigwit)?;
         }
+        t.input.arm_unverified_open_window(has_seqsigwit);
         if need_rebuild {
             let bits = t.head_bits();
             let slots = t.head_slots();

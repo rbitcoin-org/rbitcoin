@@ -116,6 +116,8 @@ pub struct Input {
     pub body_end: AtomicU64,
     dir: PathBuf,
     seg_target_raw_bytes: AtomicU64,
+    defer_trim: AtomicBool,
+    min_roll_fk: AtomicU64,
     seal_ready: Arc<AtomicBool>,
     pending_seal: Mutex<Option<PendingSeal>>,
     seal_backoff_until: Mutex<Option<Instant>>,
@@ -160,6 +162,7 @@ fn scan_input_loc_checkpoints(
     first_fk: u64,
     last_fk: u64,
     start_off: u64,
+    mismatch_err: &'static str,
     mut read_loc: impl FnMut(u64, &mut [u8]) -> Result<(), StoreError>,
     mut read_cp: impl FnMut(u64) -> Result<u64, StoreError>,
     mut on_row: impl FnMut(u64, u64, u64) -> Result<(), StoreError>,
@@ -186,9 +189,7 @@ fn scan_input_loc_checkpoints(
             if fk.is_multiple_of(LOC_WINDOW) {
                 let cp = read_cp(fk / LOC_WINDOW - 1)?;
                 if cp != cur_off {
-                    return Err(StoreError::Corrupt(
-                        "input locator/checkpoint mismatch during seal",
-                    ));
+                    return Err(StoreError::Corrupt(mismatch_err));
                 }
             }
             on_row(fk, row_bytes, cur_off)?;
@@ -209,11 +210,13 @@ fn validate_input_loc_stream(
     last_fk: u64,
     start_off: u64,
     end_off: u64,
+    mismatch_err: &'static str,
 ) -> Result<(), StoreError> {
     let cur_off = scan_input_loc_checkpoints(
         first_fk,
         last_fk,
         start_off,
+        mismatch_err,
         |off, buf| loc.read_at(off, buf),
         |win_idx| {
             checkpoints
@@ -255,6 +258,7 @@ fn validate_and_plan_input_chunks_from_files(
         first_fk,
         last_fk,
         start_off,
+        "input locator/checkpoint mismatch during seal",
         |off, buf| handle_pread_all(loc_file, loc_path, off, buf),
         |win_idx| {
             let mut cp_buf = [0u8; OFF_SLOT as usize];
@@ -315,6 +319,7 @@ fn validate_raw_input_segment(
         last_fk,
         raw_base_off,
         expected_end,
+        "input locator/checkpoint mismatch during seal",
     )
 }
 
@@ -459,7 +464,15 @@ fn seal_input_range_from_file(
     src: &TableFile,
     src_start_off: u64,
 ) -> Result<Arc<ColdSegment>, StoreError> {
-    validate_input_loc_stream(loc, checkpoints, first_fk, last_fk, start_off, end_off)?;
+    validate_input_loc_stream(
+        loc,
+        checkpoints,
+        first_fk,
+        last_fk,
+        start_off,
+        end_off,
+        "input locator/checkpoint mismatch during migration",
+    )?;
     let payload_bytes = end_off
         .checked_sub(start_off)
         .ok_or(StoreError::Corrupt("input seal offset underflow"))?;
@@ -593,10 +606,15 @@ fn plan_migration_segments(
     // Scan every slot through `count`, verifying every complete 1,024-row
     // `input.off` checkpoint while only sealing rows `<= seal_limit_fk`
     // (capped at the last complete checkpoint when `seqsigwit` is retired).
+    // When `seal_limit_fk < count` and the unsealed remainder past the last
+    // full `target` chunk is still `>= target`, seal the remaining verified
+    // prefix up to `seal_limit_fk` so the migrated active tail holds only the
+    // uncheckpointed `< 1,024`-row suffix.
     let cur_off = scan_input_loc_checkpoints(
         1,
         count,
         FILE_HEADER_LEN as u64,
+        "input locator/checkpoint mismatch during migration",
         |off, buf| loc.read_at(off, buf),
         |win_idx| {
             checkpoints
@@ -607,7 +625,9 @@ fn plan_migration_segments(
         |fk, row_bytes, cur_off| {
             if fk <= seal_limit_fk && remaining >= target {
                 chunk_bytes += row_bytes;
-                if chunk_bytes >= target {
+                let flush_verified_cap =
+                    fk == seal_limit_fk && seal_limit_fk < count && chunk_bytes > 0;
+                if chunk_bytes >= target || flush_verified_cap {
                     segs.push(PlannedMigrationSeg {
                         seg_id,
                         first_fk: seg_first,
@@ -697,6 +717,8 @@ impl Input {
             body_end: AtomicU64::new(FILE_HEADER_LEN as u64),
             dir: dir.to_path_buf(),
             seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
+            defer_trim: AtomicBool::new(false),
+            min_roll_fk: AtomicU64::new(0),
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
             seal_backoff_until: Mutex::new(None),
@@ -832,6 +854,8 @@ impl Input {
             body_end: AtomicU64::new(virtual_body_end),
             dir: dir.to_path_buf(),
             seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
+            defer_trim: AtomicBool::new(defer_tail_trim),
+            min_roll_fk: AtomicU64::new(0),
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
             seal_backoff_until: Mutex::new(None),
@@ -986,13 +1010,25 @@ impl Input {
             .saturating_sub(FILE_HEADER_LEN as u64)
     }
 
+    pub(crate) fn arm_unverified_open_window(&self, has_seqsigwit: bool) {
+        if has_seqsigwit {
+            return;
+        }
+        let cur = self.count();
+        let cp_end = (cur / LOC_WINDOW) * LOC_WINDOW;
+        if cur > cp_end {
+            self.min_roll_fk
+                .store(cp_end + LOC_WINDOW, Ordering::Release);
+        }
+    }
+
     pub(crate) fn needs_cold_work(&self) -> bool {
-        self.seal_ready.load(Ordering::Acquire)
-            || self.tail_payload_bytes() >= self.seg_target_raw_bytes.load(Ordering::Relaxed)
+        self.seal_ready.load(Ordering::Acquire) || self.needs_roll()
     }
 
     pub(crate) fn needs_roll(&self) -> bool {
-        self.tail_payload_bytes() >= self.seg_target_raw_bytes.load(Ordering::Relaxed)
+        self.count() >= self.min_roll_fk.load(Ordering::Acquire)
+            && self.tail_payload_bytes() >= self.seg_target_raw_bytes.load(Ordering::Relaxed)
     }
 
     pub(crate) fn unsealed_raw_count(&self) -> usize {
@@ -1031,6 +1067,7 @@ impl Input {
             cp_end,
             st.tail_raw_base_off,
             expected_end,
+            "input locator/checkpoint mismatch during open",
         )
     }
 
@@ -1054,19 +1091,22 @@ impl Input {
     }
 
     /// Land any `input.loc` / `input.off` / active-tail length trims that
-    /// [`Self::open_through`] deferred until open-time locator validation passed.
+    /// [`Self::open_through`] or open-time Class A skew repair deferred until
+    /// open-time locator validation passed.
     pub(crate) fn finish_deferred_tail_trim(&self) -> Result<(), StoreError> {
         let cur = self.count();
-        let loc_need = FILE_HEADER_LEN as u64 + cur * LOC_SLOT;
-        if self.loc.logical_len() > loc_need {
-            self.loc.set_logical_len(loc_need)?;
-        }
         let off_need = FILE_HEADER_LEN as u64 + (cur / LOC_WINDOW) * OFF_SLOT;
         if self.off.logical_len() > off_need {
             self.off.set_logical_len(off_need)?;
         }
+        let loc_need = FILE_HEADER_LEN as u64 + cur * LOC_SLOT;
+        if self.loc.logical_len() > loc_need {
+            self.loc.set_logical_len(loc_need)?;
+        }
         let expected = self.body_end_for_count(cur)?;
-        self.shrink_body_to(expected)
+        self.shrink_body_to(expected)?;
+        self.defer_trim.store(false, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn try_finish_pending_seal(
@@ -1228,6 +1268,7 @@ impl Input {
         let cur = self.count();
         let target = self.seg_target_raw_bytes.load(Ordering::Relaxed);
         if cur < st.tail_first_fk
+            || cur < self.min_roll_fk.load(Ordering::Acquire)
             || st
                 .tail
                 .file()
@@ -1248,7 +1289,15 @@ impl Input {
         let new_raw_base = self.body_end.load(Ordering::Acquire);
         {
             let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
-            validate_input_loc_stream(&self.loc, &cps, old_first, cur, old_raw_base, new_raw_base)?;
+            validate_input_loc_stream(
+                &self.loc,
+                &cps,
+                old_first,
+                cur,
+                old_raw_base,
+                new_raw_base,
+                "input locator/checkpoint mismatch during seal",
+            )?;
         }
         let (next_cold, next_tail, seg_id) = st.cold.roll_tail_to_raw(
             Arc::clone(&old_tail),
@@ -1321,9 +1370,14 @@ impl Input {
     /// `>= seg_target_raw_bytes`. Leaves legacy gen-0 untouched until
     /// [`Self::reclaim_legacy_gen0`] runs after `meta = 32` is durable.
     ///
-    /// When `has_seqsigwit` is false (`--prune-seqsigwit`), sealing is capped
-    /// at the last complete 1,024-row `input.off` checkpoint so uncheckpointed
-    /// rows are never sealed into immutable zstd segments.
+    /// When `has_seqsigwit` is false (`--prune-seqsigwit`), migration caps
+    /// sealing at the last complete 1,024-row `input.off` checkpoint `cp_end`,
+    /// leaving the uncheckpointed trailing suffix in the active tail. Combined
+    /// with [`Self::arm_unverified_open_window`], neither migration nor
+    /// shutdown (nor appends within the open partial window `< cp_end + 1024`)
+    /// seals that suffix; once future appends cross the next checkpoint window,
+    /// normal bounded rolling resumes (matching `origin/master`'s boundary when
+    /// `seqsigwit` is absent).
     pub(crate) fn migrate_legacy_gen0(&self, has_seqsigwit: bool) -> Result<u64, StoreError> {
         let st = self.state.load();
         if st.tail.tail_gen() != 0 {
@@ -1747,11 +1801,17 @@ impl Input {
         // already short of this count is not durable.
         let new_body = self.body_end_if_durable(new_count)?;
         let n_win = new_count / LOC_WINDOW;
-        self.off
-            .set_logical_len(FILE_HEADER_LEN as u64 + n_win * OFF_SLOT)?;
-        self.loc
-            .set_logical_len(FILE_HEADER_LEN as u64 + new_count * LOC_SLOT)?;
-        self.shrink_body_to(new_body)?;
+        if self.defer_trim.load(Ordering::Acquire) {
+            if new_body < self.body_end.load(Ordering::Acquire) {
+                self.body_end.store(new_body, Ordering::Release);
+            }
+        } else {
+            self.off
+                .set_logical_len(FILE_HEADER_LEN as u64 + n_win * OFF_SLOT)?;
+            self.loc
+                .set_logical_len(FILE_HEADER_LEN as u64 + new_count * LOC_SLOT)?;
+            self.shrink_body_to(new_body)?;
+        }
         {
             let mut cps = self.checkpoints.write().unwrap_or_else(|e| e.into_inner());
             cps.truncate(n_win as usize);

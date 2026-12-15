@@ -1268,16 +1268,97 @@ fn pruned_store_body_only_crash_and_checkpoint_capped_migration() {
     let migrated = with_cold_seg_target_for_test(9000, || Store::open_tiny(&dir).unwrap());
     assert_eq!(check_meta(&dir).unwrap(), SCHEMA_VERSION);
     assert_reclaimed_gen0(&dir);
-    assert!(
-        migrated.txs.input.cold_end() > 0 && migrated.txs.input.cold_end() <= 1024,
-        "pruned migration must cap sealed segments at checkpoint 1024, got cold_end={}",
-        migrated.txs.input.cold_end()
-    );
     assert_eq!(
-        migrated.txs.input.edges_span(1, 1200).unwrap(),
-        exp_edges.into_iter().map(Some).collect::<Vec<_>>()
+        migrated.txs.input.cold_end(),
+        1024,
+        "pruned migration must seal through checkpoint 1024 and leave 1025..=1200 in tail"
+    );
+    let expected: Vec<_> = exp_edges.into_iter().map(Some).collect();
+    assert_eq!(migrated.txs.input.edges_span(1, 1200).unwrap(), expected);
+    // Immediate shutdown (even with a target smaller than the uncheckpointed
+    // 1025..=1200 suffix) must preserve the unverified suffix unsealed.
+    migrated.txs.input.set_cold_seg_target_bytes(1024);
+    migrated.flush_for_shutdown(true).unwrap();
+    assert_eq!(
+        migrated.txs.input.cold_end(),
+        1024,
+        "shutdown must not seal the uncheckpointed pruned suffix"
     );
     drop(migrated);
+    let reopened = with_cold_seg_target_for_test(1024, || Store::open_tiny(&dir).unwrap());
+    assert_eq!(reopened.txs.input.cold_end(), 1024);
+    assert_eq!(reopened.txs.input.edges_span(1, 1200).unwrap(), expected);
+    reopened.flush_for_shutdown(true).unwrap();
+    assert_eq!(reopened.txs.input.cold_end(), 1024);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_tx_table_open_skew_refusal_preserves_input_lengths() {
+    use rbitcoin_store::file::TableFile;
+
+    // Standalone `TxTable::open` (`named = None`) with `input` leading other
+    // stems AND a damaged `input.loc` slot must refuse without trimming
+    // `input.loc`, `input.off`, or `input.body` on disk.
+    let dir = tmp_dir("standalone-skew-refusal");
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        append_blocks(&s, 1, 10);
+        s.flush_for_shutdown(true).unwrap();
+    }
+    // Truncate create_loc / txid.body / seqsigwit_loc to 9 rows so `input`
+    // leads by 1 row (triggering `repair_class_a_count_skew` under `named = None`).
+    {
+        let t = rbitcoin_store::tx_table::TxTable::open_tiny(&dir).unwrap();
+        t.create_loc.truncate_to_count(9).unwrap();
+        t.txids.truncate_to_count(9).unwrap();
+        t.seqsigwit_loc.truncate_to_count(9).unwrap();
+        t.flush().unwrap();
+    }
+    // Damage `input.loc` slot 5 (within the kept 1..=9 prefix) from 2 -> 1.
+    {
+        let loc_tf = TableFile::open(dir.join("input.loc"), TableKind::InputLoc).unwrap();
+        loc_tf
+            .write_at(FILE_HEADER_LEN as u64 + 4 * 2, &1u16.to_le_bytes())
+            .unwrap();
+        loc_tf.flush().unwrap();
+    }
+    let loc_len_before = TableFile::open(dir.join("input.loc"), TableKind::InputLoc)
+        .unwrap()
+        .logical_len();
+    let off_len_before = TableFile::open(dir.join("input.off"), TableKind::ArrayLink)
+        .unwrap()
+        .logical_len();
+    let body_len_before = TableFile::open(Input::body_path(&dir), TableKind::Input)
+        .unwrap()
+        .logical_len();
+
+    assert!(
+        rbitcoin_store::tx_table::TxTable::open_tiny(&dir).is_err(),
+        "standalone TxTable::open must refuse damaged input.loc even when input leads"
+    );
+    assert_eq!(
+        TableFile::open(dir.join("input.loc"), TableKind::InputLoc)
+            .unwrap()
+            .logical_len(),
+        loc_len_before,
+        "standalone skew refusal must not trim input.loc logical_len"
+    );
+    assert_eq!(
+        TableFile::open(dir.join("input.off"), TableKind::ArrayLink)
+            .unwrap()
+            .logical_len(),
+        off_len_before,
+        "standalone skew refusal must not trim input.off logical_len"
+    );
+    assert_eq!(
+        TableFile::open(Input::body_path(&dir), TableKind::Input)
+            .unwrap()
+            .logical_len(),
+        body_len_before,
+        "standalone skew refusal must not trim input.body logical_len"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1366,6 +1447,7 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     // stay capped at MAX_UNSEALED_RAW_SEGS (2) while active tail grows, then
     // recovery seals seg 1, seg 2, AND splits the oversized active tail into
     // bounded <= 512 B chunks!
+    #[cfg(debug_assertions)]
     let backoff_t0 = std::time::Instant::now();
     let (h1, exp1, ed1) = append_blocks(&s, 4, 25);
     let (h2, exp2, ed2) = append_blocks(&s, 4, 25);
