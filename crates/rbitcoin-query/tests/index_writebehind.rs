@@ -688,6 +688,26 @@ fn startup_repair_reports_only_the_indexes_it_seals() {
     assert_eq!(fin, [("blockfilter build", 1, total, total)]);
 }
 
+/// The watermark is still on the recorded drop, including when the tip is
+/// that same height. Follow stays off until the watermark passes the tip.
+#[test]
+fn prune_gate_refuses_a_tweak_watermark_on_the_drop() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("wb-prune-gate-eq");
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    coinbase_chain(&q, 0);
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(!tweak_follow_for(&q));
+    let err = prepare_live_indexes_limited(&q, 0).unwrap_err();
+    assert!(err.to_string().contains("taproot"), "{err}");
+
+    let (_dir, ahead) = rbitcoin_query::testutil::tiny_query_labeled("wb-prune-gate-above");
+    ahead.set_sptweaks_enabled(true, Height(0)).unwrap();
+    coinbase_chain(&ahead, 2);
+    ahead.set_pruneheight(Some(Height(0))).unwrap();
+    let err = prepare_live_indexes_limited(&ahead, 2).unwrap_err();
+    assert!(err.to_string().contains("taproot"), "{err}");
+}
+
 /// The write-behind IO thread registers the stage from the watermark
 /// before it reads; with no CPU worker nothing commits, so it ends where
 /// it began.
