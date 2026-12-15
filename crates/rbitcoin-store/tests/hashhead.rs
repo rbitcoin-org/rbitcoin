@@ -923,3 +923,19 @@ fn flush_and_flush_async_run_the_table_persists() {
     );
     cleanup_hh(&path);
 }
+
+/// A main-home unlink notes its shard once. Dropping the `!` skips an empty list.
+#[test]
+fn note_batch_body_records_a_main_shard_once() {
+    use rbitcoin_store::scripthash::unlink::{note_batch_body, UnlinkBatch};
+    use rbitcoin_store::scripthash::{LocatedHome, ScriptHashTable};
+    let dir = rbitcoin_store::testutil::TempDir::labeled("sh-batch-shard").unwrap();
+    let table = ScriptHashTable::create_tiny(dir.path()).unwrap();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x07;
+    let mut batch = UnlinkBatch::default();
+    note_batch_body(&table, &mut batch, &sh, LocatedHome::Main);
+    assert_eq!(batch.main_shards, vec![table.shard_index(&sh)]);
+    note_batch_body(&table, &mut batch, &sh, LocatedHome::Main);
+    assert_eq!(batch.main_shards.len(), 1);
+}
