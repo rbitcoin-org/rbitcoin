@@ -1823,6 +1823,23 @@ fn reorg_pin_an_invalid_child_does_not_extend_the_tip() {
     let _ = dir;
 }
 
+/// A valid child of the tip extends the walk. `==` to `!=` leaves it on the parent.
+#[test]
+fn reorg_pin_a_child_of_the_tip_extends_it() {
+    let (dir, hub) = tmp_hub();
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_hash().unwrap();
+    let child = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
+    let child_hash = child.block_hash();
+    hub.ensure_header(&child.header).unwrap();
+    let st = rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), Some(gen), Some(0));
+    let mut by_h = std::collections::HashMap::new();
+    by_h.insert(1u32, vec![child_hash]);
+    let got = extend_valid_header_tip(&st, &hub, &by_h, gen, 0);
+    assert_eq!(got, child_hash);
+    let _ = dir;
+}
+
 /// A non-empty download queue hides the walk tip. `||` to `&&` requires both
 /// a queue and a tip+1 slot.
 #[test]
