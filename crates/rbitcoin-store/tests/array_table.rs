@@ -791,3 +791,21 @@ fn fd_write_refuses_while_an_earlier_mark_is_armed() {
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A 255-byte overflow tail fits. A zero-length tail byte is still a tail error.
+#[test]
+fn txstat_overflow_allows_255_and_rejects_a_zero_length() {
+    use rbitcoin_store::txstat::{decode_ovf_blob, encode_ovf_blob};
+
+    let tail = vec![0xabu8; 255];
+    let raw = encode_ovf_blob(&[(7, tail.clone())]).unwrap();
+    assert_eq!(decode_ovf_blob(&raw).unwrap(), vec![(7, tail)]);
+    match encode_ovf_blob(&[(7, vec![0xab; 256])]) {
+        Err(StoreError::Corrupt(msg)) => assert!(msg.contains("overflow tail"), "{msg}"),
+        other => panic!("256-byte tail returned {other:?}"),
+    }
+    match decode_ovf_blob(&[1, 0, 0]) {
+        Err(StoreError::Corrupt(msg)) => assert!(msg.contains("overflow tail"), "{msg}"),
+        other => panic!("zero-length tail returned {other:?}"),
+    }
+}
