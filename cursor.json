@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 11999,
-  "old_index": 11729,
-  "old_name": "crates/rbitcoin-node/src/lock.rs:30:5: replace lock_busy_msg -> String with String::new()",
+  "new_skip": 12286,
+  "old_index": 12432,
+  "old_name": "crates/rbitcoin-query/src/lib.rs:2577:9: replace Query::seqsigwit_ram_window_stats -> (usize, usize, u64, u64) with (0, 1, 0, 1)",
   "new_cap_used": true,
-  "run_id": "49315163210",
-  "new_len": 20003,
-  "new_remaining": 8004,
-  "old_len": 24548,
-  "old_remaining": 23576,
-  "completed_new": 0,
-  "completed_old": 972
+  "run_id": "49632450089",
+  "new_len": 20191,
+  "new_remaining": 7905,
+  "old_len": 24533,
+  "old_remaining": 23819,
+  "completed_new": 287,
+  "completed_old": 714
 }
