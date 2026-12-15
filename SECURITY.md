@@ -8,7 +8,7 @@ A consensus split on mainnet is vanishingly unlikely. The on-disk format
 and APIs can still change before **1.0** (a named refuse or wipe, not a
 silent wipe), and there is no long-term support window yet. **1.0** is
 where that window, further hardening, and signed release binaries are
-planned. This release is **0.10.2**. **`v0.10.x`** is the patch line.
+planned. This release is **0.10.3**. **`v0.10.x`** is the patch line.
 **0.9.x** (latest tag 0.9.2) is the previous published line.
 Occupied **0.6.x** stores refuse
 (wipe and sync again). A 0.7, 0.8, or 0.9 directory opens in place.
@@ -25,7 +25,7 @@ point a wallet at that node unless you accept that peer. The fault list is
 
 | Version | Support |
 |---------|---------|
-| **0.10.2** | This release. Patch line **`v0.10.x`**. No LTS. Report against the tag. |
+| **0.10.3** | This release. Patch line **`v0.10.x`**. No LTS. Report against the tag. |
 | **0.9.x** | Previous published line (0.9.2). No LTS. Report against the tag. |
 | **0.8.x** | Previous published line (0.8.0). Report against the tag. |
 | **0.7.x** | Previous published line (0.7.0). Report against the tag. |

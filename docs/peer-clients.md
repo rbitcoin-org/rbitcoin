@@ -35,7 +35,7 @@ Sources at write time:
 | Store | Class A/B/C tables, spent annotations ([`SCHEMA.md`](../SCHEMA.md)) | Age-stratified UTXO LSM, `ChainTree` + sidecars | RocksDB coins + Core-shaped flat files |
 | IBD | Multi-peer, lookup→load→scripts→write ([`concurrency.md`](./concurrency.md)); default mainnet milestone anchored at block 966143 | Single-peer concurrent UTXO pipeline; claims ~15 min assumevalid on 32 cores | “Swarm” parallel download + speculative verify |
 | Wallet APIs | Native Electrum + Esplora. SH is optional and can lag the tip. BIP158 basic filters while `--block-filter-index` is on. `--prune-seqsigwit` is a witness window, not Core `-prune` ([`COMPAT.md`](../COMPAT.md)) | None yet | Native Electrum + Esplora + BIP 157; indexes **atomic** with `connect_block` |
-| Maturity | **0.10.2**. Patch line `v0.10.x`. Previous published line 0.9.2. Format unstable until 1.0. Core functional `run` set is still **Q-41** | Spec + IBD node; mempool/multi-peer still future | Operator-facing 0.3–0.4, Docker signet demo |
+| Maturity | **0.10.3**. Patch line `v0.10.x`. Previous published line 0.9.2. Format unstable until 1.0. Core functional `run` set is still **Q-41** | Spec + IBD node; mempool/multi-peer still future | Operator-facing 0.3–0.4, Docker signet demo |
 
 The Hornet and satd columns are the 2026-09-04 snapshot, except the Hornet
 spec pin above. The rbitcoin column matches this tree.
