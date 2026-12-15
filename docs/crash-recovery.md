@@ -538,7 +538,8 @@ A `post/NN` **file**, or a spill whose first 8 B are not `SHPST01`, is **Corru
 - `header.body`;
 - `confirmed.body`;
 - `spent.body`;
-- `input.body`;
+- `txstat.body` (or a 24-byte `RCLM` reclaimed stub) and `txstat.cold/`;
+- `input.body` (or a 24-byte `RCLM` reclaimed stub) and `input.cold/`;
 - `seqsigwit.body`.
 
 That holds on the hot directory, or on the cold directory when the store is split. A file this open cannot parse still counts when any byte past its header is non-zero, or when that file cannot be read.

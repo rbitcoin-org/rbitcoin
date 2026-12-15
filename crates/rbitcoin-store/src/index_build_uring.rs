@@ -17,9 +17,11 @@
 //! short read or errno on a live session completes with a libc pread; with no
 //! session the same stages run as serial preads.
 
+use crate::cold_seg::{decode_input_frame, ColdSeg, ColdSegment, ColdStore, DecodedInputFrame};
 use crate::create_loc::CreateLocPair;
 use crate::error::StoreError;
-use crate::input::{decode_edges_span, EdgesPlan, InputEdge};
+use crate::file::FILE_HEADER_LEN;
+use crate::input::{EdgesPlan, InputEdge, LOC_SLOT, REC_LEN};
 use crate::io_handle::IoHandle;
 use crate::sp_tweaks_uring::LoadedTweakTx;
 use crate::tx_table::{
@@ -30,7 +32,10 @@ use crate::txid_body::{TxidBody, TXID_ENTRY_LEN};
 use crate::uring_session::{self, UringSession};
 use crate::U64Map;
 use rbitcoin_primitives::{Fk, Height};
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Ring depth for the builder's session.
 #[doc(hidden)]
@@ -346,7 +351,10 @@ pub struct Files<'t> {
     pub body: (IoHandle, &'t Path),
     pub seqsigwit: (IoHandle, &'t Path),
     pub txid: (IoHandle, &'t Path),
-    pub input_body: (IoHandle, &'t Path),
+    pub input_tail: (IoHandle, &'t Path),
+    pub input_tail_first_fk: u64,
+    pub input_tail_raw_base_off: u64,
+    pub input_cold: &'t ColdStore,
 }
 
 /// Stage 1 results.
@@ -364,6 +372,7 @@ pub fn read_window(
     reader: &mut Reader<'_>,
 ) -> Result<IndexWindow, StoreError> {
     let want_txids = heights.iter().any(|h| h.tweaks);
+    let input_state = table.input.body_state();
     let files = Files {
         body: (table.body.body_read_fd(), table.body.body_file_path()),
         seqsigwit: (
@@ -371,7 +380,13 @@ pub fn read_window(
             table.seqsigwit.body_file_path(),
         ),
         txid: (table.txids.body_read_fd(), table.txids.file_path()),
-        input_body: table.input.files().1,
+        input_tail: (
+            input_state.tail.file().read_fd(),
+            input_state.tail.file().path(),
+        ),
+        input_tail_first_fk: input_state.tail_first_fk,
+        input_tail_raw_base_off: input_state.tail_raw_base_off,
+        input_cold: &input_state.cold,
     };
     let locators = read_locators(table, heights, reader)?;
     let (mut blocks, in_window) =
@@ -432,7 +447,7 @@ pub fn read_locators(
     let sws_r = take_reads(&mut jobs, table.seqsigwit_loc.loc_file(), sws_plan.reads());
     let edge_r = take_reads(
         &mut jobs,
-        table.input.files().0,
+        table.input.loc_file(),
         edge_plans.iter_mut().map(|p| (p.loc_off, &mut p.loc)),
     );
     reader.run(&mut jobs)?;
@@ -450,7 +465,248 @@ pub fn read_locators(
     })
 }
 
-/// Stage 2: each block's `txout`, `input.body`, and (tweaks) `txid.body` spans.
+enum EdgeChunk {
+    RawJob {
+        job_idx: usize,
+        rel_skip: usize,
+        count: usize,
+    },
+    SealedFrame {
+        seg_id: u32,
+        frame_idx: usize,
+        first_fk: u64,
+        last_fk: u64,
+    },
+}
+
+fn plan_subspan_body_read(
+    plan: &EdgesPlan,
+    block_first: u64,
+    sub_first: u64,
+    sub_last: u64,
+) -> (u64, u64) {
+    let n_in = |c: &[u8; 2]| u64::from(u16::from_le_bytes(*c));
+    let slots = plan.loc.as_chunks::<{ LOC_SLOT as usize }>().0;
+    let rel_skip = (sub_first - block_first) as usize;
+    let count = (sub_last - sub_first + 1) as usize;
+    let before: u64 = slots[..plan.skip + rel_skip].iter().map(n_in).sum();
+    let span: u64 = slots[plan.skip + rel_skip..plan.skip + rel_skip + count]
+        .iter()
+        .map(n_in)
+        .sum();
+    (plan.base + before * REC_LEN, span * REC_LEN)
+}
+
+fn decode_raw_edge_chunk(
+    plan: &EdgesPlan,
+    rel_skip: usize,
+    count: usize,
+    body: &[u8],
+    out: &mut Vec<Vec<InputEdge>>,
+) -> Result<(), StoreError> {
+    let slots = plan.loc.as_chunks::<{ LOC_SLOT as usize }>().0;
+    let mut off = 0usize;
+    for slot in &slots[plan.skip + rel_skip..plan.skip + rel_skip + count] {
+        let n_in = u16::from_le_bytes(*slot) as usize;
+        if n_in == 0 {
+            return Err(missing("invariant: index build input edges unstamped"));
+        }
+        let len = n_in * REC_LEN as usize;
+        let slice = body
+            .get(off..off + len)
+            .ok_or(StoreError::Corrupt("invariant: input.body span short"))?;
+        let mut edges = Vec::with_capacity(n_in);
+        for rec in slice.as_chunks::<{ REC_LEN as usize }>().0 {
+            edges.push(InputEdge::unpack(*rec)?);
+        }
+        off += len;
+        out.push(edges);
+    }
+    Ok(())
+}
+
+struct ColdWindow<'t> {
+    seg_files: BTreeMap<u32, Arc<File>>,
+    cached_frames: BTreeMap<(u32, usize), Arc<DecodedInputFrame>>,
+    pending_frames: BTreeMap<(u32, usize), (usize, &'t ColdSegment)>,
+}
+
+impl<'t> ColdWindow<'t> {
+    fn new() -> Self {
+        Self {
+            seg_files: BTreeMap::new(),
+            cached_frames: BTreeMap::new(),
+            pending_frames: BTreeMap::new(),
+        }
+    }
+
+    fn plan_block_edges(
+        &mut self,
+        files: &Files<'t>,
+        h: &IndexHeight,
+        plan: &EdgesPlan,
+        jobs: &mut Vec<ReadJob<'t>>,
+    ) -> Result<Vec<EdgeChunk>, StoreError> {
+        let first = h.first.0;
+        let last = first + u64::from(h.n) - 1;
+        let mut chunks = Vec::new();
+        let mut cursor = first;
+        while cursor <= last {
+            if cursor >= files.input_tail_first_fk {
+                let (abs, len) = plan_subspan_body_read(plan, first, cursor, last);
+                let phys = FILE_HEADER_LEN as u64
+                    + abs
+                        .checked_sub(files.input_tail_raw_base_off)
+                        .ok_or(StoreError::Corrupt("index build input tail offset"))?;
+                let job_idx = jobs.len();
+                jobs.push(ReadJob::new(files.input_tail, phys, len)?);
+                chunks.push(EdgeChunk::RawJob {
+                    job_idx,
+                    rel_skip: (cursor - first) as usize,
+                    count: (last - cursor + 1) as usize,
+                });
+                break;
+            }
+            let seg = files
+                .input_cold
+                .find_segment(cursor)
+                .ok_or(StoreError::Corrupt(
+                    "index build input cold segment missing",
+                ))?;
+            match seg {
+                ColdSeg::Raw {
+                    last_fk,
+                    raw_base_off,
+                    tail,
+                    ..
+                } => {
+                    let run_end = last.min(*last_fk);
+                    let (abs, len) = plan_subspan_body_read(plan, first, cursor, run_end);
+                    let phys = FILE_HEADER_LEN as u64
+                        + abs
+                            .checked_sub(*raw_base_off)
+                            .ok_or(StoreError::Corrupt("index build input raw offset"))?;
+                    let job_idx = jobs.len();
+                    jobs.push(ReadJob::new(
+                        (tail.file().read_fd(), tail.file().path()),
+                        phys,
+                        len,
+                    )?);
+                    chunks.push(EdgeChunk::RawJob {
+                        job_idx,
+                        rel_skip: (cursor - first) as usize,
+                        count: (run_end - cursor + 1) as usize,
+                    });
+                    cursor = run_end + 1;
+                }
+                ColdSeg::Sealed(s) => {
+                    let seg_hi = last.min(s.last_fk);
+                    while cursor <= seg_hi {
+                        let (frame_idx, _, f_last) = s
+                            .find_frame(cursor)
+                            .ok_or(StoreError::Corrupt("index build input cold frame missing"))?;
+                        let run_end = seg_hi.min(f_last);
+                        let key = (s.seg_id, frame_idx);
+                        if !self.cached_frames.contains_key(&key)
+                            && !self.pending_frames.contains_key(&key)
+                        {
+                            if let Some(dec) =
+                                files.input_cold.cached_input_frame(s.seg_id, frame_idx)
+                            {
+                                self.cached_frames.insert(key, dec);
+                            } else {
+                                let file = match self.seg_files.entry(s.seg_id) {
+                                    std::collections::btree_map::Entry::Occupied(e) => {
+                                        Arc::clone(e.get())
+                                    }
+                                    std::collections::btree_map::Entry::Vacant(e) => {
+                                        let f = files.input_cold.open_seg_file_for_session(s)?;
+                                        e.insert(Arc::clone(&f));
+                                        f
+                                    }
+                                };
+                                let entry = s.frames[frame_idx];
+                                let job_idx = jobs.len();
+                                jobs.push(ReadJob::new(
+                                    (IoHandle::from_file(&file), s.path.as_path()),
+                                    entry.comp_off,
+                                    u64::from(entry.comp_len),
+                                )?);
+                                self.pending_frames.insert(key, (job_idx, s.as_ref()));
+                            }
+                        }
+                        chunks.push(EdgeChunk::SealedFrame {
+                            seg_id: s.seg_id,
+                            frame_idx,
+                            first_fk: cursor,
+                            last_fk: run_end,
+                        });
+                        cursor = run_end + 1;
+                    }
+                }
+            }
+        }
+        Ok(chunks)
+    }
+
+    fn finish_sealed_frames(
+        &mut self,
+        cold: &ColdStore,
+        jobs: &[ReadJob<'_>],
+    ) -> Result<(), StoreError> {
+        for (&(seg_id, frame_idx), &(job_idx, seg)) in &self.pending_frames {
+            let (f_first, f_last) = seg
+                .frame_fk_range(frame_idx)
+                .ok_or(StoreError::Corrupt("index build input cold frame range"))?;
+            let raw = seg.decode_compressed_frame(frame_idx, &jobs[job_idx].buf)?;
+            let dec = Arc::new(decode_input_frame(f_first, f_last, &raw)?);
+            cold.insert_input_frame(seg_id, frame_idx, Arc::clone(&dec));
+            self.cached_frames.insert((seg_id, frame_idx), dec);
+        }
+        Ok(())
+    }
+
+    fn assemble_edges(
+        &self,
+        plan: &EdgesPlan,
+        chunks: &[EdgeChunk],
+        jobs: &[ReadJob<'_>],
+        n_tx: usize,
+    ) -> Result<Vec<Vec<InputEdge>>, StoreError> {
+        let mut edges = Vec::with_capacity(n_tx);
+        for chunk in chunks {
+            match *chunk {
+                EdgeChunk::RawJob {
+                    job_idx,
+                    rel_skip,
+                    count,
+                } => {
+                    decode_raw_edge_chunk(plan, rel_skip, count, &jobs[job_idx].buf, &mut edges)?;
+                }
+                EdgeChunk::SealedFrame {
+                    seg_id,
+                    frame_idx,
+                    first_fk,
+                    last_fk,
+                } => {
+                    let dec = self
+                        .cached_frames
+                        .get(&(seg_id, frame_idx))
+                        .ok_or(StoreError::Corrupt("index build input frame missing"))?;
+                    for fk in first_fk..=last_fk {
+                        let row = dec.edges_for(fk).ok_or_else(|| {
+                            missing("invariant: index build input edges unstamped")
+                        })?;
+                        edges.push(row.to_vec());
+                    }
+                }
+            }
+        }
+        Ok(edges)
+    }
+}
+
+/// Stage 2: each block's `txout`, `input` (cold + raw + tail), and (tweaks) `txid.body` spans.
 #[doc(hidden)]
 pub fn read_blocks(
     table: &TxTable,
@@ -461,6 +717,7 @@ pub fn read_blocks(
     reader: &mut Reader<'_>,
 ) -> Result<(Vec<IndexBlock>, InWindow), StoreError> {
     let mut jobs = Vec::new();
+    let mut cold_window = ColdWindow::new();
     let mut spans = Vec::with_capacity(heights.len());
     let mut at = 0usize;
     for (h, plan) in heights.iter().zip(&locators.edge_plans) {
@@ -484,41 +741,39 @@ pub fn read_blocks(
         let span = hi
             .checked_sub(lo)
             .ok_or(StoreError::Corrupt("body span too large"))?;
-        spans.push((jobs.len(), lo, pairs));
+        let txout_job = jobs.len();
         // One compare against the body HWM. Not a fresh `published_meta` pair.
         require_body_hwm(table.body.body_logical_len(), hi)?;
         jobs.push(ReadJob::new(files.body, lo, span)?);
-        let (abs, len) = table.input.edges_body_read(plan)?;
-        jobs.push(ReadJob::new(files.input_body, abs, len)?);
-        if want_txids {
+        let edge_chunks = cold_window.plan_block_edges(files, h, plan, &mut jobs)?;
+        let txid_job = if want_txids {
+            let j = jobs.len();
             let off = TxidBody::entry_offset(h.first.0)?;
             jobs.push(ReadJob::new(
                 files.txid,
                 off,
                 u64::from(h.n) * TXID_ENTRY_LEN,
             )?);
-        }
+            Some(j)
+        } else {
+            None
+        };
+        spans.push((txout_job, lo, pairs, edge_chunks, txid_job));
     }
+    // `cold_window.seg_files` stays alive through `reader.run(&mut jobs)`.
     reader.run(&mut jobs)?;
+    cold_window.finish_sealed_frames(files.input_cold, &jobs)?;
     let mut blocks = Vec::with_capacity(heights.len());
     let mut in_window = U64Map::default();
-    for (bi, ((h, plan), (j, lo, pairs))) in heights
+    for (bi, ((h, plan), (txout_job, lo, pairs, edge_chunks, txid_job))) in heights
         .iter()
         .zip(&locators.edge_plans)
         .zip(spans)
         .enumerate()
     {
-        let txids = want_txids.then(|| jobs[j + 2].buf.as_slice());
-        let block = decode_block(
-            table,
-            h,
-            plan,
-            &jobs[j].buf,
-            lo,
-            &pairs,
-            &jobs[j + 1].buf,
-            txids,
-        )?;
+        let edges = cold_window.assemble_edges(plan, &edge_chunks, &jobs, pairs.len())?;
+        let txids = txid_job.map(|j| jobs[j].buf.as_slice());
+        let block = decode_block(table, h, &jobs[txout_job].buf, lo, &pairs, edges, txids)?;
         for (ti, tx) in block.txs.iter().enumerate() {
             in_window.insert(tx.fk.0, (bi, ti));
         }
@@ -532,17 +787,12 @@ pub fn read_blocks(
 pub fn decode_block(
     table: &TxTable,
     h: &IndexHeight,
-    plan: &EdgesPlan,
     txout_span: &[u8],
     lo: u64,
     pairs: &[CreateLocPair],
-    edge_span: &[u8],
+    edges: Vec<Vec<InputEdge>>,
     txids: Option<&[u8]>,
 ) -> Result<IndexBlock, StoreError> {
-    let edges = decode_edges_span(plan, edge_span)?
-        .into_iter()
-        .map(|e| e.ok_or_else(|| missing("invariant: index build input edges unstamped")))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut txs = Vec::with_capacity(pairs.len());
     for (ti, pair) in pairs.iter().enumerate() {
         let rel = (pair.txout.0 - lo) as usize;

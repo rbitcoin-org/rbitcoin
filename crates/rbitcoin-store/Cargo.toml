@@ -21,6 +21,10 @@ bitcoin_hashes = { workspace = true }
 libc = "0.2"
 # Datadir store.secret CSPRNG.
 getrandom = "0.4"
+# Lock-free snapshot publish for cold segments + active raw tail.
+arc-swap = { workspace = true }
+# 64 KiB zstd frame compression for sealed Class A cold segments.
+zstd = { workspace = true }
 
 [features]
 mutants = []

@@ -738,6 +738,9 @@ pub struct TxTable {
     /// returns 0 because another took the writeback error cannot commit
     /// after that failure.
     class_a_sync: std::sync::Mutex<()>,
+    /// Serialises cold-segment roll/seal transitions (lock order:
+    /// `cold_roll_lock -> class_a_sync -> txstat.journal`).
+    cold_roll_lock: std::sync::Mutex<()>,
     /// Appends inside a pwrite. A sync on another thread waits for zero
     /// before it seals, so it sees a failure such an append latched.
     pub(crate) class_a_writes: std::sync::atomic::AtomicUsize,
@@ -1753,6 +1756,7 @@ impl TxTable {
             datadir_hdd: std::sync::atomic::AtomicBool::new(false),
             spend_pages: crate::spend_delta::SpendPageLog::create(dir)?,
             class_a_sync: std::sync::Mutex::new(()),
+            cold_roll_lock: std::sync::Mutex::new(()),
             class_a_writes: std::sync::atomic::AtomicUsize::new(0),
             class_a_failed: std::sync::atomic::AtomicBool::new(false),
             class_a_on_fail: std::sync::OnceLock::new(),
@@ -1898,11 +1902,13 @@ impl TxTable {
         if seqsigwit_dir != dir {
             for name in [
                 "txstat.body",
+                "txstat.cold",
                 "txstat.ovf",
                 "txstat.blk",
                 "input.loc",
                 "input.off",
                 "input.body",
+                "input.cold",
             ] {
                 if dir.join(name).exists() && !seqsigwit_dir.join(name).exists() {
                     return Err(StoreError::Layout(format!(
@@ -1913,12 +1919,14 @@ impl TxTable {
                 }
             }
         }
-        let txstat = crate::txstat::TxStat::open(seqsigwit_dir)?;
+        let reclaim_gen0 = store.is_none();
+        let txstat = crate::txstat::TxStat::open_for_store(seqsigwit_dir, reclaim_gen0)?;
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {
-            crate::input::Input::open_through(seqsigwit_dir, named)?
+            crate::input::Input::open_through(seqsigwit_dir, named, reclaim_gen0)?
         } else if seqsigwit_dir.join("input.body").exists()
             || seqsigwit_dir.join("input.off").exists()
+            || seqsigwit_dir.join("input.cold").exists()
         {
             return Err(StoreError::Corrupt("invariant: input stems partial"));
         } else {
@@ -2047,6 +2055,7 @@ impl TxTable {
             datadir_hdd: std::sync::atomic::AtomicBool::new(false),
             spend_pages,
             class_a_sync: std::sync::Mutex::new(()),
+            cold_roll_lock: std::sync::Mutex::new(()),
             class_a_writes: std::sync::atomic::AtomicUsize::new(0),
             class_a_failed: std::sync::atomic::AtomicBool::new(false),
             class_a_on_fail: std::sync::OnceLock::new(),
@@ -2079,6 +2088,9 @@ impl TxTable {
         }
         if n_bodies > 0 {
             let _ = t.input.n_in(Fk(1))?;
+        }
+        if store.is_some_and(|s| s.schema < rbitcoin_primitives::SCHEMA_VERSION) {
+            t.migrate_legacy_bodies_to_cold()?;
         }
         if need_rebuild {
             let bits = t.head_bits();
@@ -3639,6 +3651,7 @@ impl TxTable {
                 .collect();
             self.head_insert_many(&heads)?;
         }
+        self.maybe_roll_cold_stems()?;
         Ok(fks)
     }
 
@@ -3775,6 +3788,7 @@ impl TxTable {
                 .collect();
             self.head_insert_many(&heads)?;
         }
+        self.maybe_roll_cold_stems()?;
         Ok((fks, loc))
     }
 
@@ -4312,6 +4326,7 @@ impl TxTable {
     /// latch: `TableFile::flush` retries a failed sync, and a retry can
     /// return 0 over pages the kernel dropped.
     pub fn flush(&self) -> Result<(), StoreError> {
+        self.finish_pending_cold_seals()?;
         self.class_a_latched(|| self.flush_class_a_files())?;
         self.head.flush()?;
         Ok(())
@@ -4495,9 +4510,163 @@ impl TxTable {
         Ok(())
     }
 
-    /// Every Class A stem file.
-    fn class_a_files(&self) -> [&crate::file::TableFile; 16] {
-        [
+    /// Run `op` once no other Class A append is in a pwrite, under the Class A
+    /// sync latch. Any error latches Class A failure before releasing the lock.
+    fn with_class_a_quiescent_latched(
+        &self,
+        op: &mut dyn FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        loop {
+            self.refuse_if_class_a_failed()?;
+            let mine = class_a_writer_depth(self as *const Self as *const ());
+            if self.class_a_writes.load(Ordering::Acquire) != mine {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            let mut ran = false;
+            self.class_a_latched(|| {
+                let mine = class_a_writer_depth(self as *const Self as *const ());
+                if self.class_a_writes.load(Ordering::Acquire) != mine {
+                    return Ok(());
+                }
+                self.refuse_if_class_a_failed()?;
+                op()?;
+                ran = true;
+                Ok(())
+            })?;
+            if ran {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Fast-path IBD/tip hook: publish completed background cold seals and
+    /// O(1)-rotate any active `txstat`/`input` tail that reached its 16 MiB
+    /// target, spawning background zstd compression so peak setup disk stays
+    /// bounded alongside steady-state run disk.
+    pub(crate) fn maybe_roll_cold_stems(&self) -> Result<(), StoreError> {
+        if !self.txstat.needs_cold_work() && !self.input.needs_cold_work() {
+            return Ok(());
+        }
+        let _roll = self
+            .cold_roll_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .txstat
+            .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        let _ = self
+            .input
+            .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        let roll_txstat = self.txstat.can_roll_tail()?;
+        let roll_input = self.input.needs_roll();
+        if !roll_txstat && !roll_input {
+            return Ok(());
+        }
+        // Finish any still-running seal on a stem about to roll so raw disk per
+        // stem stays hard-capped at 1 active tail + 1 sealing raw tail (~32 MiB).
+        if roll_txstat {
+            let _ = self
+                .txstat
+                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        }
+        if roll_input {
+            let _ = self
+                .input
+                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        }
+        let mut txstat_job = None;
+        let mut input_job = None;
+        let mut sync_and_roll = || -> Result<(), StoreError> {
+            // Sync Class A + advance class_a.synced atomically with the roll so
+            // no append can sneak in and no crash-reopen can cut below cold_end.
+            self.sync_class_a_stems(self.settled_count())?;
+            if roll_txstat {
+                txstat_job = self.txstat.roll_tail_quiescent()?;
+            }
+            if roll_input {
+                input_job = self.input.roll_tail_quiescent()?;
+            }
+            Ok(())
+        };
+        self.with_class_a_quiescent_latched(&mut sync_and_roll)?;
+        if let Some(job) = txstat_job {
+            self.txstat.spawn_seal(job)?;
+        }
+        if let Some(job) = input_job {
+            self.input.spawn_seal(job)?;
+        }
+        Ok(())
+    }
+
+    /// Wait for any in-flight background cold-segment seals and publish them.
+    pub fn finish_pending_cold_seals(&self) -> Result<(), StoreError> {
+        let _roll = self
+            .cold_roll_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .txstat
+            .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        let _ = self
+            .input
+            .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        Ok(())
+    }
+
+    /// Wire a cache invalidator fired whenever a retired cold raw tail is
+    /// reclaimed (unlinked or replaced with the 24-byte `RCLM` stub).
+    pub(crate) fn set_cold_on_reclaim(&self, cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.txstat.set_on_reclaim(std::sync::Arc::clone(&cb));
+        self.input.set_on_reclaim(cb);
+    }
+
+    /// One-time Schema 22–31 -> 32 startup migration for legacy gen-0
+    /// `txstat.body` / `input.body` >= 16 MiB. Legacy gen-0 files stay intact
+    /// until [`Self::reclaim_legacy_gen0_bodies`] runs after `meta = 32`.
+    fn migrate_legacy_bodies_to_cold(&self) -> Result<(), StoreError> {
+        let need_txstat = self.txstat.tail_gen() == 0 && self.txstat.needs_roll();
+        let need_input = self.input.tail_gen() == 0 && self.input.needs_roll();
+        if !need_txstat && !need_input {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        self.sync_class_a_named(self.settled_count())?;
+        let txstat_rows = if need_txstat {
+            self.txstat.migrate_legacy_gen0()?
+        } else {
+            0
+        };
+        let input_rows = if need_input {
+            self.input.migrate_legacy_gen0()?
+        } else {
+            0
+        };
+        if txstat_rows > 0 || input_rows > 0 {
+            rbitcoin_log::info!(
+                "store: schema 32 cold migration sealed txstat_rows={txstat_rows} \
+                 input_rows={input_rows} elapsed={:?}",
+                t0.elapsed()
+            );
+        }
+        Ok(())
+    }
+
+    /// Reclaim legacy gen-0 `txstat.body` / `input.body` to the 24-byte `RCLM`
+    /// stub once `meta = 32` is durably on disk.
+    pub(crate) fn reclaim_legacy_gen0_bodies(&self) -> Result<(), StoreError> {
+        self.txstat.reclaim_legacy_gen0()?;
+        self.input.reclaim_legacy_gen0()?;
+        Ok(())
+    }
+
+    /// Run `f` with every active Class A stem file (holding active cold tail
+    /// snapshots alive for the duration of the call).
+    fn with_class_a_files<R>(&self, f: impl FnOnce(&[&crate::file::TableFile; 16]) -> R) -> R {
+        let txstat_tail = self.txstat.active_tail();
+        let input_tail = self.input.active_tail();
+        let files = [
             &self.body.body,
             &self.seqsigwit.body,
             &self.spent.body,
@@ -4508,13 +4677,14 @@ impl TxTable {
             &self.seqsigwit_loc.ovf,
             &self.seqsigwit_loc.off,
             &self.txids.file,
-            &self.txstat.body,
+            txstat_tail.file(),
             &self.txstat.ovf,
             &self.txstat.blk,
             &self.input.loc,
             &self.input.off,
-            &self.input.body,
-        ]
+            input_tail.file(),
+        ];
+        f(&files)
     }
 
     /// Store and sync the lengths open left pending on the stems: the cuts
@@ -4523,17 +4693,19 @@ impl TxTable {
     /// [`crate::file::TableFile::flush`] skips a file with nothing pending,
     /// so an open that writes no length syncs nothing.
     fn sync_open_lengths(&self) -> Result<(), StoreError> {
-        for file in self.class_a_files() {
-            file.flush()?;
-        }
-        Ok(())
+        self.with_class_a_files(|files| {
+            for file in files {
+                file.flush()?;
+            }
+            Ok(())
+        })
     }
 
     fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
-        crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
+        self.with_class_a_files(|files| crate::file::TableFile::sync_data_all_with(files, &[]))?;
         // The sidecar moves even with an append in flight: a spend commit
         // or scripthash mark on this thread names `named`, and open keeps
         // those creates.
@@ -4562,9 +4734,11 @@ impl TxTable {
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         if tighten_slab {
-            for file in self.class_a_files() {
-                file.tighten_slab();
-            }
+            self.with_class_a_files(|files| {
+                for file in files {
+                    file.tighten_slab();
+                }
+            });
         }
         loop {
             self.refuse_if_class_a_failed()?;
@@ -4579,18 +4753,20 @@ impl TxTable {
                 continue;
             }
             self.refuse_if_class_a_failed()?;
-            let mut first_err: Option<StoreError> = None;
-            for file in self.class_a_files() {
-                match file.trim_prealloc() {
-                    Ok(n) => *released = released.saturating_add(n),
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
+            return self.with_class_a_files(|files| {
+                let mut first_err: Option<StoreError> = None;
+                for file in files {
+                    match file.trim_prealloc() {
+                        Ok(n) => *released = released.saturating_add(n),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
                         }
                     }
                 }
-            }
-            return first_err.map_or(Ok(()), Err);
+                first_err.map_or(Ok(()), Err)
+            });
         }
     }
 }
