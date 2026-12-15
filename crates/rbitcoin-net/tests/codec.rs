@@ -890,3 +890,21 @@ fn version_user_agent_rejects_oversize_before_allocating() {
         assert!(largest < 1024);
     }
 }
+
+/// Eighty header bytes are a block hash. Seventy-nine are not.
+#[test]
+fn block_hash_from_an_eighty_byte_header() {
+    let magic = signet_magic();
+    let eighty = FramedMessage {
+        magic,
+        command: *b"block\0\0\0\0\0\0\0",
+        payload: vec![0u8; 80],
+    };
+    assert!(eighty.block_hash_from_header().is_some());
+    let short = FramedMessage {
+        magic,
+        command: *b"block\0\0\0\0\0\0\0",
+        payload: vec![0u8; 79],
+    };
+    assert!(short.block_hash_from_header().is_none());
+}
