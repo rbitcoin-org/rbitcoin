@@ -219,49 +219,7 @@ impl ColdManifest {
     }
 
     pub fn decode(bytes: &[u8], expected_kind: TableKind) -> Result<Self, StoreError> {
-        if bytes.len() < MANIFEST_HEADER_LEN + MANIFEST_TRAILER_LEN {
-            return Err(StoreError::Corrupt("cold manifest truncated"));
-        }
-        if bytes[0..4] != COLD_MANIFEST_MAGIC {
-            return Err(StoreError::Corrupt("cold manifest bad magic"));
-        }
-        let format_ver = read_u16_le(bytes, 4)?;
-        if format_ver != COLD_FORMAT_VER {
-            return Err(StoreError::Corrupt("cold manifest unsupported format"));
-        }
-        let schema_ver = read_u16_le(bytes, 6)?;
-        if !schema_file_openable(schema_ver) {
-            return Err(StoreError::BadSchema(schema_ver));
-        }
-        let kind_raw = read_u16_le(bytes, 8)?;
-        let Some(table_kind) = TableKind::from_u16(kind_raw) else {
-            return Err(StoreError::Corrupt("cold manifest unknown table kind"));
-        };
-        if table_kind != expected_kind {
-            return Err(StoreError::Corrupt("cold manifest table kind mismatch"));
-        }
-        if read_u16_le(bytes, 10)? != 0 {
-            return Err(StoreError::Corrupt(
-                "cold manifest reserved header non-zero",
-            ));
-        }
-        let seg_count = read_u32_le(bytes, 12)? as usize;
-        let expected_len = MANIFEST_HEADER_LEN
-            .checked_add(
-                seg_count
-                    .checked_mul(MANIFEST_ENTRY_LEN)
-                    .ok_or(StoreError::Corrupt("cold manifest size overflow"))?,
-            )
-            .and_then(|n| n.checked_add(MANIFEST_TRAILER_LEN))
-            .ok_or(StoreError::Corrupt("cold manifest size overflow"))?;
-        if bytes.len() != expected_len {
-            return Err(StoreError::Corrupt("cold manifest length mismatch"));
-        }
-        let payload = &bytes[..bytes.len() - MANIFEST_TRAILER_LEN];
-        let expected_digest = sha256_prefix8(&[payload]);
-        if bytes[bytes.len() - MANIFEST_TRAILER_LEN..] != expected_digest {
-            return Err(StoreError::Corrupt("cold manifest checksum mismatch"));
-        }
+        let (table_kind, seg_count) = decode_manifest_header(bytes, expected_kind)?;
         if read_u32_le(bytes, 28)? != 0 {
             return Err(StoreError::Corrupt("cold manifest reserved2 non-zero"));
         }
@@ -270,21 +228,7 @@ impl ColdManifest {
         let next_tail_gen = read_u32_le(bytes, 24)?;
         let tail_first_fk = read_u64_le(bytes, 32)?;
         let tail_raw_base_off = read_u64_le(bytes, 40)?;
-        let mut segments = Vec::with_capacity(seg_count);
-        for i in 0..seg_count {
-            let off = MANIFEST_HEADER_LEN + i * MANIFEST_ENTRY_LEN;
-            let seg_id = read_u32_le(bytes, off)?;
-            if read_u32_le(bytes, off + 4)? != 0 {
-                return Err(StoreError::Corrupt("cold manifest entry reserved non-zero"));
-            }
-            let first_fk = read_u64_le(bytes, off + 8)?;
-            let last_fk = read_u64_le(bytes, off + 16)?;
-            segments.push(ManifestSegEntry {
-                seg_id,
-                first_fk,
-                last_fk,
-            });
-        }
+        let segments = decode_manifest_segments(bytes, seg_count)?;
         let manifest = Self {
             table_kind,
             tail_gen,
@@ -302,6 +246,78 @@ impl ColdManifest {
         let encoded = self.encode()?;
         write_synced_tmp_rename(&manifest_path(cold_dir), &encoded)
     }
+}
+
+fn decode_manifest_header(
+    bytes: &[u8],
+    expected_kind: TableKind,
+) -> Result<(TableKind, usize), StoreError> {
+    if bytes.len() < MANIFEST_HEADER_LEN + MANIFEST_TRAILER_LEN {
+        return Err(StoreError::Corrupt("cold manifest truncated"));
+    }
+    if bytes[0..4] != COLD_MANIFEST_MAGIC {
+        return Err(StoreError::Corrupt("cold manifest bad magic"));
+    }
+    let format_ver = read_u16_le(bytes, 4)?;
+    if format_ver != COLD_FORMAT_VER {
+        return Err(StoreError::Corrupt("cold manifest unsupported format"));
+    }
+    let schema_ver = read_u16_le(bytes, 6)?;
+    if !schema_file_openable(schema_ver) {
+        return Err(StoreError::BadSchema(schema_ver));
+    }
+    let kind_raw = read_u16_le(bytes, 8)?;
+    let Some(table_kind) = TableKind::from_u16(kind_raw) else {
+        return Err(StoreError::Corrupt("cold manifest unknown table kind"));
+    };
+    if table_kind != expected_kind {
+        return Err(StoreError::Corrupt("cold manifest table kind mismatch"));
+    }
+    if read_u16_le(bytes, 10)? != 0 {
+        return Err(StoreError::Corrupt(
+            "cold manifest reserved header non-zero",
+        ));
+    }
+    let seg_count = read_u32_le(bytes, 12)? as usize;
+    let expected_len = MANIFEST_HEADER_LEN
+        .checked_add(
+            seg_count
+                .checked_mul(MANIFEST_ENTRY_LEN)
+                .ok_or(StoreError::Corrupt("cold manifest size overflow"))?,
+        )
+        .and_then(|n| n.checked_add(MANIFEST_TRAILER_LEN))
+        .ok_or(StoreError::Corrupt("cold manifest size overflow"))?;
+    if bytes.len() != expected_len {
+        return Err(StoreError::Corrupt("cold manifest length mismatch"));
+    }
+    let payload = &bytes[..bytes.len() - MANIFEST_TRAILER_LEN];
+    let expected_digest = sha256_prefix8(&[payload]);
+    if bytes[bytes.len() - MANIFEST_TRAILER_LEN..] != expected_digest {
+        return Err(StoreError::Corrupt("cold manifest checksum mismatch"));
+    }
+    Ok((table_kind, seg_count))
+}
+
+fn decode_manifest_segments(
+    bytes: &[u8],
+    seg_count: usize,
+) -> Result<Vec<ManifestSegEntry>, StoreError> {
+    let mut segments = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let off = MANIFEST_HEADER_LEN + i * MANIFEST_ENTRY_LEN;
+        let seg_id = read_u32_le(bytes, off)?;
+        if read_u32_le(bytes, off + 4)? != 0 {
+            return Err(StoreError::Corrupt("cold manifest entry reserved non-zero"));
+        }
+        let first_fk = read_u64_le(bytes, off + 8)?;
+        let last_fk = read_u64_le(bytes, off + 16)?;
+        segments.push(ManifestSegEntry {
+            seg_id,
+            first_fk,
+            last_fk,
+        });
+    }
+    Ok(segments)
 }
 
 pub fn seg_file_name(seg_id: u32) -> String {

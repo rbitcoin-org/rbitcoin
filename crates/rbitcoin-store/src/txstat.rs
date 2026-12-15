@@ -420,22 +420,7 @@ impl TxStat {
     }
 
     pub fn open_through(dir: &Path, min_required: Option<u64>) -> Result<Self, StoreError> {
-        // The page-guard mark replaced `*.ahead`. A journal left by the
-        // previous binary is not replayed, so opening would serve a torn page.
-        // Any entry at that name is refused, and so is one open cannot stat.
-        let ahead = dir.join("txstat.body.ahead");
-        match std::fs::symlink_metadata(&ahead) {
-            Ok(_) => return Err(StoreError::Corrupt("txstat.body.ahead")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StoreError::io(&ahead, e)),
-        }
-        let leftover = dir.join("txfixed.body");
-        if leftover
-            .try_exists()
-            .map_err(|e| StoreError::io(&leftover, e))?
-        {
-            std::fs::remove_file(&leftover).map_err(|e| StoreError::io(&leftover, e))?;
-        }
+        check_txstat_legacy_files(dir)?;
         let cold_dir = Self::cold_dir(dir);
         let cold = ColdStore::open_unreclaimed(
             cold_dir.clone(),
@@ -449,90 +434,15 @@ impl TxStat {
         let body_path = Self::body_path(dir);
         let tail_gen = cold.manifest.tail_gen;
         let tail_first_fk = cold.manifest.tail_first_fk;
-        let body = if tail_gen == 0 {
-            if body_path
-                .try_exists()
-                .map_err(|e| StoreError::io(&body_path, e))?
-            {
-                if is_reclaimed_gen0_stub(&body_path, TableKind::TxStat)? {
-                    return Err(StoreError::Corrupt(
-                        "txstat.body was reclaimed into txstat.cold; catalog missing",
-                    ));
-                }
-                TableFile::open(&body_path, TableKind::TxStat)?
-            } else {
-                let b = TableFile::create(&body_path, TableKind::TxStat)?;
-                let pad = vec![0u8; (TXSTAT_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-                if !pad.is_empty() {
-                    b.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
-                }
-                b
-            }
-        } else {
-            let tp = cold_dir.join(tail_file_name(tail_gen));
-            let b = TableFile::open(&tp, TableKind::TxStat)?;
-            b.set_grow_policy(GrowPolicy::Tight1MiB);
-            b
-        };
-        let len = body.logical_len();
-        if tail_gen > 0 {
-            if len < TXSTAT_BODY_HEADER {
-                return Err(StoreError::Corrupt(
-                    "txstat replacement tail shorter than header",
-                ));
-            }
-            if !(len - TXSTAT_BODY_HEADER).is_multiple_of(TXSTAT_ENTRY_LEN) {
-                return Err(StoreError::Corrupt("txstat replacement tail misaligned"));
-            }
-        }
-        let tail_rows = if len <= TXSTAT_BODY_HEADER {
-            0
-        } else {
-            (len - TXSTAT_BODY_HEADER) / TXSTAT_ENTRY_LEN
-        };
-        let count = (tail_first_fk - 1).saturating_add(tail_rows);
-        if count < cold.cold_end() {
-            return Err(StoreError::Corrupt("txstat tail shorter than cold_end"));
-        }
-        if tail_gen > 0 {
-            if let Some(req) = min_required {
-                if count < req {
-                    return Err(StoreError::Corrupt(
-                        "txstat replacement tail shorter than durable prefix",
-                    ));
-                }
-            }
-        }
-        let ovf_path = Self::ovf_path(dir);
-        let ovf = if ovf_path
-            .try_exists()
-            .map_err(|e| StoreError::io(&ovf_path, e))?
-        {
-            let f = TableFile::open(ovf_path, TableKind::TxStatOvf)?;
-            f.set_grow_policy(GrowPolicy::Tight1MiB);
-            f
-        } else {
-            let f = TableFile::create(&ovf_path, TableKind::TxStatOvf)?;
-            f.set_grow_policy(GrowPolicy::Tight1MiB);
-            f
-        };
-        let blk_path = Self::blk_path(dir);
-        let blk = if blk_path
-            .try_exists()
-            .map_err(|e| StoreError::io(&blk_path, e))?
-        {
-            let f = TableFile::open(blk_path, TableKind::TxStatBlk)?;
-            f.set_grow_policy(GrowPolicy::Tight1MiB);
-            f
-        } else {
-            let f = TableFile::create(&blk_path, TableKind::TxStatBlk)?;
-            f.set_grow_policy(GrowPolicy::Tight1MiB);
-            let bpad = vec![0u8; (BLK_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-            if !bpad.is_empty() {
-                f.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
-            }
-            f
-        };
+        let body = open_txstat_tail_body(&cold_dir, &body_path, tail_gen)?;
+        let count = validate_txstat_open_count(
+            body.logical_len(),
+            tail_gen,
+            tail_first_fk,
+            cold.cold_end(),
+            min_required,
+        )?;
+        let (ovf, blk) = open_txstat_aux_tables(dir)?;
         // Only after manifest, segments, replacement tail, and overflow stems are
         // validated: fsync `cold_dir` so the manifest rename is durable, then
         // sweep orphans and reclaim any leftover populated gen-0 body.
@@ -1416,4 +1326,128 @@ impl TxStat {
         self.ovf.read_at(off, &mut buf)?;
         Ok(buf)
     }
+}
+
+fn check_txstat_legacy_files(dir: &Path) -> Result<(), StoreError> {
+    // The page-guard mark replaced `*.ahead`. A journal left by the
+    // previous binary is not replayed, so opening would serve a torn page.
+    // Any entry at that name is refused, and so is one open cannot stat.
+    let ahead = dir.join("txstat.body.ahead");
+    match std::fs::symlink_metadata(&ahead) {
+        Ok(_) => return Err(StoreError::Corrupt("txstat.body.ahead")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StoreError::io(&ahead, e)),
+    }
+    let leftover = dir.join("txfixed.body");
+    if leftover
+        .try_exists()
+        .map_err(|e| StoreError::io(&leftover, e))?
+    {
+        std::fs::remove_file(&leftover).map_err(|e| StoreError::io(&leftover, e))?;
+    }
+    Ok(())
+}
+
+fn open_txstat_tail_body(
+    cold_dir: &Path,
+    body_path: &Path,
+    tail_gen: u32,
+) -> Result<TableFile, StoreError> {
+    if tail_gen == 0 {
+        if body_path
+            .try_exists()
+            .map_err(|e| StoreError::io(body_path, e))?
+        {
+            if is_reclaimed_gen0_stub(body_path, TableKind::TxStat)? {
+                return Err(StoreError::Corrupt(
+                    "txstat.body was reclaimed into txstat.cold; catalog missing",
+                ));
+            }
+            TableFile::open(body_path, TableKind::TxStat)
+        } else {
+            let b = TableFile::create(body_path, TableKind::TxStat)?;
+            let pad = vec![0u8; (TXSTAT_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
+            if !pad.is_empty() {
+                b.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
+            }
+            Ok(b)
+        }
+    } else {
+        let tp = cold_dir.join(tail_file_name(tail_gen));
+        let b = TableFile::open(&tp, TableKind::TxStat)?;
+        b.set_grow_policy(GrowPolicy::Tight1MiB);
+        Ok(b)
+    }
+}
+
+fn validate_txstat_open_count(
+    len: u64,
+    tail_gen: u32,
+    tail_first_fk: u64,
+    cold_end: u64,
+    min_required: Option<u64>,
+) -> Result<u64, StoreError> {
+    if tail_gen > 0 {
+        if len < TXSTAT_BODY_HEADER {
+            return Err(StoreError::Corrupt(
+                "txstat replacement tail shorter than header",
+            ));
+        }
+        if !(len - TXSTAT_BODY_HEADER).is_multiple_of(TXSTAT_ENTRY_LEN) {
+            return Err(StoreError::Corrupt("txstat replacement tail misaligned"));
+        }
+    }
+    let tail_rows = if len <= TXSTAT_BODY_HEADER {
+        0
+    } else {
+        (len - TXSTAT_BODY_HEADER) / TXSTAT_ENTRY_LEN
+    };
+    let count = (tail_first_fk - 1).saturating_add(tail_rows);
+    if count < cold_end {
+        return Err(StoreError::Corrupt("txstat tail shorter than cold_end"));
+    }
+    if tail_gen > 0 {
+        if let Some(req) = min_required {
+            if count < req {
+                return Err(StoreError::Corrupt(
+                    "txstat replacement tail shorter than durable prefix",
+                ));
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn open_txstat_aux_tables(dir: &Path) -> Result<(TableFile, TableFile), StoreError> {
+    let ovf_path = TxStat::ovf_path(dir);
+    let ovf = if ovf_path
+        .try_exists()
+        .map_err(|e| StoreError::io(&ovf_path, e))?
+    {
+        let f = TableFile::open(ovf_path, TableKind::TxStatOvf)?;
+        f.set_grow_policy(GrowPolicy::Tight1MiB);
+        f
+    } else {
+        let f = TableFile::create(&ovf_path, TableKind::TxStatOvf)?;
+        f.set_grow_policy(GrowPolicy::Tight1MiB);
+        f
+    };
+    let blk_path = TxStat::blk_path(dir);
+    let blk = if blk_path
+        .try_exists()
+        .map_err(|e| StoreError::io(&blk_path, e))?
+    {
+        let f = TableFile::open(blk_path, TableKind::TxStatBlk)?;
+        f.set_grow_policy(GrowPolicy::Tight1MiB);
+        f
+    } else {
+        let f = TableFile::create(&blk_path, TableKind::TxStatBlk)?;
+        f.set_grow_policy(GrowPolicy::Tight1MiB);
+        let bpad = vec![0u8; (BLK_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
+        if !bpad.is_empty() {
+            f.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
+        }
+        f
+    };
+    Ok((ovf, blk))
 }

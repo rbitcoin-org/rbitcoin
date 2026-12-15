@@ -233,80 +233,17 @@ impl Input {
         let tail_gen = cold.manifest.tail_gen;
         let tail_first_fk = cold.manifest.tail_first_fk;
         let tail_raw_base_off = cold.manifest.tail_raw_base_off;
-        let body = if tail_gen == 0 {
-            if is_reclaimed_gen0_stub(&body_path, TableKind::Input)? {
-                return Err(StoreError::Corrupt(
-                    "input.body was reclaimed into input.cold; catalog missing",
-                ));
-            }
-            TableFile::open(&body_path, TableKind::Input)?
-        } else {
-            let tp = cold_dir.join(tail_file_name(tail_gen));
-            let b = TableFile::open(&tp, TableKind::Input)?;
-            b.set_grow_policy(GrowPolicy::Tight1MiB);
-            b
-        };
-        let loc_data = loc.data_len();
-        if loc_data % LOC_SLOT != 0 {
-            return Err(StoreError::Corrupt("invariant: input.loc size"));
-        }
-        let full = loc_data / LOC_SLOT;
-        let cold_end = cold.cold_end();
-        if cold_end > full {
-            return Err(StoreError::Corrupt("invariant: input cold ahead of loc"));
-        }
-        let is_compacted = cold_end > 0 || tail_gen > 0;
-        if is_compacted {
-            if let Some(req) = keep_through {
-                if full < req {
-                    return Err(StoreError::Corrupt(
-                        "invariant: compacted input.loc shorter than durable prefix",
-                    ));
-                }
-            }
-        }
-        let kept = keep_through.map_or(full, |k| full.min(k));
-        let Some(count) = checkpoint_prefix(kept, off.data_len(), OFF_SLOT) else {
-            return Err(StoreError::Corrupt("invariant: input.off size"));
-        };
-        if keep_through.is_some() {
-            if count < kept {
-                return Err(StoreError::Corrupt(
-                    "invariant: input.off shorter than durable prefix",
-                ));
-            }
-        }
-        if count < cold_end.min(kept) {
-            return Err(StoreError::Corrupt(
-                "invariant: input.off shorter than cold_end",
-            ));
-        }
+        let body = open_input_tail_body(&cold_dir, &body_path, tail_gen)?;
+        let (full, count) = validate_input_open_counts(
+            loc.data_len(),
+            off.data_len(),
+            cold.cold_end(),
+            tail_gen,
+            keep_through,
+        )?;
+        let global_body_len = validate_input_body_bounds(body.logical_len(), tail_raw_base_off)?;
         let n_win = count / LOC_WINDOW;
-        let body_len = body.logical_len();
-        // `TableFile::open` already lifts a logical length below the header.
-        if !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
-            return Err(StoreError::Corrupt("invariant: input.body size"));
-        }
-        if tail_raw_base_off < FILE_HEADER_LEN as u64 {
-            return Err(StoreError::Corrupt("invariant: input tail_raw_base_off"));
-        }
-        if !(tail_raw_base_off - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
-            return Err(StoreError::Corrupt(
-                "invariant: input tail_raw_base_off align",
-            ));
-        }
-        let mut checkpoints = vec![0u64; n_win as usize];
-        if n_win > 0 {
-            let mut bytes = vec![0u8; (n_win * OFF_SLOT) as usize];
-            off.read_at(FILE_HEADER_LEN as u64, &mut bytes)?;
-            let (rows, _) = bytes.as_chunks::<{ OFF_SLOT as usize }>();
-            for (i, row) in rows.iter().enumerate() {
-                checkpoints[i] = le_u64!(row, 0);
-            }
-        }
-        let global_body_len = tail_raw_base_off
-            .checked_add(body_len - FILE_HEADER_LEN as u64)
-            .ok_or(StoreError::Corrupt("invariant: input body_end overflow"))?;
+        let checkpoints = read_input_checkpoints(&off, n_win)?;
         let tail = Arc::new(ColdTailFile::new(
             body,
             tail_gen,
@@ -328,40 +265,14 @@ impl Input {
             body_end: AtomicU64::new(global_body_len),
             compact_lock: Mutex::new(()),
         };
-        let tail_base_fk = tail_first_fk - 1;
-        if count >= tail_base_fk {
-            let expected_base = opened.body_end_for_count(tail_base_fk)?;
-            if expected_base != tail_raw_base_off {
-                return Err(StoreError::Corrupt("invariant: input cold base mismatch"));
-            }
-        }
-        // Compute body coverage BEFORE syncing/sweeping/reclaiming prior
-        // generations or mutating locator headers.
-        let durable = opened.count_body_covers(count)?;
-        if keep_through.is_some() {
-            if durable < count {
-                return Err(StoreError::Corrupt(
-                    "invariant: input body shorter than durable prefix",
-                ));
-            }
-        }
-        if tail_gen > 0 {
-            if durable < count {
-                let gen0_reclaimed = is_reclaimed_gen0_stub(&body_path, TableKind::Input)?;
-                let gen0_missing = match std::fs::symlink_metadata(&body_path) {
-                    Ok(_) => false,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                    Err(e) => return Err(StoreError::io(&body_path, e)),
-                };
-                if !gen0_reclaimed {
-                    if !gen0_missing {
-                        return Err(StoreError::Corrupt(
-                            "invariant: input replacement tail shorter than locator",
-                        ));
-                    }
-                }
-            }
-        }
+        let durable = opened.validate_open_tail_coverage(
+            count,
+            tail_gen,
+            tail_first_fk,
+            tail_raw_base_off,
+            keep_through,
+            &body_path,
+        )?;
         // Only after manifest, segments, replacement tail, and coverage are
         // validated: fsync `cold_dir` so the manifest rename is durable, then
         // sweep orphans and reclaim any leftover populated gen-0 body.
@@ -377,6 +288,52 @@ impl Input {
             opened.shrink_body_to(opened.body_end_for_count(count)?)?;
         }
         Ok(opened)
+    }
+
+    fn validate_open_tail_coverage(
+        &self,
+        count: u64,
+        tail_gen: u32,
+        tail_first_fk: u64,
+        tail_raw_base_off: u64,
+        keep_through: Option<u64>,
+        body_path: &Path,
+    ) -> Result<u64, StoreError> {
+        let tail_base_fk = tail_first_fk - 1;
+        if count >= tail_base_fk {
+            let expected_base = self.body_end_for_count(tail_base_fk)?;
+            if expected_base != tail_raw_base_off {
+                return Err(StoreError::Corrupt("invariant: input cold base mismatch"));
+            }
+        }
+        // Compute body coverage BEFORE syncing/sweeping/reclaiming prior
+        // generations or mutating locator headers.
+        let durable = self.count_body_covers(count)?;
+        if keep_through.is_some() {
+            if durable < count {
+                return Err(StoreError::Corrupt(
+                    "invariant: input body shorter than durable prefix",
+                ));
+            }
+        }
+        if tail_gen > 0 {
+            if durable < count {
+                let gen0_reclaimed = is_reclaimed_gen0_stub(body_path, TableKind::Input)?;
+                let gen0_missing = match std::fs::symlink_metadata(body_path) {
+                    Ok(_) => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(e) => return Err(StoreError::io(body_path, e)),
+                };
+                if !gen0_reclaimed {
+                    if !gen0_missing {
+                        return Err(StoreError::Corrupt(
+                            "invariant: input replacement tail shorter than locator",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(durable)
     }
 
     pub fn count(&self) -> u64 {
@@ -556,20 +513,12 @@ impl Input {
         let had_segments_at_start = !self.state.load().cold.manifest.segments.is_empty();
 
         // Phase 1: encode & write immutable cold segments outside write locks.
-        loop {
-            if opts.stop.load(Ordering::Relaxed) {
-                break;
-            }
+        while !opts.stop.load(Ordering::Relaxed) {
             let snap = self.state.load_full();
             let cur_cold_end = snap.cold.cold_end();
             report.cold_end = cur_cold_end;
-            if cur_cold_end >= target_fk {
-                break;
-            }
-            let cur_count = self.count();
-            let avail_end = target_fk.min(cur_count);
-            let seg_first = cur_cold_end + 1;
-            if avail_end < seg_first {
+            let avail_end = target_fk.min(self.count());
+            if cur_cold_end >= avail_end {
                 break;
             }
             if opts.min_seg_raw_bytes > 0 {
@@ -586,136 +535,20 @@ impl Input {
                     break;
                 }
             }
-            // Read at most 262,144 creates per candidate scan (~512 KiB of input.loc).
-            let max_scan_creates = 262_144u64;
-            let scan_last = seg_first
-                .saturating_add(max_scan_creates - 1)
-                .min(avail_end);
-            let scan_n = (scan_last - seg_first + 1) as usize;
-            let mut loc_raw = vec![0u8; scan_n * LOC_SLOT as usize];
-            self.loc.read_at(
-                FILE_HEADER_LEN as u64 + (seg_first - 1) * LOC_SLOT,
-                &mut loc_raw,
-            )?;
-
-            // Walk creates until accumulated raw body bytes reaches `max_seg_bytes`.
-            let mut seg_creates = 0usize;
-            let mut seg_raw_bytes = 0usize;
-            let mut counts = Vec::new();
-            for chunk in loc_raw.as_chunks::<{ LOC_SLOT as usize }>().0 {
-                let n_in = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
-                let row_bytes = n_in * REC_LEN as usize;
-                if seg_creates > 0 {
-                    if seg_raw_bytes.saturating_add(row_bytes) > max_seg_bytes {
-                        break;
-                    }
-                }
-                counts.push(n_in);
-                seg_creates += 1;
-                seg_raw_bytes = seg_raw_bytes.saturating_add(row_bytes);
-            }
-            if seg_creates == 0 {
-                break;
-            }
-            let seg_last = seg_first + seg_creates as u64 - 1;
-            let global_start = self.body_abs(seg_first)?;
-            let mut raw_edges_buf = vec![0u8; seg_raw_bytes];
-            if seg_raw_bytes > 0 {
-                let file_off = snap.tail_file_off(global_start)?;
-                snap.tail.file().read_at(file_off, &mut raw_edges_buf)?;
-            }
-
-            // Decode and pack into ~64 KiB `InputDeltaV1` frames.
-            let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
-            let mut frame_rows: Vec<Option<Vec<InputEdge>>> = Vec::new();
-            let mut frame_first_fk = seg_first;
-            let mut frame_raw_bytes = 0usize;
-            let mut byte_at = 0usize;
-            for (i, &n_in) in counts.iter().enumerate() {
-                let fk = seg_first + i as u64;
-                let row_bytes = n_in * REC_LEN as usize;
-                if !frame_rows.is_empty() {
-                    if frame_raw_bytes.saturating_add(row_bytes) > COLD_FRAME_TARGET_BYTES {
-                        let refs: Vec<Option<&[InputEdge]>> =
-                            frame_rows.iter().map(|o| o.as_deref()).collect();
-                        frames.push((frame_first_fk, encode_input_frame(frame_first_fk, &refs)?));
-                        frame_rows.clear();
-                        frame_first_fk = fk;
-                        frame_raw_bytes = 0;
-                    }
-                }
-                if n_in == 0 {
-                    frame_rows.push(None);
-                } else {
-                    let slice = &raw_edges_buf[byte_at..byte_at + row_bytes];
-                    let mut edges = Vec::with_capacity(n_in);
-                    for rec in slice.as_chunks::<{ REC_LEN as usize }>().0 {
-                        let mut b = [0u8; 8];
-                        b.copy_from_slice(rec);
-                        edges.push(InputEdge::unpack(b)?);
-                    }
-                    frame_rows.push(Some(edges));
-                    byte_at += row_bytes;
-                    frame_raw_bytes = frame_raw_bytes.saturating_add(row_bytes);
-                }
-            }
-            if !frame_rows.is_empty() {
-                let refs: Vec<Option<&[InputEdge]>> =
-                    frame_rows.iter().map(|o| o.as_deref()).collect();
-                frames.push((frame_first_fk, encode_input_frame(frame_first_fk, &refs)?));
-            }
-
-            if let Some(f) = opts.before_first_write {
-                f()?;
-            }
-            ensure_manifest_initialized(&cold_dir, &snap.cold.manifest)?;
-            let seg_id = snap.cold.manifest.next_seg_id;
-            let seg = Arc::new(ColdSegment::write_frames(
+            let seg_first = cur_cold_end + 1;
+            let Some((seg, seg_raw_bytes, seg_disk_len)) = self.build_input_cold_segment(
                 &cold_dir,
-                seg_id,
-                TableKind::Input,
-                ColdCodec::InputDeltaV1,
+                &snap,
                 seg_first,
-                seg_last,
-                &frames,
-                None,
-            )?);
-            let seg_disk_len = std::fs::metadata(&seg.path)
-                .map_err(|e| StoreError::io(&seg.path, e))?
-                .len();
-
-            let mut published = false;
-            quiescent(&mut || {
-                let cur_state = self.state.load_full();
-                if cur_state.cold.cold_end() != cur_cold_end {
-                    return Ok(());
-                }
-                if self.count() < seg_last {
-                    return Ok(());
-                }
-                let mut next_manifest = cur_state.cold.manifest.clone();
-                next_manifest.next_seg_id = seg_id
-                    .checked_add(1)
-                    .ok_or(StoreError::Corrupt("input seg_id overflow"))?;
-                next_manifest.segments.push(ManifestSegEntry {
-                    seg_id,
-                    first_fk: seg_first,
-                    last_fk: seg_last,
-                });
-                next_manifest.write_atomic(&cold_dir)?;
-                let mut next_segs = cur_state.cold.segments.clone();
-                next_segs.push(Arc::clone(&seg));
-                let next_cold = cur_state.cold.with_updated(next_manifest, next_segs);
-                self.state.store(Arc::new(InputBodyState {
-                    cold: next_cold,
-                    tail: Arc::clone(&cur_state.tail),
-                    tail_first_fk: cur_state.tail_first_fk,
-                    tail_raw_base_off: cur_state.tail_raw_base_off,
-                }));
-                published = true;
-                Ok(())
-            })?;
-            if !published {
+                avail_end,
+                max_seg_bytes,
+                &opts,
+            )?
+            else {
+                break;
+            };
+            let seg_last = seg.last_fk;
+            if !self.publish_input_segment(&cold_dir, cur_cold_end, &seg, &mut quiescent)? {
                 let seg_path = seg.path.clone();
                 drop(seg);
                 let _ = std::fs::remove_file(&seg_path);
@@ -733,6 +566,123 @@ impl Input {
         // Phase 2: swap active tail file to reclaim compacted raw edge prefix.
         self.maybe_swap_tail(&cold_dir, &opts, &mut report, &mut quiescent)?;
         Ok(report)
+    }
+
+    fn build_input_cold_segment(
+        &self,
+        cold_dir: &Path,
+        snap: &InputBodyState,
+        seg_first: u64,
+        avail_end: u64,
+        max_seg_bytes: usize,
+        opts: &StemCompactOpts<'_>,
+    ) -> Result<Option<(Arc<ColdSegment>, usize, u64)>, StoreError> {
+        let (counts, seg_raw_bytes) =
+            self.scan_input_segment_counts(seg_first, avail_end, max_seg_bytes)?;
+        if counts.is_empty() {
+            return Ok(None);
+        }
+        let seg_last = seg_first + counts.len() as u64 - 1;
+        let mut raw_edges_buf = vec![0u8; seg_raw_bytes];
+        if seg_raw_bytes > 0 {
+            let file_off = snap.tail_file_off(self.body_abs(seg_first)?)?;
+            snap.tail.file().read_at(file_off, &mut raw_edges_buf)?;
+        }
+        let frames = encode_input_segment_frames(seg_first, &counts, &raw_edges_buf)?;
+        if let Some(f) = opts.before_first_write {
+            f()?;
+        }
+        ensure_manifest_initialized(cold_dir, &snap.cold.manifest)?;
+        let seg_id = snap.cold.manifest.next_seg_id;
+        let seg = Arc::new(ColdSegment::write_frames(
+            cold_dir,
+            seg_id,
+            TableKind::Input,
+            ColdCodec::InputDeltaV1,
+            seg_first,
+            seg_last,
+            &frames,
+            None,
+        )?);
+        let seg_disk_len = std::fs::metadata(&seg.path)
+            .map_err(|e| StoreError::io(&seg.path, e))?
+            .len();
+        Ok(Some((seg, seg_raw_bytes, seg_disk_len)))
+    }
+
+    fn scan_input_segment_counts(
+        &self,
+        seg_first: u64,
+        avail_end: u64,
+        max_seg_bytes: usize,
+    ) -> Result<(Vec<usize>, usize), StoreError> {
+        // Read at most 262,144 creates per candidate scan (~512 KiB of input.loc).
+        let max_scan_creates = 262_144u64;
+        let scan_last = seg_first
+            .saturating_add(max_scan_creates - 1)
+            .min(avail_end);
+        let scan_n = (scan_last - seg_first + 1) as usize;
+        let mut loc_raw = vec![0u8; scan_n * LOC_SLOT as usize];
+        self.loc.read_at(
+            FILE_HEADER_LEN as u64 + (seg_first - 1) * LOC_SLOT,
+            &mut loc_raw,
+        )?;
+        let mut seg_raw_bytes = 0usize;
+        let mut counts = Vec::new();
+        for chunk in loc_raw.as_chunks::<{ LOC_SLOT as usize }>().0 {
+            let n_in = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
+            let row_bytes = n_in * REC_LEN as usize;
+            if !counts.is_empty() {
+                if seg_raw_bytes.saturating_add(row_bytes) > max_seg_bytes {
+                    break;
+                }
+            }
+            counts.push(n_in);
+            seg_raw_bytes = seg_raw_bytes.saturating_add(row_bytes);
+        }
+        Ok((counts, seg_raw_bytes))
+    }
+
+    fn publish_input_segment(
+        &self,
+        cold_dir: &Path,
+        cur_cold_end: u64,
+        seg: &Arc<ColdSegment>,
+        quiescent: &mut impl FnMut(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        let mut published = false;
+        quiescent(&mut || {
+            let cur_state = self.state.load_full();
+            if cur_state.cold.cold_end() != cur_cold_end {
+                return Ok(());
+            }
+            if self.count() < seg.last_fk {
+                return Ok(());
+            }
+            let mut next_manifest = cur_state.cold.manifest.clone();
+            next_manifest.next_seg_id = seg
+                .seg_id
+                .checked_add(1)
+                .ok_or(StoreError::Corrupt("input seg_id overflow"))?;
+            next_manifest.segments.push(ManifestSegEntry {
+                seg_id: seg.seg_id,
+                first_fk: seg.first_fk,
+                last_fk: seg.last_fk,
+            });
+            next_manifest.write_atomic(cold_dir)?;
+            let mut next_segs = cur_state.cold.segments.clone();
+            next_segs.push(Arc::clone(seg));
+            let next_cold = cur_state.cold.with_updated(next_manifest, next_segs);
+            self.state.store(Arc::new(InputBodyState {
+                cold: next_cold,
+                tail: Arc::clone(&cur_state.tail),
+                tail_first_fk: cur_state.tail_first_fk,
+                tail_raw_base_off: cur_state.tail_raw_base_off,
+            }));
+            published = true;
+            Ok(())
+        })?;
+        Ok(published)
     }
 
     fn maybe_swap_tail(
@@ -1265,4 +1215,143 @@ pub fn decode_edges_span(
         out.push(Some(edges));
     }
     Ok(out)
+}
+
+fn open_input_tail_body(
+    cold_dir: &Path,
+    body_path: &Path,
+    tail_gen: u32,
+) -> Result<TableFile, StoreError> {
+    if tail_gen == 0 {
+        if is_reclaimed_gen0_stub(body_path, TableKind::Input)? {
+            return Err(StoreError::Corrupt(
+                "input.body was reclaimed into input.cold; catalog missing",
+            ));
+        }
+        TableFile::open(body_path, TableKind::Input)
+    } else {
+        let tp = cold_dir.join(tail_file_name(tail_gen));
+        let b = TableFile::open(&tp, TableKind::Input)?;
+        b.set_grow_policy(GrowPolicy::Tight1MiB);
+        Ok(b)
+    }
+}
+
+fn validate_input_open_counts(
+    loc_data: u64,
+    off_data: u64,
+    cold_end: u64,
+    tail_gen: u32,
+    keep_through: Option<u64>,
+) -> Result<(u64, u64), StoreError> {
+    if !loc_data.is_multiple_of(LOC_SLOT) {
+        return Err(StoreError::Corrupt("invariant: input.loc size"));
+    }
+    let full = loc_data / LOC_SLOT;
+    if cold_end > full {
+        return Err(StoreError::Corrupt("invariant: input cold ahead of loc"));
+    }
+    let is_compacted = cold_end > 0 || tail_gen > 0;
+    if is_compacted {
+        if let Some(req) = keep_through {
+            if full < req {
+                return Err(StoreError::Corrupt(
+                    "invariant: compacted input.loc shorter than durable prefix",
+                ));
+            }
+        }
+    }
+    let kept = keep_through.map_or(full, |k| full.min(k));
+    let Some(count) = checkpoint_prefix(kept, off_data, OFF_SLOT) else {
+        return Err(StoreError::Corrupt("invariant: input.off size"));
+    };
+    if keep_through.is_some() {
+        if count < kept {
+            return Err(StoreError::Corrupt(
+                "invariant: input.off shorter than durable prefix",
+            ));
+        }
+    }
+    if count < cold_end.min(kept) {
+        return Err(StoreError::Corrupt(
+            "invariant: input.off shorter than cold_end",
+        ));
+    }
+    Ok((full, count))
+}
+
+fn validate_input_body_bounds(body_len: u64, tail_raw_base_off: u64) -> Result<u64, StoreError> {
+    // `TableFile::open` already lifts a logical length below the header.
+    if !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
+        return Err(StoreError::Corrupt("invariant: input.body size"));
+    }
+    if tail_raw_base_off < FILE_HEADER_LEN as u64 {
+        return Err(StoreError::Corrupt("invariant: input tail_raw_base_off"));
+    }
+    if !(tail_raw_base_off - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
+        return Err(StoreError::Corrupt(
+            "invariant: input tail_raw_base_off align",
+        ));
+    }
+    tail_raw_base_off
+        .checked_add(body_len - FILE_HEADER_LEN as u64)
+        .ok_or(StoreError::Corrupt("invariant: input body_end overflow"))
+}
+
+fn read_input_checkpoints(off: &TableFile, n_win: u64) -> Result<Vec<u64>, StoreError> {
+    let mut checkpoints = vec![0u64; n_win as usize];
+    if n_win > 0 {
+        let mut bytes = vec![0u8; (n_win * OFF_SLOT) as usize];
+        off.read_at(FILE_HEADER_LEN as u64, &mut bytes)?;
+        let (rows, _) = bytes.as_chunks::<{ OFF_SLOT as usize }>();
+        for (i, row) in rows.iter().enumerate() {
+            checkpoints[i] = le_u64!(row, 0);
+        }
+    }
+    Ok(checkpoints)
+}
+
+fn encode_input_segment_frames(
+    seg_first: u64,
+    counts: &[usize],
+    raw_edges_buf: &[u8],
+) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
+    let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut frame_rows: Vec<Option<Vec<InputEdge>>> = Vec::new();
+    let mut frame_first_fk = seg_first;
+    let mut frame_raw_bytes = 0usize;
+    let mut byte_at = 0usize;
+    for (i, &n_in) in counts.iter().enumerate() {
+        let fk = seg_first + i as u64;
+        let row_bytes = n_in * REC_LEN as usize;
+        if !frame_rows.is_empty() {
+            if frame_raw_bytes.saturating_add(row_bytes) > COLD_FRAME_TARGET_BYTES {
+                let refs: Vec<Option<&[InputEdge]>> =
+                    frame_rows.iter().map(|o| o.as_deref()).collect();
+                frames.push((frame_first_fk, encode_input_frame(frame_first_fk, &refs)?));
+                frame_rows.clear();
+                frame_first_fk = fk;
+                frame_raw_bytes = 0;
+            }
+        }
+        if n_in == 0 {
+            frame_rows.push(None);
+        } else {
+            let slice = &raw_edges_buf[byte_at..byte_at + row_bytes];
+            let mut edges = Vec::with_capacity(n_in);
+            for rec in slice.as_chunks::<{ REC_LEN as usize }>().0 {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(rec);
+                edges.push(InputEdge::unpack(b)?);
+            }
+            frame_rows.push(Some(edges));
+            byte_at += row_bytes;
+            frame_raw_bytes = frame_raw_bytes.saturating_add(row_bytes);
+        }
+    }
+    if !frame_rows.is_empty() {
+        let refs: Vec<Option<&[InputEdge]>> = frame_rows.iter().map(|o| o.as_deref()).collect();
+        frames.push((frame_first_fk, encode_input_frame(frame_first_fk, &refs)?));
+    }
+    Ok(frames)
 }

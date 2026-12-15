@@ -506,21 +506,7 @@ pub fn read_blocks<'p>(
             .map(|p| p.ok_or_else(|| missing("invariant: index build create loc missing")))
             .collect::<Result<Vec<_>, _>>()?;
         at += h.n as usize;
-        let lo = pairs.iter().map(|p| p.txout.0).min().unwrap_or(0);
-        let mut hi = 0u64;
-        for p in &pairs {
-            let end = p
-                .txout
-                .0
-                .checked_add(p.txout.1)
-                .ok_or(StoreError::Corrupt("body span too large"))?;
-            if end > hi {
-                hi = end;
-            }
-        }
-        let span = hi
-            .checked_sub(lo)
-            .ok_or(StoreError::Corrupt("body span too large"))?;
+        let (lo, hi, span) = txout_span_bounds(&pairs)?;
         let txout_job = jobs.len();
         // One compare against the body HWM. Not a fresh `published_meta` pair.
         require_body_hwm(table.body.body_logical_len(), hi)?;
@@ -529,46 +515,15 @@ pub fn read_blocks<'p>(
         // Schedule any uncached compressed cold frames through `reader`.
         let block_last = h.first.0 + u64::from(h.n) - 1;
         if h.first.0 <= cold_end {
-            let cold_hi = block_last.min(cold_end);
-            let mut cur = h.first.0;
-            while cur <= cold_hi {
-                let Some(seg) = input_snap.cold.find_segment(cur) else {
-                    return Err(StoreError::Corrupt("input cold segment missing"));
-                };
-                let Some((frame_idx, _, f_last)) = seg.find_frame(cur) else {
-                    return Err(StoreError::Corrupt("input cold frame missing"));
-                };
-                let key = (seg.seg_id, frame_idx);
-                if let std::collections::hash_map::Entry::Vacant(ce) = cached_cold.entry(key) {
-                    if let std::collections::hash_map::Entry::Vacant(pe) = pending_cold.entry(key) {
-                        if let Some(dec) = input_snap.cold.cached_input_frame(seg.seg_id, frame_idx)
-                        {
-                            ce.insert(dec);
-                        } else {
-                            let entry = seg.frames[frame_idx];
-                            let file = match held_cold_files.entry(seg.seg_id) {
-                                std::collections::hash_map::Entry::Occupied(e) => {
-                                    std::sync::Arc::clone(e.get())
-                                }
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    let opened = input_snap.cold.open_seg_file_for_session(seg)?;
-                                    e.insert(std::sync::Arc::clone(&opened));
-                                    opened
-                                }
-                            };
-                            let fd = IoHandle::from_file(&file);
-                            let jidx = jobs.len();
-                            jobs.push(ReadJob::new(
-                                (fd, seg.path.as_path()),
-                                entry.comp_off,
-                                u64::from(entry.comp_len),
-                            )?);
-                            pe.insert((jidx, seg.as_ref()));
-                        }
-                    }
-                }
-                cur = cold_hi.min(f_last) + 1;
-            }
+            schedule_cold_input_frames(
+                input_snap,
+                h.first.0,
+                block_last.min(cold_end),
+                &mut held_cold_files,
+                &mut cached_cold,
+                &mut pending_cold,
+                &mut jobs,
+            )?;
         }
 
         let input_job = if let Some(plan) = plan_opt {
@@ -597,49 +552,65 @@ pub fn read_blocks<'p>(
 
     reader.run(&mut jobs)?;
     drop(held_cold_files);
+    decode_pending_cold_frames(input_snap, pending_cold, &mut jobs, &mut cached_cold)?;
+    decode_read_blocks(
+        table,
+        input_snap,
+        heights,
+        &locators.edge_plans,
+        spans,
+        &jobs,
+        &cached_cold,
+    )
+}
 
-    for ((seg_id, frame_idx), (jidx, seg)) in pending_cold {
-        let comp = std::mem::take(&mut jobs[jidx].buf);
-        let raw = seg.decode_compressed_frame(frame_idx, comp, input_snap.cold.secret())?;
-        let (f_first, f_last) = seg
-            .frame_fk_range(frame_idx)
-            .ok_or(StoreError::Corrupt("input cold frame range missing"))?;
-        let dec = std::sync::Arc::new(decode_input_frame(f_first, f_last, &raw)?);
-        input_snap
-            .cold
-            .insert_input_frame(seg_id, frame_idx, std::sync::Arc::clone(&dec));
-        cached_cold.insert((seg_id, frame_idx), dec);
+type BlockSpanJobs = (usize, Option<usize>, Option<usize>, u64, Vec<CreateLocPair>);
+
+fn txout_span_bounds(pairs: &[CreateLocPair]) -> Result<(u64, u64, u64), StoreError> {
+    let lo = pairs.iter().map(|p| p.txout.0).min().unwrap_or(0);
+    let mut hi = 0u64;
+    for p in pairs {
+        let end = p
+            .txout
+            .0
+            .checked_add(p.txout.1)
+            .ok_or(StoreError::Corrupt("body span too large"))?;
+        if end > hi {
+            hi = end;
+        }
     }
+    let span = hi
+        .checked_sub(lo)
+        .ok_or(StoreError::Corrupt("body span too large"))?;
+    Ok((lo, hi, span))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn decode_read_blocks(
+    table: &TxTable,
+    input_snap: &InputBodyState,
+    heights: &[IndexHeight],
+    edge_plans: &[Option<EdgesPlan>],
+    spans: Vec<BlockSpanJobs>,
+    jobs: &[ReadJob<'_>],
+    cached_cold: &std::collections::HashMap<(u32, usize), std::sync::Arc<DecodedInputFrame>>,
+) -> Result<(Vec<IndexBlock>, InWindow), StoreError> {
+    let cold_end = input_snap.cold.cold_end();
     let mut blocks = Vec::with_capacity(heights.len());
     let mut in_window = U64Map::default();
-    for (bi, ((h, plan_opt), (txout_j, input_j, txid_j, lo, pairs))) in heights
-        .iter()
-        .zip(&locators.edge_plans)
-        .zip(spans)
-        .enumerate()
+    for (bi, ((h, plan_opt), (txout_j, input_j, txid_j, lo, pairs))) in
+        heights.iter().zip(edge_plans).zip(spans).enumerate()
     {
         let mut raw_edges = Vec::with_capacity(h.n as usize);
         let block_last = h.first.0 + u64::from(h.n) - 1;
         if h.first.0 <= cold_end {
-            let cold_hi = block_last.min(cold_end);
-            let mut cur = h.first.0;
-            while cur <= cold_hi {
-                let Some(seg) = input_snap.cold.find_segment(cur) else {
-                    return Err(StoreError::Corrupt("input cold segment missing"));
-                };
-                let Some((frame_idx, _, f_last)) = seg.find_frame(cur) else {
-                    return Err(StoreError::Corrupt("input cold frame missing"));
-                };
-                let dec = cached_cold
-                    .get(&(seg.seg_id, frame_idx))
-                    .ok_or(StoreError::Corrupt("input cold decoded frame missing"))?;
-                let take_end = cold_hi.min(f_last);
-                for id in cur..=take_end {
-                    raw_edges.push(dec.edges_for(id).map(|s| s.to_vec()));
-                }
-                cur = take_end + 1;
-            }
+            collect_cold_block_edges(
+                input_snap,
+                cached_cold,
+                h.first.0,
+                block_last.min(cold_end),
+                &mut raw_edges,
+            )?;
         }
         if let (Some(plan), Some(j)) = (plan_opt, input_j) {
             raw_edges.extend(decode_edges_span(plan, &jobs[j].buf)?);
@@ -652,6 +623,107 @@ pub fn read_blocks<'p>(
         blocks.push(block);
     }
     Ok((blocks, in_window))
+}
+
+fn schedule_cold_input_frames<'p>(
+    input_snap: &'p InputBodyState,
+    first_fk: u64,
+    cold_hi: u64,
+    held_cold_files: &mut std::collections::HashMap<u32, std::sync::Arc<std::fs::File>>,
+    cached_cold: &mut std::collections::HashMap<(u32, usize), std::sync::Arc<DecodedInputFrame>>,
+    pending_cold: &mut std::collections::HashMap<
+        (u32, usize),
+        (usize, &'p crate::cold_seg::ColdSegment),
+    >,
+    jobs: &mut Vec<ReadJob<'p>>,
+) -> Result<(), StoreError> {
+    let mut cur = first_fk;
+    while cur <= cold_hi {
+        let Some(seg) = input_snap.cold.find_segment(cur) else {
+            return Err(StoreError::Corrupt("input cold segment missing"));
+        };
+        let Some((frame_idx, _, f_last)) = seg.find_frame(cur) else {
+            return Err(StoreError::Corrupt("input cold frame missing"));
+        };
+        let key = (seg.seg_id, frame_idx);
+        if let std::collections::hash_map::Entry::Vacant(ce) = cached_cold.entry(key) {
+            if let std::collections::hash_map::Entry::Vacant(pe) = pending_cold.entry(key) {
+                if let Some(dec) = input_snap.cold.cached_input_frame(seg.seg_id, frame_idx) {
+                    ce.insert(dec);
+                } else {
+                    let entry = seg.frames[frame_idx];
+                    let file = match held_cold_files.entry(seg.seg_id) {
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            std::sync::Arc::clone(e.get())
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let opened = input_snap.cold.open_seg_file_for_session(seg)?;
+                            e.insert(std::sync::Arc::clone(&opened));
+                            opened
+                        }
+                    };
+                    let fd = IoHandle::from_file(&file);
+                    let jidx = jobs.len();
+                    jobs.push(ReadJob::new(
+                        (fd, seg.path.as_path()),
+                        entry.comp_off,
+                        u64::from(entry.comp_len),
+                    )?);
+                    pe.insert((jidx, seg.as_ref()));
+                }
+            }
+        }
+        cur = cold_hi.min(f_last) + 1;
+    }
+    Ok(())
+}
+
+fn decode_pending_cold_frames(
+    input_snap: &InputBodyState,
+    pending_cold: std::collections::HashMap<(u32, usize), (usize, &crate::cold_seg::ColdSegment)>,
+    jobs: &mut [ReadJob<'_>],
+    cached_cold: &mut std::collections::HashMap<(u32, usize), std::sync::Arc<DecodedInputFrame>>,
+) -> Result<(), StoreError> {
+    for ((seg_id, frame_idx), (jidx, seg)) in pending_cold {
+        let comp = std::mem::take(&mut jobs[jidx].buf);
+        let raw = seg.decode_compressed_frame(frame_idx, comp, input_snap.cold.secret())?;
+        let (f_first, f_last) = seg
+            .frame_fk_range(frame_idx)
+            .ok_or(StoreError::Corrupt("input cold frame range missing"))?;
+        let dec = std::sync::Arc::new(decode_input_frame(f_first, f_last, &raw)?);
+        input_snap
+            .cold
+            .insert_input_frame(seg_id, frame_idx, std::sync::Arc::clone(&dec));
+        cached_cold.insert((seg_id, frame_idx), dec);
+    }
+    Ok(())
+}
+
+fn collect_cold_block_edges(
+    input_snap: &InputBodyState,
+    cached_cold: &std::collections::HashMap<(u32, usize), std::sync::Arc<DecodedInputFrame>>,
+    first_fk: u64,
+    cold_hi: u64,
+    raw_edges: &mut Vec<Option<Vec<InputEdge>>>,
+) -> Result<(), StoreError> {
+    let mut cur = first_fk;
+    while cur <= cold_hi {
+        let Some(seg) = input_snap.cold.find_segment(cur) else {
+            return Err(StoreError::Corrupt("input cold segment missing"));
+        };
+        let Some((frame_idx, _, f_last)) = seg.find_frame(cur) else {
+            return Err(StoreError::Corrupt("input cold frame missing"));
+        };
+        let dec = cached_cold
+            .get(&(seg.seg_id, frame_idx))
+            .ok_or(StoreError::Corrupt("input cold decoded frame missing"))?;
+        let take_end = cold_hi.min(f_last);
+        for id in cur..=take_end {
+            raw_edges.push(dec.edges_for(id).map(|s| s.to_vec()));
+        }
+        cur = take_end + 1;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // one block's already-read spans
