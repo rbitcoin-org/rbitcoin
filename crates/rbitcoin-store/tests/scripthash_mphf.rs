@@ -14,6 +14,18 @@ fn key(tag: u8) -> ShHeadKey {
     k
 }
 
+/// Both sidecars must be files. One file is not a sealed head.
+#[test]
+fn mphf_exists_needs_both_sidecars() {
+    let dir = tmp("sh-mphf-exists");
+    let base = dir.join("head");
+    assert!(!MphfHead::exists(&base));
+    std::fs::write(mphf_path(&base), b"x").unwrap();
+    assert!(!MphfHead::exists(&base));
+    std::fs::write(val_path(&base), b"y").unwrap();
+    assert!(MphfHead::exists(&base));
+}
+
 #[test]
 fn pread_file_exact_reports_the_pread_errno() {
     let dir = tmp("sh-mphf");
