@@ -1703,7 +1703,7 @@ impl Drop for ColdTailFile {
 /// Layout: `b"RCLM"` (4 B) + `SCHEMA_VERSION` (u16 LE) + `TableKind` (u16 LE)
 /// + `0u64` (8 B) + `b"CLDRCLM1"` (8 B).
 ///
-/// Because it uses distinct magic `b"RCLM"` (never `STORE_MAGIC = b"RBTC"`),
+/// Because it uses distinct magic `b"RCLM"` (never `STORE_MAGIC = b"RBT1"`),
 /// it cannot collide with any live `TableFile` or truncated payload, causes
 /// missing-`meta` payload checks to fail closed, and lets `open_through` refuse
 /// a missing `<stem>.cold/` catalog before mutating locators or zero-extending.

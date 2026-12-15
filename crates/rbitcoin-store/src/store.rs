@@ -3393,13 +3393,24 @@ fn dir_has_chain_payload(dir: &Path) -> bool {
         &dir.join("input.body"),
         rbitcoin_primitives::TableKind::Input,
         header,
-    ) || crate::cold_seg::cold_dir_has_payload(
-        &dir.join("input.cold"),
+    ) || crate::cold_seg::is_reclaimed_gen0_stub(
+        &dir.join("input.body"),
         rbitcoin_primitives::TableKind::Input,
-    ) || crate::cold_seg::cold_dir_has_payload(
-        &dir.join("txstat.cold"),
-        rbitcoin_primitives::TableKind::TxStat,
     )
+    .unwrap_or(true)
+        || crate::cold_seg::is_reclaimed_gen0_stub(
+            &dir.join("txstat.body"),
+            rbitcoin_primitives::TableKind::TxStat,
+        )
+        .unwrap_or(true)
+        || crate::cold_seg::cold_dir_has_payload(
+            &dir.join("input.cold"),
+            rbitcoin_primitives::TableKind::Input,
+        )
+        || crate::cold_seg::cold_dir_has_payload(
+            &dir.join("txstat.cold"),
+            rbitcoin_primitives::TableKind::TxStat,
+        )
 }
 
 /// A published `guard/` mark names pages a write was changing, so the

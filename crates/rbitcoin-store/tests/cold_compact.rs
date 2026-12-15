@@ -2053,6 +2053,31 @@ fn missing_txstat_cold_refuses_reclaimed_gen0_stub_instead_of_zero_extending() {
     );
     drop(reopened);
 
+    // Missing-meta recovery with ONLY the reclaimed txstat.body stub + moved catalog
+    // remaining must refuse to wipe and leave txstat.cold.bak intact!
+    std::fs::rename(&ts_cold, &ts_cold_bak).expect("move txstat.cold aside again");
+    std::fs::remove_file(dir.path().join("meta")).expect("rm meta");
+    for name in [
+        "txid.body",
+        "txout.body",
+        "header.body",
+        "confirmed.body",
+        "seqsigwit.body",
+        "spent.body",
+        "input.body",
+    ] {
+        let _ = std::fs::remove_file(dir.path().join(name));
+    }
+    let _ = std::fs::remove_dir_all(dir.path().join("input.cold"));
+    assert!(
+        Store::open_or_create_tiny(dir.path()).is_err(),
+        "reclaimed txstat.body stub must block missing-meta wipe"
+    );
+    assert!(
+        ts_cold_bak.join("manifest").is_file(),
+        "moved txstat.cold.bak must survive missing-meta refusal"
+    );
+
     // Legitimate empty legacy txstat.body (all-zero header pad 16..32, no txstat.cold)
     // still opens and zero-extends cleanly.
     let leg_dir = TempDir::new().expect("legacy tempdir");
