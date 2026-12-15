@@ -10937,8 +10937,10 @@ async fn notfound_deduplicates_repeats_and_skips_when_peer_has_nothing_inflight(
     )
     .unwrap();
     let steps = mp.parent_req.lock().unwrap().by_hash.take_steps();
+    // Six slot reads of four rows, plus one more read of the slot: the
+    // completion check (#2421) after the clear.
     assert!(
-        steps <= 4 * 6,
+        steps <= 4 * 7,
         "single entry clearing both kinds must not rescan slots, scanned {steps}"
     );
     let due_5 = mp.take_due_parent_getdata(live[5].id, noted);
