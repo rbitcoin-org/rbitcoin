@@ -1998,3 +1998,33 @@ fn pick_dial_candidates_max_zero_is_not_paced() {
     assert!(!paced);
     assert!(empty.take_outbound_offset_occupied(3, 0, &[]).is_empty());
 }
+
+/// Offset 1 of a three-address book is the second address, then the third.
+#[test]
+fn addr_pin_outbound_offset_walks_forward() {
+    let mut am = AddrMan::new();
+    am.add(addr(1));
+    am.add(addr(2));
+    am.add(addr(3));
+    let ranked = am.take_dial_candidates(3, &HashSet::new(), &[]);
+    assert_eq!(ranked.len(), 3);
+    let got = am.take_outbound_offset_occupied(2, 1, &[]);
+    assert_eq!(got, vec![ranked[1], ranked[2]]);
+}
+
+/// One preferred address and three slow ones: a max of two stops after the
+/// preferred address and one slow address.
+#[test]
+fn addr_pin_pick_stops_at_max_across_tiers() {
+    let mut am = AddrMan::new();
+    am.add(addr(1));
+    let mut slow = PeerFlags::empty();
+    slow.insert(PeerFlags::SLOW);
+    am.add_with_flags(addr(2), slow);
+    am.add_with_flags(addr(3), slow);
+    am.add_with_flags(addr(4), slow);
+    let (got, paced) = am.pick_dial_candidates(2, &HashSet::new(), &[]);
+    assert!(!paced);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0], addr(1));
+}
