@@ -907,3 +907,32 @@ fn poisoned_session_batch_false_does_not_disable_uring() {
     assert_eq!(got, payload);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A job that has read nothing copies the file. A directory is not a body.
+#[test]
+fn libc_complete_reads_from_zero_and_rejects_a_directory() {
+    use rbitcoin_store::index_build_uring::{libc_complete, ReadJob};
+    use rbitcoin_store::io_handle::IoHandle;
+    use rbitcoin_store::testutil::TempDir;
+    let dir = TempDir::labeled("libc-zero").unwrap();
+    let path = dir.path().join("body");
+    std::fs::write(&path, [9u8, 8, 7, 6]).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut job = ReadJob {
+        fd: IoHandle::from_file(&file),
+        path: path.as_path(),
+        off: 0,
+        buf: vec![0; 4],
+    };
+    libc_complete(&mut job, 0).unwrap();
+    assert_eq!(job.buf, [9, 8, 7, 6]);
+    let opened = std::fs::File::open(dir.path()).unwrap();
+    let mut bad = ReadJob {
+        fd: IoHandle::from_file(&opened),
+        path: dir.path(),
+        off: 0,
+        buf: vec![0; 4],
+    };
+    let msg = libc_complete(&mut bad, 0).unwrap_err().to_string();
+    assert!(msg.to_lowercase().contains("directory"), "{msg}");
+}
