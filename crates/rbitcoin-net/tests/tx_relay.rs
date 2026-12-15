@@ -790,6 +790,35 @@ fn reorg_reaccept_forgets_a_tx_the_trim_drops() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// A promoted orphan can evict a returning tx that survived the trim. That
+/// tx was indexed before the promotion, so the eviction clears its rows.
+#[test]
+fn reorg_reaccept_orphan_promotion_unindexes_what_it_evicts() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), 2 * wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let first = spend_true(cbs[0], 5 * unit, spk.clone());
+    let cheap = spend_true(cbs[1], unit, spk);
+    let cheap_id = cheap.compute_txid();
+    let orphan = spend_vout(
+        OutPoint::new(first.compute_txid(), 0),
+        first.output[0].value.to_sat() - 100 * unit,
+    );
+    let err = hub
+        .admit_from(&orphan, TxOrigin::Relay(Some(4)))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
+    assert_eq!(hub.reorg_reaccept(&[first, cheap]), 2);
+    assert!(hub.contains(&orphan.compute_txid()), "orphan promoted");
+    assert!(!hub.contains(&cheap_id), "the orphan's trim drops it");
+    assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&cheap_id));
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
 /// Core drops what the rewind made immature before it limits the size. A
 /// returning tx is not trimmed to make room for a resident that leaves anyway.
 #[test]
