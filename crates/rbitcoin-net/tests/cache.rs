@@ -42,3 +42,18 @@ fn replacing_the_tip_drops_the_block_already_at_that_height() {
     assert_eq!(cache.hash_at_height(1), Some(replacement.block_hash()));
     assert_eq!(cache.hash_at_height(2), None);
 }
+
+/// Offset walk adds the step. Multiplying the step by the offset picks another peer.
+#[test]
+fn outbound_offset_adds_the_step() {
+    use std::net::{Ipv4Addr, SocketAddr};
+    let addr = |o: u8| SocketAddr::from((Ipv4Addr::new(10, 0, 0, o), 8333));
+    let mut am = rbitcoin_net::seeds::AddrMan::new();
+    am.add(addr(50));
+    am.add(addr(51));
+    am.add(addr(52));
+    let all = am.take_outbound_offset_occupied(3, 0, &[]);
+    assert_eq!(all.len(), 3, "{all:?}");
+    let got = am.take_outbound_offset_occupied(2, 2, &[]);
+    assert_eq!(got, vec![all[2], all[0]]);
+}
