@@ -287,6 +287,17 @@ fn validate_and_plan_input_chunks_from_files(
         ));
     }
     chunks.push((c_first, last_fk, c_src_start, c_src_start + c_bytes));
+    // Fold a final sliver (< 0.5x target) into the preceding chunk so normal
+    // single-batch overshoot past the roll target emits one ~16 MiB segment
+    // instead of a 16 MiB segment plus a tiny few-KiB remainder.
+    if chunks.len() >= 2 && chunks.last().is_some_and(|c| c.3 - c.2 < chunk_cap / 2) {
+        if let Some((_, merged_last, _, merged_end)) = chunks.pop() {
+            if let Some(prev) = chunks.last_mut() {
+                prev.1 = merged_last;
+                prev.3 = merged_end;
+            }
+        }
+    }
     Ok(chunks)
 }
 

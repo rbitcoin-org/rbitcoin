@@ -390,9 +390,17 @@ fn seal_txstat_chunks_from_file(
         .and_then(|d| d.checked_add(1))
         .ok_or(StoreError::Corrupt("txstat seal invalid range"))?;
     let rows_per_chunk = (max_chunk_raw_bytes / TXSTAT_ENTRY_LEN).max(1);
+    let fold_cap = rows_per_chunk.saturating_add(rows_per_chunk / 2);
     let rows_per_frame = (COLD_FRAME_TARGET_BYTES as u64 / TXSTAT_ENTRY_LEN).max(1);
 
-    let first_rows = total_rows.min(rows_per_chunk);
+    // Fold a final sliver (< 0.5x target) into the preceding chunk so normal
+    // single-batch overshoot past the roll target emits one ~16 MiB segment
+    // instead of a 16 MiB segment plus a tiny few-KiB remainder.
+    let first_rows = if total_rows < fold_cap {
+        total_rows
+    } else {
+        rows_per_chunk
+    };
     let first_last = first_fk + first_rows - 1;
     let first =
         seal_txstat_range_from_file(cold_dir, seg_id, first_fk, first_last, src, src_first_off)?;
@@ -401,7 +409,8 @@ fn seal_txstat_chunks_from_file(
     let mut cursor = first_rows;
     let mut part_idx = 1usize;
     while cursor < total_rows {
-        let take_rows = (total_rows - cursor).min(rows_per_chunk);
+        let rem = total_rows - cursor;
+        let take_rows = if rem < fold_cap { rem } else { rows_per_chunk };
         let c_first = first_fk + cursor;
         let c_last = c_first + take_rows - 1;
         let c_off = src_first_off + cursor * TXSTAT_ENTRY_LEN;

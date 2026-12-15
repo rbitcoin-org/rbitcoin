@@ -1366,6 +1366,48 @@ fn standalone_tx_table_open_skew_refusal_preserves_input_lengths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn single_batch_overshoot_folds_final_sliver() {
+    // A normal IBD batch that overshoots the roll target by < 0.5x must seal
+    // into one segment rather than emitting a full segment plus a tiny sliver.
+    let dir = tmp_dir("sliver-fold");
+    let exp_stats;
+    let exp_edges;
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        // 1 block of 140 txs -> txstat ~1,120 B (> 1024, < 1536), input ~2,240 B (> 2048, < 3072).
+        s.txs.txstat.set_cold_seg_target_bytes(1024);
+        s.txs.input.set_cold_seg_target_bytes(2048);
+        let (_, st, ed) = append_blocks(&s, 1, 140);
+        exp_stats = st;
+        exp_edges = ed;
+        s.flush_for_shutdown(true).unwrap();
+        assert_eq!(
+            s.txs.txstat.cold_segment_count(),
+            1,
+            "txstat overshoot < 1.5x must fold into 1 segment"
+        );
+        assert_eq!(
+            s.txs.input.cold_segment_count(),
+            1,
+            "input overshoot < 1.5x must fold into 1 segment"
+        );
+    }
+    let reopened = Store::open_tiny(&dir).unwrap();
+    assert_eq!(reopened.txs.txstat.cold_segment_count(), 1);
+    assert_eq!(reopened.txs.input.cold_segment_count(), 1);
+    assert_eq!(
+        reopened.txs.txstat.get_range(1, 140, None).unwrap(),
+        exp_stats.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reopened.txs.input.edges_span(1, 140).unwrap(),
+        exp_edges.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn manifest_raw_count(cold_dir: &Path, kind: TableKind) -> (ColdManifest, usize) {
     let m = ColdManifest::decode(&std::fs::read(manifest_path(cold_dir)).unwrap(), kind).unwrap();
     let raw = m.segments.iter().filter(|e| e.raw_tail_gen != 0).count();
@@ -1391,8 +1433,8 @@ fn assert_bounded_sealed_recovery(
     for seg in &tx_m.segments {
         let seg_bytes = (seg.last_fk - seg.first_fk + 1) * 8;
         assert!(
-            seg_bytes <= 512,
-            "seg {} exceeded 512 B ({seg_bytes} B)",
+            seg_bytes < 512 + 256,
+            "seg {} exceeded 1.5x target ({seg_bytes} B)",
             seg.seg_id
         );
     }
