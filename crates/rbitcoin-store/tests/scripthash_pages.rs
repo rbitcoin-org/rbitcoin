@@ -492,3 +492,23 @@ fn split_last_chunk_keeps_an_exact_extent_page() {
     split_last_chunk_for_extent(&small, &mut one);
     assert_eq!(one, vec![(0, 2)]);
 }
+
+/// A buffer shorter than one undo record is refused. `>` would encode into it.
+#[test]
+fn encode_undo_refuses_a_buffer_shorter_than_one_record() {
+    use rbitcoin_store::scripthash::unlink::{encode_undo, UndoRec, UNDO_LEN};
+    let mut buf = [0u8; UNDO_LEN - 1];
+    let err = encode_undo(
+        &mut buf,
+        &UndoRec {
+            target: 0,
+            image: 0,
+            word: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(m) if m.contains("undo record short")),
+        "{err:?}"
+    );
+}
