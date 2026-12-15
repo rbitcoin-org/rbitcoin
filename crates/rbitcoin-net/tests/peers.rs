@@ -15,6 +15,24 @@ use tokio::sync::mpsc;
 
 use std::net::Ipv4Addr;
 
+/// Header plus nonce, and a compact-size count for the two empty lists.
+#[test]
+fn compact_block_bytes_count_header_and_nonce() {
+    use bitcoin::bip152::HeaderAndShortIds;
+    use bitcoin::p2p::message_compact_blocks::CmpctBlock;
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Bitcoin);
+    let msg = NetworkMessage::CmpctBlock(CmpctBlock {
+        compact_block: HeaderAndShortIds {
+            header: genesis.header,
+            nonce: 7,
+            short_ids: vec![],
+            prefilled_txs: vec![],
+        },
+    });
+    // 80 header + 8 nonce + one byte each for two empty compact counts.
+    assert_eq!(outbound_msg_bytes(&msg), 90);
+}
+
 fn ver(ua: &str) -> VersionMessage {
     VersionMessage {
         version: 70016,
