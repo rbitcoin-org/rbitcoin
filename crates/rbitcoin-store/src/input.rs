@@ -115,11 +115,6 @@ pub struct Input {
     pub count: AtomicU64,
     pub body_end: AtomicU64,
     dir: PathBuf,
-    /// Pre-shrink on-disk `logical_len()` of gen-0 `input.body` observed at open
-    /// (independent body-length evidence for Schema 22–31 -> 32 migration).
-    initial_gen0_body_len: Option<u64>,
-    /// Full `input.loc` row count observed at open before any truncation.
-    initial_loc_count: u64,
     seg_target_raw_bytes: AtomicU64,
     seal_ready: Arc<AtomicBool>,
     pending_seal: Mutex<Option<PendingSeal>>,
@@ -158,6 +153,51 @@ fn body_end_for_count_raw(
 
 const LOC_SCAN_SLOTS: usize = 32 * 1024;
 
+/// Shared bounded-memory (64 KiB) scanner over `input.loc[first_fk..=last_fk]`
+/// verifying every crossed 1,024-row `input.off` checkpoint and returning the
+/// final cumulative byte offset.
+fn scan_input_loc_checkpoints(
+    first_fk: u64,
+    last_fk: u64,
+    start_off: u64,
+    mut read_loc: impl FnMut(u64, &mut [u8]) -> Result<(), StoreError>,
+    mut read_cp: impl FnMut(u64) -> Result<u64, StoreError>,
+    mut on_row: impl FnMut(u64, u64, u64) -> Result<(), StoreError>,
+) -> Result<u64, StoreError> {
+    if first_fk == 0 || last_fk < first_fk {
+        return Err(StoreError::Corrupt("input loc checkpoint range"));
+    }
+    let mut buf = vec![0u8; LOC_SCAN_SLOTS * LOC_SLOT as usize];
+    let mut cur_off = start_off;
+    let mut fk = first_fk;
+    while fk <= last_fk {
+        let take = ((last_fk - fk + 1) as usize).min(LOC_SCAN_SLOTS);
+        let bytes = take * LOC_SLOT as usize;
+        read_loc(
+            FILE_HEADER_LEN as u64 + (fk - 1) * LOC_SLOT,
+            &mut buf[..bytes],
+        )?;
+        let (slots, _) = buf[..bytes].as_chunks::<{ LOC_SLOT as usize }>();
+        for slot in slots {
+            let row_bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
+            cur_off = cur_off
+                .checked_add(row_bytes)
+                .ok_or(StoreError::Corrupt("input loc offset overflow"))?;
+            if fk.is_multiple_of(LOC_WINDOW) {
+                let cp = read_cp(fk / LOC_WINDOW - 1)?;
+                if cp != cur_off {
+                    return Err(StoreError::Corrupt(
+                        "input locator/checkpoint mismatch during seal",
+                    ));
+                }
+            }
+            on_row(fk, row_bytes, cur_off)?;
+            fk += 1;
+        }
+    }
+    Ok(cur_off)
+}
+
 /// Stream `input.loc` across `first_fk..=last_fk` in bounded 64 KiB windows,
 /// verifying every crossed `input.off` 1024-row checkpoint and summing to
 /// `end_off - start_off`. Stops a damaged locator slot from shifting edges
@@ -170,38 +210,19 @@ fn validate_input_loc_stream(
     start_off: u64,
     end_off: u64,
 ) -> Result<(), StoreError> {
-    if first_fk == 0 || last_fk < first_fk {
-        return Err(StoreError::Corrupt("input loc checkpoint range"));
-    }
-    let mut buf = vec![0u8; LOC_SCAN_SLOTS * LOC_SLOT as usize];
-    let mut cur_off = start_off;
-    let mut fk = first_fk;
-    while fk <= last_fk {
-        let take = ((last_fk - fk + 1) as usize).min(LOC_SCAN_SLOTS);
-        let bytes = take * LOC_SLOT as usize;
-        loc.read_at(
-            FILE_HEADER_LEN as u64 + (fk - 1) * LOC_SLOT,
-            &mut buf[..bytes],
-        )?;
-        let (slots, _) = buf[..bytes].as_chunks::<{ LOC_SLOT as usize }>();
-        for slot in slots {
-            let row_bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
-            cur_off = cur_off
-                .checked_add(row_bytes)
-                .ok_or(StoreError::Corrupt("input loc offset overflow"))?;
-            if fk.is_multiple_of(LOC_WINDOW) {
-                let cp = *checkpoints
-                    .get((fk / LOC_WINDOW - 1) as usize)
-                    .ok_or(StoreError::Corrupt("invariant: input.off checkpoint"))?;
-                if cp != cur_off {
-                    return Err(StoreError::Corrupt(
-                        "input locator/checkpoint mismatch during seal",
-                    ));
-                }
-            }
-            fk += 1;
-        }
-    }
+    let cur_off = scan_input_loc_checkpoints(
+        first_fk,
+        last_fk,
+        start_off,
+        |off, buf| loc.read_at(off, buf),
+        |win_idx| {
+            checkpoints
+                .get(win_idx as usize)
+                .copied()
+                .ok_or(StoreError::Corrupt("invariant: input.off checkpoint"))
+        },
+        |_, _, _| Ok(()),
+    )?;
     if cur_off != end_off {
         return Err(StoreError::Corrupt(
             "input locator sum does not match segment end offset",
@@ -226,47 +247,26 @@ fn validate_and_plan_input_chunks_from_files(
     src_start_off: u64,
     chunk_cap: u64,
 ) -> Result<Vec<(u64, u64, u64, u64)>, StoreError> {
-    if first_fk == 0 || last_fk < first_fk {
-        return Err(StoreError::Corrupt("input loc checkpoint range"));
-    }
-    let mut buf = vec![0u8; LOC_SCAN_SLOTS * LOC_SLOT as usize];
-    let mut cur_off = start_off;
     let mut chunks = Vec::new();
     let mut c_first = first_fk;
     let mut c_src_start = src_start_off;
     let mut c_bytes = 0u64;
-    let mut fk = first_fk;
-    while fk <= last_fk {
-        let take = ((last_fk - fk + 1) as usize).min(LOC_SCAN_SLOTS);
-        let bytes = take * LOC_SLOT as usize;
-        handle_pread_all(
-            loc_file,
-            loc_path,
-            FILE_HEADER_LEN as u64 + (fk - 1) * LOC_SLOT,
-            &mut buf[..bytes],
-        )?;
-        let (slots, _) = buf[..bytes].as_chunks::<{ LOC_SLOT as usize }>();
-        for slot in slots {
-            let row_bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
-            cur_off = cur_off
-                .checked_add(row_bytes)
-                .ok_or(StoreError::Corrupt("input loc offset overflow"))?;
-            if fk.is_multiple_of(LOC_WINDOW) {
-                let win_idx = fk / LOC_WINDOW - 1;
-                let mut cp_buf = [0u8; OFF_SLOT as usize];
-                handle_pread_all(
-                    off_file,
-                    off_path,
-                    FILE_HEADER_LEN as u64 + win_idx * OFF_SLOT,
-                    &mut cp_buf,
-                )?;
-                let cp = le_u64!(&cp_buf, 0);
-                if cp != cur_off {
-                    return Err(StoreError::Corrupt(
-                        "input locator/checkpoint mismatch during seal",
-                    ));
-                }
-            }
+    let cur_off = scan_input_loc_checkpoints(
+        first_fk,
+        last_fk,
+        start_off,
+        |off, buf| handle_pread_all(loc_file, loc_path, off, buf),
+        |win_idx| {
+            let mut cp_buf = [0u8; OFF_SLOT as usize];
+            handle_pread_all(
+                off_file,
+                off_path,
+                FILE_HEADER_LEN as u64 + win_idx * OFF_SLOT,
+                &mut cp_buf,
+            )?;
+            Ok(le_u64!(&cp_buf, 0))
+        },
+        |fk, row_bytes, _| {
             if fk > c_first && c_bytes + row_bytes > chunk_cap {
                 chunks.push((c_first, fk - 1, c_src_start, c_src_start + c_bytes));
                 c_first = fk;
@@ -274,9 +274,9 @@ fn validate_and_plan_input_chunks_from_files(
                 c_bytes = 0;
             }
             c_bytes += row_bytes;
-            fk += 1;
-        }
-    }
+            Ok(())
+        },
+    )?;
     if cur_off != end_off {
         return Err(StoreError::Corrupt(
             "input locator sum does not match segment end offset",
@@ -576,51 +576,36 @@ fn plan_migration_segments(
     loc: &TableFile,
     checkpoints: &[u64],
     count: u64,
+    seal_limit_fk: u64,
     total_raw: u64,
     target: u64,
 ) -> Result<Vec<PlannedMigrationSeg>, StoreError> {
-    if count == 0 || total_raw < target {
+    if count == 0 || seal_limit_fk == 0 || total_raw < target {
         return Ok(Vec::new());
     }
     let mut segs = Vec::new();
     let mut seg_id = 1u32;
     let mut seg_first = 1u64;
     let mut seg_start_off = FILE_HEADER_LEN as u64;
-    let mut cur_off = FILE_HEADER_LEN as u64;
     let mut chunk_bytes = 0u64;
     let mut remaining = total_raw;
 
-    const SCAN_SLOTS: usize = 32 * 1024;
-    let mut buf = vec![0u8; SCAN_SLOTS * LOC_SLOT as usize];
-    let mut fk = 1u64;
-    // Scan every slot through `count` even after planning the final segment so
-    // any damaged locator in a complete 1,024-row checkpoint window is rejected
-    // before publishing or reclaiming gen-0. The trailing partial window after
-    // the final checkpoint is verified against `initial_gen0_body_len` in
-    // `migrate_legacy_gen0`.
-    while fk <= count {
-        let take = ((count - fk + 1) as usize).min(SCAN_SLOTS);
-        let bytes = take * LOC_SLOT as usize;
-        loc.read_at(
-            FILE_HEADER_LEN as u64 + (fk - 1) * LOC_SLOT,
-            &mut buf[..bytes],
-        )?;
-        for slot in buf[..bytes].as_chunks::<{ LOC_SLOT as usize }>().0 {
-            let row_bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
-            cur_off = cur_off
-                .checked_add(row_bytes)
-                .ok_or(StoreError::Corrupt("input migration offset overflow"))?;
-            if fk.is_multiple_of(LOC_WINDOW) {
-                let expected = *checkpoints
-                    .get((fk / LOC_WINDOW - 1) as usize)
-                    .ok_or(StoreError::Corrupt("invariant: input.off checkpoint"))?;
-                if cur_off != expected {
-                    return Err(StoreError::Corrupt(
-                        "input locator/checkpoint mismatch during migration",
-                    ));
-                }
-            }
-            if remaining >= target {
+    // Scan every slot through `count`, verifying every complete 1,024-row
+    // `input.off` checkpoint while only sealing rows `<= seal_limit_fk`
+    // (capped at the last complete checkpoint when `seqsigwit` is retired).
+    let cur_off = scan_input_loc_checkpoints(
+        1,
+        count,
+        FILE_HEADER_LEN as u64,
+        |off, buf| loc.read_at(off, buf),
+        |win_idx| {
+            checkpoints
+                .get(win_idx as usize)
+                .copied()
+                .ok_or(StoreError::Corrupt("invariant: input.off checkpoint"))
+        },
+        |fk, row_bytes, cur_off| {
+            if fk <= seal_limit_fk && remaining >= target {
                 chunk_bytes += row_bytes;
                 if chunk_bytes >= target {
                     segs.push(PlannedMigrationSeg {
@@ -639,9 +624,9 @@ fn plan_migration_segments(
                     chunk_bytes = 0;
                 }
             }
-            fk += 1;
-        }
-    }
+            Ok(())
+        },
+    )?;
     let expected_end = FILE_HEADER_LEN as u64 + total_raw;
     if cur_off != expected_end {
         return Err(StoreError::Corrupt(
@@ -711,8 +696,6 @@ impl Input {
             count: AtomicU64::new(0),
             body_end: AtomicU64::new(FILE_HEADER_LEN as u64),
             dir: dir.to_path_buf(),
-            initial_gen0_body_len: None,
-            initial_loc_count: 0,
             seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
@@ -736,7 +719,7 @@ impl Input {
         dir: &Path,
         keep_through: Option<u64>,
         reclaim_gen0: bool,
-        defer_gen0_shrink: bool,
+        defer_tail_trim: bool,
     ) -> Result<Self, StoreError> {
         let loc = TableFile::open(dir.join("input.loc"), TableKind::InputLoc)?;
         loc.set_grow_tight(true);
@@ -848,8 +831,6 @@ impl Input {
             count: AtomicU64::new(full),
             body_end: AtomicU64::new(virtual_body_end),
             dir: dir.to_path_buf(),
-            initial_gen0_body_len: (tail_gen == 0).then_some(body_len),
-            initial_loc_count: full,
             seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
@@ -861,7 +842,25 @@ impl Input {
         // A short body header is the prefix that landed. The locator can
         // still name later creates. Keep the largest count this header covers.
         let durable = opened.count_body_covers(count)?;
-        if durable < full {
+        if defer_tail_trim {
+            // Defer all on-disk `input.loc` / `input.off` / tail body trims until
+            // `TxTable::open` finishes open-time locator validation so any refusal
+            // leaves `TableFile::logical_len()` unmodified on disk.
+            let expected_end = opened.body_end_for_count(durable)?;
+            opened.count.store(durable, Ordering::Release);
+            let mut cps = opened
+                .checkpoints
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let keep_cp = (durable / LOC_WINDOW) as usize;
+            if cps.len() > keep_cp {
+                cps.drain(keep_cp..);
+            }
+            drop(cps);
+            if expected_end < opened.body_end.load(Ordering::Acquire) {
+                opened.body_end.store(expected_end, Ordering::Release);
+            }
+        } else if durable < full {
             opened.truncate_to_count(durable)?;
         } else {
             let need = FILE_HEADER_LEN as u64 + n_win * OFF_SLOT;
@@ -869,16 +868,7 @@ impl Input {
                 opened.off.set_logical_len(need)?;
             }
             let expected_end = opened.body_end_for_count(count)?;
-            if defer_gen0_shrink && tail_gen == 0 {
-                // Keep gen-0 `input.body` unmodified on disk until Schema 32
-                // migration validates `initial_gen0_body_len` so a failed open
-                // is non-destructive across retries.
-                if expected_end < opened.body_end.load(Ordering::Acquire) {
-                    opened.body_end.store(expected_end, Ordering::Release);
-                }
-            } else {
-                opened.shrink_body_to(expected_end)?;
-            }
+            opened.shrink_body_to(expected_end)?;
         }
         opened.seal_unsealed_raw_segments(reclaim_gen0)?;
         if reclaim_gen0 {
@@ -1016,17 +1006,14 @@ impl Input {
             .is_some()
     }
 
-    pub(crate) fn initial_loc_count(&self) -> u64 {
-        self.initial_loc_count
-    }
-
-    /// Validate all complete 1,024-row `input.off` checkpoint windows in bounded
-    /// 64 KiB `input.loc` scans (called during Schema 22–31 -> 32 upgrade before
-    /// any gen-0 shrink or migration threshold check).
-    pub(crate) fn validate_complete_checkpoints_for_upgrade(&self) -> Result<(), StoreError> {
+    /// Validate every complete 1,024-row `input.off` checkpoint window inside
+    /// the active tail (`tail_first_fk..=cp_end`) in bounded 64 KiB scans
+    /// (called on open before any deferred tail trim or migration threshold check).
+    pub(crate) fn validate_tail_checkpoints_on_open(&self) -> Result<(), StoreError> {
+        let st = self.state.load();
         let cur = self.count();
         let cp_end = (cur / LOC_WINDOW) * LOC_WINDOW;
-        if cp_end == 0 {
+        if cp_end < st.tail_first_fk {
             return Ok(());
         }
         let cps = self
@@ -1040,31 +1027,15 @@ impl Input {
         validate_input_loc_stream(
             &self.loc,
             &cps,
-            1,
+            st.tail_first_fk,
             cp_end,
-            FILE_HEADER_LEN as u64,
+            st.tail_raw_base_off,
             expected_end,
         )
     }
 
-    /// Verify that the on-disk pre-shrink gen-0 `input.body` length matches the
-    /// locator sum across `1..=count` (fallback when `seqsigwit` is retired).
-    pub(crate) fn verify_pre_open_gen0_body_len(&self) -> Result<(), StoreError> {
-        let st = self.state.load();
-        if st.tail.tail_gen() != 0 {
-            return Ok(());
-        }
-        let expected_on_disk = self.body_end_for_count(self.count())?;
-        if self.initial_gen0_body_len != Some(expected_on_disk) {
-            return Err(StoreError::Corrupt(
-                "input locator total does not match pre-open body length during migration",
-            ));
-        }
-        Ok(())
-    }
-
     /// Read `n_in` values for a small contiguous create range (bounded to the
-    /// `<= 1,023`-row trailing partial window during upgrade validation).
+    /// `<= 1,023`-row trailing partial window during open-time validation).
     pub(crate) fn read_n_in_range(
         &self,
         first_fk: u64,
@@ -1082,12 +1053,19 @@ impl Input {
         Ok(slots.iter().map(|s| u16::from_le_bytes(*s)).collect())
     }
 
-    pub(crate) fn finish_deferred_gen0_shrink(&self) -> Result<(), StoreError> {
-        let st = self.state.load();
-        if st.tail.tail_gen() != 0 {
-            return Ok(());
+    /// Land any `input.loc` / `input.off` / active-tail length trims that
+    /// [`Self::open_through`] deferred until open-time locator validation passed.
+    pub(crate) fn finish_deferred_tail_trim(&self) -> Result<(), StoreError> {
+        let cur = self.count();
+        let loc_need = FILE_HEADER_LEN as u64 + cur * LOC_SLOT;
+        if self.loc.logical_len() > loc_need {
+            self.loc.set_logical_len(loc_need)?;
         }
-        let expected = self.body_end_for_count(self.count())?;
+        let off_need = FILE_HEADER_LEN as u64 + (cur / LOC_WINDOW) * OFF_SLOT;
+        if self.off.logical_len() > off_need {
+            self.off.set_logical_len(off_need)?;
+        }
+        let expected = self.body_end_for_count(cur)?;
         self.shrink_body_to(expected)
     }
 
@@ -1342,7 +1320,11 @@ impl Input {
     /// One-time Schema 22–31 -> 32 migration for legacy gen-0 `input.body`
     /// `>= seg_target_raw_bytes`. Leaves legacy gen-0 untouched until
     /// [`Self::reclaim_legacy_gen0`] runs after `meta = 32` is durable.
-    pub(crate) fn migrate_legacy_gen0(&self) -> Result<u64, StoreError> {
+    ///
+    /// When `has_seqsigwit` is false (`--prune-seqsigwit`), sealing is capped
+    /// at the last complete 1,024-row `input.off` checkpoint so uncheckpointed
+    /// rows are never sealed into immutable zstd segments.
+    pub(crate) fn migrate_legacy_gen0(&self, has_seqsigwit: bool) -> Result<u64, StoreError> {
         let st = self.state.load();
         if st.tail.tail_gen() != 0 {
             return Ok(0);
@@ -1356,12 +1338,18 @@ impl Input {
         if total_raw < target {
             return Ok(0);
         }
+        let seal_limit_fk = if has_seqsigwit {
+            cur
+        } else {
+            (cur / LOC_WINDOW) * LOC_WINDOW
+        };
         let cps = self
             .checkpoints
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let planned = plan_migration_segments(&self.loc, &cps, cur, total_raw, target)?;
+        let planned =
+            plan_migration_segments(&self.loc, &cps, cur, seal_limit_fk, total_raw, target)?;
         if planned.is_empty() {
             return Ok(0);
         }

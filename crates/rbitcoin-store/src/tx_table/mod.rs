@@ -1950,12 +1950,7 @@ impl TxTable {
         let txstat = crate::txstat::TxStat::open_for_store(seqsigwit_dir, reclaim_gen0)?;
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {
-            crate::input::Input::open_through(
-                seqsigwit_dir,
-                named,
-                reclaim_gen0,
-                upgrading_to_cold,
-            )?
+            crate::input::Input::open_through(seqsigwit_dir, named, reclaim_gen0, true)?
         } else if seqsigwit_dir.join("input.body").exists()
             || seqsigwit_dir.join("input.off").exists()
             || seqsigwit_dir.join("input.cold").exists()
@@ -1968,7 +1963,7 @@ impl TxTable {
         // archive has creates to refuse over.
         let archive = create_loc.count() > 0 || allocated_past_slack(&[&body, &spent, &seqsigwit]);
         let named = named.map(|n| if archive { n } else { 0 });
-        let had_class_a_skew = repair_class_a_count_skew(
+        repair_class_a_count_skew(
             ClassASkewStems {
                 create_loc: &create_loc,
                 seqsigwit_loc: &seqsigwit_loc,
@@ -2095,9 +2090,8 @@ impl TxTable {
             synced_named: std::sync::atomic::AtomicU64::new(synced_named),
             settled: std::sync::atomic::AtomicU64::new(n_bodies),
         };
-        t.sync_open_lengths()?;
-        let mut did_backfill = false;
-        match input_open_tail(t.input.count(), n_bodies, t.seqsigwit.count()) {
+        let open_tail = input_open_tail(t.input.count(), n_bodies, t.seqsigwit.count());
+        let backfill_from = match open_tail {
             InputOpenTail::Backfill { from } => {
                 // Legacy inline prevouts (and a missing file, which starts at
                 // fk 1) rebuild edges from seqsigwit. A new-layout tail has no
@@ -2107,8 +2101,7 @@ impl TxTable {
                 if !legacy {
                     return Err(StoreError::Corrupt("invariant: input tail missing"));
                 }
-                t.backfill_inputs_from_seqsigwit(from)?;
-                did_backfill = true;
+                Some(from)
             }
             InputOpenTail::Unstamped { .. } => {
                 return Err(StoreError::Corrupt("invariant: input tail missing"));
@@ -2118,20 +2111,24 @@ impl TxTable {
                     "invariant: input.loc ahead of create.loc",
                 ));
             }
-            InputOpenTail::Ready => {}
+            InputOpenTail::Ready => None,
+        };
+        let has_seqsigwit = !stem_retired && t.seqsigwit_loc.count() >= t.input.count();
+        t.validate_input_loc_on_open(has_seqsigwit)?;
+        // Once open-time locator validation passes, land any deferred
+        // `input.loc` / `input.off` / active-tail trims and sync every open cut
+        // before backfill, migration, or subsequent appends.
+        t.input.finish_deferred_tail_trim()?;
+        t.sync_open_lengths()?;
+        if let Some(from) = backfill_from {
+            t.backfill_inputs_from_seqsigwit(from)?;
         }
         if n_bodies > 0 {
             let _ = t.input.n_in(Fk(1))?;
         }
+        let has_seqsigwit = !stem_retired && t.seqsigwit_loc.count() >= t.input.count();
         if upgrading_to_cold {
-            let allow_body_excess_without_seqsigwit =
-                had_class_a_skew || did_backfill || t.input.initial_loc_count() != t.input.count();
-            t.validate_input_loc_for_upgrade(stem_retired, allow_body_excess_without_seqsigwit)?;
-            // Once validated, land any deferred gen-0 `input.body` shrink in the
-            // same pass as Class A skew repair so a retried upgrade never sees
-            // stale excess bytes after other stems were already truncated.
-            t.input.finish_deferred_gen0_shrink()?;
-            t.migrate_legacy_bodies_to_cold()?;
+            t.migrate_legacy_bodies_to_cold(has_seqsigwit)?;
         }
         if need_rebuild {
             let bits = t.head_bits();
@@ -4776,55 +4773,47 @@ impl TxTable {
         self.input.set_on_reclaim(cb);
     }
 
-    /// Validate `input.loc` before shrinking gen-0 `input.body` or checking the
-    /// Schema 32 migration threshold:
-    /// 1. Every complete 1,024-row `input.off` checkpoint window is checked in
-    ///    bounded 64 KiB scans.
-    /// 2. The trailing partial window (`<= 1,023` rows past the last checkpoint)
-    ///    is verified directly against `seqsigwit.body` input counts whenever
-    ///    `seqsigwit` covers `count` (allowing legitimate body-only crash tails
-    ///    while catching post-checkpoint locator damage even under unrelated
-    ///    Class A skew or below the migration threshold).
-    /// 3. When `seqsigwit` was retired (`--prune-seqsigwit`), falls back to
-    ///    comparing pre-open gen-0 `input.body` length against `input.loc`.
-    fn validate_input_loc_for_upgrade(
-        &self,
-        stem_retired: bool,
-        allow_body_excess_without_seqsigwit: bool,
-    ) -> Result<(), StoreError> {
+    /// Validate `input.loc` on every open before landing deferred tail trims
+    /// or checking the Schema 32 migration threshold:
+    /// 1. Every complete 1,024-row `input.off` checkpoint window inside the
+    ///    active tail (`tail_first_fk..=cp_end`) is checked in bounded 64 KiB scans.
+    /// 2. Whenever `seqsigwit` covers `count`, every row in the active tail's
+    ///    trailing partial window (`<= 1,023` rows past the last checkpoint) is
+    ///    verified directly against `seqsigwit.body` input counts. This protects
+    ///    both Schema 22–31 -> 32 upgrades and Schema 32 reopens against damaged
+    ///    active-tail locators while allowing legitimate body-only crash tails.
+    fn validate_input_loc_on_open(&self, has_seqsigwit: bool) -> Result<(), StoreError> {
         let count = self.input.count();
-        if self.input.tail_gen() != 0 || count == 0 {
+        if count == 0 {
             return Ok(());
         }
-        self.input.validate_complete_checkpoints_for_upgrade()?;
-        let tail_start = (count / crate::delta_loc::LOC_WINDOW) * crate::delta_loc::LOC_WINDOW + 1;
+        self.input.validate_tail_checkpoints_on_open()?;
+        if !has_seqsigwit {
+            return Ok(());
+        }
+        let cp_end = (count / crate::delta_loc::LOC_WINDOW) * crate::delta_loc::LOC_WINDOW;
+        let tail_start = self.input.tail_first_fk().max(cp_end + 1);
         if tail_start > count {
             return Ok(());
         }
-        if !stem_retired && self.seqsigwit_loc.count() >= count {
-            let n_ins = self.input.read_n_in_range(tail_start, count)?;
-            let fks: Vec<Fk> = (tail_start..=count).map(Fk).collect();
-            let ranges = self.seqsigwit_loc.range_batch(&fks)?;
-            let mut buf = Vec::new();
-            for (slot, &expected_n_in) in ranges.iter().zip(n_ins.iter()) {
-                let Some((off, len)) = *slot else {
-                    return Err(StoreError::Corrupt(
-                        "seqsigwit range missing during schema 32 upgrade validation",
-                    ));
-                };
-                self.seqsigwit
-                    .with_bytes_at_into(off, len, &mut buf, |_| Ok(()))?;
-                let actual = seqsigwit_input_count_from_payload(&buf)?;
-                if actual != expected_n_in {
-                    return Err(StoreError::Corrupt(
-                        "input locator does not match seqsigwit input count during upgrade",
-                    ));
-                }
+        let n_ins = self.input.read_n_in_range(tail_start, count)?;
+        let fks: Vec<Fk> = (tail_start..=count).map(Fk).collect();
+        let ranges = self.seqsigwit_loc.range_batch(&fks)?;
+        let mut buf = Vec::new();
+        for (slot, &expected_n_in) in ranges.iter().zip(n_ins.iter()) {
+            let Some((off, len)) = *slot else {
+                return Err(StoreError::Corrupt(
+                    "seqsigwit range missing during input locator validation",
+                ));
+            };
+            self.seqsigwit
+                .with_bytes_at_into(off, len, &mut buf, |_| Ok(()))?;
+            let actual = seqsigwit_input_count_from_payload(&buf)?;
+            if actual != expected_n_in {
+                return Err(StoreError::Corrupt(
+                    "input locator does not match seqsigwit input count",
+                ));
             }
-            return Ok(());
-        }
-        if !allow_body_excess_without_seqsigwit {
-            self.input.verify_pre_open_gen0_body_len()?;
         }
         Ok(())
     }
@@ -4832,7 +4821,7 @@ impl TxTable {
     /// One-time Schema 22–31 -> 32 startup migration for legacy gen-0
     /// `txstat.body` / `input.body` >= 16 MiB. Legacy gen-0 files stay intact
     /// until [`Self::reclaim_legacy_gen0_bodies`] runs after `meta = 32`.
-    fn migrate_legacy_bodies_to_cold(&self) -> Result<(), StoreError> {
+    fn migrate_legacy_bodies_to_cold(&self, has_seqsigwit: bool) -> Result<(), StoreError> {
         let need_txstat = self.txstat.tail_gen() == 0 && self.txstat.needs_roll();
         let need_input = self.input.tail_gen() == 0 && self.input.needs_roll();
         if !need_txstat && !need_input {
@@ -4846,7 +4835,7 @@ impl TxTable {
             0
         };
         let input_rows = if need_input {
-            self.input.migrate_legacy_gen0()?
+            self.input.migrate_legacy_gen0(has_seqsigwit)?
         } else {
             0
         };

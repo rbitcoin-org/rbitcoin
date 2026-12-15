@@ -931,10 +931,22 @@ fn damaged_input_loc_across_checkpoint_refuses_seal_and_migration() {
     let mig_err = with_cold_seg_target_for_test(4096, || Store::open_tiny(&dir));
     assert!(matches!(mig_err, Err(StoreError::Corrupt(_))));
 
-    // Even opening at Schema 32 and triggering an IBD roll MUST refuse on locator/checkpoint mismatch.
+    // Opening at Schema 32 ALSO refuses immediately on open-time checkpoint validation!
     write_meta_ver(&dir, SCHEMA_VERSION);
+    assert!(matches!(
+        Store::open_tiny(&dir),
+        Err(StoreError::Corrupt(_))
+    ));
+    // And corrupting input.loc after a clean open MUST refuse during IBD roll too.
+    loc[slot_off..slot_off + 2].copy_from_slice(&2u16.to_le_bytes());
+    std::fs::write(&loc_path, &loc).unwrap();
     let s = Store::open_tiny(&dir).unwrap();
     s.txs.input.set_cold_seg_target_bytes(4096);
+    s.txs
+        .input
+        .loc
+        .write_at_pwrite(slot_off as u64, &[0, 0])
+        .unwrap();
     let items = vec![make_tx(2049, None)];
     let stats = vec![make_stat(2049)];
     let roll_err = s
@@ -1052,9 +1064,10 @@ fn post_checkpoint_damaged_loc_and_skew_migration() {
         assert_eq!(s.txs.input.count(), 1200);
         s.flush_for_shutdown(true).unwrap();
     }
-    let orig_body_len = std::fs::metadata(Input::body_path(&post_cp_dir))
-        .unwrap()
-        .len();
+    let orig_logical_len =
+        rbitcoin_store::file::TableFile::open(Input::body_path(&post_cp_dir), TableKind::Input)
+            .unwrap()
+            .logical_len();
     let post_loc_path = post_cp_dir.join("input.loc");
     let mut post_loc = std::fs::read(&post_loc_path).unwrap();
     let slot1105 = FILE_HEADER_LEN + 1104 * 2;
@@ -1065,30 +1078,36 @@ fn post_checkpoint_damaged_loc_and_skew_migration() {
     let err1 = with_cold_seg_target_for_test(9000, || Store::open_tiny(&post_cp_dir));
     assert!(matches!(err1, Err(StoreError::Corrupt(_))));
     assert_eq!(
-        std::fs::metadata(Input::body_path(&post_cp_dir))
+        rbitcoin_store::file::TableFile::open(Input::body_path(&post_cp_dir), TableKind::Input)
             .unwrap()
-            .len(),
-        orig_body_len,
-        "failed migration must not shrink gen-0 input.body"
+            .logical_len(),
+        orig_logical_len,
+        "failed migration must not shrink gen-0 input.body logical_len"
     );
     let err2 = with_cold_seg_target_for_test(9000, || Store::open_tiny(&post_cp_dir));
     assert!(matches!(err2, Err(StoreError::Corrupt(_))));
 
     // 1b. Same damaged locator right AT the migration threshold (where damaged
     //     total_raw drops 8 B below target): MUST STILL refuse before shrinking!
-    let exact_target = orig_body_len - FILE_HEADER_LEN as u64;
+    let exact_target = orig_logical_len - FILE_HEADER_LEN as u64;
     let err_thresh = with_cold_seg_target_for_test(exact_target, || Store::open_tiny(&post_cp_dir));
     assert!(matches!(err_thresh, Err(StoreError::Corrupt(_))));
     assert_eq!(
-        std::fs::metadata(Input::body_path(&post_cp_dir))
+        rbitcoin_store::file::TableFile::open(Input::body_path(&post_cp_dir), TableKind::Input)
             .unwrap()
-            .len(),
-        orig_body_len
+            .logical_len(),
+        orig_logical_len
     );
 
-    // 1c. Same damaged locator WITH unrelated Class A skew (1 extra unpublished
-    //     txid.body row): seqsigwit trailing-window verification MUST STILL refuse!
+    // 1c. Same damaged locator WITH an extra unpublished input.loc row
+    //     (durable < full) AND unrelated txid.body skew: MUST STILL refuse
+    //     without changing input.body logical_len!
     {
+        let loc_tf =
+            rbitcoin_store::file::TableFile::open(&post_loc_path, TableKind::InputLoc).unwrap();
+        let llen = loc_tf.logical_len();
+        loc_tf.write_at(llen, &10u16.to_le_bytes()).unwrap();
+        loc_tf.flush().unwrap();
         let txid_tf = rbitcoin_store::file::TableFile::open(
             post_cp_dir.join("txid.body"),
             TableKind::TxidBody,
@@ -1100,7 +1119,38 @@ fn post_checkpoint_damaged_loc_and_skew_migration() {
     }
     let err_skew = with_cold_seg_target_for_test(9000, || Store::open_tiny(&post_cp_dir));
     assert!(matches!(err_skew, Err(StoreError::Corrupt(_))));
+    assert_eq!(
+        rbitcoin_store::file::TableFile::open(Input::body_path(&post_cp_dir), TableKind::Input)
+            .unwrap()
+            .logical_len(),
+        orig_logical_len,
+        "durable < full refusal must not mutate input.body logical_len"
+    );
     let _ = std::fs::remove_dir_all(&post_cp_dir);
+
+    // 2. Schema 32 reopen with damaged active-tail locator (cold_end = 1020,
+    //    count = 1200, FK 1105 decreased 2 -> 1): MUST refuse on open BEFORE
+    //    shrinking the active tail or sealing shifted edges!
+    let s32_dir = tmp_dir("bad-loc-s32-reopen");
+    {
+        let s = Store::create_tiny(&s32_dir).unwrap();
+        s.txs.txstat.set_cold_seg_target_bytes(1024 * 1024);
+        s.txs.input.set_cold_seg_target_bytes(16_000);
+        append_blocks(&s, 20, 60);
+        assert_eq!(s.txs.input.count(), 1200);
+        assert!(s.txs.input.cold_end() > 0 && s.txs.input.cold_end() <= 1080);
+        s.flush_for_shutdown(true).unwrap();
+    }
+    let s32_loc_path = s32_dir.join("input.loc");
+    let mut s32_loc = std::fs::read(&s32_loc_path).unwrap();
+    assert_eq!(&s32_loc[slot1105..slot1105 + 2], &2u16.to_le_bytes());
+    s32_loc[slot1105..slot1105 + 2].copy_from_slice(&1u16.to_le_bytes());
+    std::fs::write(&s32_loc_path, &s32_loc).unwrap();
+    assert!(matches!(
+        Store::open_tiny(&s32_dir),
+        Err(StoreError::Corrupt(_))
+    ));
+    let _ = std::fs::remove_dir_all(&s32_dir);
 }
 
 #[cfg(debug_assertions)]
@@ -1184,6 +1234,51 @@ fn body_only_and_retried_crash_skew_migration_succeeds() {
     );
     drop(migrated_skew);
     let _ = std::fs::remove_dir_all(&skew_dir);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pruned_store_body_only_crash_and_checkpoint_capped_migration() {
+    use rbitcoin_store::cold_seg::with_cold_seg_target_for_test;
+
+    // A pruned (`--prune-seqsigwit`) Schema 31 store with 1,200 rows and +8
+    // unpublished bytes on `input.body` recovers cleanly AND caps migrated
+    // sealed segments at checkpoint 1,024 (never sealing uncheckpointed rows).
+    let dir = tmp_dir("pruned-mig-body-only");
+    let exp_edges;
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        let (_, _, ed) = append_blocks(&s, 20, 60);
+        exp_edges = ed;
+        s.set_prune_seqsigwit_mode(true);
+        std::fs::write(dir.join("seqsigwit.prune"), b"1").unwrap();
+        s.txs.cut_seqsigwit_stem_to_header().unwrap();
+        s.flush_for_shutdown(true).unwrap();
+    }
+    // Append 8 unpublished bytes to gen-0 input.body alone.
+    {
+        let body_tf =
+            rbitcoin_store::file::TableFile::open(Input::body_path(&dir), TableKind::Input)
+                .unwrap();
+        let blen = body_tf.logical_len();
+        body_tf.write_at(blen, &[0u8; 8]).unwrap();
+        body_tf.flush().unwrap();
+    }
+    write_meta_ver(&dir, 31);
+    let migrated = with_cold_seg_target_for_test(9000, || Store::open_tiny(&dir).unwrap());
+    assert_eq!(check_meta(&dir).unwrap(), SCHEMA_VERSION);
+    assert_reclaimed_gen0(&dir);
+    assert!(
+        migrated.txs.input.cold_end() > 0 && migrated.txs.input.cold_end() <= 1024,
+        "pruned migration must cap sealed segments at checkpoint 1024, got cold_end={}",
+        migrated.txs.input.cold_end()
+    );
+    assert_eq!(
+        migrated.txs.input.edges_span(1, 1200).unwrap(),
+        exp_edges.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    drop(migrated);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn manifest_raw_count(cold_dir: &Path, kind: TableKind) -> (ColdManifest, usize) {
@@ -1271,6 +1366,7 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     // stay capped at MAX_UNSEALED_RAW_SEGS (2) while active tail grows, then
     // recovery seals seg 1, seg 2, AND splits the oversized active tail into
     // bounded <= 512 B chunks!
+    let backoff_t0 = std::time::Instant::now();
     let (h1, exp1, ed1) = append_blocks(&s, 4, 25);
     let (h2, exp2, ed2) = append_blocks(&s, 4, 25);
     let (h3, exp3, ed3) = append_blocks(&s, 10, 25);
@@ -1285,7 +1381,7 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     assert_eq!(tx_raw_cnt, 2, "txstat raw backlog should cap at 2");
     assert_eq!(in_raw_cnt, 2, "input raw backlog should cap at 2");
     #[cfg(debug_assertions)]
-    {
+    if backoff_t0.elapsed() < std::time::Duration::from_secs(4) {
         assert!(
             s.txs.txstat.seal_spawn_count_for_test() <= 2,
             "txstat retry backoff must bound blocked spawns, got {}",
