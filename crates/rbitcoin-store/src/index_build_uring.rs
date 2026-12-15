@@ -372,7 +372,7 @@ pub fn read_window(
     reader: &mut Reader<'_>,
 ) -> Result<IndexWindow, StoreError> {
     let want_txids = heights.iter().any(|h| h.tweaks);
-    let input_state = table.input.body_state();
+    let input_state = table.input.cold.load();
     let files = Files {
         body: (table.body.body_read_fd(), table.body.body_file_path()),
         seqsigwit: (

@@ -17,22 +17,18 @@
 //! tweaks do not open these files.
 
 use crate::cold_seg::{
-    copy_migration_tail, default_seg_target_raw_bytes, encode_reclaimed_gen0_stub,
-    ensure_manifest_initialized, needs_gen0_reclaim, open_stem_tail_body, reclaim_gen0_if_needed,
-    ColdCodec, ColdSeg, ColdSegment, ColdStore, ColdTailFile, PendingSeal, PublishSealedOutcome,
-    RetireCallback, RollTailOutcome, SealOutcome, SealedRawBatch, COLD_FRAME_TARGET_BYTES,
-    COLD_SEAL_RETRY_BACKOFF, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
+    copy_migration_tail, ensure_manifest_initialized, ColdCodec, ColdSeg, ColdSegment,
+    ColdStemController, ColdStemSpec, ColdStemState, ColdTailFile, RolledRawTail, SealOutcome,
+    SealedRawBatch, COLD_FRAME_TARGET_BYTES,
 };
 use crate::error::StoreError;
 use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
-use arc_swap::ArcSwap;
 use rbitcoin_primitives::{
     le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128, Fk, TableKind,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 /// Bytes before first body cell (TableFile header 16 + pad to 32).
 pub const TXSTAT_BODY_HEADER: u64 = 32;
@@ -256,35 +252,22 @@ pub fn tail_for_index(tails: &[(u16, Vec<u8>)], idx: u16) -> Result<&[u8], Store
     }
 }
 
-pub(crate) struct TxStatSealJob {
-    cold_dir: PathBuf,
-    seg_id: u32,
-    first_fk: u64,
-    last_fk: u64,
-    raw_tail: Arc<ColdTailFile>,
-    max_chunk_raw_bytes: u64,
-}
-
-pub(crate) struct TxStatBodyState {
-    pub(crate) cold: ColdStore,
-    pub(crate) tail: Arc<ColdTailFile>,
-    pub(crate) tail_first_fk: u64,
-}
+const TXSTAT_COLD_SPEC: ColdStemSpec = ColdStemSpec {
+    table_kind: TableKind::TxStat,
+    codec: ColdCodec::RawBytes,
+    header_len: TXSTAT_BODY_HEADER,
+    min_target_bytes: TXSTAT_ENTRY_LEN,
+    stem_name: "txstat",
+    thread_name: "txstat-cold-seal",
+};
 
 /// Dense 8 B/create body (IBD-sealed cold zstd segments + active raw tail) plus
 /// per-header overflow tails.
 pub struct TxStat {
-    state: ArcSwap<TxStatBodyState>,
+    pub(crate) cold: ColdStemController,
     pub ovf: TableFile,
     pub blk: TableFile,
     pub count: AtomicU64,
-    dir: PathBuf,
-    seg_target_raw_bytes: AtomicU64,
-    has_unsealed_raw: AtomicBool,
-    seal_ready: Arc<AtomicBool>,
-    pending_seal: Mutex<Option<PendingSeal<SealedRawBatch>>>,
-    seal_backoff_until: Mutex<Option<Instant>>,
-    roll_backoff_until: Mutex<Option<Instant>>,
     /// Serialises background reads of a frozen `ColdSeg::Raw` tail against
     /// sector-atomic lazy stamps on that tail. Lock order:
     /// `class_a_sync -> journal -> raw_tail_io` (background seal holds only `raw_tail_io`).
@@ -293,9 +276,6 @@ pub struct TxStat {
     /// compared against `pending_seal_gen` at publish so stale seals discard & reseal.
     raw_stamped_gen: Arc<AtomicU64>,
     pending_seal_gen: Arc<AtomicU64>,
-    #[cfg(debug_assertions)]
-    seal_spawn_count: AtomicU64,
-    on_reclaim: Mutex<RetireCallback>,
     /// Serialises [`Self::put_header_blob`]'s read of the `ovf` end and its
     /// append. Readers stamp blocks too, so appends run on several threads.
     ovf_append: Mutex<()>,
@@ -448,7 +428,7 @@ fn seal_txstat_chunks_from_file(
 
 impl TxStat {
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.state.load().tail.file().flush()?;
+        self.cold.load().tail.file().flush()?;
         self.ovf.flush()?;
         self.blk.flush()?;
         Ok(())
@@ -456,7 +436,7 @@ impl TxStat {
 
     #[cfg(debug_assertions)]
     pub fn pending_sync(&self) -> bool {
-        self.state.load().tail.file().pending_sync()
+        self.cold.load().tail.file().pending_sync()
             || self.ovf.pending_sync()
             || self.blk.pending_sync()
     }
@@ -476,35 +456,20 @@ impl TxStat {
         if !bpad.is_empty() {
             blk.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
         }
-        let cold = ColdStore::empty(Self::cold_dir(dir), TableKind::TxStat, TXSTAT_BODY_HEADER);
-        let tail = Arc::new(ColdTailFile::new(
-            body,
-            0,
+        let cold = ColdStemController::create_empty(
+            Self::cold_dir(dir),
             body_path,
-            encode_reclaimed_gen0_stub(TableKind::TxStat),
-        ));
+            body,
+            TXSTAT_COLD_SPEC,
+        );
         Ok(Self {
-            state: ArcSwap::from_pointee(TxStatBodyState {
-                cold,
-                tail,
-                tail_first_fk: 1,
-            }),
+            cold,
             ovf,
             blk,
             count: AtomicU64::new(0),
-            dir: dir.to_path_buf(),
-            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
-            has_unsealed_raw: AtomicBool::new(false),
-            seal_ready: Arc::new(AtomicBool::new(false)),
-            pending_seal: Mutex::new(None),
-            seal_backoff_until: Mutex::new(None),
-            roll_backoff_until: Mutex::new(None),
             raw_tail_io: Arc::new(Mutex::new(())),
             raw_stamped_gen: Arc::new(AtomicU64::new(0)),
             pending_seal_gen: Arc::new(AtomicU64::new(0)),
-            #[cfg(debug_assertions)]
-            seal_spawn_count: AtomicU64::new(0),
-            on_reclaim: Mutex::new(None),
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
         })
@@ -528,105 +493,59 @@ impl TxStat {
         if leftover.exists() {
             std::fs::remove_file(&leftover).map_err(|e| StoreError::io(&leftover, e))?;
         }
-        let (body_state, count) = Self::open_cold_and_tail(dir)?;
+        let (body_state, count) = ColdStemState::open(
+            Self::cold_dir(dir),
+            Self::body_path(dir),
+            TXSTAT_COLD_SPEC,
+            true,
+            Self::entry_offset,
+            |cold| {
+                for seg in &cold.segments {
+                    if let ColdSeg::Raw {
+                        first_fk,
+                        last_fk,
+                        tail,
+                        ..
+                    } = seg
+                    {
+                        validate_raw_txstat_segment(*first_fk, *last_fk, tail.file())?;
+                    }
+                }
+                Ok(())
+            },
+            |tail_gen, tail_first_fk, _, len| {
+                if tail_gen > 0 && len < TXSTAT_BODY_HEADER {
+                    return Err(StoreError::Corrupt("txstat cold tail header truncated"));
+                }
+                if len > TXSTAT_BODY_HEADER
+                    && !(len - TXSTAT_BODY_HEADER).is_multiple_of(TXSTAT_ENTRY_LEN)
+                {
+                    return Err(StoreError::Corrupt("invariant: txstat.body size"));
+                }
+                let tail_rows = len.saturating_sub(TXSTAT_BODY_HEADER) / TXSTAT_ENTRY_LEN;
+                tail_first_fk
+                    .checked_sub(1)
+                    .and_then(|p| p.checked_add(tail_rows))
+                    .ok_or(StoreError::Corrupt("txstat count overflow"))
+            },
+        )?;
         let (ovf, blk) = Self::open_sidecars(dir)?;
-        let has_raw = body_state.cold.unsealed_raw_count() > 0;
         let opened = Self {
-            state: ArcSwap::from_pointee(body_state),
+            cold: ColdStemController::new(body_state, Self::body_path(dir), TXSTAT_COLD_SPEC),
             ovf,
             blk,
             count: AtomicU64::new(count),
-            dir: dir.to_path_buf(),
-            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
-            has_unsealed_raw: AtomicBool::new(has_raw),
-            seal_ready: Arc::new(AtomicBool::new(false)),
-            pending_seal: Mutex::new(None),
-            seal_backoff_until: Mutex::new(None),
-            roll_backoff_until: Mutex::new(None),
             raw_tail_io: Arc::new(Mutex::new(())),
             raw_stamped_gen: Arc::new(AtomicU64::new(0)),
             pending_seal_gen: Arc::new(AtomicU64::new(0)),
-            #[cfg(debug_assertions)]
-            seal_spawn_count: AtomicU64::new(0),
-            on_reclaim: Mutex::new(None),
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
         };
         opened.seal_unsealed_raw_segments(reclaim_gen0)?;
         if reclaim_gen0 {
-            opened.reclaim_legacy_gen0()?;
+            opened.cold.reclaim_legacy_gen0()?;
         }
         Ok(opened)
-    }
-
-    fn open_cold_and_tail(dir: &Path) -> Result<(TxStatBodyState, u64), StoreError> {
-        let body_path = Self::body_path(dir);
-        let cold_dir = Self::cold_dir(dir);
-        let cold = ColdStore::open_unreclaimed(
-            cold_dir.clone(),
-            &body_path,
-            TableKind::TxStat,
-            ColdCodec::RawBytes,
-            TXSTAT_BODY_HEADER,
-            DEFAULT_FRAME_CACHE_CAP,
-            DEFAULT_OPEN_FD_CAP,
-            Self::entry_offset,
-        )?;
-        for seg in &cold.segments {
-            if let ColdSeg::Raw {
-                first_fk,
-                last_fk,
-                tail,
-                ..
-            } = seg
-            {
-                validate_raw_txstat_segment(*first_fk, *last_fk, tail.file())?;
-            }
-        }
-        let tail_gen = cold.manifest.tail_gen;
-        let tail_first_fk = cold.manifest.tail_first_fk;
-        let expected_raw_base = Self::entry_offset(tail_first_fk)?;
-        if cold.manifest.tail_raw_base_off != expected_raw_base {
-            return Err(StoreError::Corrupt(
-                "txstat cold manifest raw base mismatch",
-            ));
-        }
-        let body = open_stem_tail_body(
-            &cold_dir,
-            &body_path,
-            TableKind::TxStat,
-            tail_gen,
-            TXSTAT_BODY_HEADER,
-            tail_gen == 0,
-        )?;
-        let len = body.logical_len();
-        if tail_gen > 0 && len < TXSTAT_BODY_HEADER {
-            return Err(StoreError::Corrupt("txstat cold tail header truncated"));
-        }
-        if len > TXSTAT_BODY_HEADER && !(len - TXSTAT_BODY_HEADER).is_multiple_of(TXSTAT_ENTRY_LEN)
-        {
-            return Err(StoreError::Corrupt("invariant: txstat.body size"));
-        }
-        let tail_rows = len.saturating_sub(TXSTAT_BODY_HEADER) / TXSTAT_ENTRY_LEN;
-        let count = tail_first_fk
-            .checked_sub(1)
-            .and_then(|p| p.checked_add(tail_rows))
-            .ok_or(StoreError::Corrupt("txstat count overflow"))?;
-        cold.sync_and_sweep_orphans()?;
-        let tail = Arc::new(ColdTailFile::new(
-            body,
-            tail_gen,
-            body_path,
-            encode_reclaimed_gen0_stub(TableKind::TxStat),
-        ));
-        Ok((
-            TxStatBodyState {
-                cold,
-                tail,
-                tail_first_fk,
-            },
-            count,
-        ))
     }
 
     fn open_sidecars(dir: &Path) -> Result<(TableFile, TableFile), StoreError> {
@@ -658,77 +577,18 @@ impl TxStat {
     }
 
     fn seal_unsealed_raw_segments(&self, allow_gen0_retire: bool) -> Result<(), StoreError> {
-        loop {
-            let st = self.state.load();
-            let raw_job = st.cold.segments.iter().find_map(|s| match s {
-                ColdSeg::Raw {
-                    seg_id,
-                    first_fk,
-                    last_fk,
-                    tail,
-                    ..
-                } => Some((*seg_id, *first_fk, *last_fk, Arc::clone(tail))),
-                ColdSeg::Sealed(_) => None,
-            });
-            let Some((seg_id, first_fk, last_fk, raw_tail)) = raw_job else {
-                self.has_unsealed_raw.store(false, Ordering::Release);
-                return Ok(());
-            };
-            let batch = match seal_txstat_chunks_from_file(
-                &st.cold.cold_dir,
-                seg_id,
-                first_fk,
-                last_fk,
-                raw_tail.file(),
-                TXSTAT_BODY_HEADER,
-                self.seg_target_raw_bytes.load(Ordering::Relaxed),
-            ) {
-                Ok(b) => b,
-                Err(e @ StoreError::Io { .. }) => {
-                    // Validated Raw segments remain readable; keep them Raw on
-                    // open-time capacity/IO errors so the store can still open
-                    // and retry compression once space is available.
-                    *self
-                        .seal_backoff_until
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                    self.has_unsealed_raw.store(true, Ordering::Release);
-                    rbitcoin_log::warn!(
-                        "cold_seg: txstat open recovery seal deferred (segment stays Raw for retry): {e}"
-                    );
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            };
-            let next_cold = match st.cold.publish_sealed_raw(
-                batch,
-                allow_gen0_retire,
-                self.reclaim_cb(),
-            )? {
-                PublishSealedOutcome::Published { cold } => cold,
-                PublishSealedOutcome::Deferred(e) => {
-                    *self
-                        .seal_backoff_until
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                    self.has_unsealed_raw.store(true, Ordering::Release);
-                    rbitcoin_log::warn!(
-                            "cold_seg: txstat open recovery staging deferred (segment stays Raw for retry): {e}"
-                        );
-                    return Ok(());
-                }
-            };
-            self.has_unsealed_raw
-                .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
-            let next = Arc::new(TxStatBodyState {
-                cold: next_cold,
-                tail: Arc::clone(&st.tail),
-                tail_first_fk: st.tail_first_fk,
-            });
-            self.state.store(next);
-        }
+        self.cold
+            .seal_unsealed_raw_segments(allow_gen0_retire, |cold_dir, raw, target| {
+                seal_txstat_chunks_from_file(
+                    cold_dir,
+                    raw.seg_id,
+                    raw.first_fk,
+                    raw.last_fk,
+                    raw.tail.file(),
+                    TXSTAT_BODY_HEADER,
+                    target,
+                )
+            })
     }
 
     #[doc(hidden)]
@@ -750,255 +610,98 @@ impl TxStat {
 
     #[doc(hidden)]
     pub fn active_tail(&self) -> Arc<ColdTailFile> {
-        Arc::clone(&self.state.load().tail)
+        self.cold.active_tail()
     }
-
     #[doc(hidden)]
     pub fn cold_end(&self) -> u64 {
-        self.state.load().cold.cold_end()
+        self.cold.cold_end()
     }
-
     #[doc(hidden)]
     pub fn cold_segment_count(&self) -> usize {
-        self.state.load().cold.segments.len()
+        self.cold.cold_segment_count()
     }
-
     #[doc(hidden)]
     pub fn tail_gen(&self) -> u32 {
-        self.state.load().tail.tail_gen()
+        self.cold.tail_gen()
     }
-
     #[doc(hidden)]
     pub fn tail_first_fk(&self) -> u64 {
-        self.state.load().tail_first_fk
+        self.cold.tail_first_fk()
     }
-
     #[doc(hidden)]
     pub fn set_cold_seg_target_bytes(&self, bytes: u64) {
-        self.seg_target_raw_bytes
-            .store(bytes.max(TXSTAT_ENTRY_LEN), Ordering::Relaxed);
+        self.cold.set_cold_seg_target_bytes(bytes);
     }
-
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn seal_spawn_count_for_test(&self) -> u64 {
-        self.seal_spawn_count.load(Ordering::Acquire)
+        self.cold.seal_spawn_count_for_test()
     }
-
-    pub(crate) fn set_on_reclaim(&self, cb: Arc<dyn Fn() + Send + Sync>) {
-        *self.on_reclaim.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
-    }
-
-    fn reclaim_cb(&self) -> RetireCallback {
-        self.on_reclaim
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn tail_payload_bytes(&self) -> u64 {
-        self.state
-            .load()
-            .tail
-            .file()
-            .logical_len()
-            .saturating_sub(TXSTAT_BODY_HEADER)
-    }
-
-    fn in_seal_backoff(&self) -> bool {
-        self.seal_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|until| Instant::now() < until)
-    }
-
-    fn in_roll_backoff(&self) -> bool {
-        self.roll_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|until| Instant::now() < until)
-    }
-
-    pub(crate) fn can_retry_unsealed_raw(&self) -> bool {
-        self.has_unsealed_raw.load(Ordering::Acquire)
-            && !self.has_pending_seal()
-            && !self.in_seal_backoff()
-    }
-
-    pub(crate) fn needs_runtime_roll(&self) -> bool {
-        self.needs_roll() && !self.in_roll_backoff()
-    }
-
-    pub(crate) fn needs_cold_work(&self) -> bool {
-        self.seal_ready.load(Ordering::Acquire)
-            || self.needs_runtime_roll()
-            || self.can_retry_unsealed_raw()
-    }
-
-    pub(crate) fn needs_roll(&self) -> bool {
-        self.tail_payload_bytes() >= self.seg_target_raw_bytes.load(Ordering::Relaxed)
-    }
-
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn clear_seal_backoff_for_test(&self) {
-        *self
-            .seal_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        *self
-            .roll_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.cold.clear_seal_backoff_for_test();
     }
 
-    pub(crate) fn unsealed_raw_count(&self) -> usize {
-        self.state.load().cold.unsealed_raw_count()
-    }
-
-    pub(crate) fn has_pending_seal(&self) -> bool {
-        self.pending_seal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+    fn around_seal_publish(
+        &self,
+        publish: &mut dyn FnMut() -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        if self.raw_stamped_gen.load(Ordering::Acquire)
+            != self.pending_seal_gen.load(Ordering::Acquire)
+        {
+            return Ok(true);
+        }
+        publish()?;
+        Ok(false)
     }
 
     pub(crate) fn try_finish_pending_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
     ) -> Result<SealOutcome, StoreError> {
-        if !self.seal_ready.load(Ordering::Acquire) {
-            return Ok(SealOutcome::Idle);
-        }
-        self.wait_and_finish_seal(quiescent)
+        self.cold
+            .try_finish_pending_seal(quiescent, |p| self.around_seal_publish(p))
     }
 
-    /// Wait for any in-flight background seal and publish `Raw -> Sealed`.
-    ///
-    /// A background compression error is logged and leaves the durable `Raw`
-    /// segment readable for retry (it never fails an already-settled append or
-    /// `flush`). Only a manifest-publish error under `quiescent` propagates.
     pub(crate) fn wait_and_finish_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
     ) -> Result<SealOutcome, StoreError> {
-        let mut pending = {
-            let mut slot = self.pending_seal.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(p) = slot.take() else {
-                self.seal_ready.store(false, Ordering::Release);
-                return Ok(SealOutcome::Idle);
-            };
-            self.seal_ready.store(false, Ordering::Release);
-            p
-        };
-        let batch = match pending.join() {
-            Ok(batch) => batch,
-            Err(e) => {
-                *self
-                    .seal_backoff_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                rbitcoin_log::warn!(
-                    "cold_seg: txstat background seal failed (segment stays Raw for retry): {e}"
-                );
-                return Ok(SealOutcome::Failed);
-            }
-        };
-        let mut batch = Some(batch);
-        let mut stale = false;
-        let mut deferred = false;
-        let mut publish = || -> Result<(), StoreError> {
-            let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-            if self.raw_stamped_gen.load(Ordering::Acquire)
-                != self.pending_seal_gen.load(Ordering::Acquire)
-            {
-                stale = true;
-                return Ok(());
-            }
-            let b = batch
-                .take()
-                .ok_or(StoreError::Corrupt("txstat seal batch already published"))?;
-            let st = self.state.load();
-            match st.cold.publish_sealed_raw(b, true, self.reclaim_cb())? {
-                PublishSealedOutcome::Published { cold: next_cold } => {
-                    self.has_unsealed_raw
-                        .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
-                    self.state.store(Arc::new(TxStatBodyState {
-                        cold: next_cold,
-                        tail: Arc::clone(&st.tail),
-                        tail_first_fk: st.tail_first_fk,
-                    }));
-                }
-                PublishSealedOutcome::Deferred(e) => {
-                    deferred = true;
-                    rbitcoin_log::warn!(
-                        "cold_seg: txstat seal staging deferred before publish (segment stays Raw for retry): {e}"
-                    );
-                }
-            }
-            Ok(())
-        };
-        quiescent(&mut publish)?;
-        if deferred {
-            *self
-                .seal_backoff_until
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) =
-                Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-            return Ok(SealOutcome::Failed);
-        }
-        *self
-            .seal_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        if stale {
-            rbitcoin_log::info!("cold_seg: txstat raw tail stamped during seal; resealing");
-            return Ok(SealOutcome::Stale);
-        }
-        Ok(SealOutcome::Published)
+        self.cold
+            .wait_and_finish_seal(quiescent, |p| self.around_seal_publish(p))
     }
 
-    /// Re-derive and re-spawn a background seal for the oldest unsealed
-    /// `ColdSeg::Raw` segment left by an earlier transient seal or spawn error.
-    /// Returns `true` if a seal thread was spawned.
+    fn build_seal_work(
+        &self,
+        cold_dir: PathBuf,
+        raw: crate::cold_seg::RawSegInfo,
+        target: u64,
+    ) -> impl FnOnce() -> Result<SealedRawBatch, StoreError> + Send + 'static {
+        let raw_io = Arc::clone(&self.raw_tail_io);
+        let stamped_gen = Arc::clone(&self.raw_stamped_gen);
+        let seal_gen = Arc::clone(&self.pending_seal_gen);
+        move || {
+            let _io = raw_io.lock().unwrap_or_else(|e| e.into_inner());
+            seal_gen.store(stamped_gen.load(Ordering::Acquire), Ordering::Release);
+            seal_txstat_chunks_from_file(
+                &cold_dir,
+                raw.seg_id,
+                raw.first_fk,
+                raw.last_fk,
+                raw.tail.file(),
+                TXSTAT_BODY_HEADER,
+                target,
+            )
+        }
+    }
+
     pub(crate) fn retry_unsealed_raw_seal(&self, respect_backoff: bool) -> bool {
-        if self.has_pending_seal() {
-            return false;
-        }
-        if respect_backoff {
-            let blocked = self
-                .seal_backoff_until
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|until| Instant::now() < until);
-            if blocked {
-                return false;
-            }
-        }
-        let st = self.state.load();
-        let max_chunk_raw_bytes = self.seg_target_raw_bytes.load(Ordering::Relaxed);
-        let raw_job = st.cold.segments.iter().find_map(|s| match s {
-            ColdSeg::Raw {
-                seg_id,
-                first_fk,
-                last_fk,
-                tail,
-                ..
-            } => Some(TxStatSealJob {
-                cold_dir: st.cold.cold_dir.clone(),
-                seg_id: *seg_id,
-                first_fk: *first_fk,
-                last_fk: *last_fk,
-                raw_tail: Arc::clone(tail),
-                max_chunk_raw_bytes,
-            }),
-            ColdSeg::Sealed(_) => None,
-        });
-        match raw_job {
-            Some(job) => self.spawn_seal_best_effort(job),
-            None => false,
-        }
+        self.cold
+            .retry_unsealed_raw_seal(respect_backoff, |cold_dir, raw, target| {
+                Ok(self.build_seal_work(cold_dir, raw, target))
+            })
     }
 
     /// Rotate active tail to `ColdSeg::Raw` (0 body bytes copied). Caller must
@@ -1007,109 +710,26 @@ impl TxStat {
     pub(crate) fn roll_tail_quiescent(
         &self,
         synced_through: u64,
-    ) -> Result<Option<TxStatSealJob>, StoreError> {
+    ) -> Result<Option<RolledRawTail>, StoreError> {
         let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-        let st = self.state.load();
         let cur = self.count();
-        let target = self.seg_target_raw_bytes.load(Ordering::Relaxed);
-        if cur < st.tail_first_fk
-            || st
-                .tail
-                .file()
-                .logical_len()
-                .saturating_sub(TXSTAT_BODY_HEADER)
-                < target
-        {
-            return Ok(None);
-        }
-        if cur > synced_through {
-            return Err(StoreError::Corrupt(
-                "txstat cold roll count exceeds class_a.synced",
-            ));
-        }
-        let old_tail = Arc::clone(&st.tail);
-        let old_first = st.tail_first_fk;
-        let old_raw_base = Self::entry_offset(old_first)?;
-        let new_raw_base = Self::entry_offset(cur + 1)?;
-        let (next_cold, next_tail, seg_id) = match st.cold.roll_tail_to_raw(
-            Arc::clone(&old_tail),
-            old_first,
-            old_raw_base,
+        self.cold.roll_tail_quiescent(
             cur,
-            new_raw_base,
-            TXSTAT_BODY_HEADER,
-            Self::body_path(&self.dir),
-        )? {
-            RollTailOutcome::Rolled { cold, tail, seg_id } => (cold, tail, seg_id),
-            RollTailOutcome::Deferred(e) => {
-                *self
-                    .roll_backoff_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                rbitcoin_log::warn!(
-                    "cold_seg: txstat tail roll deferred before publish (active tail intact): {e}"
-                );
-                return Ok(None);
-            }
-        };
-        *self
-            .roll_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.has_unsealed_raw.store(true, Ordering::Release);
-        let cold_dir = next_cold.cold_dir.clone();
-        self.state.store(Arc::new(TxStatBodyState {
-            cold: next_cold,
-            tail: next_tail,
-            tail_first_fk: cur + 1,
-        }));
-        Ok(Some(TxStatSealJob {
-            cold_dir,
-            seg_id,
-            first_fk: old_first,
-            last_fk: cur,
-            raw_tail: old_tail,
-            max_chunk_raw_bytes: target,
-        }))
+            synced_through,
+            0,
+            |st| {
+                Ok((
+                    Self::entry_offset(st.tail_first_fk)?,
+                    Self::entry_offset(cur + 1)?,
+                ))
+            },
+            |_, _, _| Ok(()),
+        )
     }
 
-    pub(crate) fn spawn_seal_best_effort(&self, job: TxStatSealJob) -> bool {
-        let ready = Arc::clone(&self.seal_ready);
-        let raw_io = Arc::clone(&self.raw_tail_io);
-        let stamped_gen = Arc::clone(&self.raw_stamped_gen);
-        let seal_gen = Arc::clone(&self.pending_seal_gen);
-        #[cfg(debug_assertions)]
-        self.seal_spawn_count.fetch_add(1, Ordering::AcqRel);
-        match PendingSeal::spawn("txstat-cold-seal", ready, move || {
-            let _io = raw_io.lock().unwrap_or_else(|e| e.into_inner());
-            seal_gen.store(stamped_gen.load(Ordering::Acquire), Ordering::Release);
-            seal_txstat_chunks_from_file(
-                &job.cold_dir,
-                job.seg_id,
-                job.first_fk,
-                job.last_fk,
-                job.raw_tail.file(),
-                TXSTAT_BODY_HEADER,
-                job.max_chunk_raw_bytes,
-            )
-        }) {
-            Ok(seal) => {
-                *self.pending_seal.lock().unwrap_or_else(|e| e.into_inner()) = Some(seal);
-                true
-            }
-            Err(e) => {
-                *self
-                    .seal_backoff_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                rbitcoin_log::warn!(
-                    "cold_seg: txstat seal thread spawn failed (segment stays Raw for retry): {e}"
-                );
-                false
-            }
-        }
+    pub(crate) fn spawn_seal_best_effort(&self, job: RolledRawTail) -> bool {
+        let work = self.build_seal_work(job.cold_dir, job.raw, job.target_bytes);
+        self.cold.spawn_seal_best_effort(work)
     }
 
     /// One-time Schema 22–31 -> 32 migration for legacy gen-0 `txstat.body`
@@ -1117,11 +737,11 @@ impl TxStat {
     /// [`Self::reclaim_legacy_gen0`] runs after `meta = 32` is durable.
     pub(crate) fn migrate_legacy_gen0(&self) -> Result<u64, StoreError> {
         let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-        let st = self.state.load();
+        let st = self.cold.load();
         if st.tail.tail_gen() != 0 {
             return Ok(0);
         }
-        let target = self.seg_target_raw_bytes.load(Ordering::Relaxed);
+        let target = self.cold.target_bytes();
         let cur = self.count();
         let data_bytes = cur.saturating_mul(TXSTAT_ENTRY_LEN);
         if data_bytes < target {
@@ -1167,37 +787,9 @@ impl TxStat {
             rem_start,
             rem_end,
         )?;
-        let (next_cold, next_tail) = st.cold.publish_migrated(
-            sealed,
-            tail_file,
-            cold_end + 1,
-            rem_start,
-            Self::body_path(&self.dir),
-        )?;
-        self.state.store(Arc::new(TxStatBodyState {
-            cold: next_cold,
-            tail: next_tail,
-            tail_first_fk: cold_end + 1,
-        }));
+        self.cold
+            .publish_migrated(sealed, tail_file, cold_end + 1, rem_start)?;
         Ok(cold_end)
-    }
-
-    pub(crate) fn needs_gen0_reclaim(&self) -> Result<bool, StoreError> {
-        let st = self.state.load();
-        needs_gen0_reclaim(
-            &Self::body_path(&self.dir),
-            TableKind::TxStat,
-            st.cold.references_gen0(),
-        )
-    }
-
-    pub(crate) fn reclaim_legacy_gen0(&self) -> Result<(), StoreError> {
-        let st = self.state.load();
-        reclaim_gen0_if_needed(
-            &Self::body_path(&self.dir),
-            TableKind::TxStat,
-            st.cold.references_gen0(),
-        )
     }
 
     pub fn count(&self) -> u64 {
@@ -1217,7 +809,7 @@ impl TxStat {
         if new_count == cur {
             return Ok(());
         }
-        let st = self.state.load();
+        let st = self.cold.load();
         let cold_end = st.tail_first_fk.saturating_sub(1);
         if new_count < cold_end {
             return Err(StoreError::Corrupt(
@@ -1240,7 +832,7 @@ impl TxStat {
         if new_count < cur {
             return self.truncate_to_count_locked(new_count);
         }
-        let st = self.state.load();
+        let st = self.cold.load();
         let cold_end = st.tail_first_fk.saturating_sub(1);
         let tail_rows = new_count - cold_end;
         let new_len = TXSTAT_BODY_HEADER + tail_rows * TXSTAT_ENTRY_LEN;
@@ -1265,7 +857,7 @@ impl TxStat {
         Ok(TXSTAT_BODY_HEADER + rel * TXSTAT_ENTRY_LEN)
     }
 
-    fn get_cell_in(&self, st: &TxStatBodyState, id: u64) -> Result<[u8; 8], StoreError> {
+    fn get_cell_in(&self, st: &ColdStemState, id: u64) -> Result<[u8; 8], StoreError> {
         if id >= st.tail_first_fk {
             let off = Self::tail_offset(st.tail_first_fk, id)?;
             let mut buf = [0u8; 8];
@@ -1301,7 +893,7 @@ impl TxStat {
 
     fn read_cells_range_in(
         &self,
-        st: &TxStatBodyState,
+        st: &ColdStemState,
         first: u64,
         last: u64,
     ) -> Result<Vec<u8>, StoreError> {
@@ -1373,7 +965,7 @@ impl TxStat {
         if id > self.count() {
             return Err(StoreError::NotFound);
         }
-        let st = self.state.load();
+        let st = self.cold.load();
         self.get_cell_in(&st, id)
     }
 
@@ -1415,7 +1007,7 @@ impl TxStat {
             return Err(StoreError::NotFound);
         }
         let count = (last - first + 1) as usize;
-        let st = self.state.load();
+        let st = self.cold.load();
         let raw = self.read_cells_range_in(&st, first, last)?;
         let tails = match blob {
             Some(b) if !b.is_empty() => decode_ovf_blob(b).unwrap_or_default(),
@@ -1450,7 +1042,7 @@ impl TxStat {
         if cur != base_count {
             return Err(StoreError::Corrupt("txstat.body count mismatch on append"));
         }
-        let st = self.state.load();
+        let st = self.cold.load();
         let cold_end = st.tail_first_fk.saturating_sub(1);
         let rel = base_count
             .checked_sub(cold_end)
@@ -1500,7 +1092,7 @@ impl TxStat {
     fn patch_unstamped_cold_cells(&self, updates: &[(u64, [u8; 8])]) -> Result<(), StoreError> {
         let mut cursor = 0usize;
         while cursor < updates.len() {
-            let st = self.state.load();
+            let st = self.cold.load();
             let fk = updates[cursor].0;
             let seg = st
                 .cold
@@ -1568,13 +1160,9 @@ impl TxStat {
             let next_cold = st.cold.replace_sealed_segment(
                 old_seg.seg_id,
                 Arc::new(new_seg),
-                self.reclaim_cb(),
+                self.cold.reclaim_cb(),
             )?;
-            self.state.store(Arc::new(TxStatBodyState {
-                cold: next_cold,
-                tail: Arc::clone(&st.tail),
-                tail_first_fk: st.tail_first_fk,
-            }));
+            self.cold.store_cold(&st, next_cold);
             cursor = end;
         }
         Ok(())
@@ -1590,7 +1178,7 @@ impl TxStat {
         if tail.is_some() {
             return Err(StoreError::Corrupt("txstat overflow needs header blob"));
         }
-        let st = self.state.load();
+        let st = self.cold.load();
         if id < st.tail_first_fk {
             let existing = self.get_cell_in(&st, id)?;
             if existing == cell {
@@ -1643,7 +1231,7 @@ impl TxStat {
             return Err(StoreError::NotFound);
         }
         let (blob, tails) = Self::pack_block_rows(rows)?;
-        let st = self.state.load();
+        let st = self.cold.load();
         let mut existing_blob_bytes: Option<Vec<u8>> = None;
         let mut cold_patches: Vec<(u64, [u8; 8])> = Vec::new();
         if first_fk < st.tail_first_fk {

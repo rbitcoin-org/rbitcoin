@@ -4589,66 +4589,17 @@ impl TxTable {
         }
     }
 
-    /// Fast-path IBD/tip hook: publish completed background cold seals and
-    /// rotate any active `txstat`/`input` tail that reached its 16 MiB target
-    /// (0 body bytes copied), spawning background zstd compression so peak
-    /// setup disk stays bounded alongside steady-state run disk.
-    pub(crate) fn maybe_roll_cold_stems(&self) -> Result<(), StoreError> {
-        const MAX_UNSEALED_RAW_SEGS: usize = 2;
-        if !self.txstat.needs_cold_work() && !self.input.needs_cold_work() {
-            return Ok(());
-        }
-        let _roll = self
-            .cold_roll_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            self.txstat
-                .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?,
-            crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
-        ) {
-            let _ = self.txstat.retry_unsealed_raw_seal(false);
-        } else if self.txstat.can_retry_unsealed_raw() {
-            let _ = self.txstat.retry_unsealed_raw_seal(true);
-        }
-        if matches!(
-            self.input
-                .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?,
-            crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
-        ) {
-            let _ = self.input.retry_unsealed_raw_seal(false);
-        } else if self.input.can_retry_unsealed_raw() {
-            let _ = self.input.retry_unsealed_raw_seal(true);
-        }
-        let mut roll_txstat = self.txstat.needs_runtime_roll();
-        let mut roll_input = self.input.needs_runtime_roll();
-        if !roll_txstat && !roll_input {
-            return Ok(());
-        }
-        // Wait out any still-running seal on a stem about to roll, and bound
-        // unsealed raw backlog under repeated seal failures (explicit
-        // backpressure with retry backoff instead of accumulating raw tails/FDs).
-        if roll_txstat {
-            let _ = self
-                .txstat
-                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
-            if self.txstat.unsealed_raw_count() >= MAX_UNSEALED_RAW_SEGS {
-                let _ = self.txstat.retry_unsealed_raw_seal(true);
-                roll_txstat = false;
-            }
-        }
-        if roll_input {
-            let _ = self
-                .input
-                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
-            if self.input.unsealed_raw_count() >= MAX_UNSEALED_RAW_SEGS {
-                let _ = self.input.retry_unsealed_raw_seal(true);
-                roll_input = false;
-            }
-        }
-        if !roll_txstat && !roll_input {
-            return Ok(());
-        }
+    fn sync_and_roll_cold_stems(
+        &self,
+        roll_txstat: bool,
+        roll_input: bool,
+    ) -> Result<
+        (
+            Option<crate::cold_seg::RolledRawTail>,
+            Option<crate::cold_seg::RolledRawTail>,
+        ),
+        StoreError,
+    > {
         let mut txstat_job = None;
         let mut input_job = None;
         let mut sync_and_roll = || -> Result<(), StoreError> {
@@ -4673,10 +4624,82 @@ impl TxTable {
             Ok(())
         };
         self.with_class_a_quiescent_latched(&mut sync_and_roll)?;
+        Ok((txstat_job, input_job))
+    }
+
+    /// Fast-path IBD/tip hook: publish completed background cold seals and
+    /// rotate any active `txstat`/`input` tail that reached its 16 MiB target
+    /// (0 body bytes copied), spawning background zstd compression so peak
+    /// setup disk stays bounded alongside steady-state run disk.
+    pub(crate) fn maybe_roll_cold_stems(&self) -> Result<(), StoreError> {
+        const MAX_UNSEALED_RAW_SEGS: usize = 2;
+        if !self.txstat.cold.needs_cold_work_with(true)
+            && !self
+                .input
+                .cold
+                .needs_cold_work_with(self.input.roll_eligible())
+        {
+            return Ok(());
+        }
+        let _roll = self
+            .cold_roll_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            self.txstat
+                .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?,
+            crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
+        ) {
+            let _ = self.txstat.retry_unsealed_raw_seal(false);
+        } else if self.txstat.cold.can_retry_unsealed_raw() {
+            let _ = self.txstat.retry_unsealed_raw_seal(true);
+        }
+        if matches!(
+            self.input
+                .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?,
+            crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
+        ) {
+            let _ = self.input.retry_unsealed_raw_seal(false);
+        } else if self.input.cold.can_retry_unsealed_raw() {
+            let _ = self.input.retry_unsealed_raw_seal(true);
+        }
+        let mut roll_txstat = self.txstat.cold.needs_runtime_roll_with(true);
+        let mut roll_input = self
+            .input
+            .cold
+            .needs_runtime_roll_with(self.input.roll_eligible());
+        if !roll_txstat && !roll_input {
+            return Ok(());
+        }
+        // Wait out any still-running seal on a stem about to roll, and bound
+        // unsealed raw backlog under repeated seal failures (explicit
+        // backpressure with retry backoff instead of accumulating raw tails/FDs).
+        if roll_txstat {
+            let _ = self
+                .txstat
+                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+            if self.txstat.cold.unsealed_raw_count() >= MAX_UNSEALED_RAW_SEGS {
+                let _ = self.txstat.retry_unsealed_raw_seal(true);
+                roll_txstat = false;
+            }
+        }
+        if roll_input {
+            let _ = self
+                .input
+                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+            if self.input.cold.unsealed_raw_count() >= MAX_UNSEALED_RAW_SEGS {
+                let _ = self.input.retry_unsealed_raw_seal(true);
+                roll_input = false;
+            }
+        }
+        if !roll_txstat && !roll_input {
+            return Ok(());
+        }
+        let (txstat_job, input_job) = self.sync_and_roll_cold_stems(roll_txstat, roll_input)?;
         // Prioritize oldest unsealed Raw segment if a prior seal failed; else
         // spawn sealing for the newly rotated segment immediately.
         if let Some(job) = txstat_job {
-            if self.txstat.unsealed_raw_count() > 1 {
+            if self.txstat.cold.unsealed_raw_count() > 1 {
                 let _ = self.txstat.retry_unsealed_raw_seal(true);
             } else {
                 let _ = self.txstat.spawn_seal_best_effort(job);
@@ -4685,7 +4708,7 @@ impl TxTable {
             let _ = self.txstat.retry_unsealed_raw_seal(true);
         }
         if let Some(job) = input_job {
-            if self.input.unsealed_raw_count() > 1 {
+            if self.input.cold.unsealed_raw_count() > 1 {
                 let _ = self.input.retry_unsealed_raw_seal(true);
             } else {
                 let _ = self.input.spawn_seal_best_effort(job);
@@ -4711,12 +4734,11 @@ impl TxTable {
         let _ = self
             .input
             .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
-        let tx_raw_budget = self.txstat.unsealed_raw_count().saturating_add(2);
+        let tx_raw_budget = self.txstat.cold.unsealed_raw_count().saturating_add(2);
         for _ in 0..tx_raw_budget {
-            if self.txstat.unsealed_raw_count() == 0 {
-                break;
-            }
-            if !self.txstat.retry_unsealed_raw_seal(false) {
+            if self.txstat.cold.unsealed_raw_count() == 0
+                || !self.txstat.retry_unsealed_raw_seal(false)
+            {
                 break;
             }
             if matches!(
@@ -4727,45 +4749,21 @@ impl TxTable {
                 break;
             }
         }
-        let in_raw_budget = self.input.unsealed_raw_count();
-        for _ in 0..in_raw_budget {
-            if !self.input.retry_unsealed_raw_seal(false) {
-                break;
-            }
-            if matches!(
-                self.input
-                    .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?,
-                crate::cold_seg::SealOutcome::Failed
-            ) {
+        for _ in 0..self.input.cold.unsealed_raw_count() {
+            if !self.input.retry_unsealed_raw_seal(false)
+                || matches!(
+                    self.input
+                        .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?,
+                    crate::cold_seg::SealOutcome::Failed
+                )
+            {
                 break;
             }
         }
-        let roll_tx = self.txstat.unsealed_raw_count() == 0 && self.txstat.needs_roll();
-        let roll_in = self.input.unsealed_raw_count() == 0 && self.input.needs_roll();
+        let roll_tx = self.txstat.cold.unsealed_raw_count() == 0 && self.txstat.cold.needs_roll();
+        let roll_in = self.input.cold.unsealed_raw_count() == 0 && self.input.needs_roll();
         if roll_tx || roll_in {
-            let mut txstat_job = None;
-            let mut input_job = None;
-            let mut sync_and_roll = || -> Result<(), StoreError> {
-                // Skip rolling any stem whose count is ahead of `settled_count()`
-                // so a flush racing between a writer drop and `settle()` never
-                // trips `cold roll count exceeds class_a.synced` or latches.
-                let settled = self.settled_count();
-                let do_tx = roll_tx && self.txstat.count() <= settled;
-                let do_in = roll_in && self.input.count() <= settled;
-                if !do_tx && !do_in {
-                    return Ok(());
-                }
-                self.sync_class_a_stems(settled)?;
-                let synced_through = self.synced_named.load(std::sync::atomic::Ordering::Acquire);
-                if do_tx {
-                    txstat_job = self.txstat.roll_tail_quiescent(synced_through)?;
-                }
-                if do_in {
-                    input_job = self.input.roll_tail_quiescent(synced_through)?;
-                }
-                Ok(())
-            };
-            self.with_class_a_quiescent_latched(&mut sync_and_roll)?;
+            let (txstat_job, input_job) = self.sync_and_roll_cold_stems(roll_tx, roll_in)?;
             if let Some(job) = txstat_job {
                 if self.txstat.spawn_seal_best_effort(job)
                     && matches!(
@@ -4794,14 +4792,14 @@ impl TxTable {
     /// Whether either stem has a legacy gen-0 body ready to be replaced with
     /// the 24-byte `RCLM` stub once `meta = 32` is durably synced on disk.
     pub(crate) fn needs_gen0_reclaim(&self) -> Result<bool, StoreError> {
-        Ok(self.txstat.needs_gen0_reclaim()? || self.input.needs_gen0_reclaim()?)
+        Ok(self.txstat.cold.needs_gen0_reclaim()? || self.input.cold.needs_gen0_reclaim()?)
     }
 
     /// Wire a cache invalidator fired whenever a retired cold raw tail is
     /// reclaimed (unlinked or replaced with the 24-byte `RCLM` stub).
     pub(crate) fn set_cold_on_reclaim(&self, cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
-        self.txstat.set_on_reclaim(std::sync::Arc::clone(&cb));
-        self.input.set_on_reclaim(cb);
+        self.txstat.cold.set_on_reclaim(std::sync::Arc::clone(&cb));
+        self.input.cold.set_on_reclaim(cb);
     }
 
     /// Validate `input.loc` on every open before landing deferred tail trims
@@ -4853,7 +4851,7 @@ impl TxTable {
     /// `txstat.body` / `input.body` >= 16 MiB. Legacy gen-0 files stay intact
     /// until [`Self::reclaim_legacy_gen0_bodies`] runs after `meta = 32`.
     fn migrate_legacy_bodies_to_cold(&self, has_seqsigwit: bool) -> Result<(), StoreError> {
-        let need_txstat = self.txstat.tail_gen() == 0 && self.txstat.needs_roll();
+        let need_txstat = self.txstat.tail_gen() == 0 && self.txstat.cold.needs_roll();
         let need_input = self.input.tail_gen() == 0 && self.input.needs_roll();
         if !need_txstat && !need_input {
             return Ok(());
@@ -4883,8 +4881,8 @@ impl TxTable {
     /// Reclaim legacy gen-0 `txstat.body` / `input.body` to the 24-byte `RCLM`
     /// stub once `meta = 32` is durably on disk.
     pub(crate) fn reclaim_legacy_gen0_bodies(&self) -> Result<(), StoreError> {
-        self.txstat.reclaim_legacy_gen0()?;
-        self.input.reclaim_legacy_gen0()?;
+        self.txstat.cold.reclaim_legacy_gen0()?;
+        self.input.cold.reclaim_legacy_gen0()?;
         Ok(())
     }
 

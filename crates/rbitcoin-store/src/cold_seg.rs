@@ -13,6 +13,7 @@ use crate::file::{
     GrowPolicy, TableFile, FILE_HEADER_LEN,
 };
 use crate::input::{InputEdge, FK_LIMIT, VOUT_LIMIT};
+use arc_swap::ArcSwap;
 use rbitcoin_primitives::sha256::Sha256Engine;
 use rbitcoin_primitives::{
     le_u16, le_u32, le_u64, read_uleb128, schema_file_openable, write_uleb128, Fk, TableKind,
@@ -23,9 +24,10 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 const COLD_SEG_MAGIC: [u8; 4] = *b"RBCS";
 const COLD_SEG_TRAILER_MAGIC: [u8; 4] = *b"RBCF";
@@ -395,20 +397,23 @@ impl ColdSegment {
     }
 }
 
+fn unlink_and_sync_parent(path: &Path, ignore_not_found: bool) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => match path.parent() {
+            Some(parent) => fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e)),
+            None => Ok(()),
+        },
+        Err(e) if ignore_not_found && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StoreError::io(path, e)),
+    }
+}
+
 impl Drop for ColdSegment {
     fn drop(&mut self) {
         let Some(on_reclaim) = self.retire.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        let res = match std::fs::remove_file(&self.path) {
-            Ok(()) => match self.path.parent() {
-                Some(parent) => fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e)),
-                None => Ok(()),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StoreError::io(&self.path, e)),
-        };
-        if let Err(e) = res {
+        if let Err(e) = unlink_and_sync_parent(&self.path, true) {
             rbitcoin_log::warn!(
                 "cold_seg: failed to retire replaced segment seg_id={}: {e}",
                 self.seg_id
@@ -421,35 +426,8 @@ impl Drop for ColdSegment {
 }
 
 impl ColdSegment {
-    pub fn write_frames(
-        cold_dir: &Path,
-        seg_id: u32,
-        table_kind: TableKind,
-        codec: ColdCodec,
-        first_fk: u64,
-        last_fk: u64,
-        frames_in: &[(u64, Vec<u8>)],
-    ) -> Result<Self, StoreError> {
-        let mut iter = frames_in.iter();
-        Self::write_streaming(
-            cold_dir,
-            seg_id,
-            table_kind,
-            codec,
-            first_fk,
-            last_fk,
-            |buf| match iter.next() {
-                Some((fk, raw)) => {
-                    buf.clear();
-                    buf.extend_from_slice(raw);
-                    Ok(Some(*fk))
-                }
-                None => Ok(None),
-            },
-        )
-    }
-
-    pub(crate) fn write_streaming(
+    #[doc(hidden)]
+    pub fn write_streaming(
         cold_dir: &Path,
         seg_id: u32,
         table_kind: TableKind,
@@ -1909,13 +1887,7 @@ impl Drop for ColdTailFile {
         let res = if self.tail_gen == 0 {
             write_synced_tmp_rename(&self.gen0_path, &self.gen0_bare_header)
         } else if let Some(p) = path {
-            match std::fs::remove_file(&p) {
-                Ok(()) => match p.parent() {
-                    Some(parent) => fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e)),
-                    None => Ok(()),
-                },
-                Err(e) => Err(StoreError::io(&p, e)),
-            }
+            unlink_and_sync_parent(&p, false)
         } else {
             Ok(())
         };
@@ -2066,19 +2038,28 @@ pub(crate) fn open_stem_tail_body(
     TableFile::open(body_path, kind)
 }
 
+fn create_staged_tail(
+    tmp_path: &Path,
+    kind: TableKind,
+    header_len: u64,
+) -> Result<TableFile, StoreError> {
+    let _ = std::fs::remove_file(tmp_path);
+    let tmp = TableFile::create(tmp_path, kind)?;
+    tmp.set_grow_policy(GrowPolicy::Tight1MiB);
+    let pad_len = (header_len as usize).saturating_sub(FILE_HEADER_LEN);
+    if pad_len > 0 {
+        tmp.write_uncommitted(FILE_HEADER_LEN as u64, &vec![0u8; pad_len])?;
+    }
+    Ok(tmp)
+}
+
 fn create_empty_tail_file(
     final_path: &Path,
     kind: TableKind,
     header_len: u64,
 ) -> Result<TableFile, StoreError> {
     let tmp_path = final_path.with_extension("body.tmp");
-    let _ = std::fs::remove_file(&tmp_path);
-    let tmp = TableFile::create(&tmp_path, kind)?;
-    tmp.set_grow_policy(GrowPolicy::Tight1MiB);
-    let pad_len = (header_len as usize).saturating_sub(FILE_HEADER_LEN);
-    if pad_len > 0 {
-        tmp.write_uncommitted(FILE_HEADER_LEN as u64, &vec![0u8; pad_len])?;
-    }
+    let tmp = create_staged_tail(&tmp_path, kind, header_len)?;
     finalize_staged_tail(tmp, &tmp_path, final_path, kind, header_len)
 }
 
@@ -2094,13 +2075,7 @@ pub(crate) fn copy_migration_tail(
 ) -> Result<TableFile, StoreError> {
     let final_path = cold_dir.join(tail_file_name(1));
     let tmp_path = cold_dir.join(format!("{}.tmp", tail_file_name(1)));
-    let _ = std::fs::remove_file(&tmp_path);
-    let tmp = TableFile::create(&tmp_path, kind)?;
-    tmp.set_grow_policy(GrowPolicy::Tight1MiB);
-    let pad_len = (header_len as usize).saturating_sub(FILE_HEADER_LEN);
-    if pad_len > 0 {
-        tmp.write_uncommitted(FILE_HEADER_LEN as u64, &vec![0u8; pad_len])?;
-    }
+    let tmp = create_staged_tail(&tmp_path, kind, header_len)?;
     let mut dst_at = header_len;
     if src_end > src_start {
         let mut buf = vec![0u8; TAIL_COPY_CHUNK_BYTES];
@@ -2158,4 +2133,601 @@ pub fn ensure_manifest_initialized(
         manifest.write_atomic(cold_dir)?;
     }
     Ok(())
+}
+
+/// Static descriptor for a cold-capable Class A stem (`Input` or `TxStat`).
+#[derive(Clone, Copy)]
+pub(crate) struct ColdStemSpec {
+    pub table_kind: TableKind,
+    pub codec: ColdCodec,
+    pub header_len: u64,
+    pub min_target_bytes: u64,
+    pub stem_name: &'static str,
+    pub thread_name: &'static str,
+}
+
+/// Snapshot of a cold-capable Class A stem's segment catalog and active raw tail.
+pub(crate) struct ColdStemState {
+    pub(crate) cold: ColdStore,
+    pub(crate) tail: Arc<ColdTailFile>,
+    pub(crate) tail_first_fk: u64,
+    pub(crate) tail_raw_base_off: u64,
+}
+
+impl ColdStemState {
+    /// Open and validate `<stem>.cold/` and the active tail body, then sweep orphans.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open<T>(
+        cold_dir: PathBuf,
+        body_path: PathBuf,
+        spec: ColdStemSpec,
+        create_missing_gen0: bool,
+        mut raw_base_for_fk: impl FnMut(u64) -> Result<u64, StoreError>,
+        mut validate_cold: impl FnMut(&ColdStore) -> Result<(), StoreError>,
+        validate_tail: impl FnOnce(u32, u64, u64, u64) -> Result<T, StoreError>,
+    ) -> Result<(Self, T), StoreError> {
+        let cold = ColdStore::open_unreclaimed(
+            cold_dir.clone(),
+            &body_path,
+            spec.table_kind,
+            spec.codec,
+            spec.header_len,
+            DEFAULT_FRAME_CACHE_CAP,
+            DEFAULT_OPEN_FD_CAP,
+            &mut raw_base_for_fk,
+        )?;
+        validate_cold(&cold)?;
+        let tail_gen = cold.manifest.tail_gen;
+        let tail_first_fk = cold.manifest.tail_first_fk;
+        let tail_raw_base_off = cold.manifest.tail_raw_base_off;
+        if tail_raw_base_off != raw_base_for_fk(tail_first_fk)? {
+            return Err(StoreError::Corrupt("cold manifest raw base mismatch"));
+        }
+        let body = open_stem_tail_body(
+            &cold_dir,
+            &body_path,
+            spec.table_kind,
+            tail_gen,
+            spec.header_len,
+            create_missing_gen0 && tail_gen == 0,
+        )?;
+        let metric = validate_tail(
+            tail_gen,
+            tail_first_fk,
+            tail_raw_base_off,
+            body.logical_len(),
+        )?;
+        cold.sync_and_sweep_orphans()?;
+        let tail = Arc::new(ColdTailFile::new(
+            body,
+            tail_gen,
+            body_path,
+            encode_reclaimed_gen0_stub(spec.table_kind),
+        ));
+        Ok((
+            Self {
+                cold,
+                tail,
+                tail_first_fk,
+                tail_raw_base_off,
+            },
+            metric,
+        ))
+    }
+}
+
+/// Metadata for one frozen `ColdSeg::Raw` segment awaiting background zstd seal.
+pub(crate) struct RawSegInfo {
+    pub seg_id: u32,
+    pub first_fk: u64,
+    pub last_fk: u64,
+    pub raw_base_off: u64,
+    pub tail: Arc<ColdTailFile>,
+}
+
+/// Output of rotating an active tail to `ColdSeg::Raw`, ready for background sealing.
+pub(crate) struct RolledRawTail {
+    pub cold_dir: PathBuf,
+    pub raw: RawSegInfo,
+    pub end_off: u64,
+    pub target_bytes: u64,
+}
+
+struct RetryBackoff(Mutex<Option<Instant>>);
+
+impl RetryBackoff {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+    fn arm(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
+    }
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    fn is_active(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| Instant::now() < until)
+    }
+}
+
+/// Shared lifecycle controller for cold-capable Class A stems (`Input`, `TxStat`).
+pub(crate) struct ColdStemController {
+    state: ArcSwap<ColdStemState>,
+    body_path: PathBuf,
+    spec: ColdStemSpec,
+    seg_target_raw_bytes: AtomicU64,
+    has_unsealed_raw: AtomicBool,
+    seal_ready: Arc<AtomicBool>,
+    pending_seal: Mutex<Option<PendingSeal<SealedRawBatch>>>,
+    seal_backoff: RetryBackoff,
+    roll_backoff: RetryBackoff,
+    #[cfg(debug_assertions)]
+    seal_spawn_count: AtomicU64,
+    on_reclaim: Mutex<RetireCallback>,
+}
+
+impl ColdStemController {
+    pub(crate) fn new(initial: ColdStemState, body_path: PathBuf, spec: ColdStemSpec) -> Self {
+        let has_raw = initial.cold.unsealed_raw_count() > 0;
+        Self {
+            state: ArcSwap::from_pointee(initial),
+            body_path,
+            spec,
+            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
+            has_unsealed_raw: AtomicBool::new(has_raw),
+            seal_ready: Arc::new(AtomicBool::new(false)),
+            pending_seal: Mutex::new(None),
+            seal_backoff: RetryBackoff::new(),
+            roll_backoff: RetryBackoff::new(),
+            #[cfg(debug_assertions)]
+            seal_spawn_count: AtomicU64::new(0),
+            on_reclaim: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn create_empty(
+        cold_dir: PathBuf,
+        body_path: PathBuf,
+        body: TableFile,
+        spec: ColdStemSpec,
+    ) -> Self {
+        let cold = ColdStore::empty(cold_dir, spec.table_kind, spec.header_len);
+        let tail = Arc::new(ColdTailFile::new(
+            body,
+            0,
+            body_path.clone(),
+            encode_reclaimed_gen0_stub(spec.table_kind),
+        ));
+        Self::new(
+            ColdStemState {
+                cold,
+                tail,
+                tail_first_fk: 1,
+                tail_raw_base_off: spec.header_len,
+            },
+            body_path,
+            spec,
+        )
+    }
+
+    pub(crate) fn load(&self) -> arc_swap::Guard<Arc<ColdStemState>> {
+        self.state.load()
+    }
+
+    pub(crate) fn store_cold(&self, st: &ColdStemState, next_cold: ColdStore) {
+        self.has_unsealed_raw
+            .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
+        self.state.store(Arc::new(ColdStemState {
+            cold: next_cold,
+            tail: Arc::clone(&st.tail),
+            tail_first_fk: st.tail_first_fk,
+            tail_raw_base_off: st.tail_raw_base_off,
+        }));
+    }
+
+    pub(crate) fn active_tail(&self) -> Arc<ColdTailFile> {
+        Arc::clone(&self.state.load().tail)
+    }
+
+    pub(crate) fn cold_end(&self) -> u64 {
+        self.state.load().cold.cold_end()
+    }
+
+    pub(crate) fn cold_segment_count(&self) -> usize {
+        self.state.load().cold.segments.len()
+    }
+
+    pub(crate) fn tail_gen(&self) -> u32 {
+        self.state.load().tail.tail_gen()
+    }
+
+    pub(crate) fn tail_first_fk(&self) -> u64 {
+        self.state.load().tail_first_fk
+    }
+
+    pub(crate) fn target_bytes(&self) -> u64 {
+        self.seg_target_raw_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_cold_seg_target_bytes(&self, bytes: u64) {
+        self.seg_target_raw_bytes
+            .store(bytes.max(self.spec.min_target_bytes), Ordering::Relaxed);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn seal_spawn_count_for_test(&self) -> u64 {
+        self.seal_spawn_count.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_on_reclaim(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_reclaim.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    pub(crate) fn reclaim_cb(&self) -> RetireCallback {
+        self.on_reclaim
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn tail_payload_bytes(&self) -> u64 {
+        self.state
+            .load()
+            .tail
+            .file()
+            .logical_len()
+            .saturating_sub(self.spec.header_len)
+    }
+
+    pub(crate) fn can_retry_unsealed_raw(&self) -> bool {
+        self.has_unsealed_raw.load(Ordering::Acquire)
+            && !self.has_pending_seal()
+            && !self.seal_backoff.is_active()
+    }
+
+    pub(crate) fn needs_roll(&self) -> bool {
+        self.tail_payload_bytes() >= self.target_bytes()
+    }
+
+    pub(crate) fn needs_runtime_roll_with(&self, eligible: bool) -> bool {
+        eligible && self.needs_roll() && !self.roll_backoff.is_active()
+    }
+
+    pub(crate) fn needs_cold_work_with(&self, eligible: bool) -> bool {
+        self.seal_ready.load(Ordering::Acquire)
+            || self.needs_runtime_roll_with(eligible)
+            || self.can_retry_unsealed_raw()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn clear_seal_backoff_for_test(&self) {
+        self.seal_backoff.clear();
+        self.roll_backoff.clear();
+    }
+
+    pub(crate) fn unsealed_raw_count(&self) -> usize {
+        self.state.load().cold.unsealed_raw_count()
+    }
+
+    pub(crate) fn has_pending_seal(&self) -> bool {
+        self.pending_seal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn oldest_raw(&self) -> Option<(PathBuf, RawSegInfo, u64)> {
+        let st = self.state.load();
+        let raw = st.cold.segments.iter().find_map(|s| match s {
+            ColdSeg::Raw {
+                seg_id,
+                first_fk,
+                last_fk,
+                raw_base_off,
+                tail,
+            } => Some(RawSegInfo {
+                seg_id: *seg_id,
+                first_fk: *first_fk,
+                last_fk: *last_fk,
+                raw_base_off: *raw_base_off,
+                tail: Arc::clone(tail),
+            }),
+            ColdSeg::Sealed(_) => None,
+        })?;
+        Some((st.cold.cold_dir.clone(), raw, self.target_bytes()))
+    }
+
+    pub(crate) fn seal_unsealed_raw_segments(
+        &self,
+        allow_gen0_retire: bool,
+        mut seal_one: impl FnMut(&Path, &RawSegInfo, u64) -> Result<SealedRawBatch, StoreError>,
+    ) -> Result<(), StoreError> {
+        loop {
+            let st = self.state.load();
+            let Some((_, raw, target)) = self.oldest_raw() else {
+                self.has_unsealed_raw.store(false, Ordering::Release);
+                return Ok(());
+            };
+            let batch = match seal_one(&st.cold.cold_dir, &raw, target) {
+                Ok(b) => b,
+                Err(e @ StoreError::Io { .. }) => {
+                    self.seal_backoff.arm();
+                    self.has_unsealed_raw.store(true, Ordering::Release);
+                    rbitcoin_log::warn!(
+                        "cold_seg: {} open recovery seal deferred (segment stays Raw for retry): {e}",
+                        self.spec.stem_name
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            match st
+                .cold
+                .publish_sealed_raw(batch, allow_gen0_retire, self.reclaim_cb())?
+            {
+                PublishSealedOutcome::Published { cold } => self.store_cold(&st, cold),
+                PublishSealedOutcome::Deferred(e) => {
+                    self.seal_backoff.arm();
+                    self.has_unsealed_raw.store(true, Ordering::Release);
+                    rbitcoin_log::warn!(
+                        "cold_seg: {} open recovery staging deferred (segment stays Raw for retry): {e}",
+                        self.spec.stem_name
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn try_finish_pending_seal(
+        &self,
+        quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
+        around_publish: impl FnOnce(
+            &mut dyn FnMut() -> Result<(), StoreError>,
+        ) -> Result<bool, StoreError>,
+    ) -> Result<SealOutcome, StoreError> {
+        if !self.seal_ready.load(Ordering::Acquire) {
+            return Ok(SealOutcome::Idle);
+        }
+        self.wait_and_finish_seal(quiescent, around_publish)
+    }
+
+    pub(crate) fn wait_and_finish_seal(
+        &self,
+        quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
+        around_publish: impl FnOnce(
+            &mut dyn FnMut() -> Result<(), StoreError>,
+        ) -> Result<bool, StoreError>,
+    ) -> Result<SealOutcome, StoreError> {
+        let mut pending = {
+            let mut slot = self.pending_seal.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = slot.take() else {
+                self.seal_ready.store(false, Ordering::Release);
+                return Ok(SealOutcome::Idle);
+            };
+            self.seal_ready.store(false, Ordering::Release);
+            p
+        };
+        let batch = match pending.join() {
+            Ok(batch) => batch,
+            Err(e) => {
+                self.seal_backoff.arm();
+                rbitcoin_log::warn!(
+                    "cold_seg: {} background seal failed (segment stays Raw for retry): {e}",
+                    self.spec.stem_name
+                );
+                return Ok(SealOutcome::Failed);
+            }
+        };
+        let mut batch = Some(batch);
+        let mut around = Some(around_publish);
+        let mut stale = false;
+        let mut deferred = false;
+        let mut publish = || -> Result<(), StoreError> {
+            let wrap = around
+                .take()
+                .ok_or(StoreError::Corrupt("cold seal publish already ran"))?;
+            let mut do_publish = || -> Result<(), StoreError> {
+                let b = batch
+                    .take()
+                    .ok_or(StoreError::Corrupt("cold seal batch already published"))?;
+                let st = self.state.load();
+                match st.cold.publish_sealed_raw(b, true, self.reclaim_cb())? {
+                    PublishSealedOutcome::Published { cold } => self.store_cold(&st, cold),
+                    PublishSealedOutcome::Deferred(e) => {
+                        deferred = true;
+                        rbitcoin_log::warn!(
+                            "cold_seg: {} seal staging deferred before publish (segment stays Raw for retry): {e}",
+                            self.spec.stem_name
+                        );
+                    }
+                }
+                Ok(())
+            };
+            stale = wrap(&mut do_publish)?;
+            Ok(())
+        };
+        quiescent(&mut publish)?;
+        if deferred {
+            self.seal_backoff.arm();
+            return Ok(SealOutcome::Failed);
+        }
+        self.seal_backoff.clear();
+        if stale {
+            rbitcoin_log::info!(
+                "cold_seg: {} raw tail stamped during seal; resealing",
+                self.spec.stem_name
+            );
+            return Ok(SealOutcome::Stale);
+        }
+        Ok(SealOutcome::Published)
+    }
+
+    pub(crate) fn roll_tail_quiescent(
+        &self,
+        cur: u64,
+        synced_through: u64,
+        min_roll_fk: u64,
+        raw_bounds: impl FnOnce(&ColdStemState) -> Result<(u64, u64), StoreError>,
+        validate_before_roll: impl FnOnce(u64, u64, u64) -> Result<(), StoreError>,
+    ) -> Result<Option<RolledRawTail>, StoreError> {
+        let st = self.state.load();
+        let target = self.target_bytes();
+        if cur < st.tail_first_fk
+            || cur < min_roll_fk
+            || st
+                .tail
+                .file()
+                .logical_len()
+                .saturating_sub(self.spec.header_len)
+                < target
+        {
+            return Ok(None);
+        }
+        if cur > synced_through {
+            return Err(StoreError::Corrupt(
+                "cold roll count exceeds class_a.synced",
+            ));
+        }
+        let old_tail = Arc::clone(&st.tail);
+        let old_first = st.tail_first_fk;
+        let (old_raw_base, new_raw_base) = raw_bounds(&st)?;
+        validate_before_roll(old_first, old_raw_base, new_raw_base)?;
+        let (next_cold, next_tail, seg_id) = match st.cold.roll_tail_to_raw(
+            Arc::clone(&old_tail),
+            old_first,
+            old_raw_base,
+            cur,
+            new_raw_base,
+            self.spec.header_len,
+            self.body_path.clone(),
+        )? {
+            RollTailOutcome::Rolled { cold, tail, seg_id } => (cold, tail, seg_id),
+            RollTailOutcome::Deferred(e) => {
+                self.roll_backoff.arm();
+                rbitcoin_log::warn!(
+                    "cold_seg: {} tail roll deferred before publish (active tail intact): {e}",
+                    self.spec.stem_name
+                );
+                return Ok(None);
+            }
+        };
+        self.roll_backoff.clear();
+        self.has_unsealed_raw.store(true, Ordering::Release);
+        let cold_dir = next_cold.cold_dir.clone();
+        self.state.store(Arc::new(ColdStemState {
+            cold: next_cold,
+            tail: next_tail,
+            tail_first_fk: cur + 1,
+            tail_raw_base_off: new_raw_base,
+        }));
+        Ok(Some(RolledRawTail {
+            cold_dir,
+            raw: RawSegInfo {
+                seg_id,
+                first_fk: old_first,
+                last_fk: cur,
+                raw_base_off: old_raw_base,
+                tail: old_tail,
+            },
+            end_off: new_raw_base,
+            target_bytes: target,
+        }))
+    }
+
+    pub(crate) fn spawn_seal_best_effort(
+        &self,
+        work: impl FnOnce() -> Result<SealedRawBatch, StoreError> + Send + 'static,
+    ) -> bool {
+        let ready = Arc::clone(&self.seal_ready);
+        #[cfg(debug_assertions)]
+        self.seal_spawn_count.fetch_add(1, Ordering::AcqRel);
+        match PendingSeal::spawn(self.spec.thread_name, ready, work) {
+            Ok(seal) => {
+                *self.pending_seal.lock().unwrap_or_else(|e| e.into_inner()) = Some(seal);
+                true
+            }
+            Err(e) => {
+                self.seal_backoff.arm();
+                rbitcoin_log::warn!(
+                    "cold_seg: {} seal thread spawn failed (segment stays Raw for retry): {e}",
+                    self.spec.stem_name
+                );
+                false
+            }
+        }
+    }
+
+    pub(crate) fn retry_unsealed_raw_seal<F>(
+        &self,
+        respect_backoff: bool,
+        prepare: impl FnOnce(PathBuf, RawSegInfo, u64) -> Result<F, StoreError>,
+    ) -> bool
+    where
+        F: FnOnce() -> Result<SealedRawBatch, StoreError> + Send + 'static,
+    {
+        if self.has_pending_seal() || (respect_backoff && self.seal_backoff.is_active()) {
+            return false;
+        }
+        let Some((cold_dir, raw, target)) = self.oldest_raw() else {
+            return false;
+        };
+        match prepare(cold_dir, raw, target) {
+            Ok(work) => self.spawn_seal_best_effort(work),
+            Err(e) => {
+                self.seal_backoff.arm();
+                rbitcoin_log::warn!(
+                    "cold_seg: {} retry seal prep failed: {e}",
+                    self.spec.stem_name
+                );
+                false
+            }
+        }
+    }
+
+    pub(crate) fn publish_migrated(
+        &self,
+        sealed: Vec<Arc<ColdSegment>>,
+        tail_file: TableFile,
+        tail_first_fk: u64,
+        tail_raw_base_off: u64,
+    ) -> Result<(), StoreError> {
+        let st = self.state.load();
+        let (next_cold, next_tail) = st.cold.publish_migrated(
+            sealed,
+            tail_file,
+            tail_first_fk,
+            tail_raw_base_off,
+            self.body_path.clone(),
+        )?;
+        self.state.store(Arc::new(ColdStemState {
+            cold: next_cold,
+            tail: next_tail,
+            tail_first_fk,
+            tail_raw_base_off,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn needs_gen0_reclaim(&self) -> Result<bool, StoreError> {
+        let st = self.state.load();
+        needs_gen0_reclaim(
+            &self.body_path,
+            self.spec.table_kind,
+            st.cold.references_gen0(),
+        )
+    }
+
+    pub(crate) fn reclaim_legacy_gen0(&self) -> Result<(), StoreError> {
+        let st = self.state.load();
+        reclaim_gen0_if_needed(
+            &self.body_path,
+            self.spec.table_kind,
+            st.cold.references_gen0(),
+        )
+    }
 }

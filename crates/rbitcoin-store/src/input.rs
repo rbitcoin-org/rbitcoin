@@ -6,23 +6,18 @@
 //! window after the first.
 
 use crate::cold_seg::{
-    copy_migration_tail, default_seg_target_raw_bytes, encode_input_row_into,
-    encode_reclaimed_gen0_stub, ensure_manifest_initialized, needs_gen0_reclaim,
-    open_stem_tail_body, reclaim_gen0_if_needed, ColdCodec, ColdSeg, ColdSegment, ColdStore,
-    ColdTailFile, PendingSeal, PublishSealedOutcome, RetireCallback, RollTailOutcome, SealOutcome,
-    SealedRawBatch, COLD_FRAME_TARGET_BYTES, COLD_SEAL_RETRY_BACKOFF, DEFAULT_FRAME_CACHE_CAP,
-    DEFAULT_OPEN_FD_CAP,
+    copy_migration_tail, encode_input_row_into, ensure_manifest_initialized, ColdCodec, ColdSeg,
+    ColdSegment, ColdStemController, ColdStemSpec, ColdStemState, ColdTailFile, RolledRawTail,
+    SealOutcome, SealedRawBatch, COLD_FRAME_TARGET_BYTES,
 };
 use crate::delta_loc::{checkpoint_prefix, loc_window, LOC_WINDOW};
 use crate::error::StoreError;
 use crate::file::{handle_pread_all, TableFile, FILE_HEADER_LEN};
-use arc_swap::ArcSwap;
 use rbitcoin_primitives::{le_u64, DisjointBits, Fk, TableKind};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, RwLock};
 
 #[doc(hidden)]
 pub const LOC_SLOT: u64 = 2;
@@ -87,46 +82,25 @@ impl InputEdge {
     }
 }
 
-pub(crate) struct InputSealJob {
-    cold_dir: PathBuf,
-    loc_path: PathBuf,
-    off_path: PathBuf,
-    seg_id: u32,
-    first_fk: u64,
-    last_fk: u64,
-    start_off: u64,
-    end_off: u64,
-    raw_tail: Arc<ColdTailFile>,
-    max_chunk_raw_bytes: u64,
-}
-
-pub(crate) struct InputBodyState {
-    pub(crate) cold: ColdStore,
-    pub(crate) tail: Arc<ColdTailFile>,
-    pub(crate) tail_first_fk: u64,
-    pub(crate) tail_raw_base_off: u64,
-}
+const INPUT_COLD_SPEC: ColdStemSpec = ColdStemSpec {
+    table_kind: TableKind::Input,
+    codec: ColdCodec::InputDeltaV1,
+    header_len: FILE_HEADER_LEN as u64,
+    min_target_bytes: REC_LEN,
+    stem_name: "input",
+    thread_name: "input-cold-seal",
+};
 
 pub struct Input {
     pub loc: TableFile,
     pub off: TableFile,
-    state: ArcSwap<InputBodyState>,
+    pub(crate) cold: ColdStemController,
     /// Virtual body file offset at the start of window `w + 1` (after create `1024*(w+1)`).
     pub checkpoints: RwLock<Vec<u64>>,
     pub count: AtomicU64,
     pub body_end: AtomicU64,
-    dir: PathBuf,
-    seg_target_raw_bytes: AtomicU64,
     defer_trim: AtomicBool,
     min_roll_fk: AtomicU64,
-    has_unsealed_raw: AtomicBool,
-    seal_ready: Arc<AtomicBool>,
-    pending_seal: Mutex<Option<PendingSeal<SealedRawBatch>>>,
-    seal_backoff_until: Mutex<Option<Instant>>,
-    roll_backoff_until: Mutex<Option<Instant>>,
-    #[cfg(debug_assertions)]
-    seal_spawn_count: AtomicU64,
-    on_reclaim: Mutex<RetireCallback>,
 }
 
 fn body_end_for_count_raw(
@@ -674,7 +648,7 @@ impl Input {
     pub fn flush(&self) -> Result<(), StoreError> {
         self.loc.flush()?;
         self.off.flush()?;
-        self.state.load().tail.file().flush()?;
+        self.cold.load().tail.file().flush()?;
         Ok(())
     }
 
@@ -686,7 +660,7 @@ impl Input {
         if self.off.pending_sync() {
             return true;
         }
-        self.state.load().tail.file().pending_sync()
+        self.cold.load().tail.file().pending_sync()
     }
 
     #[doc(hidden)]
@@ -706,41 +680,17 @@ impl Input {
         off.set_grow_tight(true);
         let body_path = Self::body_path(dir);
         let body = TableFile::create(&body_path, TableKind::Input)?;
-        let cold = ColdStore::empty(
-            Self::cold_dir(dir),
-            TableKind::Input,
-            FILE_HEADER_LEN as u64,
-        );
-        let tail = Arc::new(ColdTailFile::new(
-            body,
-            0,
-            body_path,
-            encode_reclaimed_gen0_stub(TableKind::Input),
-        ));
+        let cold =
+            ColdStemController::create_empty(Self::cold_dir(dir), body_path, body, INPUT_COLD_SPEC);
         Ok(Self {
             loc,
             off,
-            state: ArcSwap::from_pointee(InputBodyState {
-                cold,
-                tail,
-                tail_first_fk: 1,
-                tail_raw_base_off: FILE_HEADER_LEN as u64,
-            }),
+            cold,
             checkpoints: RwLock::new(Vec::new()),
             count: AtomicU64::new(0),
             body_end: AtomicU64::new(FILE_HEADER_LEN as u64),
-            dir: dir.to_path_buf(),
-            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
             defer_trim: AtomicBool::new(false),
             min_roll_fk: AtomicU64::new(0),
-            has_unsealed_raw: AtomicBool::new(false),
-            seal_ready: Arc::new(AtomicBool::new(false)),
-            pending_seal: Mutex::new(None),
-            seal_backoff_until: Mutex::new(None),
-            roll_backoff_until: Mutex::new(None),
-            #[cfg(debug_assertions)]
-            seal_spawn_count: AtomicU64::new(0),
-            on_reclaim: Mutex::new(None),
         })
     }
 
@@ -782,126 +732,72 @@ impl Input {
                 checkpoints[i] = le_u64!(row, 0);
             }
         }
-        let (body_state, virtual_body_end) =
-            Self::open_cold_and_tail(dir, &loc, &checkpoints, count)?;
-        let has_raw = body_state.cold.unsealed_raw_count() > 0;
-        let opened = Self {
-            loc,
-            off,
-            state: ArcSwap::from_pointee(body_state),
-            checkpoints: RwLock::new(checkpoints),
-            count: AtomicU64::new(full),
-            body_end: AtomicU64::new(virtual_body_end),
-            dir: dir.to_path_buf(),
-            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
-            defer_trim: AtomicBool::new(defer_tail_trim),
-            min_roll_fk: AtomicU64::new(0),
-            has_unsealed_raw: AtomicBool::new(has_raw),
-            seal_ready: Arc::new(AtomicBool::new(false)),
-            pending_seal: Mutex::new(None),
-            seal_backoff_until: Mutex::new(None),
-            roll_backoff_until: Mutex::new(None),
-            #[cfg(debug_assertions)]
-            seal_spawn_count: AtomicU64::new(0),
-            on_reclaim: Mutex::new(None),
-        };
-        opened.apply_open_tail_trim(full, count, n_win, defer_tail_trim)?;
-        opened.seal_unsealed_raw_segments(reclaim_gen0)?;
-        if reclaim_gen0 {
-            opened.reclaim_legacy_gen0()?;
-        }
-        Ok(opened)
-    }
-
-    fn open_cold_and_tail(
-        dir: &Path,
-        loc: &TableFile,
-        checkpoints: &[u64],
-        count: u64,
-    ) -> Result<(InputBodyState, u64), StoreError> {
-        let body_path = Self::body_path(dir);
-        let cold_dir = Self::cold_dir(dir);
-        let cold = ColdStore::open_unreclaimed(
-            cold_dir.clone(),
-            &body_path,
-            TableKind::Input,
-            ColdCodec::InputDeltaV1,
-            FILE_HEADER_LEN as u64,
-            DEFAULT_FRAME_CACHE_CAP,
-            DEFAULT_OPEN_FD_CAP,
+        let (body_state, virtual_body_end) = ColdStemState::open(
+            Self::cold_dir(dir),
+            Self::body_path(dir),
+            INPUT_COLD_SPEC,
+            false,
             |first_fk| {
                 if first_fk - 1 > count {
                     return Err(StoreError::Corrupt(
                         "input locator/checkpoints shorter than cold catalog",
                     ));
                 }
-                body_end_for_count_raw(loc, checkpoints, first_fk - 1)
+                body_end_for_count_raw(&loc, &checkpoints, first_fk - 1)
+            },
+            |cold| {
+                if cold.cold_end() > count || cold.manifest.tail_first_fk.saturating_sub(1) > count
+                {
+                    return Err(StoreError::Corrupt(
+                        "input locator/checkpoints shorter than cold catalog",
+                    ));
+                }
+                for seg in &cold.segments {
+                    if let ColdSeg::Raw {
+                        first_fk,
+                        last_fk,
+                        raw_base_off,
+                        tail,
+                        ..
+                    } = seg
+                    {
+                        validate_raw_input_segment(
+                            &loc,
+                            &checkpoints,
+                            *first_fk,
+                            *last_fk,
+                            *raw_base_off,
+                            tail.file(),
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+            |_, _, tail_raw_base_off, body_len| {
+                if !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
+                    return Err(StoreError::Corrupt("invariant: input.body size"));
+                }
+                tail_raw_base_off
+                    .checked_add(body_len - FILE_HEADER_LEN as u64)
+                    .ok_or(StoreError::Corrupt("input virtual body_end overflow"))
             },
         )?;
-        let cold_end = cold.cold_end();
-        if cold_end > count || cold.manifest.tail_first_fk.saturating_sub(1) > count {
-            return Err(StoreError::Corrupt(
-                "input locator/checkpoints shorter than cold catalog",
-            ));
+        let opened = Self {
+            loc,
+            off,
+            cold: ColdStemController::new(body_state, Self::body_path(dir), INPUT_COLD_SPEC),
+            checkpoints: RwLock::new(checkpoints),
+            count: AtomicU64::new(full),
+            body_end: AtomicU64::new(virtual_body_end),
+            defer_trim: AtomicBool::new(defer_tail_trim),
+            min_roll_fk: AtomicU64::new(0),
+        };
+        opened.apply_open_tail_trim(full, count, n_win, defer_tail_trim)?;
+        opened.seal_unsealed_raw_segments(reclaim_gen0)?;
+        if reclaim_gen0 {
+            opened.cold.reclaim_legacy_gen0()?;
         }
-        for seg in &cold.segments {
-            if let ColdSeg::Raw {
-                first_fk,
-                last_fk,
-                raw_base_off,
-                tail,
-                ..
-            } = seg
-            {
-                validate_raw_input_segment(
-                    loc,
-                    checkpoints,
-                    *first_fk,
-                    *last_fk,
-                    *raw_base_off,
-                    tail.file(),
-                )?;
-            }
-        }
-        let tail_gen = cold.manifest.tail_gen;
-        let tail_first_fk = cold.manifest.tail_first_fk;
-        let tail_raw_base_off = cold.manifest.tail_raw_base_off;
-        let expected_raw_base = body_end_for_count_raw(loc, checkpoints, tail_first_fk - 1)?;
-        if tail_raw_base_off != expected_raw_base {
-            return Err(StoreError::Corrupt("input cold manifest raw base mismatch"));
-        }
-        let body = open_stem_tail_body(
-            &cold_dir,
-            &body_path,
-            TableKind::Input,
-            tail_gen,
-            FILE_HEADER_LEN as u64,
-            false,
-        )?;
-        let body_len = body.logical_len();
-        // `TableFile::open` already lifts a logical length below the header.
-        if !(body_len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
-            return Err(StoreError::Corrupt("invariant: input.body size"));
-        }
-        let virtual_body_end = tail_raw_base_off
-            .checked_add(body_len - FILE_HEADER_LEN as u64)
-            .ok_or(StoreError::Corrupt("input virtual body_end overflow"))?;
-        cold.sync_and_sweep_orphans()?;
-        let tail = Arc::new(ColdTailFile::new(
-            body,
-            tail_gen,
-            body_path,
-            encode_reclaimed_gen0_stub(TableKind::Input),
-        ));
-        Ok((
-            InputBodyState {
-                cold,
-                tail,
-                tail_first_fk,
-                tail_raw_base_off,
-            },
-            virtual_body_end,
-        ))
+        Ok(opened)
     }
 
     fn apply_open_tail_trim(
@@ -943,149 +839,58 @@ impl Input {
     }
 
     fn seal_unsealed_raw_segments(&self, allow_gen0_retire: bool) -> Result<(), StoreError> {
-        loop {
-            let st = self.state.load();
-            let raw_job = st.cold.segments.iter().find_map(|s| match s {
-                ColdSeg::Raw {
-                    seg_id,
-                    first_fk,
-                    last_fk,
-                    raw_base_off,
-                    tail,
-                } => Some((
-                    *seg_id,
-                    *first_fk,
-                    *last_fk,
-                    *raw_base_off,
-                    Arc::clone(tail),
-                )),
-                ColdSeg::Sealed(_) => None,
-            });
-            let Some((seg_id, first_fk, last_fk, start_off, raw_tail)) = raw_job else {
-                self.has_unsealed_raw.store(false, Ordering::Release);
-                return Ok(());
-            };
-            let end_off = raw_segment_expected_end(start_off, raw_tail.file())?;
-            let batch = match seal_input_chunks_from_file(
-                &st.cold.cold_dir,
-                self.loc.path(),
-                self.off.path(),
-                seg_id,
-                first_fk,
-                last_fk,
-                start_off,
-                end_off,
-                raw_tail.file(),
-                FILE_HEADER_LEN as u64,
-                self.seg_target_raw_bytes.load(Ordering::Relaxed),
-            ) {
-                Ok(b) => b,
-                Err(e @ StoreError::Io { .. }) => {
-                    // Validated Raw segments remain readable; keep them Raw on
-                    // open-time capacity/IO errors so the store can still open
-                    // and retry compression once space is available.
-                    *self
-                        .seal_backoff_until
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                    self.has_unsealed_raw.store(true, Ordering::Release);
-                    rbitcoin_log::warn!(
-                        "cold_seg: input open recovery seal deferred (segment stays Raw for retry): {e}"
-                    );
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
-            };
-            let next_cold = match st.cold.publish_sealed_raw(
-                batch,
-                allow_gen0_retire,
-                self.reclaim_cb(),
-            )? {
-                PublishSealedOutcome::Published { cold } => cold,
-                PublishSealedOutcome::Deferred(e) => {
-                    *self
-                        .seal_backoff_until
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                    self.has_unsealed_raw.store(true, Ordering::Release);
-                    rbitcoin_log::warn!(
-                            "cold_seg: input open recovery staging deferred (segment stays Raw for retry): {e}"
-                        );
-                    return Ok(());
-                }
-            };
-            self.has_unsealed_raw
-                .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
-            self.state.store(Arc::new(InputBodyState {
-                cold: next_cold,
-                tail: Arc::clone(&st.tail),
-                tail_first_fk: st.tail_first_fk,
-                tail_raw_base_off: st.tail_raw_base_off,
-            }));
-        }
+        self.cold
+            .seal_unsealed_raw_segments(allow_gen0_retire, |cold_dir, raw, target| {
+                let end_off = raw_segment_expected_end(raw.raw_base_off, raw.tail.file())?;
+                seal_input_chunks_from_file(
+                    cold_dir,
+                    self.loc.path(),
+                    self.off.path(),
+                    raw.seg_id,
+                    raw.first_fk,
+                    raw.last_fk,
+                    raw.raw_base_off,
+                    end_off,
+                    raw.tail.file(),
+                    FILE_HEADER_LEN as u64,
+                    target,
+                )
+            })
     }
 
     #[doc(hidden)]
     pub fn active_tail(&self) -> Arc<ColdTailFile> {
-        Arc::clone(&self.state.load().tail)
+        self.cold.active_tail()
     }
-
-    pub(crate) fn body_state(&self) -> arc_swap::Guard<Arc<InputBodyState>> {
-        self.state.load()
-    }
-
     #[doc(hidden)]
     pub fn cold_end(&self) -> u64 {
-        self.state.load().cold.cold_end()
+        self.cold.cold_end()
     }
-
     #[doc(hidden)]
     pub fn cold_segment_count(&self) -> usize {
-        self.state.load().cold.segments.len()
+        self.cold.cold_segment_count()
     }
-
     #[doc(hidden)]
     pub fn tail_gen(&self) -> u32 {
-        self.state.load().tail.tail_gen()
+        self.cold.tail_gen()
     }
-
     #[doc(hidden)]
     pub fn tail_first_fk(&self) -> u64 {
-        self.state.load().tail_first_fk
+        self.cold.tail_first_fk()
     }
-
     #[doc(hidden)]
     pub fn set_cold_seg_target_bytes(&self, bytes: u64) {
-        self.seg_target_raw_bytes
-            .store(bytes.max(REC_LEN), Ordering::Relaxed);
+        self.cold.set_cold_seg_target_bytes(bytes);
     }
-
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn seal_spawn_count_for_test(&self) -> u64 {
-        self.seal_spawn_count.load(Ordering::Acquire)
+        self.cold.seal_spawn_count_for_test()
     }
-
-    pub(crate) fn set_on_reclaim(&self, cb: Arc<dyn Fn() + Send + Sync>) {
-        *self.on_reclaim.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
-    }
-
-    fn reclaim_cb(&self) -> RetireCallback {
-        self.on_reclaim
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn tail_payload_bytes(&self) -> u64 {
-        self.state
-            .load()
-            .tail
-            .file()
-            .logical_len()
-            .saturating_sub(FILE_HEADER_LEN as u64)
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn clear_seal_backoff_for_test(&self) {
+        self.cold.clear_seal_backoff_for_test();
     }
 
     pub(crate) fn arm_unverified_open_window(&self, has_seqsigwit: bool) {
@@ -1100,70 +905,19 @@ impl Input {
         }
     }
 
-    fn in_seal_backoff(&self) -> bool {
-        self.seal_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|until| Instant::now() < until)
-    }
-
-    fn in_roll_backoff(&self) -> bool {
-        self.roll_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|until| Instant::now() < until)
-    }
-
-    pub(crate) fn can_retry_unsealed_raw(&self) -> bool {
-        self.has_unsealed_raw.load(Ordering::Acquire)
-            && !self.has_pending_seal()
-            && !self.in_seal_backoff()
-    }
-
-    pub(crate) fn needs_runtime_roll(&self) -> bool {
-        self.needs_roll() && !self.in_roll_backoff()
-    }
-
-    pub(crate) fn needs_cold_work(&self) -> bool {
-        self.seal_ready.load(Ordering::Acquire)
-            || self.needs_runtime_roll()
-            || self.can_retry_unsealed_raw()
+    pub(crate) fn roll_eligible(&self) -> bool {
+        self.count() >= self.min_roll_fk.load(Ordering::Acquire)
     }
 
     pub(crate) fn needs_roll(&self) -> bool {
-        self.count() >= self.min_roll_fk.load(Ordering::Acquire)
-            && self.tail_payload_bytes() >= self.seg_target_raw_bytes.load(Ordering::Relaxed)
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn clear_seal_backoff_for_test(&self) {
-        *self
-            .seal_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        *self
-            .roll_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    pub(crate) fn unsealed_raw_count(&self) -> usize {
-        self.state.load().cold.unsealed_raw_count()
-    }
-
-    pub(crate) fn has_pending_seal(&self) -> bool {
-        self.pending_seal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        self.roll_eligible() && self.cold.needs_roll()
     }
 
     /// Validate every complete 1,024-row `input.off` checkpoint window inside
     /// the active tail (`tail_first_fk..=cp_end`) in bounded 64 KiB scans
     /// (called on open before any deferred tail trim or migration threshold check).
     pub(crate) fn validate_tail_checkpoints_on_open(&self) -> Result<(), StoreError> {
-        let st = self.state.load();
+        let st = self.cold.load();
         let cur = self.count();
         let cp_end = (cur / LOC_WINDOW) * LOC_WINDOW;
         if cp_end < st.tail_first_fk {
@@ -1230,168 +984,44 @@ impl Input {
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
     ) -> Result<SealOutcome, StoreError> {
-        if !self.seal_ready.load(Ordering::Acquire) {
-            return Ok(SealOutcome::Idle);
-        }
-        self.wait_and_finish_seal(quiescent)
+        self.cold.try_finish_pending_seal(quiescent, |publish| {
+            publish()?;
+            Ok(false)
+        })
     }
 
-    /// Wait for any in-flight background seal and publish `Raw -> Sealed`.
-    ///
-    /// A background compression error is logged and leaves the durable `Raw`
-    /// segment readable for retry (it never fails an already-settled append or
-    /// `flush`). Only a manifest-publish error under `quiescent` propagates.
     pub(crate) fn wait_and_finish_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
     ) -> Result<SealOutcome, StoreError> {
-        let mut pending = {
-            let mut slot = self.pending_seal.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(p) = slot.take() else {
-                self.seal_ready.store(false, Ordering::Release);
-                return Ok(SealOutcome::Idle);
-            };
-            self.seal_ready.store(false, Ordering::Release);
-            p
-        };
-        let batch = match pending.join() {
-            Ok(batch) => batch,
-            Err(e) => {
-                *self
-                    .seal_backoff_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                rbitcoin_log::warn!(
-                    "cold_seg: input background seal failed (segment stays Raw for retry): {e}"
-                );
-                return Ok(SealOutcome::Failed);
-            }
-        };
-        let mut batch = Some(batch);
-        let mut deferred = false;
-        let mut publish = || -> Result<(), StoreError> {
-            let b = batch
-                .take()
-                .ok_or(StoreError::Corrupt("input seal batch already published"))?;
-            let st = self.state.load();
-            match st.cold.publish_sealed_raw(b, true, self.reclaim_cb())? {
-                PublishSealedOutcome::Published { cold: next_cold } => {
-                    self.has_unsealed_raw
-                        .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
-                    self.state.store(Arc::new(InputBodyState {
-                        cold: next_cold,
-                        tail: Arc::clone(&st.tail),
-                        tail_first_fk: st.tail_first_fk,
-                        tail_raw_base_off: st.tail_raw_base_off,
-                    }));
-                }
-                PublishSealedOutcome::Deferred(e) => {
-                    deferred = true;
-                    rbitcoin_log::warn!(
-                        "cold_seg: input seal staging deferred before publish (segment stays Raw for retry): {e}"
-                    );
-                }
-            }
-            Ok(())
-        };
-        quiescent(&mut publish)?;
-        if deferred {
-            *self
-                .seal_backoff_until
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) =
-                Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-            return Ok(SealOutcome::Failed);
-        }
-        *self
-            .seal_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(SealOutcome::Published)
-    }
-
-    /// Re-derive and re-spawn a background seal for the oldest unsealed
-    /// `ColdSeg::Raw` segment left by an earlier transient seal or spawn error.
-    /// Returns `true` if a seal thread was spawned.
-    pub(crate) fn retry_unsealed_raw_seal(&self, respect_backoff: bool) -> bool {
-        if self.has_pending_seal() {
-            return false;
-        }
-        if respect_backoff {
-            let blocked = self
-                .seal_backoff_until
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|until| Instant::now() < until);
-            if blocked {
-                return false;
-            }
-        }
-        let st = self.state.load();
-        let raw_info = st.cold.segments.iter().find_map(|s| match s {
-            ColdSeg::Raw {
-                seg_id,
-                first_fk,
-                last_fk,
-                raw_base_off,
-                tail,
-            } => Some((
-                *seg_id,
-                *first_fk,
-                *last_fk,
-                *raw_base_off,
-                Arc::clone(tail),
-            )),
-            ColdSeg::Sealed(_) => None,
-        });
-        let Some((seg_id, first_fk, last_fk, start_off, raw_tail)) = raw_info else {
-            return false;
-        };
-        let prep = self.prepare_seal_job(
-            st.cold.cold_dir.clone(),
-            seg_id,
-            first_fk,
-            last_fk,
-            start_off,
-            raw_tail,
-        );
-        match prep {
-            Ok(j) => self.spawn_seal_best_effort(j),
-            Err(e) => {
-                *self
-                    .seal_backoff_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                rbitcoin_log::warn!("cold_seg: input retry seal prep failed: {e}");
-                false
-            }
-        }
-    }
-
-    fn prepare_seal_job(
-        &self,
-        cold_dir: PathBuf,
-        seg_id: u32,
-        first_fk: u64,
-        last_fk: u64,
-        start_off: u64,
-        raw_tail: Arc<ColdTailFile>,
-    ) -> Result<InputSealJob, StoreError> {
-        let end_off = raw_segment_expected_end(start_off, raw_tail.file())?;
-        Ok(InputSealJob {
-            cold_dir,
-            loc_path: self.loc.path().to_path_buf(),
-            off_path: self.off.path().to_path_buf(),
-            seg_id,
-            first_fk,
-            last_fk,
-            start_off,
-            end_off,
-            raw_tail,
-            max_chunk_raw_bytes: self.seg_target_raw_bytes.load(Ordering::Relaxed),
+        self.cold.wait_and_finish_seal(quiescent, |publish| {
+            publish()?;
+            Ok(false)
         })
+    }
+
+    pub(crate) fn retry_unsealed_raw_seal(&self, respect_backoff: bool) -> bool {
+        let loc_path = self.loc.path().to_path_buf();
+        let off_path = self.off.path().to_path_buf();
+        self.cold
+            .retry_unsealed_raw_seal(respect_backoff, move |cold_dir, raw, target| {
+                let end_off = raw_segment_expected_end(raw.raw_base_off, raw.tail.file())?;
+                Ok(move || {
+                    seal_input_chunks_from_file(
+                        &cold_dir,
+                        &loc_path,
+                        &off_path,
+                        raw.seg_id,
+                        raw.first_fk,
+                        raw.last_fk,
+                        raw.raw_base_off,
+                        end_off,
+                        raw.tail.file(),
+                        FILE_HEADER_LEN as u64,
+                        target,
+                    )
+                })
+            })
     }
 
     /// Rotate active tail to `ColdSeg::Raw` (0 body bytes copied). Caller must
@@ -1400,145 +1030,58 @@ impl Input {
     pub(crate) fn roll_tail_quiescent(
         &self,
         synced_through: u64,
-    ) -> Result<Option<InputSealJob>, StoreError> {
-        let st = self.state.load();
+    ) -> Result<Option<RolledRawTail>, StoreError> {
         let cur = self.count();
-        let target = self.seg_target_raw_bytes.load(Ordering::Relaxed);
-        if cur < st.tail_first_fk
-            || cur < self.min_roll_fk.load(Ordering::Acquire)
-            || st
-                .tail
-                .file()
-                .logical_len()
-                .saturating_sub(FILE_HEADER_LEN as u64)
-                < target
-        {
-            return Ok(None);
-        }
-        if cur > synced_through {
-            return Err(StoreError::Corrupt(
-                "input cold roll count exceeds class_a.synced",
-            ));
-        }
-        let old_tail = Arc::clone(&st.tail);
-        let old_first = st.tail_first_fk;
-        let old_raw_base = st.tail_raw_base_off;
         let new_raw_base = self.body_end.load(Ordering::Acquire);
-        {
-            let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
-            validate_input_loc_stream(
-                &self.loc,
-                &cps,
-                old_first,
-                cur,
-                old_raw_base,
-                new_raw_base,
-                "input locator/checkpoint mismatch during seal",
-            )?;
-        }
-        let (next_cold, next_tail, seg_id) = match st.cold.roll_tail_to_raw(
-            Arc::clone(&old_tail),
-            old_first,
-            old_raw_base,
+        self.cold.roll_tail_quiescent(
             cur,
-            new_raw_base,
-            FILE_HEADER_LEN as u64,
-            Self::body_path(&self.dir),
-        )? {
-            RollTailOutcome::Rolled { cold, tail, seg_id } => (cold, tail, seg_id),
-            RollTailOutcome::Deferred(e) => {
-                *self
-                    .roll_backoff_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                rbitcoin_log::warn!(
-                    "cold_seg: input tail roll deferred before publish (active tail intact): {e}"
-                );
-                return Ok(None);
-            }
-        };
-        *self
-            .roll_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.has_unsealed_raw.store(true, Ordering::Release);
-        let cold_dir = next_cold.cold_dir.clone();
-        self.state.store(Arc::new(InputBodyState {
-            cold: next_cold,
-            tail: next_tail,
-            tail_first_fk: cur + 1,
-            tail_raw_base_off: new_raw_base,
-        }));
-        Ok(Some(InputSealJob {
-            cold_dir,
-            loc_path: self.loc.path().to_path_buf(),
-            off_path: self.off.path().to_path_buf(),
-            seg_id,
-            first_fk: old_first,
-            last_fk: cur,
-            start_off: old_raw_base,
-            end_off: new_raw_base,
-            raw_tail: old_tail,
-            max_chunk_raw_bytes: target,
-        }))
+            synced_through,
+            self.min_roll_fk.load(Ordering::Acquire),
+            |st| Ok((st.tail_raw_base_off, new_raw_base)),
+            |old_first, old_raw_base, end_off| {
+                let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
+                validate_input_loc_stream(
+                    &self.loc,
+                    &cps,
+                    old_first,
+                    cur,
+                    old_raw_base,
+                    end_off,
+                    "input locator/checkpoint mismatch during seal",
+                )
+            },
+        )
     }
 
-    pub(crate) fn spawn_seal_best_effort(&self, job: InputSealJob) -> bool {
-        let ready = Arc::clone(&self.seal_ready);
-        #[cfg(debug_assertions)]
-        self.seal_spawn_count.fetch_add(1, Ordering::AcqRel);
-        match PendingSeal::spawn("input-cold-seal", ready, move || {
+    pub(crate) fn spawn_seal_best_effort(&self, job: RolledRawTail) -> bool {
+        let loc_path = self.loc.path().to_path_buf();
+        let off_path = self.off.path().to_path_buf();
+        self.cold.spawn_seal_best_effort(move || {
             seal_input_chunks_from_file(
                 &job.cold_dir,
-                &job.loc_path,
-                &job.off_path,
-                job.seg_id,
-                job.first_fk,
-                job.last_fk,
-                job.start_off,
+                &loc_path,
+                &off_path,
+                job.raw.seg_id,
+                job.raw.first_fk,
+                job.raw.last_fk,
+                job.raw.raw_base_off,
                 job.end_off,
-                job.raw_tail.file(),
+                job.raw.tail.file(),
                 FILE_HEADER_LEN as u64,
-                job.max_chunk_raw_bytes,
+                job.target_bytes,
             )
-        }) {
-            Ok(seal) => {
-                *self.pending_seal.lock().unwrap_or_else(|e| e.into_inner()) = Some(seal);
-                true
-            }
-            Err(e) => {
-                *self
-                    .seal_backoff_until
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
-                rbitcoin_log::warn!(
-                    "cold_seg: input seal thread spawn failed (segment stays Raw for retry): {e}"
-                );
-                false
-            }
-        }
+        })
     }
 
     /// One-time Schema 22–31 -> 32 migration for legacy gen-0 `input.body`
     /// `>= seg_target_raw_bytes`. Leaves legacy gen-0 untouched until
     /// [`Self::reclaim_legacy_gen0`] runs after `meta = 32` is durable.
-    ///
-    /// When `has_seqsigwit` is false (`--prune-seqsigwit`), migration caps
-    /// sealing at the last complete 1,024-row `input.off` checkpoint `cp_end`,
-    /// leaving the uncheckpointed trailing suffix in the active tail. Combined
-    /// with [`Self::arm_unverified_open_window`], neither migration nor
-    /// shutdown (nor appends within the open partial window `< cp_end + 1024`)
-    /// seals that suffix; once future appends cross the next checkpoint window,
-    /// normal bounded rolling resumes (matching `origin/master`'s boundary when
-    /// `seqsigwit` is absent).
     pub(crate) fn migrate_legacy_gen0(&self, has_seqsigwit: bool) -> Result<u64, StoreError> {
-        let st = self.state.load();
+        let st = self.cold.load();
         if st.tail.tail_gen() != 0 {
             return Ok(0);
         }
-        let target = self.seg_target_raw_bytes.load(Ordering::Relaxed);
+        let target = self.cold.target_bytes();
         let cur = self.count();
         let total_raw = self
             .body_end
@@ -1598,38 +1141,9 @@ impl Input {
             rem_start,
             rem_end,
         )?;
-        let (next_cold, next_tail) = st.cold.publish_migrated(
-            sealed,
-            tail_file,
-            cold_end + 1,
-            rem_start,
-            Self::body_path(&self.dir),
-        )?;
-        self.state.store(Arc::new(InputBodyState {
-            cold: next_cold,
-            tail: next_tail,
-            tail_first_fk: cold_end + 1,
-            tail_raw_base_off: rem_start,
-        }));
+        self.cold
+            .publish_migrated(sealed, tail_file, cold_end + 1, rem_start)?;
         Ok(cold_end)
-    }
-
-    pub(crate) fn needs_gen0_reclaim(&self) -> Result<bool, StoreError> {
-        let st = self.state.load();
-        needs_gen0_reclaim(
-            &Self::body_path(&self.dir),
-            TableKind::Input,
-            st.cold.references_gen0(),
-        )
-    }
-
-    pub(crate) fn reclaim_legacy_gen0(&self) -> Result<(), StoreError> {
-        let st = self.state.load();
-        reclaim_gen0_if_needed(
-            &Self::body_path(&self.dir),
-            TableKind::Input,
-            st.cold.references_gen0(),
-        )
     }
 
     pub fn count(&self) -> u64 {
@@ -1658,7 +1172,7 @@ impl Input {
         if last > self.count() {
             return Err(StoreError::NotFound);
         }
-        let st = self.state.load();
+        let st = self.cold.load();
         if first >= st.tail_first_fk {
             return self.read_raw_edges_span(st.tail.file(), st.tail_raw_base_off, first, last);
         }
@@ -1781,7 +1295,7 @@ impl Input {
     /// Parent edges in vin order. `None` when unstamped.
     pub fn edges(&self, fk: Fk) -> Result<Option<Vec<InputEdge>>, StoreError> {
         let id = self.checked_id(fk)?;
-        let st = self.state.load();
+        let st = self.cold.load();
         if id < st.tail_first_fk {
             let seg = st
                 .cold
@@ -1883,7 +1397,7 @@ impl Input {
         if txs.is_empty() {
             return Ok(());
         }
-        let st = self.state.load();
+        let st = self.cold.load();
         let base = self.count.load(Ordering::Acquire);
         let mut loc_bytes = Vec::with_capacity(txs.len() * 2);
         let mut body_bytes = Vec::new();
@@ -1950,7 +1464,7 @@ impl Input {
         if new_count == cur {
             return Ok(());
         }
-        let st = self.state.load();
+        let st = self.cold.load();
         if new_count < st.tail_first_fk.saturating_sub(1) {
             return Err(StoreError::Corrupt(
                 "input truncate below sealed prefix; reindex required",
@@ -1981,7 +1495,7 @@ impl Input {
     }
 
     fn virtual_tail_end(&self) -> u64 {
-        let st = self.state.load();
+        let st = self.cold.load();
         st.tail_raw_base_off.saturating_add(
             st.tail
                 .file()
@@ -1996,7 +1510,7 @@ impl Input {
         if self.body_end_for_count(count)? <= virtual_len {
             return Ok(count);
         }
-        let floor = self.state.load().tail_first_fk.saturating_sub(1);
+        let floor = self.cold.load().tail_first_fk.saturating_sub(1);
         if count <= floor {
             return Ok(floor);
         }
@@ -2028,7 +1542,7 @@ impl Input {
 
     /// Cut a tail that still holds inputs past virtual `new_body`.
     fn shrink_body_to(&self, new_body: u64) -> Result<(), StoreError> {
-        let st = self.state.load();
+        let st = self.cold.load();
         let phys = FILE_HEADER_LEN as u64
             + new_body
                 .checked_sub(st.tail_raw_base_off)

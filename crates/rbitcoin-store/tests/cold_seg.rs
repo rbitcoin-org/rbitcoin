@@ -17,6 +17,51 @@ fn tmp_dir(tag: &str) -> TempDir {
     TempDir::labeled(&format!("cold-seg-{tag}")).unwrap()
 }
 
+fn write_frames(
+    cold_dir: &std::path::Path,
+    seg_id: u32,
+    table_kind: TableKind,
+    codec: ColdCodec,
+    first_fk: u64,
+    last_fk: u64,
+    frames_in: &[(u64, Vec<u8>)],
+) -> Result<ColdSegment, StoreError> {
+    let mut iter = frames_in.iter();
+    ColdSegment::write_streaming(
+        cold_dir,
+        seg_id,
+        table_kind,
+        codec,
+        first_fk,
+        last_fk,
+        |buf| match iter.next() {
+            Some((fk, raw)) => {
+                buf.clear();
+                buf.extend_from_slice(raw);
+                Ok(Some(*fk))
+            }
+            None => Ok(None),
+        },
+    )
+}
+
+fn open_txstat_cold(
+    dir: &std::path::Path,
+    cache_cap: usize,
+    fd_cap: usize,
+) -> Result<ColdStore, StoreError> {
+    ColdStore::open_unreclaimed(
+        dir.join("txstat.cold"),
+        &dir.join("txstat.body"),
+        TableKind::TxStat,
+        ColdCodec::RawBytes,
+        32,
+        cache_cap,
+        fd_cap,
+        |fk| Ok(32 + (fk - 1) * 8),
+    )
+}
+
 #[test]
 fn raw_segment_roundtrip_and_frame_cache_bounds() {
     let dir = tmp_dir("raw-rt");
@@ -39,7 +84,7 @@ fn raw_segment_roundtrip_and_frame_cache_bounds() {
             frames.push((fk - 8, raw));
         }
         let seg_last = fk - 1;
-        ColdSegment::write_frames(
+        write_frames(
             &cold_dir,
             seg_id,
             TableKind::TxStat,
@@ -61,17 +106,7 @@ fn raw_segment_roundtrip_and_frame_cache_bounds() {
     manifest.tail_raw_base_off = 32 + (fk - 1) * 8;
     manifest.write_atomic(&cold_dir).unwrap();
 
-    let store = ColdStore::open_unreclaimed(
-        cold_dir.clone(),
-        &dir.join("txstat.body"),
-        TableKind::TxStat,
-        ColdCodec::RawBytes,
-        32,
-        4,
-        2,
-        |first| Ok(32 + (first - 1) * 8),
-    )
-    .unwrap();
+    let store = open_txstat_cold(&dir, 4, 2).unwrap();
     assert_eq!(store.cold_end(), fk - 1);
 
     for probe_fk in 1..fk {
@@ -87,7 +122,6 @@ fn raw_segment_roundtrip_and_frame_cache_bounds() {
     }
     assert!(store.find_segment(0).is_none());
     assert!(store.find_segment(fk).is_none());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -159,7 +193,7 @@ fn segment_and_manifest_corruption_table() {
     std::fs::create_dir_all(&cold_dir).unwrap();
 
     let raw = vec![0x42u8; 64];
-    let seg = ColdSegment::write_frames(
+    let seg = write_frames(
         &cold_dir,
         1,
         TableKind::TxStat,
@@ -172,7 +206,7 @@ fn segment_and_manifest_corruption_table() {
     let orig = std::fs::read(&seg.path).unwrap();
 
     // Invalid write_frames prechecks.
-    assert!(ColdSegment::write_frames(
+    assert!(write_frames(
         &cold_dir,
         0,
         TableKind::TxStat,
@@ -182,7 +216,7 @@ fn segment_and_manifest_corruption_table() {
         &[(1, vec![1u8; 8])],
     )
     .is_err());
-    assert!(ColdSegment::write_frames(
+    assert!(write_frames(
         &cold_dir,
         2,
         TableKind::TxStat,
@@ -324,8 +358,6 @@ fn segment_and_manifest_corruption_table() {
     let mut bad_gen0 = m;
     bad_gen0.tail_gen = 0;
     assert!(bad_gen0.validate().is_err());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -336,38 +368,18 @@ fn manifest_atomic_publish_and_orphan_sweep() {
     // Uninitialized directory with non-.tmp file refuses.
     std::fs::create_dir_all(&cold_dir).unwrap();
     std::fs::write(cold_dir.join(seg_file_name(1)), b"stray").unwrap();
-    assert!(ColdStore::open_unreclaimed(
-        cold_dir.clone(),
-        &dir.join("txstat.body"),
-        TableKind::TxStat,
-        ColdCodec::RawBytes,
-        32,
-        4,
-        4,
-        |fk| Ok(32 + (fk - 1) * 8),
-    )
-    .is_err());
+    assert!(open_txstat_cold(&dir, 4, 4).is_err());
     std::fs::remove_file(cold_dir.join(seg_file_name(1))).unwrap();
 
     // Uninitialized directory with only .tmp is cleaned cleanly.
     std::fs::write(cold_dir.join("manifest.tmp"), b"partial").unwrap();
-    let empty = ColdStore::open_unreclaimed(
-        cold_dir.clone(),
-        &dir.join("txstat.body"),
-        TableKind::TxStat,
-        ColdCodec::RawBytes,
-        32,
-        4,
-        4,
-        |fk| Ok(32 + (fk - 1) * 8),
-    )
-    .unwrap();
+    let empty = open_txstat_cold(&dir, 4, 4).unwrap();
     assert!(!cold_dir.join("manifest.tmp").exists());
     ensure_manifest_initialized(&cold_dir, &empty.manifest).unwrap();
     assert!(manifest_path(&cold_dir).is_file());
 
     // Published manifest keeps live sealed + live raw + active tail, sweeps orphans.
-    ColdSegment::write_frames(
+    write_frames(
         &cold_dir,
         1,
         TableKind::TxStat,
@@ -413,17 +425,7 @@ fn manifest_atomic_publish_and_orphan_sweep() {
     std::fs::write(cold_dir.join(tail_file_name(99)), b"orphan").unwrap();
     std::fs::write(cold_dir.join("seg.000002.zst.tmp"), b"orphan").unwrap();
 
-    let opened = ColdStore::open_unreclaimed(
-        cold_dir.clone(),
-        &dir.join("txstat.body"),
-        TableKind::TxStat,
-        ColdCodec::RawBytes,
-        32,
-        4,
-        4,
-        |fk| Ok(32 + (fk - 1) * 8),
-    )
-    .unwrap();
+    let opened = open_txstat_cold(&dir, 4, 4).unwrap();
     assert_eq!(opened.segments.len(), 2);
     assert!(opened.segments[0].is_sealed());
     assert!(!opened.segments[1].is_sealed());
@@ -435,8 +437,6 @@ fn manifest_atomic_publish_and_orphan_sweep() {
     assert!(!cold_dir.join(tail_file_name(99)).exists());
     assert!(!cold_dir.join("seg.000002.zst.tmp").exists());
     assert_eq!(RAW_GEN0_SENTINEL, u32::MAX);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -467,8 +467,6 @@ fn cold_dir_has_payload_fail_closed() {
         std::os::unix::fs::symlink(dir.join("missing-target"), &sym).unwrap();
         assert!(cold_dir_has_payload(&sym, TableKind::Input));
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -483,7 +481,7 @@ fn open_seg_file_for_session_two_sessions_smoke() {
         vout: 0,
     }];
     let frame = encode_input_frame(1, &[Some(&e1), Some(&e2)]).unwrap();
-    ColdSegment::write_frames(
+    write_frames(
         &cold_dir,
         1,
         TableKind::Input,
