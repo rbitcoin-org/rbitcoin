@@ -5315,7 +5315,7 @@ impl ChainHub {
             return Ok(end);
         }
         // A saturated prefix lost the sum, so a difference of two is not range work.
-        if end == Work::from_be_bytes([0xff; 32]) {
+        if end == Work::from_be_bytes([u8::MAX; 32]) {
             return Err(NetError::store(rbitcoin_store::StoreError::Corrupt(
                 "saturated chain work",
             )));

@@ -1890,19 +1890,7 @@ impl Query {
     /// [`Self::join_spends_wave`] is that batch. A spender above `high`
     /// belongs on an earlier page. This is not [`Self::sh_join`]: a short
     /// list can still sit above `--max-sh-creates`, and the page must not
-    /// fill the join slot.
-    #[doc(hidden)]
-    pub fn spends_of_retained_creates(
-        &self,
-        scripthash: &[u8; 32],
-        creates: &[(u32, Fk)],
-        high: u32,
-        view: &ChainView,
-    ) -> Result<Vec<SpendHit>, QueryError> {
-        self.spends_of_creates_admitted(scripthash, creates, high, view, None)
-    }
-
-    /// [`Self::spends_of_retained_creates`] for a read that holds an unpaged
+    /// fill the join slot. A read that holds an unpaged
     /// admit (`counted` is `Some`): its expanded outputs count against
     /// `--max-sh-creates` and `--heavy-sh-creates` as the unpaged join's do.
     /// `counted` belongs to the enclosing read, so a heavy turn taken here
