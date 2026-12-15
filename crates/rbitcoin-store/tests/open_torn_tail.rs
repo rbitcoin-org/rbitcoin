@@ -472,3 +472,18 @@ fn synced_overflow_key_damaged_upward_refuses() {
         ovf[at..at + 8].copy_from_slice(&300u64.to_le_bytes());
     });
 }
+
+/// A new txid body is 32 bytes, and the last published id still reads.
+#[test]
+fn txid_body_create_pads_and_the_last_fk_reads() {
+    use rbitcoin_store::txid_body::{TxidBody, TXID_BODY_HEADER};
+    let dir = tmp("txid-pad");
+    let t = TxidBody::create(&dir).unwrap();
+    assert_eq!(t.logical_len(), TXID_BODY_HEADER);
+    let a = [1u8; 32];
+    let b = [2u8; 32];
+    t.append_batch(0, &[a, b]).unwrap();
+    assert_eq!(t.get_read_at(Fk(2)).unwrap(), b);
+    assert!(t.get_read_at(Fk(3)).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
