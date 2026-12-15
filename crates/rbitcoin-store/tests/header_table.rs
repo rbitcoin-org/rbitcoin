@@ -821,3 +821,17 @@ fn rewrite_v24_ambiguous_88_stays() {
     assert_eq!(t.get(Fk(n)).unwrap().hash, recs[n as usize - 1].hash);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A scan of 1025 slots reads the one slot past the 1024 chunk, not another chunk.
+#[test]
+fn scan_occupied_reads_only_the_slots_left() {
+    use rbitcoin_store::file::FILE_HEADER_LEN;
+    use rbitcoin_store::scripthash_head::{scan_occupied, ScriptHashHead};
+    use rbitcoin_store::scripthash_layout::SH_HEAD_SLOT_SIZE;
+    use rbitcoin_store::testutil::TempDir;
+    let dir = TempDir::labeled("scan-tail").unwrap();
+    let h = ScriptHashHead::create_with_slots(dir.path().join("head"), 1025).unwrap();
+    let need = FILE_HEADER_LEN as u64 + 1025 * SH_HEAD_SLOT_SIZE as u64;
+    h.file.set_logical_len(need).unwrap();
+    assert_eq!(scan_occupied(&h.file, 1025).unwrap(), 0);
+}
