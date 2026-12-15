@@ -98,3 +98,17 @@ fn effective_backends_demote_when_uring_disabled() {
     let _ = effective_read(ReadIoBackend::Pread);
     let _ = effective_read(ReadIoBackend::Uring);
 }
+
+/// Uring stays uring only while a session is up. Pread stays pread either way.
+#[test]
+fn uring_selection_follows_the_session() {
+    use rbitcoin_store::bulk_io::io_uring_enabled;
+
+    let want = if io_uring_enabled() {
+        ReadIoBackend::Uring
+    } else {
+        ReadIoBackend::Pread
+    };
+    assert_eq!(effective_read(ReadIoBackend::Uring), want);
+    assert_eq!(effective_read(ReadIoBackend::Pread), ReadIoBackend::Pread);
+}
