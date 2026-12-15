@@ -1910,6 +1910,55 @@ fn retain_headers_missing_first_fk_is_corrupt() {
     );
 }
 
+fn retain_pin(tag: u8) -> rbitcoin_query::CreatePin {
+    rbitcoin_query::CreatePinInner::records(
+        TxRecord {
+            txid: [tag; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 0,
+        },
+        Vec::new(),
+    )
+}
+
+/// The kept fk sits one past the packed rows. `i <= packed.len()` reads off
+/// the end. The pin row at that index is still copied.
+#[test]
+fn retain_pin_index_past_packed_keeps_the_pin() {
+    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
+    plan.planned_fks = vec![Fk(1), Fk(2)];
+    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)];
+    plan.packed = vec![(retain_pin(1), Vec::new())];
+    plan.batch_pin = vec![retain_pin(1), retain_pin(2)];
+    let keep = plan
+        .retain_headers_needing_body(|hfk| Ok(hfk == Fk(10)))
+        .unwrap();
+    assert!(!keep);
+    assert!(plan.packed.is_empty());
+    assert_eq!(plan.planned_fks, vec![Fk(2)]);
+    assert_eq!(plan.batch_pin.len(), 1);
+}
+
+/// The kept fk sits one past the pin rows. `i <= pin.len()` reads off the
+/// end. The packed row at that index is still copied.
+#[test]
+fn retain_pin_index_past_pins_keeps_the_packed_row() {
+    let mut plan = rbitcoin_query::archive::ArchiveWritePlan::empty();
+    plan.planned_fks = vec![Fk(1), Fk(2)];
+    plan.per_header_ranges = vec![(Fk(10), Fk(1), 1), (Fk(20), Fk(2), 1)];
+    plan.packed = vec![(retain_pin(1), Vec::new()), (retain_pin(2), Vec::new())];
+    plan.batch_pin = vec![retain_pin(1)];
+    let keep = plan
+        .retain_headers_needing_body(|hfk| Ok(hfk == Fk(10)))
+        .unwrap();
+    assert!(keep);
+    assert_eq!(plan.packed.len(), 1);
+    assert_eq!(plan.planned_fks, vec![Fk(2)]);
+    assert!(plan.batch_pin.is_empty());
+}
+
 /// `wire_edges_match` is the release tripwire for a prevout the edge
 /// builder did not copy from the wire tx. A coinbase input is skipped.
 #[test]
