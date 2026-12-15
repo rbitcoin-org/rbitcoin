@@ -340,3 +340,22 @@ fn sync_refuses_a_failure_latched_before_the_writer_count() {
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Truncate may stay at the current count. It may not grow.
+#[test]
+fn txstat_truncate_keeps_the_count_and_refuses_a_grow() {
+    use rbitcoin_store::error::StoreError;
+    use rbitcoin_store::testutil::TempDir;
+    use rbitcoin_store::txstat::TxStat;
+
+    let dir = TempDir::labeled("txstat-truncate").unwrap();
+    let t = TxStat::create(&dir).unwrap();
+    t.extend_or_truncate_to(2).unwrap();
+    t.truncate_to_count(2).unwrap();
+    assert_eq!(t.count(), 2);
+    match t.truncate_to_count(3) {
+        Err(StoreError::Corrupt(msg)) => assert!(msg.contains("truncate"), "{msg}"),
+        other => panic!("grow via truncate returned {other:?}"),
+    }
+    assert_eq!(t.count(), 2);
+}
