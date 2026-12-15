@@ -3,7 +3,9 @@ use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_store::fuse8_filter::SealedFuse8;
 use rbitcoin_store::hashhead::HeadScale;
-use rbitcoin_store::scripthash::unlink::new_extent_n;
+use rbitcoin_store::scripthash::unlink::{
+    new_creates, new_extent_n, plan_extent_suffix, predecessor, SuffixPlan,
+};
 use rbitcoin_store::scripthash::*;
 use rbitcoin_store::scripthash_head::prefix_shard_of;
 use rbitcoin_store::scripthash_layout::{
@@ -13,7 +15,8 @@ use rbitcoin_store::scripthash_layout::{
 };
 use rbitcoin_store::scripthash_mphf::{mix_key16, MphfHead};
 use rbitcoin_store::scripthash_pages::{
-    sh_page_as_array, sh_page_extent, sh_page_set_next, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
+    sh_page_as_array, sh_page_extent, sh_page_init_empty, sh_page_pack_extent_last_fks,
+    sh_page_set_next, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
 };
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -5832,4 +5835,83 @@ fn new_extent_n_counts_pages_through_a_boundary_inside_the_extent() {
     // Base 1 keeps the page distance on the grid and takes the sum off it.
     assert_eq!(new_extent_n(1, 4, 1 + page), 2);
     assert_eq!(new_extent_n(page, 1, page * 2), 1);
+    // An off-grid boundary keeps the old count. A zero base does too,
+    // even though the distance from zero is a whole page.
+    assert_eq!(new_extent_n(page, 4, page + 1), 4);
+    assert_eq!(new_creates(5, 2), 3);
+    assert_eq!(new_creates(0, 2), 0);
+}
+
+/// `unlink_creates` already walks this planner (`extent_empty_head_unlink_walks_to_the_predecessor`).
+/// These cells are the comparisons and the page arithmetic inside that walk.
+#[test]
+fn extent_suffix_neighborhood_splits_plan_and_predecessor() {
+    use std::collections::BTreeSet;
+
+    let page = SH_PAGE_SIZE as u64;
+    assert_eq!(new_extent_n(page, 4, page * 2), 2);
+    assert_eq!(new_extent_n(0, 4, page), 4);
+    assert_eq!(new_extent_n(1, 4, 1 + page), 2);
+    assert_eq!(new_extent_n(page, 1, page * 2), 1);
+    assert_eq!(new_extent_n(page, 4, page + 1), 4);
+    assert_eq!(new_creates(5, 2), 3);
+    assert_eq!(new_creates(0, 2), 0);
+
+    let dir = tmp();
+
+    let linked = TableFile::create(dir.join("pred-linked.body"), TableKind::ScriptHash).unwrap();
+    linked.set_logical_len(page * 2).unwrap();
+    let mut head = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut head);
+    sh_page_set_next(&mut head, page).unwrap();
+    linked.write_at(0, &head).unwrap();
+    assert_eq!(predecessor(&linked, 0, page).unwrap(), Some(0));
+
+    let short = TableFile::create(dir.join("pred-short.body"), TableKind::ScriptHash).unwrap();
+    short.set_logical_len(page).unwrap();
+    assert!(
+        matches!(predecessor(&short, 0, page + 1), Ok(None)),
+        "an unaligned page past the fast path has no predecessor"
+    );
+
+    let one = TableFile::create(dir.join("plan-one.body"), TableKind::ScriptHash).unwrap();
+    one.set_logical_len(page * 2).unwrap();
+    let mut mid = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut mid, &[10, 30], page, 1, 0).unwrap();
+    one.write_at(page, &mid).unwrap();
+    let not_suffix = plan_extent_suffix(&one, page, &BTreeSet::from([10])).unwrap();
+    assert!(
+        matches!(not_suffix, SuffixPlan::NotSuffix),
+        "a create below a kept fk is not a suffix"
+    );
+
+    let mut tail_only = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut tail_only, &[10, 20, 30], page, 1, 0).unwrap();
+    one.write_at(page, &tail_only).unwrap();
+    match plan_extent_suffix(&one, page, &BTreeSet::from([30, 40])).unwrap() {
+        SuffixPlan::Rewrite { keep, removed, .. } => {
+            assert_eq!(keep, vec![10, 20]);
+            assert_eq!(removed, 1);
+        }
+        SuffixPlan::NotSuffix => panic!("a higher missing fk was treated as not a suffix"),
+        SuffixPlan::Absent => panic!("a higher missing fk dropped the plan"),
+        SuffixPlan::DropAll { .. } => panic!("a higher missing fk dropped the key"),
+    }
+
+    let two = TableFile::create(dir.join("plan-two.body"), TableKind::ScriptHash).unwrap();
+    two.set_logical_len(page * 3).unwrap();
+    let mut lower = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut lower, &[], page, 2, page * 2).unwrap();
+    let mut upper = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut upper, &[10, 20], page, 2, 0).unwrap();
+    two.write_at(page, &lower).unwrap();
+    two.write_at(page * 2, &upper).unwrap();
+    match plan_extent_suffix(&two, page * 2, &BTreeSet::from([10, 20, 100])) {
+        Err(StoreError::Corrupt(m)) if m.contains("predecessor page is empty") => {}
+        Err(err) => panic!("expected an empty predecessor, got {err}"),
+        Ok(SuffixPlan::NotSuffix) => panic!("empty predecessor returned not-suffix"),
+        Ok(SuffixPlan::Absent) => panic!("empty predecessor returned absent"),
+        Ok(SuffixPlan::DropAll { .. }) => panic!("empty predecessor dropped the key"),
+        Ok(SuffixPlan::Rewrite { .. }) => panic!("empty predecessor rewrote the tail"),
+    }
 }
