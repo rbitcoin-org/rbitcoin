@@ -4654,12 +4654,20 @@ impl TxTable {
         let mut sync_and_roll = || -> Result<(), StoreError> {
             // Sync Class A + advance class_a.synced atomically with the roll so
             // no append can sneak in and no crash-reopen can cut below cold_end.
-            self.sync_class_a_stems(self.settled_count())?;
+            // Skip rolling any stem whose count is ahead of `settled_count()`
+            // (a concurrent append finished writing and is about to call settle).
+            let settled = self.settled_count();
+            let do_tx = roll_txstat && self.txstat.count() <= settled;
+            let do_in = roll_input && self.input.count() <= settled;
+            if !do_tx && !do_in {
+                return Ok(());
+            }
+            self.sync_class_a_stems(settled)?;
             let synced_through = self.synced_named.load(std::sync::atomic::Ordering::Acquire);
-            if roll_txstat {
+            if do_tx {
                 txstat_job = self.txstat.roll_tail_quiescent(synced_through)?;
             }
-            if roll_input {
+            if do_in {
                 input_job = self.input.roll_tail_quiescent(synced_through)?;
             }
             Ok(())
@@ -4738,12 +4746,21 @@ impl TxTable {
             let mut txstat_job = None;
             let mut input_job = None;
             let mut sync_and_roll = || -> Result<(), StoreError> {
-                self.sync_class_a_stems(self.settled_count())?;
+                // Skip rolling any stem whose count is ahead of `settled_count()`
+                // so a flush racing between a writer drop and `settle()` never
+                // trips `cold roll count exceeds class_a.synced` or latches.
+                let settled = self.settled_count();
+                let do_tx = roll_tx && self.txstat.count() <= settled;
+                let do_in = roll_in && self.input.count() <= settled;
+                if !do_tx && !do_in {
+                    return Ok(());
+                }
+                self.sync_class_a_stems(settled)?;
                 let synced_through = self.synced_named.load(std::sync::atomic::Ordering::Acquire);
-                if roll_tx {
+                if do_tx {
                     txstat_job = self.txstat.roll_tail_quiescent(synced_through)?;
                 }
-                if roll_in {
+                if do_in {
                     input_job = self.input.roll_tail_quiescent(synced_through)?;
                 }
                 Ok(())

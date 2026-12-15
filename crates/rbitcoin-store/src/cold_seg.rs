@@ -1114,6 +1114,17 @@ pub(crate) enum RollTailOutcome {
     Deferred(StoreError),
 }
 
+/// Outcome of [`ColdStore::publish_sealed_raw`].
+pub(crate) enum PublishSealedOutcome {
+    Published {
+        cold: ColdStore,
+    },
+    /// Pre-manifest staging I/O failure (renaming or syncing extra split-chunk
+    /// files before `manifest.write_atomic`) left the Raw segment authoritative;
+    /// caller keeps it Raw and retries later without failing open or latching.
+    Deferred(StoreError),
+}
+
 /// Background zstd compression task for one frozen raw segment.
 ///
 /// Never mutates the manifest or `ArcSwap` directly; the foreground publishes
@@ -1413,7 +1424,7 @@ impl ColdStore {
         mut batch: SealedRawBatch,
         allow_gen0_retire: bool,
         on_reclaim: RetireCallback,
-    ) -> Result<(Self, u64, u64), StoreError> {
+    ) -> Result<PublishSealedOutcome, StoreError> {
         let first = batch.first;
         let Some(pos) = self
             .manifest
@@ -1450,41 +1461,15 @@ impl ColdStore {
         new_segs.push(ColdSeg::Sealed(first));
 
         if !batch.extras.is_empty() {
-            let mut next_id = next_manifest.next_seg_id;
-            for mut part in batch.extras.drain(..) {
-                let seg_id = next_id;
-                next_id = next_id
-                    .checked_add(1)
-                    .ok_or(StoreError::Corrupt("cold seg_id overflow"))?;
-                let tmp = part
-                    .tmp_path
-                    .take()
-                    .ok_or(StoreError::Corrupt("staged cold part path missing"))?;
-                let final_path = self.cold_dir.join(seg_file_name(seg_id));
-                match std::fs::remove_file(&final_path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(StoreError::io(&final_path, e)),
-                }
-                std::fs::rename(&tmp, &final_path).map_err(|e| StoreError::io(&final_path, e))?;
-                let opened = ColdSegment::open(
-                    final_path,
-                    seg_id,
-                    part.table_kind,
-                    part.codec,
-                    part.first_fk,
-                    part.last_fk,
-                )?;
-                new_entries.push(ManifestSegEntry {
-                    seg_id,
-                    raw_tail_gen: 0,
-                    first_fk: part.first_fk,
-                    last_fk: part.last_fk,
-                });
-                new_segs.push(ColdSeg::Sealed(Arc::new(opened)));
+            match self.stage_extra_chunks(
+                &mut batch.extras,
+                next_manifest.next_seg_id,
+                &mut new_entries,
+                &mut new_segs,
+            )? {
+                Ok(next_id) => next_manifest.next_seg_id = next_id,
+                Err(io_err) => return Ok(PublishSealedOutcome::Deferred(io_err)),
             }
-            fsync_parent_dir(&self.cold_dir).map_err(|e| StoreError::io(&self.cold_dir, e))?;
-            next_manifest.next_seg_id = next_id;
         }
         next_manifest.segments.splice(pos..=pos, new_entries);
         next_manifest.write_atomic(&self.cold_dir)?;
@@ -1496,11 +1481,60 @@ impl ColdStore {
             }
         }
         next_segs.splice(pos..=pos, new_segs);
-        Ok((
-            self.with_updated(next_manifest, next_segs),
-            entry.first_fk,
-            entry.last_fk,
-        ))
+        Ok(PublishSealedOutcome::Published {
+            cold: self.with_updated(next_manifest, next_segs),
+        })
+    }
+
+    fn stage_extra_chunks(
+        &self,
+        extras: &mut Vec<StagedColdSegment>,
+        mut next_id: u32,
+        new_entries: &mut Vec<ManifestSegEntry>,
+        new_segs: &mut Vec<ColdSeg>,
+    ) -> Result<Result<u32, StoreError>, StoreError> {
+        for mut part in extras.drain(..) {
+            let seg_id = next_id;
+            next_id = next_id
+                .checked_add(1)
+                .ok_or(StoreError::Corrupt("cold seg_id overflow"))?;
+            let tmp = part
+                .tmp_path
+                .take()
+                .ok_or(StoreError::Corrupt("staged cold part path missing"))?;
+            let final_path = self.cold_dir.join(seg_file_name(seg_id));
+            match std::fs::remove_file(&final_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Ok(Err(StoreError::io(&final_path, e))),
+            }
+            if let Err(e) = std::fs::rename(&tmp, &final_path) {
+                return Ok(Err(StoreError::io(&final_path, e)));
+            }
+            let opened = match ColdSegment::open(
+                final_path,
+                seg_id,
+                part.table_kind,
+                part.codec,
+                part.first_fk,
+                part.last_fk,
+            ) {
+                Ok(s) => s,
+                Err(e @ StoreError::Io { .. }) => return Ok(Err(e)),
+                Err(e) => return Err(e),
+            };
+            new_entries.push(ManifestSegEntry {
+                seg_id,
+                raw_tail_gen: 0,
+                first_fk: part.first_fk,
+                last_fk: part.last_fk,
+            });
+            new_segs.push(ColdSeg::Sealed(Arc::new(opened)));
+        }
+        if let Err(e) = fsync_parent_dir(&self.cold_dir) {
+            return Ok(Err(StoreError::io(&self.cold_dir, e)));
+        }
+        Ok(Ok(next_id))
     }
 
     /// Replace an existing `Sealed` segment with a newly written `new_seg`

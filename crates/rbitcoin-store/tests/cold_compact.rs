@@ -1699,6 +1699,13 @@ fn txstat_lazy_stamp_on_raw_segment_and_replace_crash_orphan() {
     };
     // Ensure the reader thread has started and verified pre-publication reads.
     while reader_reads.load(Ordering::Acquire) == 0 {
+        if reader_guard
+            .handle
+            .as_ref()
+            .is_some_and(|h| h.is_finished())
+        {
+            reader_guard.handle.take().unwrap().join().unwrap();
+        }
         std::thread::yield_now();
     }
 
@@ -1708,6 +1715,13 @@ fn txstat_lazy_stamp_on_raw_segment_and_replace_crash_orphan() {
     store_arc.txs.finish_pending_cold_seals().unwrap();
     let reads_after_pub = reader_reads.load(Ordering::Acquire);
     while reader_reads.load(Ordering::Acquire) <= reads_after_pub {
+        if reader_guard
+            .handle
+            .as_ref()
+            .is_some_and(|h| h.is_finished())
+        {
+            reader_guard.handle.take().unwrap().join().unwrap();
+        }
         std::thread::yield_now();
     }
     stop_readers.store(true, Ordering::Release);
@@ -1958,38 +1972,32 @@ fn raw_catalog_reopens_on_compression_io_error_and_sub_threshold_append_retries(
     std::fs::remove_dir_all(&tx_blocker).unwrap();
     std::fs::remove_dir_all(&in_blocker).unwrap();
 
-    // On Unix, mark both cold dirs read-only (0o555) so creating seg.*.zst.tmp
-    // fails with IO error during open recovery compression while existing
-    // manifest + tail files remain openable and readable.
-    #[cfg(unix)]
+    // Inject a deterministic open-time recovery compression I/O failure on
+    // each stem via thread-local dir-sync injection (skipping the 1st dir-sync
+    // in `sync_and_sweep_orphans`, failing the 2nd in `ColdSegment::write_streaming`),
+    // independent of directory permissions (works even under root/CAP_DAC_OVERRIDE).
+    #[cfg(all(unix, debug_assertions))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        struct RestoreWritable(Vec<std::path::PathBuf>);
-        impl Drop for RestoreWritable {
-            fn drop(&mut self) {
-                for p in &self.0 {
-                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
-                }
-            }
-        }
-        let _restore = RestoreWritable(vec![tx_cold.clone(), in_cold.clone()]);
-        std::fs::set_permissions(&tx_cold, std::fs::Permissions::from_mode(0o555)).unwrap();
-        std::fs::set_permissions(&in_cold, std::fs::Permissions::from_mode(0o555)).unwrap();
-
-        let reopened = Store::open_tiny(&dir).unwrap();
         let n = exp_stats.len() as u64;
+        rbitcoin_store::io_handle::arm_fail_dir_sync_after(1, 1);
+        let tx_reopened = TxStat::open(&dir).unwrap();
+        rbitcoin_store::io_handle::disarm_thread_writes();
         assert_eq!(
-            reopened.txs.txstat.get_range(1, n, None).unwrap(),
+            tx_reopened.get_range(1, n, None).unwrap(),
             exp_stats.iter().copied().map(Some).collect::<Vec<_>>()
         );
+        assert_eq!(manifest_raw_count(&tx_cold, TableKind::TxStat).1, 1);
+        drop(tx_reopened);
+
+        rbitcoin_store::io_handle::arm_fail_dir_sync_after(1, 1);
+        let in_reopened = Input::open(&dir).unwrap();
+        rbitcoin_store::io_handle::disarm_thread_writes();
         assert_eq!(
-            reopened.txs.input.edges_span(1, n).unwrap(),
+            in_reopened.edges_span(1, n).unwrap(),
             exp_edges.iter().cloned().map(Some).collect::<Vec<_>>()
         );
-        assert_eq!(manifest_raw_count(&tx_cold, TableKind::TxStat).1, 1);
         assert_eq!(manifest_raw_count(&in_cold, TableKind::Input).1, 1);
-        drop(reopened);
-        drop(_restore);
+        drop(in_reopened);
     }
 
     // Sub-threshold append retry (all platforms): block seg 1, open cleanly on
@@ -2088,6 +2096,11 @@ fn deferred_pre_publish_roll_does_not_fail_or_latch_settled_append() {
         let (_, st3, ed3) = append_blocks(&s, 1, 5);
         exp_stats.extend(st3);
         exp_edges.extend(ed3);
+        // The append itself must have retried and rolled both tails before shutdown.
+        assert!(
+            s.txs.txstat.tail_gen() >= 1 && s.txs.input.tail_gen() >= 1,
+            "runtime append must roll deferred tails before flush_for_shutdown"
+        );
         s.flush_for_shutdown(true).unwrap();
         assert!(s.txs.txstat.cold_end() > 0);
         assert!(s.txs.input.cold_end() > 0);
@@ -2155,4 +2168,40 @@ fn sealed_input_edges_and_write_block_rows_fk_zero_invariants() {
         vec![Some(exp_edges[1].clone())]
     );
     drop(input);
+}
+
+#[test]
+fn flush_during_unsettled_tail_filling_append_does_not_latch_class_a() {
+    // Regression for flush racing between the last Class A stem write and
+    // `settle()`: stem counts exceed `settled_count()` while the active tail
+    // is above the roll target. `flush()` must skip rolling those unsettled
+    // rows rather than returning `Corrupt` and latching Class A.
+    let dir = tmp_dir("flush-unsettled");
+    let s = Store::create_tiny(&dir).unwrap();
+    append_blocks(&s, 1, 10);
+    s.txs.flush().unwrap();
+    let settled_before = s.txs.settled_count();
+    assert_eq!(settled_before, 10);
+
+    // Lower targets and advance txstat + input past `settled_count()` without
+    // calling `settle()`, simulating the window between writer drop and settle.
+    s.txs.txstat.set_cold_seg_target_bytes(64);
+    s.txs.input.set_cold_seg_target_bytes(64);
+    let extra_stats: Vec<TxStatRow> = (11..=30).map(make_stat).collect();
+    s.txs
+        .txstat
+        .append_batch(settled_before, &extra_stats)
+        .unwrap();
+    let extra_edges: Vec<Vec<InputEdge>> = (11..=30).map(|_| vec![InputEdge::coinbase()]).collect();
+    s.txs.input.append_staged(&extra_edges).unwrap();
+    s.txs.input.publish_staged().unwrap();
+    assert!(s.txs.txstat.count() > settled_before);
+    assert!(s.txs.input.count() > settled_before);
+
+    // `flush()` must succeed and leave Class A unlatched.
+    s.txs.flush().unwrap();
+    s.txs.sync_class_a_data().unwrap();
+    assert_eq!(s.txs.txstat.tail_gen(), 0);
+    assert_eq!(s.txs.input.tail_gen(), 0);
+    drop(s);
 }

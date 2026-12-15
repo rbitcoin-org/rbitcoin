@@ -19,9 +19,9 @@
 use crate::cold_seg::{
     copy_migration_tail, default_seg_target_raw_bytes, encode_reclaimed_gen0_stub,
     ensure_manifest_initialized, needs_gen0_reclaim, open_stem_tail_body, reclaim_gen0_if_needed,
-    ColdCodec, ColdSeg, ColdSegment, ColdStore, ColdTailFile, PendingSeal, RetireCallback,
-    RollTailOutcome, SealOutcome, SealedRawBatch, COLD_FRAME_TARGET_BYTES, COLD_SEAL_RETRY_BACKOFF,
-    DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
+    ColdCodec, ColdSeg, ColdSegment, ColdStore, ColdTailFile, PendingSeal, PublishSealedOutcome,
+    RetireCallback, RollTailOutcome, SealOutcome, SealedRawBatch, COLD_FRAME_TARGET_BYTES,
+    COLD_SEAL_RETRY_BACKOFF, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::error::StoreError;
 use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
@@ -701,9 +701,25 @@ impl TxStat {
                 }
                 Err(e) => return Err(e),
             };
-            let (next_cold, _, _) =
-                st.cold
-                    .publish_sealed_raw(batch, allow_gen0_retire, self.reclaim_cb())?;
+            let next_cold = match st.cold.publish_sealed_raw(
+                batch,
+                allow_gen0_retire,
+                self.reclaim_cb(),
+            )? {
+                PublishSealedOutcome::Published { cold } => cold,
+                PublishSealedOutcome::Deferred(e) => {
+                    *self
+                        .seal_backoff_until
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
+                    self.has_unsealed_raw.store(true, Ordering::Release);
+                    rbitcoin_log::warn!(
+                            "cold_seg: txstat open recovery staging deferred (segment stays Raw for retry): {e}"
+                        );
+                    return Ok(());
+                }
+            };
             self.has_unsealed_raw
                 .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
             let next = Arc::new(TxStatBodyState {
@@ -891,6 +907,7 @@ impl TxStat {
         };
         let mut batch = Some(batch);
         let mut stale = false;
+        let mut deferred = false;
         let mut publish = || -> Result<(), StoreError> {
             let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
             if self.raw_stamped_gen.load(Ordering::Acquire)
@@ -903,17 +920,34 @@ impl TxStat {
                 .take()
                 .ok_or(StoreError::Corrupt("txstat seal batch already published"))?;
             let st = self.state.load();
-            let (next_cold, _, _) = st.cold.publish_sealed_raw(b, true, self.reclaim_cb())?;
-            self.has_unsealed_raw
-                .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
-            self.state.store(Arc::new(TxStatBodyState {
-                cold: next_cold,
-                tail: Arc::clone(&st.tail),
-                tail_first_fk: st.tail_first_fk,
-            }));
+            match st.cold.publish_sealed_raw(b, true, self.reclaim_cb())? {
+                PublishSealedOutcome::Published { cold: next_cold } => {
+                    self.has_unsealed_raw
+                        .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
+                    self.state.store(Arc::new(TxStatBodyState {
+                        cold: next_cold,
+                        tail: Arc::clone(&st.tail),
+                        tail_first_fk: st.tail_first_fk,
+                    }));
+                }
+                PublishSealedOutcome::Deferred(e) => {
+                    deferred = true;
+                    rbitcoin_log::warn!(
+                        "cold_seg: txstat seal staging deferred before publish (segment stays Raw for retry): {e}"
+                    );
+                }
+            }
             Ok(())
         };
         quiescent(&mut publish)?;
+        if deferred {
+            *self
+                .seal_backoff_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
+            return Ok(SealOutcome::Failed);
+        }
         *self
             .seal_backoff_until
             .lock()
