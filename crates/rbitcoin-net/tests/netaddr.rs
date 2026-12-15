@@ -215,6 +215,16 @@ fn clearnet_bogon_conjunctions_stay_tight() {
     }
 }
 
+/// `198.18.0.0/15` needs both octets. Link-local stays unroutable on its own.
+#[test]
+fn benchmarking_prefix_and_link_local_stay_separate() {
+    assert!(ipv4_benchmarking(Ipv4Addr::new(198, 18, 0, 1)));
+    assert!(ipv4_benchmarking(Ipv4Addr::new(198, 19, 255, 255)));
+    assert!(!ipv4_benchmarking(Ipv4Addr::new(198, 17, 0, 1)));
+    assert!(!ipv4_benchmarking(Ipv4Addr::new(199, 18, 0, 1)));
+    assert!(ipv4_unroutable(Ipv4Addr::new(169, 254, 1, 1)));
+}
+
 #[test]
 fn name_key_is_per_host_and_port_and_never_enters_the_book() {
     let a = NetAddr::name("Peer.Example", 8333).unwrap();
