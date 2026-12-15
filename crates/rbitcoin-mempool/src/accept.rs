@@ -1917,6 +1917,8 @@ impl ActiveMempool {
             }
         }
         if trim && !self.graph.contains(&txid) {
+            // Only residents are reported: nobody indexed this tx.
+            evicted.retain(|id| *id != txid);
             self.last_evicted = evicted;
             self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
             return Err(AcceptError::Policy("mempool full"));
@@ -1966,8 +1968,8 @@ impl ActiveMempool {
     /// `by` unlinked its conflicts from `began` on and then did not commit.
     /// The trust marks go back, so the restore admits them again. Their
     /// `replaced` rows are marked and go as each one is put back. The row
-    /// `by` took if it was `admitted` and then left with an evicted parent
-    /// goes now: it was never accepted.
+    /// `by` took if it was `admitted` and then left in the trim goes now: it
+    /// was never accepted.
     fn abandon_commit(
         &mut self,
         by: Txid,

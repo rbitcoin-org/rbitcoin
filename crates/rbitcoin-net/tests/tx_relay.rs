@@ -697,6 +697,59 @@ fn reorg_reaccept_then_unindex_drops_relay() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// A disconnected block's cheap parent comes back before its paying child.
+/// Core `MaybeUpdateMempoolForReorg` bypasses the size limit and trims once,
+/// so the pair displaces cheaper residents and the parent is not lost first.
+#[test]
+fn reorg_reaccept_trims_after_the_whole_block() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), 2 * wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let residents = [
+        spend_true(cbs[0], 10 * unit, spk.clone()),
+        spend_true(cbs[1], 20 * unit, spk.clone()),
+    ];
+    for tx in &residents {
+        assert!(hub.admit(tx).is_ok(), "resident fits");
+    }
+    let parent = spend_true(cbs[2], unit, spk);
+    let parent_out = OutPoint::new(parent.compute_txid(), 0);
+    let child = spend_vout(parent_out, parent.output[0].value.to_sat() - 100 * unit);
+    assert_eq!(hub.reorg_reaccept(&[parent.clone(), child.clone()]), 2);
+    assert!(hub.contains(&parent.compute_txid()));
+    assert!(hub.contains(&child.compute_txid()));
+    for tx in &residents {
+        assert!(!hub.contains(&tx.compute_txid()), "cheaper resident leaves");
+    }
+    assert!(hub.lock_read().graph.total_weight() <= 2 * wu);
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// The cheapest tx in a full pool is `mempool full`. It never entered the
+/// pool, so the resident stays and the block template does not change.
+#[test]
+fn full_pool_refuses_the_cheapest_tx_without_a_template_update() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let resident = spend_true(cbs[0], 10 * unit, spk.clone());
+    assert!(hub.admit(&resident).is_ok(), "resident fits");
+    let updates = hub.template_updates();
+    let err = hub.admit(&spend_true(cbs[1], unit, spk)).unwrap_err();
+    assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
+    assert!(hub.contains(&resident.compute_txid()));
+    assert_eq!(hub.template_updates(), updates);
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
 /// A tx put back by `reorg_reaccept` reports the sigop-adjusted weight, not
 /// its raw weight: 100 legacy CHECKSIG ops cost 400 sigops, which is 8,000 WU
 /// at the default 20 bytes per sigop.
@@ -6114,7 +6167,8 @@ fn failed_replacement_keeps_below_floor_victim() {
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
     let spk = ScriptBuf::from_bytes(vec![0x51]);
-    // Cheap anchor so the package child is not its own protected chunk.
+    // The package child also spends this cheap anchor, so evicting the
+    // anchor drops the child.
     let anchor_spk = cheap_anchor_script();
     let anchor_wu = spend_true(cbs[0], 0, anchor_spk.clone()).weight().to_wu();
     let victim_wu = spend_true(cbs[1], 0, spk.clone()).weight().to_wu();

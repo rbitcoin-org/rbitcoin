@@ -7062,11 +7062,16 @@ impl MempoolHub {
     }
 
     /// Re-admit txs after reorg disconnect (best-effort), parents first.
+    ///
+    /// The pool is trimmed once after the whole block is back, as Core
+    /// `MaybeUpdateMempoolForReorg` bypasses the size limit and then calls
+    /// `LimitMempoolSize`. A cheap parent is not dropped before its child.
     pub fn reorg_reaccept(&self, txs: &[Transaction]) -> usize {
         let utxo = self.utxo_provider();
+        let batch = self.begin_tentative();
         let mut admitted: Vec<(&Transaction, Vec<TxOut>)> = Vec::new();
         for tx in txs.iter().filter(|t| !t.is_coinbase()) {
-            if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo) {
+            if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo, batch) {
                 let w = tx.compute_wtxid();
                 self.reorg_servable.lock().unwrap().insert(w);
                 self.insert_relay_maps(tx.compute_txid(), w, 0, self.relay_now_secs());
@@ -7074,6 +7079,7 @@ impl MempoolHub {
                 admitted.push((tx, prevouts));
             }
         }
+        self.trim_over_budget();
         self.evict_after_reorg();
         for (tx, prevouts) in &admitted {
             self.index_txid(tx.compute_txid(), tx, prevouts);
@@ -7086,6 +7092,7 @@ impl MempoolHub {
         &self,
         tx: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
+        batch: Tentative,
     ) -> Result<Vec<TxOut>, AcceptError> {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -7104,7 +7111,7 @@ impl MempoolHub {
         let body = Arc::new(tx.clone());
         let committed = {
             let mut g = self.lock_write();
-            self.commit_rechecked(&mut g, body, prep, utxo, None, &sample)
+            self.commit_rechecked(&mut g, body, prep, utxo, Some(batch), &sample)
         };
         let prevouts = match committed.result {
             Ok(r) => {
