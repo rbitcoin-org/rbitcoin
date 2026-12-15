@@ -754,3 +754,12 @@ fn sh_extract_workers_honors_env() {
     assert!((1..=256).contains(&unsorted_collect_workers()));
     assert!((1..=256).contains(&unsorted_pack_workers()));
 }
+
+/// A positive create count subtracts the removed rows. Zero stays zero on
+/// both arms, so only the positive count shows `==` became `!=`.
+#[test]
+fn new_creates_subtracts_only_a_positive_count() {
+    use rbitcoin_store::scripthash::unlink::new_creates;
+    assert_eq!(new_creates(5, 2), 3);
+    assert_eq!(new_creates(0, 2), 0);
+}
