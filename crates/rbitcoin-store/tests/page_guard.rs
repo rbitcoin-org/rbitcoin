@@ -1161,3 +1161,62 @@ fn an_earlier_index_length_is_durable_before_the_next_index() {
     assert_eq!(header(&barriers[2], "b.idx"), at);
     assert_eq!(header(&barriers[3], "b.idx"), end);
 }
+
+/// A dropped fk strictly below a kept one is not a suffix. A higher fk that
+/// was never stored still is. Dropping a whole page stops on an empty
+/// predecessor instead of walking further for a missing higher fk.
+#[test]
+fn plan_extent_suffix_keeps_a_strict_tail() {
+    use std::collections::BTreeSet;
+
+    use rbitcoin_primitives::TableKind;
+    use rbitcoin_store::file::TableFile;
+    use rbitcoin_store::scripthash::unlink::{plan_extent_suffix, SuffixPlan};
+    use rbitcoin_store::scripthash_pages::{sh_page_pack_extent_last_fks, SH_PAGE_SIZE};
+
+    let page = SH_PAGE_SIZE as u64;
+    let dir = TempDir::labeled("extent-plan").unwrap();
+
+    let one = TableFile::create(dir.path().join("below.body"), TableKind::ScriptHash).unwrap();
+    one.set_logical_len(page * 2).unwrap();
+    let mut below = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut below, &[10, 30], page, 1, 0).unwrap();
+    one.write_at(page, &below).unwrap();
+    assert!(
+        matches!(
+            plan_extent_suffix(&one, page, &BTreeSet::from([10])).unwrap(),
+            SuffixPlan::NotSuffix
+        ),
+        "a create below a kept fk is not a suffix"
+    );
+
+    let mut higher = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut higher, &[10, 20, 30], page, 1, 0).unwrap();
+    one.write_at(page, &higher).unwrap();
+    match plan_extent_suffix(&one, page, &BTreeSet::from([30, 40])).unwrap() {
+        SuffixPlan::Rewrite { keep, removed, .. } => {
+            assert_eq!(keep, vec![10, 20]);
+            assert_eq!(removed, 1);
+        }
+        SuffixPlan::NotSuffix => panic!("a higher missing fk was treated as not a suffix"),
+        SuffixPlan::Absent => panic!("a higher missing fk dropped the plan"),
+        SuffixPlan::DropAll { .. } => panic!("a higher missing fk dropped the key"),
+    }
+
+    let two = TableFile::create(dir.path().join("empty-pred.body"), TableKind::ScriptHash).unwrap();
+    two.set_logical_len(page * 3).unwrap();
+    let mut lower = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut lower, &[], page, 2, page * 2).unwrap();
+    let mut upper = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut upper, &[10, 20], page, 2, 0).unwrap();
+    two.write_at(page, &lower).unwrap();
+    two.write_at(page * 2, &upper).unwrap();
+    match plan_extent_suffix(&two, page * 2, &BTreeSet::from([10, 20, 100])) {
+        Err(StoreError::Corrupt(m)) if m.contains("predecessor page is empty") => {}
+        Err(err) => panic!("expected an empty predecessor, got {err}"),
+        Ok(SuffixPlan::NotSuffix) => panic!("empty predecessor returned not-suffix"),
+        Ok(SuffixPlan::Absent) => panic!("empty predecessor returned absent"),
+        Ok(SuffixPlan::DropAll { .. }) => panic!("empty predecessor dropped the key"),
+        Ok(SuffixPlan::Rewrite { .. }) => panic!("empty predecessor rewrote the tail"),
+    }
+}
