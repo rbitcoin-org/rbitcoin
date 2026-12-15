@@ -1159,30 +1159,39 @@ impl ColdStore {
         cache_cap: usize,
         fd_cap: usize,
     ) -> Result<Self, StoreError> {
-        if !cold_dir
-            .try_exists()
-            .map_err(|e| StoreError::io(&cold_dir, e))?
-        {
-            return Ok(Self::empty_with_fd_cap(
-                cold_dir,
-                table_kind,
-                default_raw_base_off,
-                secret,
-                cache_cap,
-                fd_cap,
-            ));
+        match std::fs::symlink_metadata(&cold_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::empty_with_fd_cap(
+                    cold_dir,
+                    table_kind,
+                    default_raw_base_off,
+                    secret,
+                    cache_cap,
+                    fd_cap,
+                ));
+            }
+            Err(e) => return Err(StoreError::io(&cold_dir, e)),
+            Ok(_) => {
+                // Verify `cold_dir` resolves to a readable directory (catches
+                // dangling symlinks, non-directories, and permission errors).
+                let _ = std::fs::read_dir(&cold_dir).map_err(|e| StoreError::io(&cold_dir, e))?;
+            }
         }
         let mp = manifest_path(&cold_dir);
-        if !mp.try_exists().map_err(|e| StoreError::io(&mp, e))? {
-            sweep_uninitialized_cold_dir(&cold_dir)?;
-            return Ok(Self::empty_with_fd_cap(
-                cold_dir,
-                table_kind,
-                default_raw_base_off,
-                secret,
-                cache_cap,
-                fd_cap,
-            ));
+        match std::fs::symlink_metadata(&mp) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                sweep_uninitialized_cold_dir(&cold_dir)?;
+                return Ok(Self::empty_with_fd_cap(
+                    cold_dir,
+                    table_kind,
+                    default_raw_base_off,
+                    secret,
+                    cache_cap,
+                    fd_cap,
+                ));
+            }
+            Err(e) => return Err(StoreError::io(&mp, e)),
+            Ok(_) => {}
         }
         let bytes = std::fs::read(&mp).map_err(|e| StoreError::io(&mp, e))?;
         let manifest = ColdManifest::decode(&bytes, table_kind)?;
@@ -1215,8 +1224,10 @@ impl ColdStore {
     /// previous generation-zero body file).
     pub fn sync_and_sweep_orphans(&self) -> Result<(), StoreError> {
         let mp = manifest_path(&self.cold_dir);
-        if !mp.try_exists().map_err(|e| StoreError::io(&mp, e))? {
-            return Ok(());
+        match std::fs::symlink_metadata(&mp) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(StoreError::io(&mp, e)),
+            Ok(_) => {}
         }
         fsync_parent_dir(&self.cold_dir).map_err(|e| StoreError::io(&self.cold_dir, e))?;
         sweep_orphans(&self.cold_dir, &self.manifest)
@@ -1780,7 +1791,12 @@ pub fn ensure_manifest_initialized(
     manifest: &ColdManifest,
 ) -> Result<(), StoreError> {
     let mp = manifest_path(cold_dir);
-    if !mp.try_exists().map_err(|e| StoreError::io(&mp, e))? {
+    let missing = match std::fs::symlink_metadata(&mp) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(StoreError::io(&mp, e)),
+        Ok(_) => false,
+    };
+    if missing {
         std::fs::create_dir_all(cold_dir).map_err(|e| StoreError::io(cold_dir, e))?;
         if let Some(parent) = cold_dir.parent() {
             if !parent.as_os_str().is_empty() {

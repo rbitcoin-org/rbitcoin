@@ -412,6 +412,10 @@ impl TxStat {
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        Self::open_through(dir, None)
+    }
+
+    pub fn open_through(dir: &Path, min_required: Option<u64>) -> Result<Self, StoreError> {
         // The page-guard mark replaced `*.ahead`. A journal left by the
         // previous binary is not replayed, so opening would serve a torn page.
         // Any entry at that name is refused, and so is one open cannot stat.
@@ -462,6 +466,16 @@ impl TxStat {
             b
         };
         let len = body.logical_len();
+        if tail_gen > 0 {
+            if len < TXSTAT_BODY_HEADER {
+                return Err(StoreError::Corrupt(
+                    "txstat replacement tail shorter than header",
+                ));
+            }
+            if !(len - TXSTAT_BODY_HEADER).is_multiple_of(TXSTAT_ENTRY_LEN) {
+                return Err(StoreError::Corrupt("txstat replacement tail misaligned"));
+            }
+        }
         let tail_rows = if len <= TXSTAT_BODY_HEADER {
             0
         } else {
@@ -470,6 +484,15 @@ impl TxStat {
         let count = (tail_first_fk - 1).saturating_add(tail_rows);
         if count < cold.cold_end() {
             return Err(StoreError::Corrupt("txstat tail shorter than cold_end"));
+        }
+        if tail_gen > 0 {
+            if let Some(req) = min_required {
+                if count < req {
+                    return Err(StoreError::Corrupt(
+                        "txstat replacement tail shorter than durable prefix",
+                    ));
+                }
+            }
         }
         let ovf_path = Self::ovf_path(dir);
         let ovf = if ovf_path
@@ -678,6 +701,19 @@ impl TxStat {
             if stamped_rows == 0 {
                 report.stopped_at_unstamped = hit_unstamped;
                 break;
+            }
+            if hit_unstamped {
+                let stamped_bytes = (stamped_rows as u64).saturating_mul(TXSTAT_ENTRY_LEN);
+                if !should_cut_segment(
+                    had_segments_at_start,
+                    report.segments_written > 0,
+                    stamped_bytes,
+                    opts.min_seg_raw_bytes,
+                    opts.min_reclaim_bytes,
+                ) {
+                    report.stopped_at_unstamped = true;
+                    break;
+                }
             }
             let seg_last = seg_first + stamped_rows as u64 - 1;
             let mut frames = Vec::new();
@@ -1267,9 +1303,10 @@ impl TxStat {
         for (i, row) in rows.iter().enumerate() {
             let fk_id = first_fk + i as u64;
             let (cell, tail) = pack_cell(row)?;
+            let mut existing_cold_cell = [0u8; 8];
             if fk_id <= cold_end {
-                let existing = read_cold_cell(&snap.cold, fk_id)?;
-                if existing != cell {
+                existing_cold_cell = read_cold_cell(&snap.cold, fk_id)?;
+                if existing_cold_cell != cell {
                     return Err(StoreError::Corrupt("txstat overwrite of compacted cell"));
                 }
             } else {
@@ -1284,10 +1321,12 @@ impl TxStat {
                 if fk_id <= cold_end {
                     if let Some(ref existing_tails) = existing_cold_ovf {
                         if let Ok(old_tail) = tail_for_index(existing_tails, idx) {
-                            if old_tail != t.as_slice() {
-                                return Err(StoreError::Corrupt(
-                                    "txstat overwrite of compacted overflow",
-                                ));
+                            if parse_with_tail(existing_cold_cell, old_tail).is_ok() {
+                                if old_tail != t.as_slice() {
+                                    return Err(StoreError::Corrupt(
+                                        "txstat overwrite of compacted overflow",
+                                    ));
+                                }
                             }
                         }
                     }

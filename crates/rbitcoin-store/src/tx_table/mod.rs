@@ -1906,16 +1906,30 @@ impl TxTable {
                 "input.body",
                 "input.cold",
             ] {
-                if dir.join(name).exists() && !seqsigwit_dir.join(name).exists() {
-                    return Err(StoreError::Layout(format!(
-                        "{name} is still in {}; move it next to seqsigwit under {}",
-                        dir.display(),
-                        seqsigwit_dir.display()
-                    )));
+                let hot_entry = dir.join(name);
+                let cold_entry = seqsigwit_dir.join(name);
+                if hot_entry
+                    .try_exists()
+                    .map_err(|e| StoreError::io(&hot_entry, e))?
+                {
+                    if !cold_entry
+                        .try_exists()
+                        .map_err(|e| StoreError::io(&cold_entry, e))?
+                    {
+                        return Err(StoreError::Layout(format!(
+                            "{name} is still in {}; move it next to seqsigwit under {}",
+                            dir.display(),
+                            seqsigwit_dir.display()
+                        )));
+                    }
                 }
             }
         }
-        let txstat = crate::txstat::TxStat::open(seqsigwit_dir)?;
+        // A Class C fixture names creates with no archive behind it. Only an
+        // archive has creates to refuse over.
+        let archive = create_loc.count() > 0 || allocated_past_slack(&[&body, &spent, &seqsigwit]);
+        let named = named.map(|n| if archive { n } else { 0 });
+        let txstat = crate::txstat::TxStat::open_through(seqsigwit_dir, named)?;
         let input_cold_path = seqsigwit_dir.join("input.cold");
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {
@@ -1930,10 +1944,6 @@ impl TxTable {
         } else {
             crate::input::Input::create(seqsigwit_dir)?
         };
-        // A Class C fixture names creates with no archive behind it. Only an
-        // archive has creates to refuse over.
-        let archive = create_loc.count() > 0 || allocated_past_slack(&[&body, &spent, &seqsigwit]);
-        let named = named.map(|n| if archive { n } else { 0 });
         repair_class_a_count_skew(
             ClassASkewStems {
                 create_loc: &create_loc,

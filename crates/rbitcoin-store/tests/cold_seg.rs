@@ -5,9 +5,13 @@ use rbitcoin_store::cold_seg::{
     ManifestSegEntry, COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP, FLAG_XOR_SECRET,
 };
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::index_build_uring::{libc_complete, run_on_session, ReadJob};
 use rbitcoin_store::input::{InputEdge, FK_LIMIT, VOUT_LIMIT};
+use rbitcoin_store::io_handle::IoHandle;
 use rbitcoin_store::store_secret::StoreSecret;
 use rbitcoin_store::testutil::TempDir;
+use rbitcoin_store::uring_session;
+use std::sync::Arc;
 
 #[test]
 fn cold_seg_raw_bytes_round_trip_and_random_access() {
@@ -680,4 +684,99 @@ fn cold_dir_init_fsyncs_parent_store_directory_before_manifest() {
         parent_pos < cold_pos,
         "parent store dir must sync before manifest dir: {synced:?}"
     );
+}
+
+#[test]
+fn cold_seg_open_seg_file_for_session_works_across_two_completion_sessions() {
+    let dir = TempDir::new().expect("tempdir");
+    let cold_dir = dir.path().join("input.cold");
+    let rows: Vec<Vec<InputEdge>> = (1..=64u64)
+        .map(|i| {
+            if i == 1 {
+                vec![InputEdge::coinbase()]
+            } else {
+                vec![InputEdge {
+                    parent: Fk(i - 1),
+                    vout: 0,
+                }]
+            }
+        })
+        .collect();
+    let refs: Vec<Option<&[InputEdge]>> = rows.iter().map(|r| Some(r.as_slice())).collect();
+    let encoded = encode_input_frame(1, &refs).expect("encode");
+    ColdSegment::write_frames(
+        &cold_dir,
+        1,
+        TableKind::Input,
+        ColdCodec::InputDeltaV1,
+        1,
+        64,
+        &[(1, encoded)],
+        None,
+    )
+    .expect("write seg");
+    let manifest = ColdManifest {
+        table_kind: TableKind::Input,
+        tail_gen: 0,
+        next_seg_id: 2,
+        next_tail_gen: 1,
+        tail_first_fk: 1,
+        tail_raw_base_off: 16,
+        segments: vec![ManifestSegEntry {
+            seg_id: 1,
+            first_fk: 1,
+            last_fk: 64,
+        }],
+    };
+    manifest.write_atomic(&cold_dir).expect("write manifest");
+    let store = Arc::new(
+        ColdStore::open(
+            cold_dir,
+            TableKind::Input,
+            ColdCodec::InputDeltaV1,
+            16,
+            None,
+            0,
+        )
+        .expect("open"),
+    );
+    let expected = Arc::new(rows);
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let s = Arc::clone(&store);
+        let exp = Arc::clone(&expected);
+        handles.push(std::thread::spawn(move || {
+            let seg = s.find_segment(1).expect("seg");
+            let file = s.open_seg_file_for_session(seg).expect("open session file");
+            let entry = seg.frames[0];
+            let mut jobs = vec![ReadJob::new(
+                (IoHandle::from_file(&file), seg.path.as_path()),
+                entry.comp_off,
+                u64::from(entry.comp_len),
+            )
+            .expect("read job")];
+            match uring_session::with_thread_local(64, |sess| {
+                let mut g = sess.abort_guard();
+                run_on_session(&mut g, &mut jobs)
+            }) {
+                Ok(res) => res.expect("session read"),
+                Err(StoreError::Unavailable) => {
+                    libc_complete(&mut jobs[0], 0).expect("serial fallback");
+                }
+                Err(e) => panic!("unexpected session error: {e:?}"),
+            }
+            drop(file);
+            let comp = std::mem::take(&mut jobs[0].buf);
+            let raw = seg
+                .decode_compressed_frame(0, comp, s.secret())
+                .expect("decode frame");
+            let dec = decode_input_frame(1, 64, &raw).expect("decode input frame");
+            for (i, want) in exp.iter().enumerate() {
+                assert_eq!(dec.edges_for(1 + i as u64), Some(want.as_slice()));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("session reader thread clean");
+    }
 }

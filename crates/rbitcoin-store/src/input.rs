@@ -346,14 +346,32 @@ impl Input {
                 return Err(StoreError::Corrupt("invariant: input cold base mismatch"));
             }
         }
-        // Only after manifest, segments, and replacement tail are validated:
-        // fsync `cold_dir` so the manifest rename is durable, then sweep orphans
-        // and reclaim any leftover populated gen-0 body.
+        // Compute body coverage BEFORE syncing/sweeping/reclaiming prior
+        // generations or mutating locator headers.
+        let durable = opened.count_body_covers(count)?;
+        if keep_through.is_some() {
+            if durable < count {
+                return Err(StoreError::Corrupt(
+                    "invariant: input body shorter than durable prefix",
+                ));
+            }
+        }
+        if tail_gen > 0 {
+            if durable < count {
+                let gen0_populated =
+                    std::fs::metadata(&body_path).is_ok_and(|m| m.len() > FILE_HEADER_LEN as u64);
+                if gen0_populated {
+                    return Err(StoreError::Corrupt(
+                        "invariant: input replacement tail shorter than locator",
+                    ));
+                }
+            }
+        }
+        // Only after manifest, segments, replacement tail, and coverage are
+        // validated: fsync `cold_dir` so the manifest rename is durable, then
+        // sweep orphans and reclaim any leftover populated gen-0 body.
         opened.state.load().cold.sync_and_sweep_orphans()?;
         reclaim_gen0_if_needed(&body_path, &input_bare_header(), tail_gen)?;
-        // A short body header is the prefix that landed. The locator can
-        // still name later creates. Keep the largest count this header covers.
-        let durable = opened.count_body_covers(count)?;
         if durable < full {
             opened.truncate_to_count(durable)?;
         } else {

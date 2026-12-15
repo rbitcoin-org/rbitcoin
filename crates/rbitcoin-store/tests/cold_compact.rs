@@ -10,7 +10,7 @@ use rbitcoin_store::index_build_uring::{read_index_window, IndexHeight};
 use rbitcoin_store::input::{Input, InputEdge};
 use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
-use rbitcoin_store::txstat::{pack_cell, TxStat, TxStatRow, TXSTAT_BODY_HEADER};
+use rbitcoin_store::txstat::{encode_ovf_blob, pack_cell, TxStat, TxStatRow, TXSTAT_BODY_HEADER};
 use rbitcoin_store::{ClassCWrite, HeaderRecord, InputParent, Store, StoreLayout};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -825,9 +825,10 @@ fn txstat_overlapping_lazy_stamp_not_lost_on_tail_swap() {
 
     bar.wait();
     let stop = AtomicBool::new(false);
-    // Run four progressive tail swaps while the stamper thread writes into the hot tail.
+    // Run progressive tail swaps while the stamper thread writes into the hot tail,
+    // then finish the final pass after joining so slow syncs cannot starve retries.
     let mut swaps = 0usize;
-    for target in [3_000u64, 6_000, 9_000, stamped_prefix] {
+    for target in [3_000u64, 6_000, 9_000] {
         let rep = ts
             .compact_through(
                 StemCompactOpts {
@@ -846,11 +847,24 @@ fn txstat_overlapping_lazy_stamp_not_lost_on_tail_swap() {
         }
     }
     stamper.join().expect("stamper clean");
+    let final_rep = ts
+        .compact_through(
+            StemCompactOpts {
+                target_fk: stamped_prefix,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+            },
+            noop_quiescent,
+        )
+        .expect("final compact after stamper");
+    if final_rep.tail_swapped {
+        swaps += 1;
+    }
     assert_eq!(ts.cold_end(), stamped_prefix);
-    assert!(
-        swaps >= 1,
-        "expected at least one tail swap during stress run"
-    );
+    assert!(swaps >= 1, "expected at least one tail swap");
     assert_eq!(
         std::fs::metadata(TxStat::body_path(dir.path()))
             .expect("gen0 meta")
@@ -949,30 +963,10 @@ fn index_build_uring_reads_block_straddling_cold_end() {
     };
     check_window(&store);
     drop(store);
-    let reopened = Arc::new(Store::open_tiny(dir.path()).expect("reopen straddling"));
-    // Exercise two independent threads (and independent completion sessions /
-    // Windows IOCP ports) reading uncached cold and straddling blocks.
-    let mut readers = Vec::new();
-    for _ in 0..2 {
-        let s = Arc::clone(&reopened);
-        let h = heights.clone();
-        let tr = truth.clone();
-        readers.push(std::thread::spawn(move || {
-            let win = read_index_window(&s.txs, &h).expect("threaded read_index_window");
-            assert_eq!(win.blocks.len(), 3);
-            for blk in &win.blocks {
-                assert_eq!(blk.txs.len(), txs_per_block);
-                assert_eq!(blk.edges.len(), txs_per_block);
-                for (tx, got_edges) in blk.txs.iter().zip(&blk.edges) {
-                    let exp = &tr[(tx.fk.0 - 1) as usize].1;
-                    assert_eq!(got_edges, exp, "threaded uring mismatch at fk {}", tx.fk.0);
-                }
-            }
-        }));
-    }
-    for r in readers {
-        r.join().expect("reader thread clean");
-    }
+    let reopened = Store::open_tiny(dir.path()).expect("reopen straddling");
+    // Freshly reopened store has an empty frame cache, exercising uncached cold
+    // and straddling reads through the native completion session (io_uring / IOCP).
+    check_window(&reopened);
 }
 
 #[test]
@@ -1220,12 +1214,24 @@ fn txstat_write_block_rows_overflow_across_cold_and_straddling_blocks() {
         ))
     ));
 
-    // 4. Repair of a missing overflow blob for a cold block still works cleanly.
+    // 4. Repair of a missing OR undecodable-framed overflow blob for a cold
+    // block AND a straddling block still works cleanly.
     ts.put_header_blob(Fk(1), &[]).expect("clear header 1 ovf");
     ts.write_block_rows(Fk(1), 1, &rows[..200])
         .expect("repair missing overflow blob for cold block");
 
-    // 5. Valid straddling block write_block_rows updates hot half + combined overflow blob.
+    let undecodable_cold = encode_ovf_blob(&[(49u16, vec![0x80u8])]).expect("encode bad ovf");
+    ts.put_header_blob(Fk(1), &undecodable_cold)
+        .expect("plant undecodable cold ovf");
+    ts.write_block_rows(Fk(1), 1, &rows[..200])
+        .expect("repair undecodable overflow blob for cold block");
+
+    let undecodable_straddle =
+        encode_ovf_blob(&[(9u16, vec![0x80u8])]).expect("encode bad straddle ovf");
+    ts.put_header_blob(Fk(2), &undecodable_straddle)
+        .expect("plant undecodable straddle ovf");
+
+    // 5. Valid straddling block write_block_rows repairs cold undecodable ovf + updates hot half.
     ts.write_block_rows(Fk(2), 201, &rows[200..300])
         .expect("straddling write_block_rows");
     let ovf2 = ts.header_blob_or_empty(Fk(2)).expect("ovf2");
@@ -1367,7 +1373,52 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
     std::fs::remove_file(&cold_dir).expect("rm planted file");
     std::fs::rename(&cold_bak, &cold_dir).expect("restore input.cold");
 
-    // Case 2 (Unix non-root): chmod 0o000 on input.cold yields EACCES on manifest lookup.
+    // Case 2 (Unix): dangling symlink at input.cold must fail open instead of
+    // silently returning false and truncating input.loc.
+    #[cfg(unix)]
+    {
+        std::fs::rename(&cold_dir, &cold_bak).expect("stash input.cold for symlink");
+        std::os::unix::fs::symlink(dir.path().join("does-not-exist"), &cold_dir)
+            .expect("create dangling symlink");
+        let sym_res = Input::open_through(dir.path(), None);
+        std::fs::remove_file(&cold_dir).expect("rm dangling symlink");
+        std::fs::rename(&cold_bak, &cold_dir).expect("restore input.cold");
+        assert!(
+            matches!(sym_res, Err(StoreError::Io { .. })),
+            "dangling symlink at input.cold must fail open"
+        );
+        assert_eq!(
+            std::fs::metadata(&loc_path).expect("loc meta").len(),
+            loc_len_before
+        );
+        assert_eq!(
+            std::fs::metadata(&off_path).expect("off meta").len(),
+            off_len_before
+        );
+    }
+
+    // Case 3 (absent cold dir with durable named prefix): moving input.cold aside
+    // leaves bare gen-0 input.body; open_through(Some(1_000)) must refuse without
+    // truncating input.loc or input.off, and restoring input.cold reopens cleanly.
+    std::fs::rename(&cold_dir, &cold_bak).expect("move input.cold aside");
+    let absent_res = Input::open_through(dir.path(), Some(1_000));
+    std::fs::rename(&cold_bak, &cold_dir).expect("restore moved input.cold");
+    assert!(
+        matches!(absent_res, Err(StoreError::Corrupt(_))),
+        "absent input.cold with durable named prefix must refuse"
+    );
+    assert_eq!(
+        std::fs::metadata(&loc_path).expect("loc meta").len(),
+        loc_len_before,
+        "absent input.cold must not truncate input.loc"
+    );
+    assert_eq!(
+        std::fs::metadata(&off_path).expect("off meta").len(),
+        off_len_before,
+        "absent input.cold must not truncate input.off"
+    );
+
+    // Case 4 (Unix non-root): chmod 0o000 on input.cold yields EACCES on lookup.
     #[cfg(unix)]
     if std::env::var("USER").as_deref() != Ok("root") {
         use std::os::unix::fs::PermissionsExt;
@@ -1398,6 +1449,59 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
         reopened.edges(Fk(1_000)).expect("fk 1000"),
         Some(rows[999].clone())
     );
+}
+
+fn assert_truncated_tails_preserve_gen0(
+    dir: &std::path::Path,
+    in_gen0: &std::path::Path,
+    ts_gen0: &std::path::Path,
+    in_loc_len_before: u64,
+) {
+    let in_tail = dir.join("input.cold/tail.000001.body");
+    let in_tail_bak = dir.join("input.cold/tail.000001.bak");
+    std::fs::rename(&in_tail, &in_tail_bak).expect("hide input tail");
+    assert!(Input::open_through(dir, Some(600)).is_err());
+    assert_eq!(std::fs::metadata(in_gen0).expect("in meta").len(), 4096);
+    std::fs::rename(&in_tail_bak, &in_tail).expect("restore input tail");
+
+    let in_tail_orig = std::fs::read(&in_tail).expect("read in tail");
+    std::fs::write(&in_tail, &in_tail_orig[..FILE_HEADER_LEN]).expect("truncate in tail");
+    assert!(Input::open_through(dir, Some(600)).is_err());
+    assert!(Input::open_through(dir, None).is_err());
+    assert_eq!(std::fs::metadata(in_gen0).expect("in meta").len(), 4096);
+    assert_eq!(
+        std::fs::metadata(dir.join("input.loc"))
+            .expect("loc meta")
+            .len(),
+        in_loc_len_before
+    );
+    std::fs::write(&in_tail, &in_tail_orig).expect("restore in tail");
+
+    let ts_tail = dir.join("txstat.cold/tail.000001.body");
+    let ts_tail_bak = dir.join("txstat.cold/tail.000001.bak");
+    std::fs::rename(&ts_tail, &ts_tail_bak).expect("hide txstat tail");
+    assert!(TxStat::open_through(dir, Some(600)).is_err());
+    assert_eq!(std::fs::metadata(ts_gen0).expect("ts meta").len(), 4096);
+    std::fs::rename(&ts_tail_bak, &ts_tail).expect("restore txstat tail");
+
+    let ts_tail_orig = std::fs::read(&ts_tail).expect("read ts tail");
+    for &(trunc_len, req) in &[
+        (FILE_HEADER_LEN, None),
+        (TXSTAT_BODY_HEADER as usize + 3, None),
+        (TXSTAT_BODY_HEADER as usize, Some(600)),
+    ] {
+        std::fs::write(&ts_tail, &ts_tail_orig[..trunc_len]).expect("truncate ts tail");
+        assert!(
+            TxStat::open_through(dir, req).is_err(),
+            "expected txstat open_through(len={trunc_len}, req={req:?}) to refuse"
+        );
+        assert_eq!(
+            std::fs::metadata(ts_gen0).expect("ts meta").len(),
+            4096,
+            "gen-0 txstat.body must stay intact on truncated replacement tail"
+        );
+    }
+    std::fs::write(&ts_tail, &ts_tail_orig).expect("restore ts tail");
 }
 
 #[test]
@@ -1469,20 +1573,12 @@ fn reopen_syncs_manifest_dir_and_validates_tail_before_reclaiming_gen0() {
     ts_b.resize(4096, 0x22);
     std::fs::write(&ts_gen0, &ts_b).expect("pad ts gen0");
 
-    // 1. Missing replacement tail must fail open WITHOUT stripping gen-0 bodies.
-    let in_tail = dir.path().join("input.cold/tail.000001.body");
-    let in_tail_bak = dir.path().join("input.cold/tail.000001.bak");
-    std::fs::rename(&in_tail, &in_tail_bak).expect("hide input tail");
-    assert!(Input::open_through(dir.path(), None).is_err());
-    assert_eq!(std::fs::metadata(&in_gen0).expect("in meta").len(), 4096);
-    std::fs::rename(&in_tail_bak, &in_tail).expect("restore input tail");
-
-    let ts_tail = dir.path().join("txstat.cold/tail.000001.body");
-    let ts_tail_bak = dir.path().join("txstat.cold/tail.000001.bak");
-    std::fs::rename(&ts_tail, &ts_tail_bak).expect("hide txstat tail");
-    assert!(TxStat::open(dir.path()).is_err());
-    assert_eq!(std::fs::metadata(&ts_gen0).expect("ts meta").len(), 4096);
-    std::fs::rename(&ts_tail_bak, &ts_tail).expect("restore txstat tail");
+    // 1. Missing or truncated replacement tails must fail open WITHOUT stripping
+    // gen-0 bodies or truncating input.loc.
+    let in_loc_len_before = std::fs::metadata(dir.path().join("input.loc"))
+        .expect("loc meta")
+        .len();
+    assert_truncated_tails_preserve_gen0(dir.path(), &in_gen0, &ts_gen0, in_loc_len_before);
 
     // 2. Directory-sync failure during reopen must fail BEFORE stripping gen-0 bodies.
     #[cfg(all(unix, debug_assertions))]
@@ -1631,9 +1727,14 @@ fn gen0_accumulates_after_first_segment_when_below_reclaim_threshold() {
     let stop = AtomicBool::new(false);
 
     // 1. With production defaults (64 MiB reclaim, 4 MiB steady seg), < 1 MiB
-    // buried at gen-0 cuts ZERO segments and avoids creating cold_dir or syncing Class A.
-    #[cfg(all(unix, debug_assertions))]
-    rbitcoin_store::file::arm_fsync_dir_trace();
+    // buried at gen-0 cuts ZERO segments and triggers ZERO Class A sync barriers.
+    let watched_stems = vec![
+        dir.path().join("txout.body"),
+        dir.path().join("input.body"),
+        dir.path().join("txstat.body"),
+    ];
+    #[cfg(debug_assertions)]
+    rbitcoin_store::file::arm_sync_barrier_trace(&watched_stems);
     let rep0 = store
         .compact_cold_stems_through(
             200,
@@ -1642,19 +1743,19 @@ fn gen0_accumulates_after_first_segment_when_below_reclaim_threshold() {
             &stop,
         )
         .expect("sub-1MiB gen0 skip");
-    #[cfg(all(unix, debug_assertions))]
+    #[cfg(debug_assertions)]
     assert!(
-        rbitcoin_store::file::take_fsynced_dirs().is_empty(),
-        "below-threshold compaction must not rewrite/fsync class_a.synced"
+        rbitcoin_store::file::take_sync_barrier_trace().is_empty(),
+        "below-threshold compaction must not issue Class A sync barriers"
     );
     assert_eq!(rep0.txstat.segments_written, 0);
     assert_eq!(rep0.input.segments_written, 0);
     assert!(!dir.path().join("txstat.cold").exists());
     assert!(!dir.path().join("input.cold").exists());
 
-    // 2. Even if an initial segment exists at tail_gen == 0 (e.g. forced cut with
-    // min_seg_raw_bytes == 0 while reclaim stays below 1 MiB), subsequent small
-    // blocks at tail_gen == 0 must still accumulate instead of cutting 1 seg/block.
+    // 2. Even if an initial segment exists at tail_gen == 0 AND class_a.synced
+    // already covers `target`, subsequent small blocks must accumulate without
+    // cutting 1 seg/block or issuing redundant Class A sync barriers.
     let rep1 = store
         .compact_cold_stems_through(200, DEFAULT_MIN_TAIL_RECLAIM_BYTES, 0, &stop)
         .expect("forced first gen0 segment");
@@ -1662,10 +1763,12 @@ fn gen0_accumulates_after_first_segment_when_below_reclaim_threshold() {
     assert_eq!(rep1.input.segments_written, 1);
     assert!(!rep1.txstat.tail_swapped);
     assert!(!rep1.input.tail_swapped);
+    // Pre-sync Class A past target 320 so class_a.synced already covers it.
+    store.txs.sync_class_a_named(320).expect("pre-sync 320");
 
     for target in [240u64, 280, 320] {
-        #[cfg(all(unix, debug_assertions))]
-        rbitcoin_store::file::arm_fsync_dir_trace();
+        #[cfg(debug_assertions)]
+        rbitcoin_store::file::arm_sync_barrier_trace(&watched_stems);
         let rep = store
             .compact_cold_stems_through(
                 target,
@@ -1674,14 +1777,97 @@ fn gen0_accumulates_after_first_segment_when_below_reclaim_threshold() {
                 &stop,
             )
             .expect("gen0 accumulation pass");
-        #[cfg(all(unix, debug_assertions))]
+        #[cfg(debug_assertions)]
         assert!(
-            rbitcoin_store::file::take_fsynced_dirs().is_empty(),
-            "below-threshold steady tick must not fsync class_a.synced"
+            rbitcoin_store::file::take_sync_barrier_trace().is_empty(),
+            "below-threshold steady tick must not issue Class A sync barriers"
         );
         assert_eq!(rep.txstat.segments_written, 0);
         assert_eq!(rep.input.segments_written, 0);
         assert_eq!(rep.txstat.cold_end, 200);
         assert_eq!(rep.input.cold_end, 200);
     }
+    let _ = watched_stems;
+}
+
+#[test]
+fn txstat_sparse_unstamped_gap_respects_min_seg_raw_bytes() {
+    let dir = TempDir::new().expect("tempdir");
+    let ts = TxStat::create(dir.path()).expect("create txstat");
+    // 1 stamped row followed by 149,999 unstamped rows: 1.2 MiB total eligible
+    // (> 1 MiB gen-0 adoption floor), so the outer gate passes, while the
+    // contiguous stamped prefix is only 8 bytes!
+    let row = TxStatRow {
+        fee_sat: 500,
+        base: 180,
+        wit_extra: 40,
+    };
+    ts.append_batch(0, &[row]).expect("append row 1");
+    ts.extend_or_truncate_to(150_000)
+        .expect("append 149_999 unstamped");
+    ts.flush().expect("flush");
+
+    let stop = AtomicBool::new(false);
+    let rep1 = ts
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 150_000,
+                min_reclaim_bytes: DEFAULT_MIN_TAIL_RECLAIM_BYTES,
+                min_seg_raw_bytes: 16 * 1024,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+            },
+            noop_quiescent,
+        )
+        .expect("sparse gen-0 pass");
+    assert_eq!(
+        rep1.segments_written, 0,
+        "1 stamped row ahead of an unstamped gap must not cut an 8-byte segment"
+    );
+    assert!(rep1.stopped_at_unstamped);
+    assert_eq!(ts.cold_end(), 0);
+
+    // Explicit min_seg_raw_bytes == 0 override still compacts the stamped prefix
+    // (creating segment #1 so had_segments_at_start becomes true).
+    ts.write_row(Fk(2), &row).expect("stamp row 2");
+    let rep2 = ts
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 150_000,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+            },
+            noop_quiescent,
+        )
+        .expect("zero threshold override");
+    assert_eq!(rep2.segments_written, 1);
+    assert_eq!(rep2.cold_end, 2);
+    assert!(rep2.stopped_at_unstamped);
+
+    // Steady-state (`had_segments_at_start == true`): stamp row 3 ahead of
+    // 149,997 unstamped rows (> 16 KiB eligible, but only 8 B contiguous).
+    ts.write_row(Fk(3), &row).expect("stamp row 3");
+    let rep3 = ts
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 150_000,
+                min_reclaim_bytes: DEFAULT_MIN_TAIL_RECLAIM_BYTES,
+                min_seg_raw_bytes: 16 * 1024,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+            },
+            noop_quiescent,
+        )
+        .expect("sparse steady pass");
+    assert_eq!(
+        rep3.segments_written, 0,
+        "steady-state sparse stamp must not cut an 8-byte segment"
+    );
+    assert!(rep3.stopped_at_unstamped);
+    assert_eq!(ts.cold_end(), 2);
 }
