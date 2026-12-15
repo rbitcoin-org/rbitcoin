@@ -13,3 +13,12 @@ fn coord_shared_lock_held_tracks_enter() {
     }
     assert!(!coord_shared_lock_held());
 }
+
+/// One body read is at most 64 MiB. Adding a factor is not that cap.
+#[test]
+fn body_read_max_is_sixty_four_mib() {
+    assert_eq!(
+        rbitcoin_store::var_table::VarTable::BODY_READ_MAX,
+        67_108_864
+    );
+}
