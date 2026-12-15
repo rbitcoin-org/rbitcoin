@@ -20,6 +20,7 @@ mod confirm_run;
 mod confirm_stats;
 mod connect_facade;
 mod convert;
+mod cover_walk;
 mod header_store_tests;
 mod in_flight;
 mod index_writebehind;
