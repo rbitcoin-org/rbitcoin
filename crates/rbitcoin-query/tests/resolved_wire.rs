@@ -89,3 +89,17 @@ fn the_owned_snapshot_leaves_the_heap_meters_to_the_perf_line() {
     assert!(q.published_owned_sizes().heap.decoded >= bytes);
     drop(live);
 }
+
+/// `decoded_heap_bytes_cover_the_block_and_its_rows` already enters this sum.
+/// The exact total fails when a factor or an addend changes.
+#[test]
+fn decoded_heap_bytes_pins_the_genesis_total() {
+    let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Bitcoin);
+    let pres: Arc<[TxPrecompute]> = block
+        .txdata
+        .iter()
+        .map(TxPrecompute::from_tx)
+        .collect::<Vec<_>>()
+        .into();
+    assert_eq!(decoded_heap_bytes(&block, &pres), 857);
+}
