@@ -81,3 +81,18 @@ fn cold_witness_dir_is_created_and_refuses_a_split_input_stem() {
     }
     let _ = std::fs::remove_dir_all(&hot);
 }
+
+/// An empty queue is empty. The noted txid is the one the lookup returns.
+#[test]
+fn pending_head_empty_queue_returns_only_the_noted_txid() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_store::tx_table::pending_head::PendingHeadInserts;
+
+    let q = PendingHeadInserts::new();
+    assert!(q.is_empty());
+    let txid = [9u8; 32];
+    q.note(&[(txid, Fk(4))]);
+    assert!(!q.is_empty());
+    assert_eq!(q.queued_fk(&txid), Some(Fk(4)));
+    assert_eq!(q.queued_fk(&[1u8; 32]), None);
+}
