@@ -124,3 +124,26 @@ fn pack_error_is_corrupt() {
     let e: StoreError = PackError("compact size empty").into();
     assert!(matches!(e, StoreError::Corrupt("compact size empty")));
 }
+
+/// Every free-head word is stored. Multiplying the cursor by 8 stops after two.
+#[test]
+fn alloc_prefix_cursor_steps_by_one_word() {
+    use rbitcoin_store::scripthash::unlink::{fill_alloc_prefix, UNDO_AT};
+    use rbitcoin_store::scripthash::AllocState;
+    use rbitcoin_store::scripthash_layout::SH_MAX_CLASS;
+    let mut state = AllocState {
+        live_count: 3,
+        bump: 4096,
+        free_head: [0; SH_MAX_CLASS as usize + 1],
+    };
+    for (i, head) in state.free_head.iter_mut().enumerate() {
+        *head = 1_000 + i as u64;
+    }
+    let mut buf = vec![0u8; UNDO_AT];
+    fill_alloc_prefix(&mut buf, &state);
+    for (i, head) in state.free_head.iter().enumerate() {
+        let off = 24 + i * 8;
+        let got = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        assert_eq!(got, *head, "free head {i}");
+    }
+}
