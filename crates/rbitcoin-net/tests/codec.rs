@@ -44,6 +44,23 @@ fn block_hash_from_header_matches_full_block() {
     }
 }
 
+/// An 80-byte block payload is a header. `<=` would reject it.
+#[test]
+fn block_hash_from_header_accepts_an_eighty_byte_payload() {
+    let genesis = genesis_block(Network::Bitcoin);
+    let payload = serialize(&genesis.header);
+    assert_eq!(payload.len(), 80);
+    let frame = FramedMessage {
+        magic: Magic::from(Network::Bitcoin),
+        command: *b"block\0\0\0\0\0\0\0",
+        payload,
+    };
+    assert_eq!(
+        frame.block_hash_from_header().expect("80-byte header"),
+        genesis.block_hash()
+    );
+}
+
 /// Core reads a `block` message with `vRecv >> TX_WITH_WITNESS(*pblock)` and
 /// never looks at the bytes after the last transaction (bitcoin-consensus-spec
 /// quirk 7). `FramedMessage::decode` gives the same block with or without
