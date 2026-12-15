@@ -319,7 +319,7 @@ fn validate_raw_input_segment(
         last_fk,
         raw_base_off,
         expected_end,
-        "input locator/checkpoint mismatch during seal",
+        "input locator/checkpoint mismatch during open",
     )
 }
 

@@ -2130,6 +2130,8 @@ impl TxTable {
         if upgrading_to_cold {
             t.migrate_legacy_bodies_to_cold(has_seqsigwit)?;
         }
+        // Must run after `migrate_legacy_bodies_to_cold` so pruned startup
+        // migration still sees an ungated `needs_roll()` for legacy gen-0.
         t.input.arm_unverified_open_window(has_seqsigwit);
         if need_rebuild {
             let bits = t.head_bits();

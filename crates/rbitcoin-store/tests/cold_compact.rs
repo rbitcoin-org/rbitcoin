@@ -1334,9 +1334,13 @@ fn standalone_tx_table_open_skew_refusal_preserves_input_lengths() {
         .unwrap()
         .logical_len();
 
+    let err = rbitcoin_store::tx_table::TxTable::open_tiny(&dir)
+        .err()
+        .expect("standalone TxTable::open must refuse damaged input.loc even when input leads");
     assert!(
-        rbitcoin_store::tx_table::TxTable::open_tiny(&dir).is_err(),
-        "standalone TxTable::open must refuse damaged input.loc even when input leads"
+        err.to_string()
+            .contains("input locator does not match seqsigwit input count"),
+        "unexpected refusal error: {err}"
     );
     assert_eq!(
         TableFile::open(dir.join("input.loc"), TableKind::InputLoc)
