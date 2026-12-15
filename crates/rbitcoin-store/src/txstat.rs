@@ -17,10 +17,10 @@
 //! tweaks do not open these files.
 
 use crate::cold_seg::{
-    ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed, should_reclaim_tail,
-    stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport, ColdSegment, ColdStore,
-    ColdTailFile, ManifestSegEntry, StemCompactOpts, COLD_FRAME_TARGET_BYTES,
-    DEFAULT_FRAME_CACHE_CAP,
+    ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed, should_cut_segment,
+    should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport,
+    ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
+    COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP,
 };
 use crate::error::StoreError;
 use crate::file::{encode_leading_header, GrowPolicy, TableFile, FILE_HEADER_LEN};
@@ -315,6 +315,23 @@ pub struct TxStat {
     compact_lock: Mutex<()>,
 }
 
+/// Odd/even seqlock guard around in-place tail stamps so an outside-lock
+/// compaction tail copy detects any overlapping stamp (succeeded or failed).
+struct StampGenGuard<'a>(&'a AtomicU64);
+
+impl<'a> StampGenGuard<'a> {
+    fn enter(gen: &'a AtomicU64) -> Self {
+        gen.fetch_add(1, Ordering::AcqRel);
+        Self(gen)
+    }
+}
+
+impl Drop for StampGenGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// Write stamp bytes in place, then sync them.
 ///
 /// Cells are 8 bytes at 8-aligned offsets and block slots 16 bytes at
@@ -412,6 +429,7 @@ impl TxStat {
         let cold = ColdStore::open(
             cold_dir.clone(),
             TableKind::TxStat,
+            ColdCodec::RawBytes,
             0,
             None,
             DEFAULT_FRAME_CACHE_CAP,
@@ -545,14 +563,22 @@ impl TxStat {
                 break;
             }
             let cur_count = self.count();
+            let avail_end = target_fk.min(cur_count);
             let seg_first = cur_cold_end + 1;
-            let seg_last_want = seg_first
-                .saturating_add(max_rows_per_seg - 1)
-                .min(target_fk)
-                .min(cur_count);
-            if seg_last_want < seg_first {
+            if avail_end < seg_first {
                 break;
             }
+            let remaining_buried_bytes = (avail_end - cur_cold_end) * TXSTAT_ENTRY_LEN;
+            if !should_cut_segment(
+                snap.tail.tail_gen(),
+                remaining_buried_bytes,
+                opts.min_seg_raw_bytes,
+            ) {
+                break;
+            }
+            let seg_last_want = seg_first
+                .saturating_add(max_rows_per_seg - 1)
+                .min(avail_end);
             let want_rows = (seg_last_want - seg_first + 1) as usize;
             let src_off = snap.tail_offset(seg_first)?;
             let mut raw = vec![0u8; want_rows * TXSTAT_ENTRY_LEN as usize];
@@ -633,7 +659,9 @@ impl TxStat {
                 Ok(())
             })?;
             if !published {
-                let _ = std::fs::remove_file(&seg.path);
+                let seg_path = seg.path.clone();
+                drop(seg);
+                let _ = std::fs::remove_file(&seg_path);
                 break;
             }
             report.segments_written += 1;
@@ -675,7 +703,23 @@ impl TxStat {
                 .saturating_add(1)
                 .saturating_sub(snap.tail_first_fk);
             let reclaim_bytes = reclaim_rows.saturating_mul(TXSTAT_ENTRY_LEN);
-            let gen_before = self.stamp_gen.load(Ordering::Acquire);
+            let mut gen_before = self.stamp_gen.load(Ordering::Acquire);
+            let mut spins = 0u32;
+            while (gen_before & 1) != 0 {
+                if opts.stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if spins >= 64 {
+                    return Ok(());
+                }
+                spins += 1;
+                if spins <= 8 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                gen_before = self.stamp_gen.load(Ordering::Acquire);
+            }
             let snap_count = self.count();
             if snap_count < cold_end {
                 return Ok(());
@@ -826,13 +870,13 @@ impl TxStat {
         let cold_dir = Self::cold_dir(&self.dir);
         let mut kept_entries = Vec::new();
         let mut kept_segs = Vec::new();
-        let mut dropped_paths = Vec::new();
+        let mut dropped = Vec::new();
         for (entry, seg) in snap.cold.manifest.segments.iter().zip(&snap.cold.segments) {
             if entry.last_fk <= new_count {
                 kept_entries.push(*entry);
                 kept_segs.push(Arc::clone(seg));
             } else {
-                dropped_paths.push(seg.path.clone());
+                dropped.push((entry.seg_id, seg.path.clone()));
             }
         }
         let kept_cold_end = kept_entries.last().map_or(0, |s| s.last_fk);
@@ -890,10 +934,11 @@ impl TxStat {
         self.count.store(new_count, Ordering::Release);
         old.tail.arm_retire(None);
         drop(old);
-        drop(snap);
-        for p in dropped_paths {
+        for (seg_id, p) in dropped {
+            snap.cold.evict_fd(seg_id);
             let _ = std::fs::remove_file(&p);
         }
+        drop(snap);
         Ok(())
     }
 
@@ -1084,7 +1129,7 @@ impl TxStat {
             return Ok(());
         }
         let off = snap.tail_offset(id)?;
-        self.stamp_gen.fetch_add(1, Ordering::AcqRel);
+        let _guard = StampGenGuard::enter(&self.stamp_gen);
         stamp(snap.tail.file(), off, &cell)?;
         Ok(())
     }
@@ -1133,7 +1178,7 @@ impl TxStat {
         let raw = encode_ovf_blob(&tails)?;
         if let Some(hf) = hot_first_fk {
             let start = snap.tail_offset(hf)?;
-            self.stamp_gen.fetch_add(1, Ordering::AcqRel);
+            let _guard = StampGenGuard::enter(&self.stamp_gen);
             stamp(snap.tail.file(), start, &hot_blob)?;
         } else if self.header_blob_or_empty(header_fk)? == raw {
             return Ok(());

@@ -136,6 +136,7 @@ fn cold_compact_worker_waits_for_indexes_compacts_once_per_eligible_and_tracks_t
     let cfg = ColdCompactConfig {
         burial_depth: 10,
         min_reclaim_bytes: 0,
+        min_seg_raw_bytes: 0,
         poll_interval: Duration::from_millis(10),
     };
     let mut worker = ColdCompactWorker::new();
@@ -240,4 +241,111 @@ fn spawn_cold_compactor_exits_promptly_on_stop_flag() {
         "cold compactor took too long to stop: {:?}",
         t0.elapsed()
     );
+}
+
+#[test]
+fn cold_compact_worker_skips_eligible_scan_when_idle_or_waiting_and_tracks_reorg() {
+    let stop = AtomicBool::new(false);
+    let mut worker = ColdCompactWorker::new();
+    let eligible_scans = AtomicUsize::new(0);
+    let runs = AtomicUsize::new(0);
+
+    // 1. While indexes are behind, compute_eligible is NEVER called.
+    for _ in 0..5 {
+        let step = worker.step_lazy(
+            Some(100),
+            true,
+            &stop,
+            || {
+                eligible_scans.fetch_add(1, Ordering::Relaxed);
+                Ok(5_000)
+            },
+            |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                Ok(StoreColdCompactReport::default())
+            },
+        );
+        assert_eq!(step, ColdCompactStep::WaitingForIndexes);
+    }
+    assert_eq!(eligible_scans.load(Ordering::Relaxed), 0);
+    assert_eq!(runs.load(Ordering::Relaxed), 0);
+
+    // 2. Indexes catch up at tip 100: scans once and compacts.
+    let step = worker.step_lazy(
+        Some(100),
+        false,
+        &stop,
+        || {
+            eligible_scans.fetch_add(1, Ordering::Relaxed);
+            Ok(5_000)
+        },
+        |el| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(StoreColdCompactReport {
+                eligible_fk: el,
+                ..Default::default()
+            })
+        },
+    );
+    assert!(matches!(step, ColdCompactStep::Compacted(_)));
+    assert_eq!(eligible_scans.load(Ordering::Relaxed), 1);
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+    // 3. Repeated idle polls at unchanged tip 100 do ZERO height_fence scans.
+    for _ in 0..5 {
+        let step = worker.step_lazy(
+            Some(100),
+            false,
+            &stop,
+            || {
+                eligible_scans.fetch_add(1, Ordering::Relaxed);
+                Ok(5_000)
+            },
+            |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                Ok(StoreColdCompactReport::default())
+            },
+        );
+        assert_eq!(step, ColdCompactStep::Idle);
+    }
+    assert_eq!(eligible_scans.load(Ordering::Relaxed), 1);
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+    // 4. Downward reorg clamps rep.eligible_fk (e.g. settled_count lowered to 4_200):
+    // cursor records rep.eligible_fk (4_200), so when tip re-advances to 4_600 it compacts!
+    let step = worker.step_lazy(
+        Some(101),
+        false,
+        &stop,
+        || {
+            eligible_scans.fetch_add(1, Ordering::Relaxed);
+            Ok(5_200)
+        },
+        |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(StoreColdCompactReport {
+                eligible_fk: 4_200,
+                ..Default::default()
+            })
+        },
+    );
+    assert!(matches!(step, ColdCompactStep::Compacted(r) if r.eligible_fk == 4_200));
+    let step = worker.step_lazy(
+        Some(102),
+        false,
+        &stop,
+        || {
+            eligible_scans.fetch_add(1, Ordering::Relaxed);
+            Ok(4_600)
+        },
+        |el| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(StoreColdCompactReport {
+                eligible_fk: el,
+                ..Default::default()
+            })
+        },
+    );
+    assert!(matches!(step, ColdCompactStep::Compacted(r) if r.eligible_fk == 4_600));
+    assert_eq!(runs.load(Ordering::Relaxed), 3);
 }

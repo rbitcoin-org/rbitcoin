@@ -942,7 +942,7 @@ impl Store {
     }
 
     /// Highest `create_fk` strictly below every confirmed block within
-    /// `burial_depth` heights of the current tip (clamped to Class A count).
+    /// `burial_depth` heights of the current tip (clamped to settled Class A count).
     ///
     /// Returns `0` when the chain has fewer than `burial_depth` blocks or no
     /// confirmed run lies strictly past `tip - burial_depth`.
@@ -965,7 +965,7 @@ impl Store {
             return Ok(0);
         };
         let eligible = first_unburied.saturating_sub(1);
-        Ok(eligible.min(self.txs.count()))
+        Ok(eligible.min(self.txs.settled_count()))
     }
 
     /// Compact buried `txstat.body` and `input.body` prefixes into 64 KiB zstd
@@ -977,6 +977,28 @@ impl Store {
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::cold_seg::StoreColdCompactReport, StoreError> {
         let eligible_fk = self.eligible_cold_end(burial_depth)?;
+        let min_seg_raw_bytes = if min_reclaim_bytes == 0 {
+            0
+        } else {
+            crate::cold_seg::DEFAULT_STEADY_MIN_SEG_RAW_BYTES
+        };
+        self.compact_cold_stems_through(eligible_fk, min_reclaim_bytes, min_seg_raw_bytes, stop)
+    }
+
+    /// Compact buried `txstat.body` and `input.body` prefixes through a
+    /// precomputed `eligible_fk` boundary (clamped to `settled_count`).
+    ///
+    /// Syncs Class A stems through `eligible_fk` before writing any cold
+    /// manifest so `input.loc` / `input.off` on disk can never lag a durable
+    /// `cold_end` after a power loss.
+    pub fn compact_cold_stems_through(
+        &self,
+        eligible_fk: u64,
+        min_reclaim_bytes: u64,
+        min_seg_raw_bytes: usize,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::cold_seg::StoreColdCompactReport, StoreError> {
+        let eligible_fk = eligible_fk.min(self.txs.settled_count());
         let mut report = crate::cold_seg::StoreColdCompactReport {
             eligible_fk,
             ..Default::default()
@@ -984,12 +1006,18 @@ impl Store {
         if eligible_fk == 0 {
             return Ok(report);
         }
+        let need_sync =
+            eligible_fk > self.txs.txstat.cold_end() || eligible_fk > self.txs.input.cold_end();
+        if need_sync {
+            self.txs.sync_class_a_named(eligible_fk)?;
+        }
         let invalidator = self.datadir_bytes_invalidator();
         let txstat_res = self
             .txs
             .compact_cold_txstat(crate::cold_seg::StemCompactOpts {
                 target_fk: eligible_fk,
                 min_reclaim_bytes,
+                min_seg_raw_bytes,
                 max_seg_raw_bytes: crate::cold_seg::COLD_SEG_TARGET_RAW_BYTES,
                 stop,
                 on_reclaim: Some(std::sync::Arc::clone(&invalidator)),
@@ -1015,6 +1043,7 @@ impl Store {
             .compact_cold_input(crate::cold_seg::StemCompactOpts {
                 target_fk: eligible_fk,
                 min_reclaim_bytes,
+                min_seg_raw_bytes,
                 max_seg_raw_bytes: crate::cold_seg::COLD_SEG_TARGET_RAW_BYTES,
                 stop,
                 on_reclaim: Some(invalidator),

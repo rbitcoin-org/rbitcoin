@@ -1,13 +1,17 @@
 use rbitcoin_primitives::{merkle_root_from_txids, Fk, Height, SCHEMA_VERSION};
-use rbitcoin_store::cold_seg::{StemCompactOpts, COLD_SEG_TARGET_RAW_BYTES};
+use rbitcoin_store::cold_seg::{
+    StemCompactOpts, COLD_SEG_TARGET_RAW_BYTES, DEFAULT_MIN_TAIL_RECLAIM_BYTES,
+    DEFAULT_STEADY_MIN_SEG_RAW_BYTES,
+};
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::header_table::block_header_hash;
 use rbitcoin_store::index_build_uring::{read_index_window, IndexHeight};
-use rbitcoin_store::input::InputEdge;
+use rbitcoin_store::input::{Input, InputEdge};
 use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 use rbitcoin_store::txstat::{pack_cell, TxStat, TxStatRow, TXSTAT_BODY_HEADER};
-use rbitcoin_store::{ClassCWrite, HeaderRecord, InputParent, Store};
+use rbitcoin_store::{ClassCWrite, HeaderRecord, InputParent, Store, StoreLayout};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
@@ -245,6 +249,7 @@ fn txstat_cold_compaction_reclaims_disk_reopens_and_guards_unstamped() {
             StemCompactOpts {
                 target_fk: total + 5,
                 min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
                 max_seg_raw_bytes: 128 * 1024,
                 stop: &stop,
                 on_reclaim: None,
@@ -577,4 +582,655 @@ fn cold_compaction_concurrent_reads_and_reclaims_stay_consistent() {
         .collect();
     assert_eq!(tail_files.len(), 1, "only active tail should remain");
     let _ = COLD_SEG_TARGET_RAW_BYTES;
+}
+
+#[test]
+fn input_reopen_after_sub_threshold_compaction_with_tail_gen_gt_0() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open_or_create_tiny(dir.path()).expect("create");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    let mut truth = Vec::new();
+    for h in 0..30u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 100, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        truth.extend(blk.rows);
+    }
+    store.flush_class_c_tip().expect("flush");
+    let stop = AtomicBool::new(false);
+
+    // Pass 1: force gen 0 -> gen 1 tail roll at fk = 1,500 (tail_first_fk = 1,501).
+    let rep1 = store
+        .compact_cold_stems_through(1_500, 0, 0, &stop)
+        .expect("pass 1");
+    assert_eq!(rep1.input.cold_end, 1_500);
+    assert!(rep1.input.tail_swapped);
+
+    // Pass 2: advance cold_end to 2,200 WITHOUT rolling the tail (reclaim < 64 MiB).
+    let rep2 = store
+        .compact_cold_stems_through(2_200, DEFAULT_MIN_TAIL_RECLAIM_BYTES, 0, &stop)
+        .expect("pass 2");
+    assert_eq!(rep2.input.cold_end, 2_200);
+    assert!(!rep2.input.tail_swapped);
+    assert!(rep2.input.segments_written >= 1);
+
+    // Close and reopen: open_through must validate tail_raw_base_off against tail_first_fk - 1.
+    drop(store);
+    let reopened = Store::open_tiny(dir.path()).expect("reopen after sub-threshold compaction");
+    assert_eq!(reopened.txs.input.cold_end(), 2_200);
+    assert_eq!(reopened.txs.txstat.cold_end(), 2_200);
+    for probe in [1u64, 1_500, 1_501, 1_850, 2_200, 2_201, 3_000] {
+        assert_eq!(
+            reopened.input_edges(Fk(probe)).expect("input_edges"),
+            Some(truth[probe as usize - 1].1.clone()),
+            "input mismatch at fk {probe}"
+        );
+        assert_eq!(
+            reopened.txstat_row(Fk(probe)).expect("txstat_row"),
+            Some(truth[probe as usize - 1].2),
+            "txstat mismatch at fk {probe}"
+        );
+    }
+}
+
+#[test]
+fn steady_state_min_seg_raw_bytes_accumulates_before_cutting_new_segment() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open_or_create_tiny(dir.path()).expect("create");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    for h in 0..20u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 100, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+    }
+    store.flush_class_c_tip().expect("flush");
+    let stop = AtomicBool::new(false);
+
+    // Gen-0 adoption ignores min_seg_raw_bytes and compacts initial buried history.
+    let rep1 = store
+        .compact_cold_stems_through(1_000, 0, DEFAULT_STEADY_MIN_SEG_RAW_BYTES, &stop)
+        .expect("gen0 compact");
+    assert_eq!(rep1.txstat.cold_end, 1_000);
+    assert_eq!(rep1.input.cold_end, 1_000);
+    assert!(rep1.txstat.tail_swapped);
+    assert!(rep1.input.tail_swapped);
+
+    // Steady state (tail_gen == 1): 2 new blocks (~1.6 KiB txstat, ~4 KiB input) are
+    // well below 4 MiB, so no 1-block tiny segments are cut.
+    for h in 20..22u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 100, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+    }
+    store.flush_class_c_tip().expect("flush 2");
+    let rep2 = store
+        .compact_cold_stems_through(
+            1_200,
+            DEFAULT_MIN_TAIL_RECLAIM_BYTES,
+            DEFAULT_STEADY_MIN_SEG_RAW_BYTES,
+            &stop,
+        )
+        .expect("steady skip");
+    assert_eq!(rep2.txstat.segments_written, 0);
+    assert_eq!(rep2.input.segments_written, 0);
+    assert_eq!(rep2.txstat.cold_end, 1_000);
+    assert_eq!(rep2.input.cold_end, 1_000);
+
+    // Once threshold is crossed (using small 512 B threshold), both cut segments.
+    let rep3 = store
+        .compact_cold_stems_through(1_200, DEFAULT_MIN_TAIL_RECLAIM_BYTES, 512, &stop)
+        .expect("steady cut");
+    assert!(rep3.txstat.segments_written >= 1);
+    assert!(rep3.input.segments_written >= 1);
+    assert_eq!(rep3.txstat.cold_end, 1_200);
+    assert_eq!(rep3.input.cold_end, 1_200);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn manifest_dir_sync_failure_latches_class_a_and_recovers_on_reopen() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open_or_create_tiny(dir.path()).expect("create");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    let mut truth = Vec::new();
+    for h in 0..20u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 80, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        truth.extend(blk.rows);
+    }
+    store.flush_class_c_tip().expect("flush");
+    let stop = AtomicBool::new(false);
+
+    // First pass initializes txstat.cold + input.cold cleanly (tail_gen 0 -> 1).
+    let init_rep = store
+        .compact_cold_stems_through(800, 0, 0, &stop)
+        .expect("initial compact");
+    assert_eq!(init_rep.txstat.cold_end, 800);
+    assert_eq!(init_rep.input.cold_end, 800);
+
+    // Next compaction pass on txstat performs:
+    //   dir sync #0: class_a.synced update (1200 > 800)
+    //   dir sync #1: seg.000002.zst rename (outside quiescent)
+    //   dir sync #2: segment-publish manifest rename (inside quiescent)
+    //   dir sync #3: tail.000002.body rename (inside quiescent)
+    //   dir sync #4: tail-swap manifest rename (inside quiescent, AFTER rename!)
+    // Inject an EIO on dir sync #4 so the tail-swap manifest rename already
+    // landed on disk (pointing at tail.000002.body) before returning Err.
+    rbitcoin_store::io_handle::arm_fail_dir_sync_after(4, 1);
+    let err = store
+        .compact_cold_stems_through(1_200, 0, 0, &stop)
+        .expect_err("tail-swap manifest dir sync failure must error");
+    assert!(
+        matches!(err, StoreError::Io { .. }),
+        "expected Io error, got {err:?}"
+    );
+    // Disarm any leftover fault before checking disk state, latch, and reopen.
+    rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(0);
+
+    // Confirm disk manifest already moved to tail_gen == 2 while RAM returned Err.
+    let m_bytes = std::fs::read(dir.path().join("txstat.cold/manifest")).expect("read manifest");
+    let on_disk = rbitcoin_store::cold_seg::ColdManifest::decode(
+        &m_bytes,
+        rbitcoin_primitives::TableKind::TxStat,
+    )
+    .expect("decode manifest");
+    assert_eq!(
+        on_disk.tail_gen, 2,
+        "test must inject EIO on the post-rename tail-swap manifest dir sync"
+    );
+
+    // Class A failure must now be latched: subsequent appends must refuse
+    // instead of writing onto an out-of-date tail.
+    let late_tx = make_tx(999_999, 1);
+    let late_in = vec![make_coinbase_input()];
+    let late_out = vec![
+        OutputRecord::unspent(10_000, vec![0x51]),
+        OutputRecord::unspent(5_000, vec![0x51]),
+    ];
+    let late_stat = TxStatRow {
+        fee_sat: 0,
+        base: 180,
+        wit_extra: 0,
+    };
+    let append_err = store
+        .txs
+        .put_full_batch_indexed_with_txstat(&[(late_tx, late_in, late_out)], true, &[late_stat])
+        .expect_err("latched Class A failure must refuse subsequent appends");
+    assert!(
+        matches!(append_err, StoreError::Io { .. })
+            && append_err
+                .to_string()
+                .contains("earlier Class A write or sync failed"),
+        "expected latched Class A error, got {append_err:?}"
+    );
+
+    // Reopen reads the committed disk manifest and serves every committed row cleanly.
+    drop(store);
+    let reopened = Store::open_tiny(dir.path()).expect("reopen recovers cleanly");
+    assert_eq!(reopened.txs.txstat.cold_end(), 1_200);
+    for &(fk, ref exp_e, exp_s) in truth.iter().step_by(23) {
+        assert_eq!(
+            reopened.input_edges(fk).expect("edges"),
+            Some(exp_e.clone())
+        );
+        assert_eq!(reopened.txstat_row(fk).expect("stat"), Some(exp_s));
+    }
+}
+
+#[test]
+fn txstat_overlapping_lazy_stamp_not_lost_on_tail_swap() {
+    let dir = TempDir::new().expect("tempdir");
+    let ts = Arc::new(TxStat::create(dir.path()).expect("create txstat"));
+    let stamped_prefix = 12_000u64;
+    let hot_unstamped = 400u64;
+    let mut prefix_rows = Vec::with_capacity(stamped_prefix as usize);
+    for i in 1..=stamped_prefix {
+        prefix_rows.push(TxStatRow {
+            fee_sat: (i % 300) * 3,
+            base: 150 + (i % 50) as u32,
+            wit_extra: 80,
+        });
+    }
+    ts.append_batch(0, &prefix_rows).expect("append prefix");
+    ts.extend_or_truncate_to(stamped_prefix + hot_unstamped)
+        .expect("append unstamped tail");
+    ts.flush().expect("flush");
+
+    let hot_expected: Vec<TxStatRow> = (1..=hot_unstamped)
+        .map(|i| TxStatRow {
+            fee_sat: 1_000 + i * 7,
+            base: 220 + (i % 30) as u32,
+            wit_extra: 120,
+        })
+        .collect();
+
+    let bar = Arc::new(Barrier::new(2));
+    let ts_writer = Arc::clone(&ts);
+    let bar_w = Arc::clone(&bar);
+    let expected_w = hot_expected.clone();
+    let stamper = std::thread::spawn(move || {
+        bar_w.wait();
+        for (idx, row) in expected_w.iter().enumerate() {
+            let fk = Fk(stamped_prefix + 1 + idx as u64);
+            ts_writer.write_row(fk, row).expect("concurrent write_row");
+        }
+    });
+
+    bar.wait();
+    let stop = AtomicBool::new(false);
+    // Run four progressive tail swaps while the stamper thread writes into the hot tail.
+    for target in [3_000u64, 6_000, 9_000, stamped_prefix] {
+        ts.compact_through(
+            StemCompactOpts {
+                target_fk: target,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+            },
+            noop_quiescent,
+        )
+        .expect("compact during concurrent stamps");
+    }
+    stamper.join().expect("stamper clean");
+    assert_eq!(ts.cold_end(), stamped_prefix);
+
+    // Every stamped hot row must have survived every tail swap in RAM and on disk!
+    for (idx, expected_row) in hot_expected.iter().enumerate() {
+        let fk = stamped_prefix + 1 + idx as u64;
+        assert_eq!(
+            ts.get_range(fk, fk, None).expect("read stamped hot"),
+            vec![Some(*expected_row)],
+            "lost stamped row at fk {fk}"
+        );
+    }
+    drop(ts);
+    let reopened = TxStat::open(dir.path()).expect("reopen txstat");
+    for (idx, expected_row) in hot_expected.iter().enumerate() {
+        let fk = stamped_prefix + 1 + idx as u64;
+        assert_eq!(
+            reopened
+                .get_range(fk, fk, None)
+                .expect("reopen stamped hot"),
+            vec![Some(*expected_row)],
+            "lost stamped row after reopen at fk {fk}"
+        );
+    }
+}
+
+#[test]
+fn index_build_uring_reads_block_straddling_cold_end() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open_or_create_tiny(dir.path()).expect("create");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    let mut blocks = Vec::new();
+    let mut truth = Vec::new();
+    let txs_per_block = 100usize;
+    for h in 0..10u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, txs_per_block, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        blocks.push((h, blk.hfk, blk.first_fk, txs_per_block as u32));
+        truth.extend(blk.rows);
+    }
+    store.flush_class_c_tip().expect("flush");
+    let stop = AtomicBool::new(false);
+
+    // Compact through fk = 550: block 5 (fk 501..=600) straddles cold_end!
+    let rep = store
+        .compact_cold_stems_through(550, 0, 0, &stop)
+        .expect("mid-block compact");
+    assert_eq!(rep.input.cold_end, 550);
+    assert!(rep.input.tail_swapped);
+
+    let heights = vec![
+        IndexHeight {
+            height: Height(2),
+            header_fk: blocks[2].1,
+            first: blocks[2].2,
+            n: blocks[2].3,
+            tweaks: true,
+        },
+        IndexHeight {
+            height: Height(5),
+            header_fk: blocks[5].1,
+            first: blocks[5].2,
+            n: blocks[5].3,
+            tweaks: true,
+        },
+        IndexHeight {
+            height: Height(8),
+            header_fk: blocks[8].1,
+            first: blocks[8].2,
+            n: blocks[8].3,
+            tweaks: false,
+        },
+    ];
+    let check_window = |s: &Store| {
+        let win = read_index_window(&s.txs, &heights).expect("read_index_window straddling");
+        assert_eq!(win.blocks.len(), 3);
+        for blk in &win.blocks {
+            assert_eq!(blk.txs.len(), txs_per_block);
+            assert_eq!(blk.edges.len(), txs_per_block);
+            for (tx, got_edges) in blk.txs.iter().zip(&blk.edges) {
+                let exp = &truth[(tx.fk.0 - 1) as usize].1;
+                assert_eq!(
+                    got_edges, exp,
+                    "straddling uring mismatch at fk {}",
+                    tx.fk.0
+                );
+            }
+        }
+    };
+    check_window(&store);
+    drop(store);
+    let reopened = Store::open_tiny(dir.path()).expect("reopen straddling");
+    check_window(&reopened);
+}
+
+#[test]
+fn split_cold_datadir_compacts_reopens_and_blocks_missing_meta_wipe() {
+    let hot_dir = TempDir::new().expect("hot tempdir");
+    let cold_dir = TempDir::new().expect("cold tempdir");
+    let layout = StoreLayout {
+        cold_dir: Some(cold_dir.path().to_path_buf()),
+        ..StoreLayout::tiny(hot_dir.path())
+    };
+    let store = Store::open_or_create_layout(layout.clone()).expect("create split store");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    let mut truth = Vec::new();
+    for h in 0..20u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 100, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        truth.extend(blk.rows);
+    }
+    store.flush_class_c_tip().expect("flush split");
+
+    let stop = AtomicBool::new(false);
+    let rep = store
+        .compact_cold_stems(10, 0, &stop)
+        .expect("compact split store");
+    assert_eq!(rep.eligible_fk, 1_000);
+    assert_eq!(rep.txstat.cold_end, 1_000);
+    assert_eq!(rep.input.cold_end, 1_000);
+    assert!(cold_dir.path().join("txstat.cold/manifest").is_file());
+    assert!(cold_dir.path().join("input.cold/manifest").is_file());
+
+    // Append 2 more blocks onto the compacted split tails (exercises write-probe on --datadir-cold).
+    for h in 20..22u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 100, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        truth.extend(blk.rows);
+    }
+    store.flush_class_c_tip().expect("flush split tip");
+    drop(store);
+
+    let reopened = Store::open_layout(layout.clone()).expect("reopen split store");
+    assert_eq!(reopened.txs.txstat.cold_end(), 1_000);
+    assert_eq!(reopened.txs.input.cold_end(), 1_000);
+    for &(fk, ref exp_e, exp_s) in truth.iter().step_by(31) {
+        assert_eq!(
+            reopened.input_edges(fk).expect("split edges"),
+            Some(exp_e.clone())
+        );
+        assert_eq!(reopened.txstat_row(fk).expect("split stat"), Some(exp_s));
+    }
+    drop(reopened);
+
+    // Delete meta AND wipe hot/cold raw body files so ONLY split cold_dir/input.cold holds payload.
+    std::fs::remove_file(hot_dir.path().join("meta")).expect("rm meta");
+    for name in [
+        "txid.body",
+        "txout.body",
+        "header.body",
+        "confirmed.body",
+        "spent.body",
+    ] {
+        let _ = std::fs::remove_file(hot_dir.path().join(name));
+    }
+    let _ = std::fs::remove_dir_all(cold_dir.path().join("txstat.cold"));
+    for name in ["seqsigwit.body", "input.body", "txstat.body"] {
+        let _ = std::fs::remove_file(cold_dir.path().join(name));
+    }
+    // open_or_create_layout must see cold_dir/input.cold payload, refuse to wipe, and leave it intact!
+    assert!(Store::open_or_create_layout(layout).is_err());
+    assert!(
+        cold_dir.path().join("input.cold/manifest").is_file(),
+        "split input.cold must never be wiped when meta is missing"
+    );
+}
+
+#[test]
+fn input_truncate_below_cold_end_and_partial_input_cold_refusal() {
+    let dir = TempDir::new().expect("tempdir");
+    let inp = Input::create(dir.path()).expect("create input");
+    let mut rows = Vec::with_capacity(6_000);
+    for i in 1..=6_000u64 {
+        let row = if i == 1 || i % 100 == 0 {
+            vec![InputEdge::coinbase()]
+        } else {
+            vec![
+                InputEdge {
+                    parent: Fk(i - 1),
+                    vout: 0,
+                },
+                InputEdge {
+                    parent: Fk((i / 2).max(1)),
+                    vout: 1,
+                },
+            ]
+        };
+        rows.push(row);
+    }
+    inp.append(&rows).expect("append input");
+    inp.flush().expect("flush input");
+
+    let stop = AtomicBool::new(false);
+    let rep = inp
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 5_500,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+            },
+            noop_quiescent,
+        )
+        .expect("compact input");
+    assert_eq!(rep.cold_end, 5_500);
+    assert!(rep.segments_written >= 2);
+
+    // Truncate strictly below cold_end: drops affected cold segments and reopens cleanly.
+    inp.truncate_to_count(4_500)
+        .expect("truncate below cold_end");
+    assert_eq!(inp.count(), 4_500);
+    assert!(inp.cold_end() <= 4_500);
+    for probe in [1u64, 2_000, 4_499, 4_500] {
+        assert_eq!(
+            inp.edges(Fk(probe)).expect("edges after trunc"),
+            Some(rows[probe as usize - 1].clone())
+        );
+    }
+    drop(inp);
+    let reopened = Input::open_through(dir.path(), Some(4_500)).expect("reopen truncated input");
+    assert_eq!(reopened.count(), 4_500);
+    for probe in [1u64, 2_000, 4_499, 4_500] {
+        assert_eq!(
+            reopened.edges(Fk(probe)).expect("edges after reopen"),
+            Some(rows[probe as usize - 1].clone())
+        );
+    }
+    drop(reopened);
+
+    // Partial input stems check on Store: leftover input.cold without input.loc must refuse.
+    let sdir = TempDir::new().expect("store tempdir");
+    let store = Store::open_or_create_tiny(sdir.path()).expect("create store");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    for h in 0..12u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 50, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+    }
+    store.flush_class_c_tip().expect("flush");
+    store
+        .compact_cold_stems(5, 0, &stop)
+        .expect("compact before partial test");
+    drop(store);
+    for name in ["input.loc", "input.off", "input.body"] {
+        std::fs::remove_file(sdir.path().join(name)).expect("rm input stem");
+    }
+    assert!(matches!(
+        Store::open_tiny(sdir.path()),
+        Err(StoreError::Corrupt("invariant: input stems partial"))
+    ));
+}
+
+#[test]
+fn txstat_write_block_rows_overflow_across_cold_and_straddling_blocks() {
+    let dir = TempDir::new().expect("tempdir");
+    let ts = TxStat::create(dir.path()).expect("create txstat");
+    // Build 300 rows where rows 50 and 270 have huge fees requiring overflow blobs.
+    let mut rows = Vec::with_capacity(300);
+    for i in 1..=300u64 {
+        let fee_sat = if i == 50 || i == 270 {
+            1u64 << 42
+        } else {
+            100 + i
+        };
+        rows.push(TxStatRow {
+            fee_sat,
+            base: 200,
+            wit_extra: if i == 270 { 1 << 22 } else { 50 },
+        });
+    }
+    // Append rows 1..=250 stamped, rows 251..=300 unstamped.
+    let tails = ts.append_batch(0, &rows[..250]).expect("append prefix");
+    ts.put_overflows_for_headers(&[(Fk(1), Fk(1), 200)], &tails)
+        .expect("put header 1 overflow");
+    ts.extend_or_truncate_to(300).expect("extend hot");
+    ts.flush().expect("flush");
+
+    let stop = AtomicBool::new(false);
+    // Compact through fk = 250: header 1 (1..=200) is all-cold, header 2 (201..=300) straddles!
+    let rep = ts
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 250,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+            },
+            noop_quiescent,
+        )
+        .expect("compact");
+    assert_eq!(rep.cold_end, 250);
+
+    // 1. All-cold block write_block_rows: idempotent match succeeds; conflict refuses.
+    ts.write_block_rows(Fk(1), 1, &rows[..200])
+        .expect("idempotent all-cold write_block_rows");
+    let mut bad_cold = rows[..200].to_vec();
+    bad_cold[10].fee_sat += 1;
+    assert!(matches!(
+        ts.write_block_rows(Fk(1), 1, &bad_cold),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    // 2. Straddling block (201..=300, cold 201..=250, hot 251..=300 with overflow at 270).
+    ts.write_block_rows(Fk(2), 201, &rows[200..300])
+        .expect("straddling write_block_rows");
+    let ovf2 = ts.header_blob_or_empty(Fk(2)).expect("ovf2");
+    let got_straddle = ts
+        .get_range(201, 300, Some(&ovf2))
+        .expect("read straddling block");
+    assert_eq!(
+        got_straddle,
+        rows[200..300].iter().copied().map(Some).collect::<Vec<_>>()
+    );
+    drop(ts);
+    let reopened = TxStat::open(dir.path()).expect("reopen");
+    let ovf1 = reopened.header_blob_or_empty(Fk(1)).expect("ovf1");
+    let ovf2_re = reopened.header_blob_or_empty(Fk(2)).expect("ovf2 reopen");
+    assert_eq!(
+        reopened
+            .get_range(1, 200, Some(&ovf1))
+            .expect("reopen cold"),
+        rows[..200].iter().copied().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reopened
+            .get_range(201, 300, Some(&ovf2_re))
+            .expect("reopen straddle"),
+        rows[200..300].iter().copied().map(Some).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn reopen_reclaims_leftover_populated_gen0_body_when_tail_gen_gt_0() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open_or_create_tiny(dir.path()).expect("create");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    let mut truth = Vec::new();
+    for h in 0..16u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 80, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        truth.extend(blk.rows);
+    }
+    store.flush_class_c_tip().expect("flush");
+    let stop = AtomicBool::new(false);
+    let rep = store.compact_cold_stems(6, 0, &stop).expect("compact");
+    assert!(rep.txstat.tail_swapped);
+    assert!(rep.input.tail_swapped);
+    drop(store);
+
+    // Simulate crash right after manifest publish (before gen-0 body shrink landed):
+    // pad both gen-0 body files with extra bytes past their bare header.
+    let txstat_gen0 = dir.path().join("txstat.body");
+    let input_gen0 = dir.path().join("input.body");
+    let mut ts_bytes = std::fs::read(&txstat_gen0).expect("read txstat gen0");
+    ts_bytes.resize(4096, 0xAB);
+    std::fs::write(&txstat_gen0, &ts_bytes).expect("pad txstat gen0");
+    let mut in_bytes = std::fs::read(&input_gen0).expect("read input gen0");
+    in_bytes.resize(4096, 0xCD);
+    std::fs::write(&input_gen0, &in_bytes).expect("pad input gen0");
+
+    // Reopen must automatically shrink both leftover gen-0 bodies back to bare headers.
+    let reopened = Store::open_tiny(dir.path()).expect("reopen reclaims gen0");
+    assert_eq!(
+        std::fs::metadata(&txstat_gen0).expect("ts meta").len(),
+        TXSTAT_BODY_HEADER
+    );
+    assert_eq!(
+        std::fs::metadata(&input_gen0).expect("in meta").len(),
+        FILE_HEADER_LEN as u64
+    );
+    for &(fk, ref exp_e, exp_s) in truth.iter().step_by(29) {
+        assert_eq!(
+            reopened.input_edges(fk).expect("edges"),
+            Some(exp_e.clone())
+        );
+        assert_eq!(reopened.txstat_row(fk).expect("stat"), Some(exp_s));
+    }
 }

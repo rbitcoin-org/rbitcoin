@@ -9,6 +9,7 @@ use crate::index_writebehind::next_needed;
 use crate::Query;
 use rbitcoin_store::cold_seg::{
     StoreColdCompactReport, DEFAULT_COLD_BURIAL_DEPTH, DEFAULT_MIN_TAIL_RECLAIM_BYTES,
+    DEFAULT_STEADY_MIN_SEG_RAW_BYTES,
 };
 use rbitcoin_store::error::StoreError;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 pub struct ColdCompactConfig {
     pub burial_depth: u32,
     pub min_reclaim_bytes: u64,
+    pub min_seg_raw_bytes: usize,
     pub poll_interval: Duration,
 }
 
@@ -27,6 +29,7 @@ impl Default for ColdCompactConfig {
         Self {
             burial_depth: DEFAULT_COLD_BURIAL_DEPTH,
             min_reclaim_bytes: DEFAULT_MIN_TAIL_RECLAIM_BYTES,
+            min_seg_raw_bytes: DEFAULT_STEADY_MIN_SEG_RAW_BYTES,
             poll_interval: Duration::from_millis(200),
         }
     }
@@ -42,12 +45,14 @@ pub enum ColdCompactStep {
 
 /// Stateful scheduler for one background cold-compaction thread.
 ///
-/// Tracks the last tip height and eligible `create_fk` attempted so steady-state
-/// polling does not busy-spin when already caught up or halted at a legacy
-/// unstamped `txstat` row, and caps consecutive failures per tip height.
+/// Avoids scanning `height_fence` on idle ticks by gating eligibility lookups on
+/// tip movement (or side-index catch-up completion), caps consecutive failures
+/// per tip height, and records the post-pass `eligible_fk` so downward reorgs
+/// cannot pin the cursor ahead of the chain.
 #[derive(Default)]
 pub struct ColdCompactWorker {
     last_tip: Option<u32>,
+    settled_tip: Option<u32>,
     last_attempted_eligible: u64,
     failures: u8,
 }
@@ -70,45 +75,46 @@ impl ColdCompactWorker {
             (Some(t), Some(n)) => n <= t,
             _ => false,
         };
-        let eligible_fk = match query.store().eligible_cold_end(cfg.burial_depth) {
-            Ok(fk) => fk,
-            Err(e) => {
-                rbitcoin_log::warn!("cold_compact: eligible_cold_end skipped: {e}");
-                return ColdCompactStep::Idle;
-            }
-        };
-        self.step_with(tip, indexes_behind, eligible_fk, stop, || {
-            let started = Instant::now();
-            let rep =
-                query
-                    .store()
-                    .compact_cold_stems(cfg.burial_depth, cfg.min_reclaim_bytes, stop)?;
-            let did_work = rep.txstat.segments_written > 0
-                || rep.input.segments_written > 0
-                || rep.txstat.tail_swapped
-                || rep.input.tail_swapped;
-            if did_work {
-                rbitcoin_log::info!(
-                    "cold_compact: eligible_fk={} txstat(cold_end={} segs={} raw={}B comp={}B \
-                     reclaimed={}B unstamped={}) input(cold_end={} segs={} raw={}B comp={}B \
-                     reclaimed={}B) elapsed={:.2}s",
-                    rep.eligible_fk,
-                    rep.txstat.cold_end,
-                    rep.txstat.segments_written,
-                    rep.txstat.raw_bytes_compacted,
-                    rep.txstat.compressed_bytes_written,
-                    rep.txstat.bytes_reclaimed,
-                    rep.txstat.stopped_at_unstamped,
-                    rep.input.cold_end,
-                    rep.input.segments_written,
-                    rep.input.raw_bytes_compacted,
-                    rep.input.compressed_bytes_written,
-                    rep.input.bytes_reclaimed,
-                    started.elapsed().as_secs_f64(),
-                );
-            }
-            Ok(rep)
-        })
+        self.step_lazy(
+            tip,
+            indexes_behind,
+            stop,
+            || query.store().eligible_cold_end(cfg.burial_depth),
+            |eligible_fk| {
+                let started = Instant::now();
+                let rep = query.store().compact_cold_stems_through(
+                    eligible_fk,
+                    cfg.min_reclaim_bytes,
+                    cfg.min_seg_raw_bytes,
+                    stop,
+                )?;
+                let did_work = rep.txstat.segments_written > 0
+                    || rep.input.segments_written > 0
+                    || rep.txstat.tail_swapped
+                    || rep.input.tail_swapped;
+                if did_work {
+                    rbitcoin_log::info!(
+                        "cold_compact: eligible_fk={} txstat(cold_end={} segs={} raw={}B comp={}B \
+                         reclaimed={}B unstamped={}) input(cold_end={} segs={} raw={}B comp={}B \
+                         reclaimed={}B) elapsed={:.2}s",
+                        rep.eligible_fk,
+                        rep.txstat.cold_end,
+                        rep.txstat.segments_written,
+                        rep.txstat.raw_bytes_compacted,
+                        rep.txstat.compressed_bytes_written,
+                        rep.txstat.bytes_reclaimed,
+                        rep.txstat.stopped_at_unstamped,
+                        rep.input.cold_end,
+                        rep.input.segments_written,
+                        rep.input.raw_bytes_compacted,
+                        rep.input.compressed_bytes_written,
+                        rep.input.bytes_reclaimed,
+                        started.elapsed().as_secs_f64(),
+                    );
+                }
+                Ok(rep)
+            },
+        )
     }
 
     pub fn step_with(
@@ -119,6 +125,17 @@ impl ColdCompactWorker {
         stop: &AtomicBool,
         run: impl FnOnce() -> Result<StoreColdCompactReport, StoreError>,
     ) -> ColdCompactStep {
+        self.step_lazy(tip, indexes_behind, stop, || Ok(eligible_fk), |_| run())
+    }
+
+    pub fn step_lazy(
+        &mut self,
+        tip: Option<u32>,
+        indexes_behind: bool,
+        stop: &AtomicBool,
+        compute_eligible: impl FnOnce() -> Result<u64, StoreError>,
+        run: impl FnOnce(u64) -> Result<StoreColdCompactReport, StoreError>,
+    ) -> ColdCompactStep {
         if stop.load(Ordering::Relaxed) {
             return ColdCompactStep::Idle;
         }
@@ -127,25 +144,40 @@ impl ColdCompactWorker {
         };
         if self.last_tip != Some(tip_h) {
             self.last_tip = Some(tip_h);
+            self.settled_tip = None;
             self.failures = 0;
         }
         if indexes_behind {
             return ColdCompactStep::WaitingForIndexes;
         }
+        if self.settled_tip == Some(tip_h) {
+            return if self.failures >= Self::MAX_RETRIES {
+                ColdCompactStep::RetryExhausted
+            } else {
+                ColdCompactStep::Idle
+            };
+        }
+        let eligible_fk = match compute_eligible() {
+            Ok(fk) => fk,
+            Err(e) => {
+                rbitcoin_log::warn!("cold_compact: eligible_cold_end skipped: {e}");
+                return ColdCompactStep::Idle;
+            }
+        };
         if eligible_fk == 0 {
+            self.settled_tip = Some(tip_h);
             return ColdCompactStep::Idle;
         }
         if eligible_fk <= self.last_attempted_eligible {
+            self.settled_tip = Some(tip_h);
             return ColdCompactStep::Idle;
         }
-        if self.failures >= Self::MAX_RETRIES {
-            return ColdCompactStep::RetryExhausted;
-        }
-        match run() {
+        match run(eligible_fk) {
             Ok(rep) => {
                 self.failures = 0;
                 if !stop.load(Ordering::Relaxed) {
-                    self.last_attempted_eligible = eligible_fk;
+                    self.last_attempted_eligible = rep.eligible_fk;
+                    self.settled_tip = Some(tip_h);
                 }
                 ColdCompactStep::Compacted(rep)
             }
@@ -157,6 +189,7 @@ impl ColdCompactWorker {
                     Self::MAX_RETRIES
                 );
                 if self.failures >= Self::MAX_RETRIES {
+                    self.settled_tip = Some(tip_h);
                     ColdCompactStep::RetryExhausted
                 } else {
                     ColdCompactStep::Idle

@@ -7,8 +7,8 @@
 
 use crate::cold_seg::{
     encode_input_frame, ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed,
-    should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport,
-    ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
+    should_cut_segment, should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec,
+    ColdCompactReport, ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
     COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP,
 };
 use crate::delta_loc::{checkpoint_prefix, loc_window, loc_within, LOC_WINDOW};
@@ -217,6 +217,7 @@ impl Input {
         let cold = ColdStore::open(
             cold_dir.clone(),
             TableKind::Input,
+            ColdCodec::InputDeltaV1,
             FILE_HEADER_LEN as u64,
             None,
             DEFAULT_FRAME_CACHE_CAP,
@@ -293,8 +294,9 @@ impl Input {
             compact_lock: Mutex::new(()),
         };
         if tail_gen > 0 {
-            if count >= cold_end {
-                let expected_base = opened.body_end_for_count(cold_end)?;
+            let tail_base_fk = tail_first_fk - 1;
+            if count >= tail_base_fk {
+                let expected_base = opened.body_end_for_count(tail_base_fk)?;
                 if expected_base != tail_raw_base_off {
                     return Err(StoreError::Corrupt("invariant: input cold base mismatch"));
                 }
@@ -332,6 +334,17 @@ impl Input {
         first: u64,
         last: u64,
     ) -> Result<Vec<Option<Vec<InputEdge>>>, StoreError> {
+        if first == 0 {
+            return Err(StoreError::InvalidFk);
+        }
+        if last < first {
+            return Err(StoreError::InvalidFk);
+        }
+        if last > self.count() {
+            return Err(StoreError::NotFound);
+        }
+        // Check `count()` (Acquire) before loading `state` so any append that
+        // raised `count` after a tail swap guarantees `state` sees the new tail.
         let snap = self.state.load();
         self.edges_span_with_snap(&snap, first, last)
     }
@@ -490,16 +503,31 @@ impl Input {
             if cur_cold_end >= target_fk {
                 break;
             }
+            let cur_count = self.count();
+            let avail_end = target_fk.min(cur_count);
             let seg_first = cur_cold_end + 1;
+            if avail_end < seg_first {
+                break;
+            }
+            if snap.tail.tail_gen() > 0 {
+                if opts.min_seg_raw_bytes > 0 {
+                    let uncompacted_bytes = self
+                        .body_end_for_count(avail_end)?
+                        .saturating_sub(self.body_end_for_count(cur_cold_end)?);
+                    if !should_cut_segment(
+                        snap.tail.tail_gen(),
+                        uncompacted_bytes,
+                        opts.min_seg_raw_bytes,
+                    ) {
+                        break;
+                    }
+                }
+            }
             // Read at most 262,144 creates per candidate scan (~512 KiB of input.loc).
             let max_scan_creates = 262_144u64;
             let scan_last = seg_first
                 .saturating_add(max_scan_creates - 1)
-                .min(target_fk)
-                .min(self.count());
-            if scan_last < seg_first {
-                break;
-            }
+                .min(avail_end);
             let scan_n = (scan_last - seg_first + 1) as usize;
             let mut loc_raw = vec![0u8; scan_n * LOC_SLOT as usize];
             self.loc.read_at(
@@ -622,7 +650,9 @@ impl Input {
                 Ok(())
             })?;
             if !published {
-                let _ = std::fs::remove_file(&seg.path);
+                let seg_path = seg.path.clone();
+                drop(seg);
+                let _ = std::fs::remove_file(&seg_path);
                 break;
             }
             report.segments_written += 1;
@@ -884,13 +914,13 @@ impl Input {
             let cold_dir = Self::cold_dir(&self.dir);
             let mut kept_entries = Vec::new();
             let mut kept_segs = Vec::new();
-            let mut dropped_paths = Vec::new();
+            let mut dropped = Vec::new();
             for (entry, seg) in snap.cold.manifest.segments.iter().zip(&snap.cold.segments) {
                 if entry.last_fk <= new_count {
                     kept_entries.push(*entry);
                     kept_segs.push(Arc::clone(seg));
                 } else {
-                    dropped_paths.push(seg.path.clone());
+                    dropped.push((entry.seg_id, seg.path.clone()));
                 }
             }
             let kept_cold_end = kept_entries.last().map_or(0, |s| s.last_fk);
@@ -968,10 +998,11 @@ impl Input {
             self.count.store(new_count, Ordering::Release);
             old.tail.arm_retire(None);
             drop(old);
-            drop(snap);
-            for p in dropped_paths {
+            for (seg_id, p) in dropped {
+                snap.cold.evict_fd(seg_id);
                 let _ = std::fs::remove_file(&p);
             }
+            drop(snap);
             return Ok(());
         }
 

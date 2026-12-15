@@ -19,6 +19,7 @@ use rbitcoin_primitives::sha256::Sha256Engine;
 use rbitcoin_primitives::{
     read_uleb128, schema_file_openable, write_uleb128, Fk, TableKind, SCHEMA_VERSION,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,11 @@ pub const COLD_MAX_FRAME_RAW_BYTES: usize = 16 * 1024 * 1024;
 pub const COLD_ZSTD_LEVEL: i32 = 3;
 pub const FLAG_XOR_SECRET: u8 = 1 << 0;
 pub const DEFAULT_FRAME_CACHE_CAP: usize = 32;
+pub const DEFAULT_OPEN_FD_CAP: usize = 64;
 pub const COLD_SEG_TARGET_RAW_BYTES: usize = 16 * 1024 * 1024;
+/// Minimum uncompacted buried bytes before cutting a new cold segment in steady
+/// state (`tail_gen > 0`), preventing 1-segment-per-block proliferation.
+pub const DEFAULT_STEADY_MIN_SEG_RAW_BYTES: usize = 4 * 1024 * 1024;
 
 const SEG_HEADER_LEN: usize = 48;
 const SEG_FRAME_ENTRY_LEN: usize = 24;
@@ -42,6 +47,37 @@ const SEG_TRAILER_LEN: usize = 16;
 const MANIFEST_HEADER_LEN: usize = 48;
 const MANIFEST_ENTRY_LEN: usize = 24;
 const MANIFEST_TRAILER_LEN: usize = 8;
+
+thread_local! {
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+fn decompress_zstd_frame(
+    path: &Path,
+    comp: &[u8],
+    expected_raw_len: usize,
+) -> Result<Vec<u8>, StoreError> {
+    ZSTD_DECOMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let dec = match slot.as_mut() {
+            Some(d) => d,
+            None => {
+                let d = zstd::bulk::Decompressor::new().map_err(|e| StoreError::io(path, e))?;
+                slot.insert(d)
+            }
+        };
+        let raw = dec
+            .decompress(comp, expected_raw_len)
+            .map_err(|_| StoreError::Corrupt("cold segment zstd frame corrupt"))?;
+        if raw.len() != expected_raw_len {
+            return Err(StoreError::Corrupt(
+                "cold segment decompressed len mismatch",
+            ));
+        }
+        Ok(raw)
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -318,10 +354,13 @@ fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, StoreError> {
     ]))
 }
 
+/// Verified metadata and frame index for one immutable cold segment file.
+///
+/// Does not permanently own an OS file descriptor; [`ColdStore`] opens segment
+/// handles on demand through its bounded LRU descriptor cache.
 pub struct ColdSegment {
     pub seg_id: u32,
     pub path: PathBuf,
-    file: File,
     pub table_kind: TableKind,
     pub codec: ColdCodec,
     pub flags: u8,
@@ -440,6 +479,7 @@ impl ColdSegment {
             path,
             seg_id,
             table_kind,
+            codec,
             first_fk,
             last_fk,
             secret.is_some(),
@@ -450,6 +490,7 @@ impl ColdSegment {
         path: PathBuf,
         seg_id: u32,
         expected_kind: TableKind,
+        expected_codec: ColdCodec,
         expected_first_fk: u64,
         expected_last_fk: u64,
         has_secret: bool,
@@ -461,7 +502,13 @@ impl ColdSegment {
         }
         let mut hdr = [0u8; SEG_HEADER_LEN];
         handle_pread_all(&file, &path, 0, &mut hdr)?;
-        let parsed = parse_seg_header(&hdr, expected_kind, expected_first_fk, expected_last_fk)?;
+        let parsed = parse_seg_header(
+            &hdr,
+            expected_kind,
+            expected_codec,
+            expected_first_fk,
+            expected_last_fk,
+        )?;
         if (parsed.flags & FLAG_XOR_SECRET) != 0 {
             if !has_secret {
                 return Err(StoreError::Corrupt(
@@ -518,7 +565,6 @@ impl ColdSegment {
         Ok(Self {
             seg_id,
             path,
-            file,
             table_kind: parsed.table_kind,
             codec: parsed.codec,
             flags: parsed.flags,
@@ -558,17 +604,20 @@ impl ColdSegment {
         Some((entry.first_fk, last))
     }
 
-    pub fn read_frame(
+    /// Decode an already-read compressed frame buffer (used by completion-session readers).
+    pub fn decode_compressed_frame(
         &self,
         frame_idx: usize,
+        mut comp: Vec<u8>,
         secret: Option<&StoreSecret>,
     ) -> Result<Vec<u8>, StoreError> {
         let entry = self
             .frames
             .get(frame_idx)
             .ok_or(StoreError::Corrupt("cold segment frame index out of range"))?;
-        let mut comp = vec![0u8; entry.comp_len as usize];
-        handle_pread_all(&self.file, &self.path, entry.comp_off, &mut comp)?;
+        if comp.len() != entry.comp_len as usize {
+            return Err(StoreError::Corrupt("cold segment compressed len mismatch"));
+        }
         if (self.flags & FLAG_XOR_SECRET) != 0 {
             let Some(sec) = secret else {
                 return Err(StoreError::Corrupt(
@@ -580,17 +629,31 @@ impl ColdSegment {
                 &mut comp,
             );
         }
-        let mut decompressor =
-            zstd::bulk::Decompressor::new().map_err(|e| StoreError::io(&self.path, e))?;
-        let raw = decompressor
-            .decompress(&comp, entry.raw_len as usize)
-            .map_err(|_| StoreError::Corrupt("cold segment zstd frame corrupt"))?;
-        if raw.len() != entry.raw_len as usize {
-            return Err(StoreError::Corrupt(
-                "cold segment decompressed len mismatch",
-            ));
-        }
-        Ok(raw)
+        decompress_zstd_frame(&self.path, &comp, entry.raw_len as usize)
+    }
+
+    pub fn read_frame_with_file(
+        &self,
+        file: &File,
+        frame_idx: usize,
+        secret: Option<&StoreSecret>,
+    ) -> Result<Vec<u8>, StoreError> {
+        let entry = self
+            .frames
+            .get(frame_idx)
+            .ok_or(StoreError::Corrupt("cold segment frame index out of range"))?;
+        let mut comp = vec![0u8; entry.comp_len as usize];
+        handle_pread_all(file, &self.path, entry.comp_off, &mut comp)?;
+        self.decode_compressed_frame(frame_idx, comp, secret)
+    }
+
+    pub fn read_frame(
+        &self,
+        frame_idx: usize,
+        secret: Option<&StoreSecret>,
+    ) -> Result<Vec<u8>, StoreError> {
+        let file = File::open(&self.path).map_err(|e| StoreError::io(&self.path, e))?;
+        self.read_frame_with_file(&file, frame_idx, secret)
     }
 }
 
@@ -608,6 +671,7 @@ struct ParsedSegHeader {
 fn parse_seg_header(
     hdr: &[u8; SEG_HEADER_LEN],
     expected_kind: TableKind,
+    expected_codec: ColdCodec,
     expected_first_fk: u64,
     expected_last_fk: u64,
 ) -> Result<ParsedSegHeader, StoreError> {
@@ -630,6 +694,9 @@ fn parse_seg_header(
         return Err(StoreError::Corrupt("cold segment table kind mismatch"));
     }
     let codec = ColdCodec::from_u8(hdr[10])?;
+    if codec != expected_codec {
+        return Err(StoreError::Corrupt("cold segment codec mismatch"));
+    }
     let flags = hdr[11];
     if (flags & !FLAG_XOR_SECRET) != 0 {
         return Err(StoreError::Corrupt("cold segment unknown flags"));
@@ -772,6 +839,9 @@ pub fn encode_input_frame(
         let fk = first_fk
             .checked_add(i as u64)
             .ok_or(StoreError::Corrupt("input frame fk overflow"))?;
+        if fk >= FK_LIMIT {
+            return Err(StoreError::Corrupt("input frame create_fk past FK_LIMIT"));
+        }
         let Some(edges) = row else {
             write_uleb128(&mut out, 0);
             continue;
@@ -804,10 +874,16 @@ pub fn encode_input_frame(
                 1u64
             } else if p < ref_fk {
                 let diff = ref_fk - p;
-                2u64.saturating_add((diff - 1).saturating_mul(2))
+                (diff - 1)
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or(StoreError::Corrupt("input frame delta overflow"))?
             } else {
                 let diff = p - ref_fk;
-                3u64.saturating_add((diff - 1).saturating_mul(2))
+                (diff - 1)
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_add(3))
+                    .ok_or(StoreError::Corrupt("input frame delta overflow"))?
             };
             write_uleb128(&mut out, code);
             write_uleb128(&mut out, u64::from(edge.vout));
@@ -830,6 +906,11 @@ pub fn decode_input_frame(
     }
     let count = usize::try_from(last_fk - first_fk + 1)
         .map_err(|_| StoreError::Corrupt("input frame count overflow"))?;
+    // Each create emits at least one `n_in` ULEB byte, so a corrupt header
+    // claiming more creates than payload bytes must fail before allocating.
+    if count > raw.len() {
+        return Err(StoreError::Corrupt("input frame count exceeds payload"));
+    }
     let mut offsets = Vec::with_capacity(count + 1);
     let mut edges = Vec::new();
     let mut at = 0usize;
@@ -940,11 +1021,49 @@ impl FrameCache {
     }
 }
 
+struct FdCache {
+    cap: usize,
+    entries: Vec<(u32, Arc<File>)>,
+}
+
+impl FdCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, seg_id: u32) -> Option<Arc<File>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == seg_id)?;
+        let item = self.entries.remove(pos);
+        let cloned = Arc::clone(&item.1);
+        self.entries.push(item);
+        Some(cloned)
+    }
+
+    fn insert(&mut self, seg_id: u32, file: Arc<File>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == seg_id) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.cap {
+            self.entries.remove(0);
+        }
+        self.entries.push((seg_id, file));
+    }
+
+    fn evict(&mut self, seg_id: u32) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == seg_id) {
+            self.entries.remove(pos);
+        }
+    }
+}
+
 pub struct ColdStore {
     pub cold_dir: PathBuf,
     pub manifest: ColdManifest,
     pub segments: Vec<Arc<ColdSegment>>,
     cache: Arc<Mutex<FrameCache>>,
+    fds: Arc<Mutex<FdCache>>,
     secret: Option<StoreSecret>,
 }
 
@@ -956,11 +1075,30 @@ impl ColdStore {
         secret: Option<StoreSecret>,
         cache_cap: usize,
     ) -> Self {
+        Self::empty_with_fd_cap(
+            cold_dir,
+            table_kind,
+            default_raw_base_off,
+            secret,
+            cache_cap,
+            DEFAULT_OPEN_FD_CAP,
+        )
+    }
+
+    pub fn empty_with_fd_cap(
+        cold_dir: PathBuf,
+        table_kind: TableKind,
+        default_raw_base_off: u64,
+        secret: Option<StoreSecret>,
+        cache_cap: usize,
+        fd_cap: usize,
+    ) -> Self {
         Self {
             cold_dir,
             manifest: ColdManifest::empty(table_kind, default_raw_base_off),
             segments: Vec::new(),
             cache: Arc::new(Mutex::new(FrameCache::new(cache_cap))),
+            fds: Arc::new(Mutex::new(FdCache::new(fd_cap))),
             secret,
         }
     }
@@ -968,28 +1106,52 @@ impl ColdStore {
     pub fn open(
         cold_dir: PathBuf,
         table_kind: TableKind,
+        expected_codec: ColdCodec,
         default_raw_base_off: u64,
         secret: Option<StoreSecret>,
         cache_cap: usize,
     ) -> Result<Self, StoreError> {
+        Self::open_with_fd_cap(
+            cold_dir,
+            table_kind,
+            expected_codec,
+            default_raw_base_off,
+            secret,
+            cache_cap,
+            DEFAULT_OPEN_FD_CAP,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_fd_cap(
+        cold_dir: PathBuf,
+        table_kind: TableKind,
+        expected_codec: ColdCodec,
+        default_raw_base_off: u64,
+        secret: Option<StoreSecret>,
+        cache_cap: usize,
+        fd_cap: usize,
+    ) -> Result<Self, StoreError> {
         if !cold_dir.exists() {
-            return Ok(Self::empty(
+            return Ok(Self::empty_with_fd_cap(
                 cold_dir,
                 table_kind,
                 default_raw_base_off,
                 secret,
                 cache_cap,
+                fd_cap,
             ));
         }
         let mp = manifest_path(&cold_dir);
         if !mp.exists() {
             sweep_uninitialized_cold_dir(&cold_dir)?;
-            return Ok(Self::empty(
+            return Ok(Self::empty_with_fd_cap(
                 cold_dir,
                 table_kind,
                 default_raw_base_off,
                 secret,
                 cache_cap,
+                fd_cap,
             ));
         }
         let bytes = std::fs::read(&mp).map_err(|e| StoreError::io(&mp, e))?;
@@ -1001,6 +1163,7 @@ impl ColdStore {
                 sp,
                 entry.seg_id,
                 table_kind,
+                expected_codec,
                 entry.first_fk,
                 entry.last_fk,
                 secret.is_some(),
@@ -1013,24 +1176,37 @@ impl ColdStore {
             manifest,
             segments,
             cache: Arc::new(Mutex::new(FrameCache::new(cache_cap))),
+            fds: Arc::new(Mutex::new(FdCache::new(fd_cap))),
             secret,
         })
     }
 
     /// Derive a new [`ColdStore`] view with updated manifest and segments while
-    /// keeping the shared frame cache alive across compaction publishes.
+    /// keeping the shared frame and FD caches alive across compaction publishes.
     pub fn with_updated(&self, manifest: ColdManifest, segments: Vec<Arc<ColdSegment>>) -> Self {
         Self {
             cold_dir: self.cold_dir.clone(),
             manifest,
             segments,
             cache: Arc::clone(&self.cache),
+            fds: Arc::clone(&self.fds),
             secret: self.secret.clone(),
         }
     }
 
+    pub fn evict_fd(&self, seg_id: u32) {
+        self.fds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict(seg_id);
+    }
+
     pub fn cold_end(&self) -> u64 {
         self.manifest.cold_end()
+    }
+
+    pub fn secret(&self) -> Option<&StoreSecret> {
+        self.secret.as_ref()
     }
 
     pub fn find_segment(&self, fk: u64) -> Option<&Arc<ColdSegment>> {
@@ -1052,6 +1228,19 @@ impl ColdStore {
         }
     }
 
+    pub fn open_seg_file(&self, seg: &ColdSegment) -> Result<Arc<File>, StoreError> {
+        {
+            let mut fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = fds.get(seg.seg_id) {
+                return Ok(f);
+            }
+        }
+        let opened = Arc::new(File::open(&seg.path).map_err(|e| StoreError::io(&seg.path, e))?);
+        let mut fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
+        fds.insert(seg.seg_id, Arc::clone(&opened));
+        Ok(opened)
+    }
+
     pub fn read_frame_cached(
         &self,
         seg: &ColdSegment,
@@ -1064,10 +1253,28 @@ impl ColdStore {
                 return Ok(buf);
             }
         }
-        let raw = Arc::new(seg.read_frame(frame_idx, self.secret.as_ref())?);
+        let file = self.open_seg_file(seg)?;
+        let raw = Arc::new(seg.read_frame_with_file(&file, frame_idx, self.secret.as_ref())?);
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         c.insert(key, CachedFrame::Raw(Arc::clone(&raw)));
         Ok(raw)
+    }
+
+    pub fn cached_input_frame(
+        &self,
+        seg_id: u32,
+        frame_idx: usize,
+    ) -> Option<Arc<DecodedInputFrame>> {
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        match c.get((seg_id, frame_idx)) {
+            Some(CachedFrame::DecodedInput(dec)) => Some(dec),
+            _ => None,
+        }
+    }
+
+    pub fn insert_input_frame(&self, seg_id: u32, frame_idx: usize, dec: Arc<DecodedInputFrame>) {
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.insert((seg_id, frame_idx), CachedFrame::DecodedInput(dec));
     }
 
     pub fn read_input_frame_cached(
@@ -1075,25 +1282,29 @@ impl ColdStore {
         seg: &ColdSegment,
         frame_idx: usize,
     ) -> Result<Arc<DecodedInputFrame>, StoreError> {
-        let key = (seg.seg_id, frame_idx);
-        {
-            let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(CachedFrame::DecodedInput(dec)) = c.get(key) {
-                return Ok(dec);
-            }
+        if let Some(dec) = self.cached_input_frame(seg.seg_id, frame_idx) {
+            return Ok(dec);
         }
         let (f_first, f_last) = seg
             .frame_fk_range(frame_idx)
             .ok_or(StoreError::Corrupt("cold segment frame index out of range"))?;
-        let raw = seg.read_frame(frame_idx, self.secret.as_ref())?;
+        let file = self.open_seg_file(seg)?;
+        let raw = seg.read_frame_with_file(&file, frame_idx, self.secret.as_ref())?;
         let dec = Arc::new(decode_input_frame(f_first, f_last, &raw)?);
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        c.insert(key, CachedFrame::DecodedInput(Arc::clone(&dec)));
+        self.insert_input_frame(seg.seg_id, frame_idx, Arc::clone(&dec));
         Ok(dec)
     }
 
     pub fn cached_frame_count(&self) -> usize {
         self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    pub fn open_fd_count(&self) -> usize {
+        self.fds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries
@@ -1176,16 +1387,49 @@ fn is_sweepable_cold_entry(name: &str) -> bool {
     false
 }
 
-/// True when `<cold_dir>/manifest` exists and names at least one cold segment.
+/// Fail-closed check whether `<cold_dir>` contains committed cold data or
+/// uncertain/corrupt state that `open_or_create_layout` must never wipe.
+///
+/// Returns `false` only when `<cold_dir>` is absent (`NotFound`) or contains
+/// no non-`.tmp` entries other than a valid empty gen-0 `manifest`. Any I/O
+/// error, unreadable/corrupt manifest, non-empty catalog, `tail_gen > 0`, or
+/// committed segment/tail file returns `true`.
 pub fn cold_dir_has_payload(cold_dir: &Path, expected_kind: TableKind) -> bool {
+    let rd = match std::fs::read_dir(cold_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let mut saw_manifest = false;
+    for ent in rd {
+        let Ok(ent) = ent else {
+            return true;
+        };
+        let name = ent.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".tmp") {
+            continue;
+        }
+        if name_str == "manifest" {
+            saw_manifest = true;
+            continue;
+        }
+        return true;
+    }
+    if !saw_manifest {
+        return false;
+    }
     let mp = manifest_path(cold_dir);
     let Ok(bytes) = std::fs::read(&mp) else {
-        return false;
+        return true;
     };
     let Ok(manifest) = ColdManifest::decode(&bytes, expected_kind) else {
-        return false;
+        return true;
     };
-    !manifest.segments.is_empty()
+    if !manifest.segments.is_empty() {
+        return true;
+    }
+    manifest.tail_gen > 0
 }
 
 /// Default minimum burial depth (blocks below tip) before Class A cold compaction.
@@ -1230,6 +1474,27 @@ pub fn should_reclaim_tail(
     reclaim_bytes >= remaining_tail_bytes
 }
 
+/// Decide whether enough uncompacted buried bytes have accumulated to cut a new
+/// cold segment. Initial adoption (`tail_gen == 0`) or explicit `min_seg_raw_bytes == 0`
+/// compacts any non-empty buried range; steady state (`tail_gen > 0`) accumulates
+/// until `uncompacted_raw_bytes >= min_seg_raw_bytes` to avoid 1-segment-per-block churn.
+pub fn should_cut_segment(
+    tail_gen: u32,
+    uncompacted_raw_bytes: u64,
+    min_seg_raw_bytes: usize,
+) -> bool {
+    if uncompacted_raw_bytes == 0 {
+        return false;
+    }
+    if min_seg_raw_bytes == 0 {
+        return true;
+    }
+    if tail_gen == 0 {
+        return true;
+    }
+    uncompacted_raw_bytes >= min_seg_raw_bytes as u64
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColdCompactReport {
     pub segments_written: u32,
@@ -1252,6 +1517,7 @@ pub struct StoreColdCompactReport {
 pub struct StemCompactOpts<'a> {
     pub target_fk: u64,
     pub min_reclaim_bytes: u64,
+    pub min_seg_raw_bytes: usize,
     pub max_seg_raw_bytes: usize,
     pub stop: &'a AtomicBool,
     pub on_reclaim: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1427,12 +1693,19 @@ pub fn finalize_staged_tail(
     Ok(opened)
 }
 
-/// Ensure `<cold_dir>/manifest` exists before writing any segment or tail file.
+/// Ensure `<cold_dir>/manifest` exists and that `<cold_dir>`'s directory entry
+/// in its parent store directory is durable before writing any segment or tail.
 pub fn ensure_manifest_initialized(
     cold_dir: &Path,
     manifest: &ColdManifest,
 ) -> Result<(), StoreError> {
     if !manifest_path(cold_dir).exists() {
+        std::fs::create_dir_all(cold_dir).map_err(|e| StoreError::io(cold_dir, e))?;
+        if let Some(parent) = cold_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
+            }
+        }
         manifest.write_atomic(cold_dir)?;
     }
     Ok(())

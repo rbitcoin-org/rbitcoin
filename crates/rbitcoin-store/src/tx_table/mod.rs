@@ -1921,6 +1921,7 @@ impl TxTable {
             crate::input::Input::open_through(seqsigwit_dir, named)?
         } else if seqsigwit_dir.join("input.body").exists()
             || seqsigwit_dir.join("input.off").exists()
+            || seqsigwit_dir.join("input.cold").exists()
         {
             return Err(StoreError::Corrupt("invariant: input stems partial"));
         } else {
@@ -4585,12 +4586,28 @@ impl TxTable {
         }
     }
 
+    /// Run a cold-compaction publish step quiescently, latching Class A failure
+    /// before releasing `class_a_sync` on any publish error so subsequent
+    /// appends cannot stack onto an old tail if disk manifest already moved.
+    fn with_class_a_quiescent_latched<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.with_class_a_quiescent(|| {
+            let res = f();
+            if res.is_err() {
+                self.latch_class_a_failure();
+            }
+            res
+        })
+    }
+
     pub(crate) fn compact_cold_txstat(
         &self,
         opts: crate::cold_seg::StemCompactOpts<'_>,
     ) -> Result<crate::cold_seg::ColdCompactReport, StoreError> {
         self.txstat
-            .compact_through(opts, |f| self.with_class_a_quiescent(f))
+            .compact_through(opts, |f| self.with_class_a_quiescent_latched(f))
     }
 
     pub(crate) fn compact_cold_input(
@@ -4598,7 +4615,7 @@ impl TxTable {
         opts: crate::cold_seg::StemCompactOpts<'_>,
     ) -> Result<crate::cold_seg::ColdCompactReport, StoreError> {
         self.input
-            .compact_through(opts, |f| self.with_class_a_quiescent(f))
+            .compact_through(opts, |f| self.with_class_a_quiescent_latched(f))
     }
 
     pub(crate) fn trim_prealloc(

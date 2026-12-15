@@ -17,6 +17,7 @@
 //! short read or errno on a live session completes with a libc pread; with no
 //! session the same stages run as serial preads.
 
+use crate::cold_seg::{decode_input_frame, DecodedInputFrame};
 use crate::create_loc::CreateLocPair;
 use crate::error::StoreError;
 use crate::input::{decode_edges_span, EdgesPlan, InputBodyState, InputEdge};
@@ -354,7 +355,7 @@ pub struct Files<'t> {
 pub struct Locators {
     pub locs: Vec<Option<CreateLocPair>>,
     pub sws_ranges: Vec<Option<(u64, u64)>>,
-    pub edge_plans: Vec<EdgesPlan>,
+    pub edge_plans: Vec<Option<EdgesPlan>>,
 }
 
 #[doc(hidden)]
@@ -375,7 +376,7 @@ pub fn read_window(
         txid: (table.txids.body_read_fd(), table.txids.file_path()),
         input_body: (input_tail.read_fd(), input_tail.path()),
     };
-    let locators = read_locators(table, heights, reader)?;
+    let locators = read_locators(table, &input_snap, heights, reader)?;
     let (mut blocks, in_window) = read_blocks(
         table,
         &files,
@@ -411,10 +412,11 @@ pub fn creates_of<'h>(heights: impl Iterator<Item = &'h IndexHeight>) -> Vec<Fk>
         .collect()
 }
 
-/// Stage 1: `create.loc` and `seqsigwit.loc` windows and `input.loc` spans.
+/// Stage 1: `create.loc` and `seqsigwit.loc` windows and hot `input.loc` spans.
 #[doc(hidden)]
 pub fn read_locators(
     table: &TxTable,
+    input_snap: &InputBodyState,
     heights: &[IndexHeight],
     reader: &mut Reader<'_>,
 ) -> Result<Locators, StoreError> {
@@ -428,12 +430,17 @@ pub fn read_locators(
         creates_of(heights.iter().filter(|h| h.tweaks))
     };
     let mut sws_plan = table.seqsigwit_loc.plan_range_batch(&sws_creates)?;
+    let cold_end = input_snap.cold.cold_end();
     let mut edge_plans = heights
         .iter()
         .map(|h| {
-            table
-                .input
-                .plan_edges_span(h.first.0, h.first.0 + u64::from(h.n) - 1)
+            let last = h.first.0 + u64::from(h.n) - 1;
+            let hot_first = h.first.0.max(cold_end.saturating_add(1));
+            if hot_first <= last {
+                table.input.plan_edges_span(hot_first, last).map(Some)
+            } else {
+                Ok(None)
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut jobs = Vec::new();
@@ -442,7 +449,10 @@ pub fn read_locators(
     let edge_r = take_reads(
         &mut jobs,
         table.input.loc_file(),
-        edge_plans.iter_mut().map(|p| (p.loc_off, &mut p.loc)),
+        edge_plans
+            .iter_mut()
+            .flatten()
+            .map(|p| (p.loc_off, &mut p.loc)),
     );
     reader.run(&mut jobs)?;
     give_back(&mut jobs, loc_r, loc_plan.reads());
@@ -450,7 +460,10 @@ pub fn read_locators(
     give_back(
         &mut jobs,
         edge_r,
-        edge_plans.iter_mut().map(|p| (p.loc_off, &mut p.loc)),
+        edge_plans
+            .iter_mut()
+            .flatten()
+            .map(|p| (p.loc_off, &mut p.loc)),
     );
     Ok(Locators {
         locs: table.create_loc.finish_range_batch(&loc_plan)?,
@@ -459,23 +472,34 @@ pub fn read_locators(
     })
 }
 
-/// Stage 2: each block's `txout`, `input.body`, and (tweaks) `txid.body` spans.
+/// Stage 2: each block's `txout`, uncached cold `input` frames, hot `input`
+/// tail spans, and (tweaks) `txid.body` spans through one completion session.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn read_blocks(
+pub fn read_blocks<'p>(
     table: &TxTable,
-    files: &Files<'_>,
-    input_snap: &InputBodyState,
+    files: &Files<'p>,
+    input_snap: &'p InputBodyState,
     heights: &[IndexHeight],
     locators: &Locators,
     want_txids: bool,
     reader: &mut Reader<'_>,
 ) -> Result<(Vec<IndexBlock>, InWindow), StoreError> {
-    let mut jobs = Vec::new();
+    let mut jobs: Vec<ReadJob<'p>> = Vec::new();
     let mut spans = Vec::with_capacity(heights.len());
+    let mut held_cold_files: Vec<std::sync::Arc<std::fs::File>> = Vec::new();
+    let mut cached_cold: std::collections::HashMap<
+        (u32, usize),
+        std::sync::Arc<DecodedInputFrame>,
+    > = std::collections::HashMap::new();
+    let mut pending_cold: std::collections::HashMap<
+        (u32, usize),
+        (usize, &'p crate::cold_seg::ColdSegment),
+    > = std::collections::HashMap::new();
     let mut at = 0usize;
     let cold_end = input_snap.cold.cold_end();
-    for (h, plan) in heights.iter().zip(&locators.edge_plans) {
+
+    for (h, plan_opt) in heights.iter().zip(&locators.edge_plans) {
         let pairs = locators.locs[at..at + h.n as usize]
             .iter()
             .map(|p| p.ok_or_else(|| missing("invariant: index build create loc missing")))
@@ -500,7 +524,45 @@ pub fn read_blocks(
         // One compare against the body HWM. Not a fresh `published_meta` pair.
         require_body_hwm(table.body.body_logical_len(), hi)?;
         jobs.push(ReadJob::new(files.body, lo, span)?);
-        let input_job = if h.first.0 > cold_end {
+
+        // Schedule any uncached compressed cold frames through `reader`.
+        let block_last = h.first.0 + u64::from(h.n) - 1;
+        if h.first.0 <= cold_end {
+            let cold_hi = block_last.min(cold_end);
+            let mut cur = h.first.0;
+            while cur <= cold_hi {
+                let Some(seg) = input_snap.cold.find_segment(cur) else {
+                    return Err(StoreError::Corrupt("input cold segment missing"));
+                };
+                let Some((frame_idx, _, f_last)) = seg.find_frame(cur) else {
+                    return Err(StoreError::Corrupt("input cold frame missing"));
+                };
+                let key = (seg.seg_id, frame_idx);
+                if let std::collections::hash_map::Entry::Vacant(ce) = cached_cold.entry(key) {
+                    if let std::collections::hash_map::Entry::Vacant(pe) = pending_cold.entry(key) {
+                        if let Some(dec) = input_snap.cold.cached_input_frame(seg.seg_id, frame_idx)
+                        {
+                            ce.insert(dec);
+                        } else {
+                            let entry = seg.frames[frame_idx];
+                            let file = input_snap.cold.open_seg_file(seg)?;
+                            let fd = IoHandle::from_file(&file);
+                            held_cold_files.push(file);
+                            let jidx = jobs.len();
+                            jobs.push(ReadJob::new(
+                                (fd, seg.path.as_path()),
+                                entry.comp_off,
+                                u64::from(entry.comp_len),
+                            )?);
+                            pe.insert((jidx, seg.as_ref()));
+                        }
+                    }
+                }
+                cur = cold_hi.min(f_last) + 1;
+            }
+        }
+
+        let input_job = if let Some(plan) = plan_opt {
             let (global_abs, len) = table.input.edges_body_read(plan)?;
             let file_off = input_snap.tail_file_off(global_abs)?;
             let idx = jobs.len();
@@ -523,23 +585,56 @@ pub fn read_blocks(
         };
         spans.push((txout_job, input_job, txid_job, lo, pairs));
     }
+
     reader.run(&mut jobs)?;
+    drop(held_cold_files);
+
+    for ((seg_id, frame_idx), (jidx, seg)) in pending_cold {
+        let comp = std::mem::take(&mut jobs[jidx].buf);
+        let raw = seg.decode_compressed_frame(frame_idx, comp, input_snap.cold.secret())?;
+        let (f_first, f_last) = seg
+            .frame_fk_range(frame_idx)
+            .ok_or(StoreError::Corrupt("input cold frame range missing"))?;
+        let dec = std::sync::Arc::new(decode_input_frame(f_first, f_last, &raw)?);
+        input_snap
+            .cold
+            .insert_input_frame(seg_id, frame_idx, std::sync::Arc::clone(&dec));
+        cached_cold.insert((seg_id, frame_idx), dec);
+    }
+
     let mut blocks = Vec::with_capacity(heights.len());
     let mut in_window = U64Map::default();
-    for (bi, ((h, plan), (txout_j, input_j, txid_j, lo, pairs))) in heights
+    for (bi, ((h, plan_opt), (txout_j, input_j, txid_j, lo, pairs))) in heights
         .iter()
         .zip(&locators.edge_plans)
         .zip(spans)
         .enumerate()
     {
-        let raw_edges = match input_j {
-            Some(j) => decode_edges_span(plan, &jobs[j].buf)?,
-            None => table.input.edges_span_with_snap(
-                input_snap,
-                h.first.0,
-                h.first.0 + u64::from(h.n) - 1,
-            )?,
-        };
+        let mut raw_edges = Vec::with_capacity(h.n as usize);
+        let block_last = h.first.0 + u64::from(h.n) - 1;
+        if h.first.0 <= cold_end {
+            let cold_hi = block_last.min(cold_end);
+            let mut cur = h.first.0;
+            while cur <= cold_hi {
+                let Some(seg) = input_snap.cold.find_segment(cur) else {
+                    return Err(StoreError::Corrupt("input cold segment missing"));
+                };
+                let Some((frame_idx, _, f_last)) = seg.find_frame(cur) else {
+                    return Err(StoreError::Corrupt("input cold frame missing"));
+                };
+                let dec = cached_cold
+                    .get(&(seg.seg_id, frame_idx))
+                    .ok_or(StoreError::Corrupt("input cold decoded frame missing"))?;
+                let take_end = cold_hi.min(f_last);
+                for id in cur..=take_end {
+                    raw_edges.push(dec.edges_for(id).map(|s| s.to_vec()));
+                }
+                cur = take_end + 1;
+            }
+        }
+        if let (Some(plan), Some(j)) = (plan_opt, input_j) {
+            raw_edges.extend(decode_edges_span(plan, &jobs[j].buf)?);
+        }
         let txids = txid_j.map(|j| jobs[j].buf.as_slice());
         let block = decode_block(table, h, &jobs[txout_j].buf, lo, &pairs, raw_edges, txids)?;
         for (ti, tx) in block.txs.iter().enumerate() {

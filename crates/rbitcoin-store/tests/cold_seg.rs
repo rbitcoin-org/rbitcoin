@@ -1,8 +1,8 @@
 use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::cold_seg::{
-    decode_input_frame, encode_input_frame, manifest_path, seg_file_name, tail_file_name,
-    ColdCodec, ColdManifest, ColdSegment, ColdStore, ManifestSegEntry, COLD_FRAME_TARGET_BYTES,
-    DEFAULT_FRAME_CACHE_CAP, FLAG_XOR_SECRET,
+    cold_dir_has_payload, decode_input_frame, encode_input_frame, ensure_manifest_initialized,
+    manifest_path, seg_file_name, tail_file_name, ColdCodec, ColdManifest, ColdSegment, ColdStore,
+    ManifestSegEntry, COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP, FLAG_XOR_SECRET,
 };
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::input::{InputEdge, FK_LIMIT, VOUT_LIMIT};
@@ -62,8 +62,16 @@ fn cold_seg_raw_bytes_round_trip_and_random_access() {
         total_rows * 8
     );
 
-    let reopened = ColdSegment::open(seg.path.clone(), 1, TableKind::TxStat, 1, last_fk, false)
-        .expect("reopen raw segment");
+    let reopened = ColdSegment::open(
+        seg.path.clone(),
+        1,
+        TableKind::TxStat,
+        ColdCodec::RawBytes,
+        1,
+        last_fk,
+        false,
+    )
+    .expect("reopen raw segment");
     assert_eq!(reopened.frames, seg.frames);
     assert!(reopened.find_frame(0).is_none());
     assert!(reopened.find_frame(last_fk + 1).is_none());
@@ -255,7 +263,15 @@ fn cold_seg_compress_before_xor_with_store_secret() {
 
     // Opening without secret refuses as Corrupt.
     assert!(matches!(
-        ColdSegment::open(xor_seg.path.clone(), 1, TableKind::SeqSigWit, 1, 100, false),
+        ColdSegment::open(
+            xor_seg.path.clone(),
+            1,
+            TableKind::SeqSigWit,
+            ColdCodec::RawBytes,
+            1,
+            100,
+            false
+        ),
         Err(StoreError::Corrupt(_))
     ));
     // Reading with wrong secret fails zstd checksum / frame decode.
@@ -289,7 +305,16 @@ fn cold_seg_detects_corrupt_header_index_payload_and_truncation() {
     let mid = seg.frames[0].comp_off as usize + (seg.frames[0].comp_len as usize / 2);
     b1[mid] ^= 0x01;
     std::fs::write(&p1, &b1).expect("write b1");
-    let s1 = ColdSegment::open(p1, 1, TableKind::TxStat, 1, 2048, false).expect("open b1");
+    let s1 = ColdSegment::open(
+        p1,
+        1,
+        TableKind::TxStat,
+        ColdCodec::RawBytes,
+        1,
+        2048,
+        false,
+    )
+    .expect("open b1");
     assert!(matches!(
         s1.read_frame(0, None),
         Err(StoreError::Corrupt(_))
@@ -302,7 +327,15 @@ fn cold_seg_detects_corrupt_header_index_payload_and_truncation() {
     b2[idx_byte] ^= 0x80;
     std::fs::write(&p2, &b2).expect("write b2");
     assert!(matches!(
-        ColdSegment::open(p2, 1, TableKind::TxStat, 1, 2048, false),
+        ColdSegment::open(
+            p2,
+            1,
+            TableKind::TxStat,
+            ColdCodec::RawBytes,
+            1,
+            2048,
+            false
+        ),
         Err(StoreError::Corrupt(_))
     ));
 
@@ -312,7 +345,15 @@ fn cold_seg_detects_corrupt_header_index_payload_and_truncation() {
     b3[11] |= 0x40;
     std::fs::write(&p3, &b3).expect("write b3");
     assert!(matches!(
-        ColdSegment::open(p3, 1, TableKind::TxStat, 1, 2048, false),
+        ColdSegment::open(
+            p3,
+            1,
+            TableKind::TxStat,
+            ColdCodec::RawBytes,
+            1,
+            2048,
+            false
+        ),
         Err(StoreError::Corrupt(_))
     ));
 
@@ -320,7 +361,15 @@ fn cold_seg_detects_corrupt_header_index_payload_and_truncation() {
     let p4 = cold_dir.join("truncated.zst");
     std::fs::write(&p4, &orig[..orig.len() - 5]).expect("write b4");
     assert!(matches!(
-        ColdSegment::open(p4, 1, TableKind::TxStat, 1, 2048, false),
+        ColdSegment::open(
+            p4,
+            1,
+            TableKind::TxStat,
+            ColdCodec::RawBytes,
+            1,
+            2048,
+            false
+        ),
         Err(StoreError::Corrupt(_))
     ));
 }
@@ -345,6 +394,7 @@ fn cold_manifest_atomic_publish_and_crash_orphan_sweep() {
         ColdStore::open(
             cold_dir.clone(),
             TableKind::TxStat,
+            ColdCodec::RawBytes,
             0,
             None,
             DEFAULT_FRAME_CACHE_CAP,
@@ -380,6 +430,7 @@ fn cold_manifest_atomic_publish_and_crash_orphan_sweep() {
     let store = ColdStore::open(
         cold_dir.clone(),
         TableKind::TxStat,
+        ColdCodec::RawBytes,
         0,
         None,
         DEFAULT_FRAME_CACHE_CAP,
@@ -402,6 +453,7 @@ fn cold_manifest_atomic_publish_and_crash_orphan_sweep() {
         ColdStore::open(
             cold_dir,
             TableKind::TxStat,
+            ColdCodec::RawBytes,
             0,
             None,
             DEFAULT_FRAME_CACHE_CAP
@@ -443,7 +495,8 @@ fn cold_store_frame_cache_bounds_memory_and_serves_hits() {
     };
     manifest.write_atomic(&cold_dir).expect("write manifest");
 
-    let store = ColdStore::open(cold_dir, TableKind::TxStat, 0, None, 4).expect("open");
+    let store = ColdStore::open(cold_dir, TableKind::TxStat, ColdCodec::RawBytes, 0, None, 4)
+        .expect("open");
     let seg = store.find_segment(1).expect("seg");
     for (idx, (_, expected_frame)) in frames.iter().enumerate() {
         let got = store.read_frame_cached(seg, idx).expect("read frame");
@@ -453,4 +506,178 @@ fn cold_store_frame_cache_bounds_memory_and_serves_hits() {
     assert_eq!(store.cached_frame_count(), 4);
     let hit = store.read_frame_cached(seg, 9).expect("cache hit");
     assert_eq!(&*hit, &frames[9].1);
+}
+
+#[test]
+fn cold_store_open_fd_cache_bounds_descriptors_across_many_segments() {
+    let dir = TempDir::new().expect("tempdir");
+    let cold_dir = dir.path().join("txstat.cold");
+    let mut entries = Vec::new();
+    for seg_id in 1..=10u32 {
+        let first_fk = (u64::from(seg_id) - 1) * 10 + 1;
+        let last_fk = first_fk + 9;
+        let raw = vec![seg_id as u8; 80];
+        ColdSegment::write_frames(
+            &cold_dir,
+            seg_id,
+            TableKind::TxStat,
+            ColdCodec::RawBytes,
+            first_fk,
+            last_fk,
+            &[(first_fk, raw)],
+            None,
+        )
+        .expect("write seg");
+        entries.push(ManifestSegEntry {
+            seg_id,
+            first_fk,
+            last_fk,
+        });
+    }
+    let manifest = ColdManifest {
+        table_kind: TableKind::TxStat,
+        tail_gen: 0,
+        next_seg_id: 11,
+        next_tail_gen: 1,
+        tail_first_fk: 1,
+        tail_raw_base_off: 0,
+        segments: entries,
+    };
+    manifest.write_atomic(&cold_dir).expect("write manifest");
+
+    let store = ColdStore::open_with_fd_cap(
+        cold_dir,
+        TableKind::TxStat,
+        ColdCodec::RawBytes,
+        0,
+        None,
+        2,
+        4,
+    )
+    .expect("open with fd cap 4");
+    // Open does not permanently hold descriptors for all 10 segments.
+    assert_eq!(store.open_fd_count(), 0);
+    for seg_id in 1..=10u32 {
+        let fk = (u64::from(seg_id) - 1) * 10 + 1;
+        let seg = store.find_segment(fk).expect("seg");
+        let got = store.read_frame_cached(seg, 0).expect("read frame");
+        assert_eq!(&*got, &vec![seg_id as u8; 80]);
+        assert!(store.open_fd_count() <= 4);
+    }
+    assert_eq!(store.open_fd_count(), 4);
+    // Re-reading an evicted segment (seg 1) reopens on demand while preserving the cap.
+    let seg1 = store.find_segment(1).expect("seg1");
+    let got1 = store.read_frame_cached(seg1, 0).expect("reread seg1");
+    assert_eq!(&*got1, &vec![1u8; 80]);
+    assert_eq!(store.open_fd_count(), 4);
+}
+
+#[test]
+fn cold_seg_codec_mismatch_fk_limit_and_decode_oom_guard() {
+    let dir = TempDir::new().expect("tempdir");
+    let cold_dir = dir.path().join("input.cold");
+    let seg = ColdSegment::write_frames(
+        &cold_dir,
+        1,
+        TableKind::Input,
+        ColdCodec::RawBytes,
+        1,
+        10,
+        &[(1, vec![0u8; 32])],
+        None,
+    )
+    .expect("write raw seg");
+    // Opening a RawBytes segment while expecting InputDeltaV1 must refuse.
+    assert!(matches!(
+        ColdSegment::open(
+            seg.path,
+            1,
+            TableKind::Input,
+            ColdCodec::InputDeltaV1,
+            1,
+            10,
+            false,
+        ),
+        Err(StoreError::Corrupt(_))
+    ));
+    // Encoding at or past FK_LIMIT must refuse instead of saturating.
+    let cb = [InputEdge::coinbase()];
+    assert!(matches!(
+        encode_input_frame(FK_LIMIT, &[Some(cb.as_slice())]),
+        Err(StoreError::Corrupt(_))
+    ));
+    // Corrupt frame claiming more creates than payload bytes must fail before allocating.
+    assert!(matches!(
+        decode_input_frame(1, 100_000, &[0u8; 4]),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn cold_dir_has_payload_fails_closed_on_corrupt_missing_manifest_and_tails() {
+    let dir = TempDir::new().expect("tempdir");
+    let cold_dir = dir.path().join("input.cold");
+    assert!(!cold_dir_has_payload(&cold_dir, TableKind::Input));
+
+    // Empty dir and .tmp-only dir have no payload.
+    std::fs::create_dir_all(&cold_dir).expect("mkdir");
+    assert!(!cold_dir_has_payload(&cold_dir, TableKind::Input));
+    std::fs::write(cold_dir.join("seg.000001.zst.tmp"), b"partial").expect("tmp");
+    assert!(!cold_dir_has_payload(&cold_dir, TableKind::Input));
+
+    // Clean empty gen-0 manifest has no payload.
+    ColdManifest::empty(TableKind::Input, 16)
+        .write_atomic(&cold_dir)
+        .expect("empty manifest");
+    assert!(!cold_dir_has_payload(&cold_dir, TableKind::Input));
+
+    // Corrupt manifest must fail closed (true).
+    std::fs::write(manifest_path(&cold_dir), b"corrupt").expect("corrupt manifest");
+    assert!(cold_dir_has_payload(&cold_dir, TableKind::Input));
+
+    // Tail-only manifest (tail_gen > 0, empty segments) must fail closed (true).
+    let tail_only = ColdManifest {
+        table_kind: TableKind::Input,
+        tail_gen: 1,
+        next_seg_id: 1,
+        next_tail_gen: 2,
+        tail_first_fk: 1,
+        tail_raw_base_off: 16,
+        segments: Vec::new(),
+    };
+    tail_only.write_atomic(&cold_dir).expect("tail manifest");
+    assert!(cold_dir_has_payload(&cold_dir, TableKind::Input));
+
+    // Committed tail file with missing manifest must fail closed (true).
+    std::fs::remove_file(manifest_path(&cold_dir)).expect("rm manifest");
+    std::fs::write(cold_dir.join(tail_file_name(1)), b"tail").expect("write tail");
+    assert!(cold_dir_has_payload(&cold_dir, TableKind::Input));
+
+    // Non-directory path (read_dir error != NotFound) must fail closed (true).
+    let file_path = dir.path().join("not_a_dir");
+    std::fs::write(&file_path, b"x").expect("write file");
+    assert!(cold_dir_has_payload(&file_path, TableKind::Input));
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn cold_dir_init_fsyncs_parent_store_directory_before_manifest() {
+    let dir = TempDir::new().expect("tempdir");
+    let cold_dir = dir.path().join("txstat.cold");
+    rbitcoin_store::file::arm_fsync_dir_trace();
+    ensure_manifest_initialized(&cold_dir, &ColdManifest::empty(TableKind::TxStat, 0))
+        .expect("init manifest");
+    let synced = rbitcoin_store::file::take_fsynced_dirs();
+    let parent_pos = synced
+        .iter()
+        .position(|p| p == dir.path())
+        .expect("parent store dir must be fsynced when creating cold_dir");
+    let cold_pos = synced
+        .iter()
+        .position(|p| p == &cold_dir)
+        .expect("cold_dir must be fsynced for manifest");
+    assert!(
+        parent_pos < cold_pos,
+        "parent store dir must sync before manifest dir: {synced:?}"
+    );
 }
