@@ -43,6 +43,17 @@ pub(crate) fn tmp() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("rbitcoin-txrelay-{n}-{seq}"))
 }
 
+/// An empty-witness script failure is not a hard recent reject. Either phrase is enough.
+#[test]
+fn empty_witness_script_is_not_a_hard_recent_reject() {
+    let empty = AcceptError::Script("p2tr empty witness".into());
+    assert!(!is_hard_recent_reject(&empty));
+    let unexpected = AcceptError::Script("WITNESS_UNEXPECTED".into());
+    assert!(!is_hard_recent_reject(&unexpected));
+    let other = AcceptError::Script("mandatory-script-verify-flag".into());
+    assert!(is_hard_recent_reject(&other));
+}
+
 /// Core `m_lazy_recent_rejects` keeps taking inserts: a full set drops its
 /// oldest entry, not the newest reject. Junk rejects cannot switch the
 /// filter off until the next block.
