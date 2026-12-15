@@ -284,6 +284,10 @@ fn seed_store(
         set_targets(&s, tx_b, in_b);
     }
     let out = append_blocks(&s, n_blocks, txs_per_block);
+    assert_eq!(s.txs.input.count(), (n_blocks * txs_per_block) as u64);
+    if targets.is_none() {
+        assert_eq!((s.txs.txstat.tail_gen(), s.txs.input.tail_gen()), (0, 0));
+    }
     s.flush_for_shutdown(true).unwrap();
     out
 }
@@ -1132,7 +1136,17 @@ fn standalone_tx_table_open_skew_refusal_preserves_input_lengths() {
 #[test]
 fn single_batch_overshoot_folds_final_sliver() {
     let dir = tmp_dir("sliver-fold");
-    let (_, exp_stats, exp_edges) = seed_store(&dir, 1, 140, Some((1024, 2048)));
+    let (exp_stats, exp_edges);
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        set_targets(&s, 1024, 2048);
+        let (_, st, ed) = append_blocks(&s, 1, 140);
+        exp_stats = st;
+        exp_edges = ed;
+        s.flush_for_shutdown(true).unwrap();
+        assert_eq!(s.txs.txstat.cold_segment_count(), 1);
+        assert_eq!(s.txs.input.cold_segment_count(), 1);
+    }
     let reopened = Store::open_tiny(&dir).unwrap();
     assert_eq!(reopened.txs.txstat.cold_segment_count(), 1);
     assert_eq!(reopened.txs.input.cold_segment_count(), 1);

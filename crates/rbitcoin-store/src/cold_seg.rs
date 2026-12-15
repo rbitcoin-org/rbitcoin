@@ -2144,6 +2144,9 @@ pub(crate) struct ColdStemSpec {
     pub min_target_bytes: u64,
     pub stem_name: &'static str,
     pub thread_name: &'static str,
+    pub raw_base_mismatch_err: &'static str,
+    pub roll_exceeds_synced_err: &'static str,
+    pub batch_published_err: &'static str,
 }
 
 /// Snapshot of a cold-capable Class A stem's segment catalog and active raw tail.
@@ -2181,7 +2184,7 @@ impl ColdStemState {
         let tail_first_fk = cold.manifest.tail_first_fk;
         let tail_raw_base_off = cold.manifest.tail_raw_base_off;
         if tail_raw_base_off != raw_base_for_fk(tail_first_fk)? {
-            return Err(StoreError::Corrupt("cold manifest raw base mismatch"));
+            return Err(StoreError::Corrupt(spec.raw_base_mismatch_err));
         }
         let body = open_stem_tail_body(
             &cold_dir,
@@ -2420,9 +2423,8 @@ impl ColdStemController {
             .is_some()
     }
 
-    fn oldest_raw(&self) -> Option<(PathBuf, RawSegInfo, u64)> {
-        let st = self.state.load();
-        let raw = st.cold.segments.iter().find_map(|s| match s {
+    fn oldest_raw(st: &ColdStemState) -> Option<RawSegInfo> {
+        st.cold.segments.iter().find_map(|s| match s {
             ColdSeg::Raw {
                 seg_id,
                 first_fk,
@@ -2437,8 +2439,7 @@ impl ColdStemController {
                 tail: Arc::clone(tail),
             }),
             ColdSeg::Sealed(_) => None,
-        })?;
-        Some((st.cold.cold_dir.clone(), raw, self.target_bytes()))
+        })
     }
 
     pub(crate) fn seal_unsealed_raw_segments(
@@ -2448,13 +2449,17 @@ impl ColdStemController {
     ) -> Result<(), StoreError> {
         loop {
             let st = self.state.load();
-            let Some((_, raw, target)) = self.oldest_raw() else {
+            let Some(raw) = Self::oldest_raw(&st) else {
                 self.has_unsealed_raw.store(false, Ordering::Release);
                 return Ok(());
             };
+            let target = self.target_bytes();
             let batch = match seal_one(&st.cold.cold_dir, &raw, target) {
                 Ok(b) => b,
                 Err(e @ StoreError::Io { .. }) => {
+                    // Validated Raw segments remain readable; keep them Raw on
+                    // open-time capacity/IO errors so the store can still open
+                    // and retry compression once space is available.
                     self.seal_backoff.arm();
                     self.has_unsealed_raw.store(true, Ordering::Release);
                     rbitcoin_log::warn!(
@@ -2496,6 +2501,11 @@ impl ColdStemController {
         self.wait_and_finish_seal(quiescent, around_publish)
     }
 
+    /// Wait for any in-flight background seal and publish `Raw -> Sealed`.
+    ///
+    /// A background compression error is logged and leaves the durable `Raw`
+    /// segment readable for retry (it never fails an already-settled append or
+    /// `flush`). Only a manifest-publish error under `quiescent` propagates.
     pub(crate) fn wait_and_finish_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
@@ -2534,7 +2544,7 @@ impl ColdStemController {
             let mut do_publish = || -> Result<(), StoreError> {
                 let b = batch
                     .take()
-                    .ok_or(StoreError::Corrupt("cold seal batch already published"))?;
+                    .ok_or(StoreError::Corrupt(self.spec.batch_published_err))?;
                 let st = self.state.load();
                 match st.cold.publish_sealed_raw(b, true, self.reclaim_cb())? {
                     PublishSealedOutcome::Published { cold } => self.store_cold(&st, cold),
@@ -2589,9 +2599,7 @@ impl ColdStemController {
             return Ok(None);
         }
         if cur > synced_through {
-            return Err(StoreError::Corrupt(
-                "cold roll count exceeds class_a.synced",
-            ));
+            return Err(StoreError::Corrupt(self.spec.roll_exceeds_synced_err));
         }
         let old_tail = Arc::clone(&st.tail);
         let old_first = st.tail_first_fk;
@@ -2662,6 +2670,9 @@ impl ColdStemController {
         }
     }
 
+    /// Re-derive and re-spawn a background seal for the oldest unsealed
+    /// `ColdSeg::Raw` segment left by an earlier transient seal or spawn error.
+    /// Returns `true` if a seal thread was spawned.
     pub(crate) fn retry_unsealed_raw_seal<F>(
         &self,
         respect_backoff: bool,
@@ -2673,10 +2684,11 @@ impl ColdStemController {
         if self.has_pending_seal() || (respect_backoff && self.seal_backoff.is_active()) {
             return false;
         }
-        let Some((cold_dir, raw, target)) = self.oldest_raw() else {
+        let st = self.state.load();
+        let Some(raw) = Self::oldest_raw(&st) else {
             return false;
         };
-        match prepare(cold_dir, raw, target) {
+        match prepare(st.cold.cold_dir.clone(), raw, self.target_bytes()) {
             Ok(work) => self.spawn_seal_best_effort(work),
             Err(e) => {
                 self.seal_backoff.arm();

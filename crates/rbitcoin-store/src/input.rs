@@ -89,6 +89,9 @@ const INPUT_COLD_SPEC: ColdStemSpec = ColdStemSpec {
     min_target_bytes: REC_LEN,
     stem_name: "input",
     thread_name: "input-cold-seal",
+    raw_base_mismatch_err: "input cold manifest raw base mismatch",
+    roll_exceeds_synced_err: "input cold roll count exceeds class_a.synced",
+    batch_published_err: "input seal batch already published",
 };
 
 pub struct Input {
@@ -1075,7 +1078,17 @@ impl Input {
 
     /// One-time Schema 22–31 -> 32 migration for legacy gen-0 `input.body`
     /// `>= seg_target_raw_bytes`. Leaves legacy gen-0 untouched until
-    /// [`Self::reclaim_legacy_gen0`] runs after `meta = 32` is durable.
+    /// [`ColdStemController::reclaim_legacy_gen0`] runs after `meta = 32` is
+    /// durable.
+    ///
+    /// When `has_seqsigwit` is false (`--prune-seqsigwit`), migration caps
+    /// sealing at the last complete 1,024-row `input.off` checkpoint `cp_end`,
+    /// leaving the uncheckpointed trailing suffix in the active tail. Combined
+    /// with [`Self::arm_unverified_open_window`], neither migration nor
+    /// shutdown (nor appends within the open partial window `< cp_end + 1024`)
+    /// seals that suffix; once future appends cross the next checkpoint window,
+    /// normal bounded rolling resumes (matching `origin/master`'s boundary when
+    /// `seqsigwit` is absent).
     pub(crate) fn migrate_legacy_gen0(&self, has_seqsigwit: bool) -> Result<u64, StoreError> {
         let st = self.cold.load();
         if st.tail.tail_gen() != 0 {

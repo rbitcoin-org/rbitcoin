@@ -259,6 +259,9 @@ const TXSTAT_COLD_SPEC: ColdStemSpec = ColdStemSpec {
     min_target_bytes: TXSTAT_ENTRY_LEN,
     stem_name: "txstat",
     thread_name: "txstat-cold-seal",
+    raw_base_mismatch_err: "txstat cold manifest raw base mismatch",
+    roll_exceeds_synced_err: "txstat cold roll count exceeds class_a.synced",
+    batch_published_err: "txstat seal batch already published",
 };
 
 /// Dense 8 B/create body (IBD-sealed cold zstd segments + active raw tail) plus
@@ -734,7 +737,8 @@ impl TxStat {
 
     /// One-time Schema 22–31 -> 32 migration for legacy gen-0 `txstat.body`
     /// `>= seg_target_raw_bytes`. Leaves legacy gen-0 untouched until
-    /// [`Self::reclaim_legacy_gen0`] runs after `meta = 32` is durable.
+    /// [`ColdStemController::reclaim_legacy_gen0`] runs after `meta = 32` is
+    /// durable.
     pub(crate) fn migrate_legacy_gen0(&self) -> Result<u64, StoreError> {
         let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let st = self.cold.load();
