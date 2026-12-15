@@ -190,3 +190,20 @@ fn every_update_path_matches_a_fresh_history() {
         assert_eq!(history.analog.pairs(n), rebuilt.pairs(n), "N={n}");
     }
 }
+
+/// Either witness string keeps the reject off the hard list. Both are not required.
+#[test]
+fn witness_script_errors_are_not_hard_rejects() {
+    use rbitcoin_mempool::AcceptError;
+    use rbitcoin_net::tx_relay::is_hard_recent_reject;
+
+    assert!(!is_hard_recent_reject(&AcceptError::Script(
+        "WITNESS_UNEXPECTED".into()
+    )));
+    assert!(!is_hard_recent_reject(&AcceptError::Script(
+        "empty witness".into()
+    )));
+    assert!(is_hard_recent_reject(&AcceptError::Script(
+        "mandatory-script-verify-flag".into()
+    )));
+}
