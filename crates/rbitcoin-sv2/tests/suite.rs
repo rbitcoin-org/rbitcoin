@@ -3,6 +3,7 @@ rbitcoin_store::skip_flushes_before_main!();
 mod flight_tests;
 mod listener_tests;
 mod session;
+mod stale_grace;
 mod template_tests;
 mod test_chain;
 
