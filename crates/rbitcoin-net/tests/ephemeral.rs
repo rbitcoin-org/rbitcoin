@@ -1149,3 +1149,20 @@ async fn isolated_broadcast_needs_getdata_and_pong() {
         assert_eq!(commands(&seen), want);
     }
 }
+
+/// A later dial tier fills only the slots still under `max`.
+#[test]
+fn dial_tier_fill_stops_at_max() {
+    use std::collections::HashSet;
+    use std::net::{Ipv4Addr, SocketAddr};
+    let addr = |o: u8| SocketAddr::from((Ipv4Addr::new(10, 1, 0, o), 8333));
+    let mut am = rbitcoin_net::seeds::AddrMan::new();
+    am.add(addr(1));
+    for o in 2..=4 {
+        let mut flags = rbitcoin_net::seeds::PeerFlags::empty();
+        flags.insert(rbitcoin_net::seeds::PeerFlags::SLOW);
+        am.add_with_flags(addr(o), flags);
+    }
+    let got = am.take_dial_candidates(2, &HashSet::new(), &[]);
+    assert_eq!(got.len(), 2, "{got:?}");
+}
