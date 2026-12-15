@@ -1,8 +1,8 @@
 use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::cold_seg::{
-    cold_dir_has_payload, decode_input_frame, encode_input_frame, ensure_manifest_initialized,
-    manifest_path, seg_file_name, tail_file_name, ColdCodec, ColdManifest, ColdSegment, ColdStore,
-    ManifestSegEntry, COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP, FLAG_XOR_SECRET,
+    cold_dir_has_payload, decode_input_frame, encode_input_frame, manifest_path, seg_file_name,
+    tail_file_name, ColdCodec, ColdManifest, ColdSegment, ColdStore, ManifestSegEntry,
+    COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP, FLAG_XOR_SECRET,
 };
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::index_build_uring::{libc_complete, run_on_session, ReadJob};
@@ -678,8 +678,11 @@ fn cold_dir_init_fsyncs_parent_store_directory_before_manifest() {
     let dir = TempDir::new().expect("tempdir");
     let cold_dir = dir.path().join("txstat.cold");
     rbitcoin_store::file::arm_fsync_dir_trace();
-    ensure_manifest_initialized(&cold_dir, &ColdManifest::empty(TableKind::TxStat, 0))
-        .expect("init manifest");
+    rbitcoin_store::cold_seg::ensure_manifest_initialized(
+        &cold_dir,
+        &ColdManifest::empty(TableKind::TxStat, 0),
+    )
+    .expect("init manifest");
     let synced = rbitcoin_store::file::take_fsynced_dirs();
     let parent_pos = synced
         .iter()
