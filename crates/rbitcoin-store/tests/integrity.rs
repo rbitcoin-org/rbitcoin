@@ -669,6 +669,75 @@ fn checkblocks_zero_walks_below_default_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The shrink target is the height under the window when that first window
+/// height is the bad one.
+#[test]
+fn revalidate_window_shrinks_below_its_first_bad_height() {
+    let dir = tmp("integrity");
+    let s = Store::create_tiny(&dir).unwrap();
+    let mut parent_hash = [0u8; 32];
+    let mut prev = Fk::NULL;
+    let mut genesis_fk = Fk::NULL;
+    for h in 0u32..10 {
+        let rec = hdr(prev, parent_hash, h as u8);
+        parent_hash = rec.hash;
+        let fk = s.put_header(&rec).unwrap();
+        if h == 0 {
+            genesis_fk = fk;
+        }
+        prev = fk;
+        s.confirmed
+            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), fk)
+            .unwrap();
+    }
+    s.confirmed
+        .set(
+            &rbitcoin_store::ClassCWrite::for_test(),
+            Height(4),
+            genesis_fk,
+        )
+        .unwrap();
+    s.flush_class_c_tip().unwrap();
+    s.headers.flush().unwrap();
+    rbitcoin_store::spend_durable::SpendDurable::new(9, 9)
+        .store(s.path())
+        .unwrap();
+
+    let r = s.revalidate_tip_window_n(6).unwrap();
+    assert_eq!(r.first_bad_height, Some(4), "{r:?}");
+    assert_eq!(s.confirmed.tip_height(), Some(Height(3)), "{r:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cleared body is still gone after open. The flush after
+/// `bodies_cleared > 0` is what keeps the row off disk.
+#[test]
+fn revalidate_body_clear_survives_reopen() {
+    let dir = tmp("integrity");
+    let g_fk = {
+        let s = Store::create_tiny(&dir).unwrap();
+        let g = hdr(Fk::NULL, [0u8; 32], 0);
+        let g_fk = s.put_header(&g).unwrap();
+        s.confirmed
+            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+            .unwrap();
+        let tx_fk = put_coinbase(&s, 9);
+        s.header_txs
+            .put_range(&rbitcoin_store::ClassCWrite::for_test(), g_fk, tx_fk, 1)
+            .unwrap();
+        s.flush_class_c_tip().unwrap();
+        s.header_txs.flush().unwrap();
+        s.txs.flush().unwrap();
+        let r = s.revalidate_tip_window_n(6).unwrap();
+        assert!(r.bodies_cleared >= 1, "{r:?}");
+        assert!(!s.header_txs.has_body(g_fk).unwrap());
+        g_fk
+    };
+    let s = Store::open_tiny(&dir).unwrap();
+    assert!(!s.header_txs.has_body(g_fk).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn durable_through_widens_past_the_six_block_window() {
     let dir = tmp("integrity");
