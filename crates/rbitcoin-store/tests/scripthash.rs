@@ -2092,6 +2092,73 @@ fn undo_record_reads_the_page_fields() {
     );
 }
 
+/// Each undo bound refuses on its own.
+///
+/// A file one byte short of a record is absent. A file that holds exactly one
+/// record still rejects pages past that end. A zero target, an image at the
+/// logical end, or a target at the logical end is corrupt when the other page
+/// sits inside the file.
+#[test]
+fn undo_record_refuses_each_page_bound_on_its_own() {
+    use rbitcoin_store::scripthash::unlink::{encode_undo, read_undo, UndoRec, UNDO_AT, UNDO_LEN};
+    use rbitcoin_store::scripthash_pages::SH_PAGE_SIZE;
+
+    let page = SH_PAGE_SIZE as u64;
+    let at = FILE_HEADER_LEN as u64 + UNDO_AT as u64;
+    let put = |body: &TableFile, target: u64, image: u64| {
+        let mut raw = [0u8; UNDO_LEN];
+        encode_undo(
+            &mut raw,
+            &UndoRec {
+                target,
+                image,
+                word: None,
+            },
+        )
+        .unwrap();
+        body.write_at(at, &raw).unwrap();
+    };
+    let refuse = |body: &TableFile| {
+        let err = match read_undo(body) {
+            Ok(_) => panic!("undo page bound accepted"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, StoreError::Corrupt(m) if m.contains("not a page")),
+            "{err:?}"
+        );
+    };
+
+    let dir = tmp();
+    let short = TableFile::create(dir.join("short.body"), TableKind::ScriptHash).unwrap();
+    short.set_logical_len(at + UNDO_LEN as u64 - 1).unwrap();
+    match read_undo(&short) {
+        Ok(None) => {}
+        Ok(Some(_)) => panic!("a short tail stored an undo record"),
+        Err(err) => panic!("{err:?}"),
+    }
+
+    let exact = TableFile::create(dir.join("exact.body"), TableKind::ScriptHash).unwrap();
+    put(&exact, page, page * 2);
+    exact.set_logical_len(at + UNDO_LEN as u64).unwrap();
+    refuse(&exact);
+
+    let zero_target = TableFile::create(dir.join("zero.body"), TableKind::ScriptHash).unwrap();
+    put(&zero_target, 0, page);
+    zero_target.set_logical_len(page * 3).unwrap();
+    refuse(&zero_target);
+
+    let image_end = TableFile::create(dir.join("image.body"), TableKind::ScriptHash).unwrap();
+    put(&image_end, page, page * 3);
+    image_end.set_logical_len(page * 3).unwrap();
+    refuse(&image_end);
+
+    let target_end = TableFile::create(dir.join("target.body"), TableKind::ScriptHash).unwrap();
+    put(&target_end, page * 3, page);
+    target_end.set_logical_len(page * 3).unwrap();
+    refuse(&target_end);
+}
+
 #[test]
 fn bulk_dense_five_fks_use_class0_slab() {
     {
