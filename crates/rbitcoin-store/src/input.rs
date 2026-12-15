@@ -9,8 +9,8 @@ use crate::cold_seg::{
     copy_migration_tail, default_seg_target_raw_bytes, encode_input_row_into,
     encode_reclaimed_gen0_stub, ensure_manifest_initialized, needs_gen0_reclaim,
     open_stem_tail_body, reclaim_gen0_if_needed, ColdCodec, ColdSeg, ColdSegment, ColdStore,
-    ColdTailFile, PendingSeal, RetireCallback, COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP,
-    DEFAULT_OPEN_FD_CAP,
+    ColdTailFile, PendingSeal, RetireCallback, SealedRawBatch, COLD_FRAME_TARGET_BYTES,
+    COLD_SEAL_RETRY_BACKOFF, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::delta_loc::{checkpoint_prefix, loc_window, LOC_WINDOW};
 use crate::error::StoreError;
@@ -20,6 +20,7 @@ use rbitcoin_primitives::{le_u64, DisjointBits, Fk, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 #[doc(hidden)]
 pub const LOC_SLOT: u64 = 2;
@@ -94,6 +95,7 @@ pub(crate) struct InputSealJob {
     loc_bytes: Vec<u8>,
     window_checkpoints: Vec<(u64, u64)>,
     raw_tail: Arc<ColdTailFile>,
+    max_chunk_raw_bytes: u64,
 }
 
 pub(crate) struct InputBodyState {
@@ -112,9 +114,15 @@ pub struct Input {
     pub count: AtomicU64,
     pub body_end: AtomicU64,
     dir: PathBuf,
+    /// Pre-shrink on-disk `logical_len()` of gen-0 `input.body` observed at open
+    /// (independent body-length evidence for Schema 22–31 -> 32 migration).
+    initial_gen0_body_len: Option<u64>,
+    /// Full `input.loc` row count observed at open before any truncation.
+    initial_loc_count: u64,
     seg_target_raw_bytes: AtomicU64,
     seal_ready: Arc<AtomicBool>,
     pending_seal: Mutex<Option<PendingSeal>>,
+    seal_backoff_until: Mutex<Option<Instant>>,
     on_reclaim: Mutex<RetireCallback>,
 }
 
@@ -260,6 +268,110 @@ fn read_loc_slice(loc: &TableFile, first_fk: u64, last_fk: u64) -> Result<Vec<u8
     Ok(buf)
 }
 
+/// Streaming encoder state producing `COLD_FRAME_TARGET_BYTES` input frames one
+/// at a time from a pre-validated `[first_fk, last_fk]` range of `src`.
+struct InputFrameStreamer<'a> {
+    first_fk: u64,
+    last_fk: u64,
+    slots: &'a [[u8; 2]],
+    slot_idx: usize,
+    src: &'a TableFile,
+    src_at: u64,
+    src_limit: u64,
+    read_buf: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
+    row_edges: Vec<InputEdge>,
+}
+
+impl<'a> InputFrameStreamer<'a> {
+    fn new(
+        first_fk: u64,
+        last_fk: u64,
+        loc_bytes: &'a [u8],
+        src: &'a TableFile,
+        src_start_off: u64,
+        src_end_off: u64,
+    ) -> Result<Self, StoreError> {
+        const READ_BUF_EDGES: usize = 128 * 1024;
+        if src_end_off > src.logical_len() {
+            return Err(StoreError::Corrupt("input seal body short"));
+        }
+        let (slots, rem) = loc_bytes.as_chunks::<{ LOC_SLOT as usize }>();
+        if !rem.is_empty() {
+            return Err(StoreError::Corrupt("input loc slice length mismatch"));
+        }
+        Ok(Self {
+            first_fk,
+            last_fk,
+            slots,
+            slot_idx: 0,
+            src,
+            src_at: src_start_off,
+            src_limit: src_end_off,
+            read_buf: vec![0u8; READ_BUF_EDGES * REC_LEN as usize],
+            buf_pos: 0,
+            buf_len: 0,
+            row_edges: Vec::new(),
+        })
+    }
+
+    fn next_frame(&mut self, buf: &mut Vec<u8>) -> Result<Option<u64>, StoreError> {
+        if self.slot_idx >= self.slots.len() {
+            return Ok(None);
+        }
+        buf.clear();
+        let frame_first = self.first_fk + self.slot_idx as u64;
+        while self.slot_idx < self.slots.len() {
+            let fk = self.first_fk + self.slot_idx as u64;
+            let n_in = u16::from_le_bytes(self.slots[self.slot_idx]) as usize;
+            let need_bytes = n_in * REC_LEN as usize;
+            self.row_edges.clear();
+            if n_in > 0 {
+                self.row_edges.reserve(n_in);
+                let mut copied = 0usize;
+                while copied < need_bytes {
+                    if self.buf_pos == self.buf_len {
+                        let remain = self
+                            .src_limit
+                            .checked_sub(self.src_at)
+                            .ok_or(StoreError::Corrupt("input seal body short"))?;
+                        if remain == 0 {
+                            return Err(StoreError::Corrupt("input seal body short"));
+                        }
+                        let want = (remain as usize).min(self.read_buf.len());
+                        let take = want - (want % REC_LEN as usize);
+                        if take == 0 {
+                            return Err(StoreError::Corrupt("input seal body misaligned"));
+                        }
+                        self.src.read_at(self.src_at, &mut self.read_buf[..take])?;
+                        self.src_at += take as u64;
+                        self.buf_pos = 0;
+                        self.buf_len = take;
+                    }
+                    let avail = (self.buf_len - self.buf_pos).min(need_bytes - copied);
+                    for rec in self.read_buf[self.buf_pos..self.buf_pos + avail]
+                        .as_chunks::<{ REC_LEN as usize }>()
+                        .0
+                    {
+                        self.row_edges.push(InputEdge::unpack(*rec)?);
+                    }
+                    self.buf_pos += avail;
+                    copied += avail;
+                }
+                encode_input_row_into(buf, fk, Some(&self.row_edges))?;
+            } else {
+                encode_input_row_into(buf, fk, None)?;
+            }
+            self.slot_idx += 1;
+            if buf.len() >= COLD_FRAME_TARGET_BYTES && fk < self.last_fk {
+                break;
+            }
+        }
+        Ok(Some(frame_first))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seal_input_range_from_file(
     cold_dir: &Path,
@@ -287,86 +399,115 @@ fn seal_input_range_from_file(
     let src_end_off = src_start_off
         .checked_add(payload_bytes)
         .ok_or(StoreError::Corrupt("input seal source end overflow"))?;
-    if src_end_off > src.logical_len() {
-        return Err(StoreError::Corrupt("input seal body short"));
-    }
-    const READ_BUF_EDGES: usize = 128 * 1024;
-    let mut frames_in: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut cur_frame_first = first_fk;
-    let mut cur_frame = Vec::with_capacity(COLD_FRAME_TARGET_BYTES + 256);
-    let mut row_edges: Vec<InputEdge> = Vec::new();
-
-    let mut read_buf = vec![0u8; READ_BUF_EDGES * REC_LEN as usize];
-    let mut buf_pos = 0usize;
-    let mut buf_len = 0usize;
-    let mut src_at = src_start_off;
-    let src_limit = src_end_off;
-
-    let (slots, _) = loc_bytes.as_chunks::<{ LOC_SLOT as usize }>();
-    for (i, slot) in slots.iter().enumerate() {
-        let fk = first_fk + i as u64;
-        let n_in = u16::from_le_bytes(*slot) as usize;
-        let need_bytes = n_in * REC_LEN as usize;
-        row_edges.clear();
-        if n_in > 0 {
-            row_edges.reserve(n_in);
-            let mut copied = 0usize;
-            while copied < need_bytes {
-                if buf_pos == buf_len {
-                    let remain = src_limit
-                        .checked_sub(src_at)
-                        .ok_or(StoreError::Corrupt("input seal body short"))?;
-                    if remain == 0 {
-                        return Err(StoreError::Corrupt("input seal body short"));
-                    }
-                    let want = (remain as usize).min(read_buf.len());
-                    let take = want - (want % REC_LEN as usize);
-                    if take == 0 {
-                        return Err(StoreError::Corrupt("input seal body misaligned"));
-                    }
-                    src.read_at(src_at, &mut read_buf[..take])?;
-                    src_at += take as u64;
-                    buf_pos = 0;
-                    buf_len = take;
-                }
-                let avail = (buf_len - buf_pos).min(need_bytes - copied);
-                for rec in read_buf[buf_pos..buf_pos + avail]
-                    .as_chunks::<{ REC_LEN as usize }>()
-                    .0
-                {
-                    row_edges.push(InputEdge::unpack(*rec)?);
-                }
-                buf_pos += avail;
-                copied += avail;
-            }
-            encode_input_row_into(&mut cur_frame, fk, Some(&row_edges))?;
-        } else {
-            encode_input_row_into(&mut cur_frame, fk, None)?;
-        }
-        if cur_frame.len() >= COLD_FRAME_TARGET_BYTES && fk < last_fk {
-            frames_in.push((
-                cur_frame_first,
-                std::mem::replace(
-                    &mut cur_frame,
-                    Vec::with_capacity(COLD_FRAME_TARGET_BYTES + 256),
-                ),
-            ));
-            cur_frame_first = fk + 1;
-        }
-    }
-    if !cur_frame.is_empty() {
-        frames_in.push((cur_frame_first, cur_frame));
-    }
-    let seg = ColdSegment::write_frames(
+    let mut streamer = InputFrameStreamer::new(
+        first_fk,
+        last_fk,
+        loc_bytes,
+        src,
+        src_start_off,
+        src_end_off,
+    )?;
+    let seg = ColdSegment::write_streaming(
         cold_dir,
         seg_id,
         TableKind::Input,
         ColdCodec::InputDeltaV1,
         first_fk,
         last_fk,
-        &frames_in,
+        |buf| streamer.next_frame(buf),
     )?;
     Ok(Arc::new(seg))
+}
+
+/// Seal a frozen raw `input` range into one or more bounded `<= max_chunk_raw_bytes`
+/// segments, streaming one frame at a time so recovery of an oversized tail stays
+/// bounded in both segment size and peak RAM.
+#[allow(clippy::too_many_arguments)]
+fn seal_input_chunks_from_file(
+    cold_dir: &Path,
+    seg_id: u32,
+    first_fk: u64,
+    last_fk: u64,
+    start_off: u64,
+    end_off: u64,
+    loc_bytes: &[u8],
+    window_checkpoints: &[(u64, u64)],
+    src: &TableFile,
+    src_start_off: u64,
+    max_chunk_raw_bytes: u64,
+) -> Result<SealedRawBatch, StoreError> {
+    validate_input_loc_checkpoints(
+        first_fk,
+        last_fk,
+        start_off,
+        end_off,
+        loc_bytes,
+        window_checkpoints,
+    )?;
+    let payload_bytes = end_off
+        .checked_sub(start_off)
+        .ok_or(StoreError::Corrupt("input seal offset underflow"))?;
+    let src_end_off = src_start_off
+        .checked_add(payload_bytes)
+        .ok_or(StoreError::Corrupt("input seal source end overflow"))?;
+    if src_end_off > src.logical_len() {
+        return Err(StoreError::Corrupt("input seal body short"));
+    }
+    let chunk_cap = max_chunk_raw_bytes.max(REC_LEN);
+    let (slots, _) = loc_bytes.as_chunks::<{ LOC_SLOT as usize }>();
+    let mut chunks: Vec<(usize, usize, u64, u64)> = Vec::new();
+    let mut start_i = 0usize;
+    let mut c_src_start = src_start_off;
+    let mut c_bytes = 0u64;
+    for (i, slot) in slots.iter().enumerate() {
+        let row_bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
+        if i > start_i && c_bytes + row_bytes > chunk_cap {
+            chunks.push((start_i, i - 1, c_src_start, c_src_start + c_bytes));
+            start_i = i;
+            c_src_start += c_bytes;
+            c_bytes = 0;
+        }
+        c_bytes += row_bytes;
+    }
+    if start_i < slots.len() {
+        chunks.push((start_i, slots.len() - 1, c_src_start, c_src_start + c_bytes));
+    }
+    let (s0, e0, off0, end0) = *chunks
+        .first()
+        .ok_or(StoreError::Corrupt("input seal empty chunk list"))?;
+    let c0_first = first_fk + s0 as u64;
+    let c0_last = first_fk + e0 as u64;
+    let c0_loc = &loc_bytes[s0 * LOC_SLOT as usize..(e0 + 1) * LOC_SLOT as usize];
+    let mut streamer0 = InputFrameStreamer::new(c0_first, c0_last, c0_loc, src, off0, end0)?;
+    let first = Arc::new(ColdSegment::write_streaming(
+        cold_dir,
+        seg_id,
+        TableKind::Input,
+        ColdCodec::InputDeltaV1,
+        c0_first,
+        c0_last,
+        |buf| streamer0.next_frame(buf),
+    )?);
+
+    let mut extras = Vec::with_capacity(chunks.len().saturating_sub(1));
+    for (part_idx, &(si, ei, off_i, end_i)) in chunks.iter().enumerate().skip(1) {
+        let ci_first = first_fk + si as u64;
+        let ci_last = first_fk + ei as u64;
+        let ci_loc = &loc_bytes[si * LOC_SLOT as usize..(ei + 1) * LOC_SLOT as usize];
+        let mut streamer = InputFrameStreamer::new(ci_first, ci_last, ci_loc, src, off_i, end_i)?;
+        let staged = ColdSegment::write_staged_streaming(
+            cold_dir,
+            seg_id,
+            part_idx,
+            TableKind::Input,
+            ColdCodec::InputDeltaV1,
+            ci_first,
+            ci_last,
+            |buf| streamer.next_frame(buf),
+        )?;
+        extras.push(staged);
+    }
+    Ok(SealedRawBatch { first, extras })
 }
 
 struct PlannedMigrationSeg {
@@ -399,8 +540,10 @@ fn plan_migration_segments(
     let mut buf = vec![0u8; SCAN_SLOTS * LOC_SLOT as usize];
     let mut fk = 1u64;
     // Scan every slot through `count` even after planning the final segment so
-    // any damaged locator between the last segment end and the next checkpoint
-    // (or body end) is rejected before publishing or reclaiming gen-0.
+    // any damaged locator in a complete 1,024-row checkpoint window is rejected
+    // before publishing or reclaiming gen-0. The trailing partial window after
+    // the final checkpoint is verified against `initial_gen0_body_len` in
+    // `migrate_legacy_gen0`.
     while fk <= count {
         let take = ((count - fk + 1) as usize).min(SCAN_SLOTS);
         let bytes = take * LOC_SLOT as usize;
@@ -514,15 +657,18 @@ impl Input {
             count: AtomicU64::new(0),
             body_end: AtomicU64::new(FILE_HEADER_LEN as u64),
             dir: dir.to_path_buf(),
+            initial_gen0_body_len: None,
+            initial_loc_count: 0,
             seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
+            seal_backoff_until: Mutex::new(None),
             on_reclaim: Mutex::new(None),
         })
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
-        Self::open_through(dir, None, true)
+        Self::open_through(dir, None, true, false)
     }
 
     /// [`Self::open`] that reads nothing past `keep_through`, the highest
@@ -534,6 +680,7 @@ impl Input {
         dir: &Path,
         keep_through: Option<u64>,
         reclaim_gen0: bool,
+        defer_gen0_shrink: bool,
     ) -> Result<Self, StoreError> {
         let loc = TableFile::open(dir.join("input.loc"), TableKind::InputLoc)?;
         loc.set_grow_tight(true);
@@ -645,9 +792,12 @@ impl Input {
             count: AtomicU64::new(full),
             body_end: AtomicU64::new(virtual_body_end),
             dir: dir.to_path_buf(),
+            initial_gen0_body_len: (tail_gen == 0).then_some(body_len),
+            initial_loc_count: full,
             seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
+            seal_backoff_until: Mutex::new(None),
             on_reclaim: Mutex::new(None),
         };
         // A short body header is the prefix that landed. The locator can
@@ -660,7 +810,17 @@ impl Input {
             if opened.off.logical_len() > need {
                 opened.off.set_logical_len(need)?;
             }
-            opened.shrink_body_to(opened.body_end_for_count(count)?)?;
+            let expected_end = opened.body_end_for_count(count)?;
+            if defer_gen0_shrink && tail_gen == 0 {
+                // Keep gen-0 `input.body` unmodified on disk until Schema 32
+                // migration validates `initial_gen0_body_len` so a failed open
+                // is non-destructive across retries.
+                if expected_end < opened.body_end.load(Ordering::Acquire) {
+                    opened.body_end.store(expected_end, Ordering::Release);
+                }
+            } else {
+                opened.shrink_body_to(expected_end)?;
+            }
         }
         opened.seal_unsealed_raw_segments(reclaim_gen0)?;
         if reclaim_gen0 {
@@ -697,7 +857,7 @@ impl Input {
                 let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
                 collect_window_checkpoints(&cps, first_fk, last_fk)?
             };
-            let seg = seal_input_range_from_file(
+            let batch = seal_input_chunks_from_file(
                 &st.cold.cold_dir,
                 seg_id,
                 first_fk,
@@ -708,10 +868,11 @@ impl Input {
                 &w_cps,
                 raw_tail.file(),
                 FILE_HEADER_LEN as u64,
+                self.seg_target_raw_bytes.load(Ordering::Relaxed),
             )?;
-            let next_cold =
+            let (next_cold, _, _) =
                 st.cold
-                    .publish_sealed_raw(seg, allow_gen0_retire, self.reclaim_cb())?;
+                    .publish_sealed_raw(batch, allow_gen0_retire, self.reclaim_cb())?;
             self.state.store(Arc::new(InputBodyState {
                 cold: next_cold,
                 tail: Arc::clone(&st.tail),
@@ -796,6 +957,19 @@ impl Input {
             .is_some()
     }
 
+    pub(crate) fn initial_loc_count(&self) -> u64 {
+        self.initial_loc_count
+    }
+
+    pub(crate) fn finish_deferred_gen0_shrink(&self) -> Result<(), StoreError> {
+        let st = self.state.load();
+        if st.tail.tail_gen() != 0 {
+            return Ok(());
+        }
+        let expected = self.body_end_for_count(self.count())?;
+        self.shrink_body_to(expected)
+    }
+
     pub(crate) fn try_finish_pending_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
@@ -824,20 +998,27 @@ impl Input {
             self.seal_ready.store(false, Ordering::Release);
             p
         };
-        let seg = match pending.join() {
-            Ok(seg) => seg,
+        let batch = match pending.join() {
+            Ok(batch) => batch,
             Err(e) => {
+                *self
+                    .seal_backoff_until
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
                 rbitcoin_log::warn!(
                     "cold_seg: input background seal failed (segment stays Raw for retry): {e}"
                 );
                 return Ok(false);
             }
         };
+        let mut batch = Some(batch);
         let mut publish = || -> Result<(), StoreError> {
+            let b = batch
+                .take()
+                .ok_or(StoreError::Corrupt("input seal batch already published"))?;
             let st = self.state.load();
-            let next_cold =
-                st.cold
-                    .publish_sealed_raw(Arc::clone(&seg), true, self.reclaim_cb())?;
+            let (next_cold, _, _) = st.cold.publish_sealed_raw(b, true, self.reclaim_cb())?;
             self.state.store(Arc::new(InputBodyState {
                 cold: next_cold,
                 tail: Arc::clone(&st.tail),
@@ -847,15 +1028,29 @@ impl Input {
             Ok(())
         };
         quiescent(&mut publish)?;
+        *self
+            .seal_backoff_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         Ok(true)
     }
 
     /// Re-derive and re-spawn a background seal for the oldest unsealed
     /// `ColdSeg::Raw` segment left by an earlier transient seal or spawn error.
     /// Returns `true` if a seal thread was spawned.
-    pub(crate) fn retry_unsealed_raw_seal(&self) -> bool {
+    pub(crate) fn retry_unsealed_raw_seal(&self, respect_backoff: bool) -> bool {
         if self.has_pending_seal() {
             return false;
+        }
+        if respect_backoff {
+            let blocked = self
+                .seal_backoff_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|until| Instant::now() < until);
+            if blocked {
+                return false;
+            }
         }
         let st = self.state.load();
         let raw_info = st.cold.segments.iter().find_map(|s| match s {
@@ -888,6 +1083,11 @@ impl Input {
         match prep {
             Ok(j) => self.spawn_seal_best_effort(j),
             Err(e) => {
+                *self
+                    .seal_backoff_until
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
                 rbitcoin_log::warn!("cold_seg: input retry seal prep failed: {e}");
                 false
             }
@@ -919,6 +1119,7 @@ impl Input {
             loc_bytes,
             window_checkpoints,
             raw_tail,
+            max_chunk_raw_bytes: self.seg_target_raw_bytes.load(Ordering::Relaxed),
         })
     }
 
@@ -990,13 +1191,14 @@ impl Input {
             loc_bytes,
             window_checkpoints,
             raw_tail: old_tail,
+            max_chunk_raw_bytes: target,
         }))
     }
 
     pub(crate) fn spawn_seal_best_effort(&self, job: InputSealJob) -> bool {
         let ready = Arc::clone(&self.seal_ready);
         match PendingSeal::spawn("input-cold-seal", ready, move || {
-            seal_input_range_from_file(
+            seal_input_chunks_from_file(
                 &job.cold_dir,
                 job.seg_id,
                 job.first_fk,
@@ -1007,6 +1209,7 @@ impl Input {
                 &job.window_checkpoints,
                 job.raw_tail.file(),
                 FILE_HEADER_LEN as u64,
+                job.max_chunk_raw_bytes,
             )
         }) {
             Ok(seal) => {
@@ -1014,6 +1217,11 @@ impl Input {
                 true
             }
             Err(e) => {
+                *self
+                    .seal_backoff_until
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
                 rbitcoin_log::warn!(
                     "cold_seg: input seal thread spawn failed (segment stays Raw for retry): {e}"
                 );
@@ -1025,7 +1233,7 @@ impl Input {
     /// One-time Schema 22–31 -> 32 migration for legacy gen-0 `input.body`
     /// `>= seg_target_raw_bytes`. Leaves legacy gen-0 untouched until
     /// [`Self::reclaim_legacy_gen0`] runs after `meta = 32` is durable.
-    pub(crate) fn migrate_legacy_gen0(&self) -> Result<u64, StoreError> {
+    pub(crate) fn migrate_legacy_gen0(&self, allow_body_excess: bool) -> Result<u64, StoreError> {
         let st = self.state.load();
         if st.tail.tail_gen() != 0 {
             return Ok(0);
@@ -1036,6 +1244,17 @@ impl Input {
             .body_end
             .load(Ordering::Acquire)
             .saturating_sub(FILE_HEADER_LEN as u64);
+        if total_raw < target {
+            return Ok(0);
+        }
+        if !allow_body_excess {
+            let expected_on_disk = FILE_HEADER_LEN as u64 + total_raw;
+            if self.initial_gen0_body_len != Some(expected_on_disk) {
+                return Err(StoreError::Corrupt(
+                    "input locator total does not match pre-open body length during migration",
+                ));
+            }
+        }
         let cps = self
             .checkpoints
             .read()

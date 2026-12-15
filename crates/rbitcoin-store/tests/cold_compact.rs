@@ -279,7 +279,9 @@ fn ibd_roll_and_seal_bounds_raw_tail_and_serves_all_readers() {
     let start_i = (straddle.first.0 - 1) as usize;
     let straddle_exp = &exp_edges[start_i..start_i + straddle.n as usize];
 
-    // 1. Fresh uncached native read_index_window (full range + straddle).
+    // 1. Fresh uncached native read_index_window (straddle FIRST on empty cache, then full range).
+    let win_native_straddle = read_index_window(&reopened_native.txs, &[straddle]).unwrap();
+    assert_eq!(win_native_straddle.blocks[0].edges, straddle_exp);
     let win_native = read_index_window(&reopened_native.txs, &heights).unwrap();
     assert_eq!(
         win_native
@@ -290,12 +292,12 @@ fn ibd_roll_and_seal_bounds_raw_tail_and_serves_all_readers() {
             .collect::<Vec<_>>(),
         exp_edges
     );
-    let win_native_straddle = read_index_window(&reopened_native.txs, &[straddle]).unwrap();
-    assert_eq!(win_native_straddle.blocks[0].edges, straddle_exp);
     drop(reopened_native);
 
-    // 2. Fresh uncached serial read_window (full range + straddle), then point/span reads.
+    // 2. Fresh uncached serial read_window (straddle FIRST on empty cache, then full range + span).
     let reopened = Store::open_tiny(&dir).unwrap();
+    let win_serial_straddle = read_window(&reopened.txs, &[straddle], &mut Reader::Serial).unwrap();
+    assert_eq!(win_serial_straddle.blocks[0].edges, straddle_exp);
     let win_serial = read_window(&reopened.txs, &heights, &mut Reader::Serial).unwrap();
     assert_eq!(
         win_serial
@@ -306,8 +308,6 @@ fn ibd_roll_and_seal_bounds_raw_tail_and_serves_all_readers() {
             .collect::<Vec<_>>(),
         exp_edges
     );
-    let win_serial_straddle = read_window(&reopened.txs, &[straddle], &mut Reader::Serial).unwrap();
-    assert_eq!(win_serial_straddle.blocks[0].edges, straddle_exp);
     assert_eq!(
         reopened.txs.txstat.get_range(1, total, None).unwrap(),
         exp_stats.iter().copied().map(Some).collect::<Vec<_>>()
@@ -1036,6 +1036,134 @@ fn damaged_input_loc_across_checkpoint_refuses_seal_and_migration() {
     let _ = std::fs::remove_dir_all(&raw_dir);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn post_checkpoint_damaged_loc_and_skew_migration() {
+    use rbitcoin_store::cold_seg::with_cold_seg_target_for_test;
+
+    // 1. Post-checkpoint decreased locator on Schema 31->32 migration: 1,200
+    //    rows (20 blocks x 60 txs), FK 1105 decreased 2 -> 1 (past final
+    //    checkpoint 1024), target 9,000 B. Migration MUST refuse on BOTH
+    //    attempt 1 AND attempt 2 without shrinking or reclaiming gen-0!
+    let post_cp_dir = tmp_dir("bad-loc-post-cp-mig");
+    {
+        let s = Store::create_tiny(&post_cp_dir).unwrap();
+        append_blocks(&s, 20, 60);
+        assert_eq!(s.txs.input.count(), 1200);
+        s.flush_for_shutdown(true).unwrap();
+    }
+    let orig_body_len = std::fs::metadata(Input::body_path(&post_cp_dir))
+        .unwrap()
+        .len();
+    let post_loc_path = post_cp_dir.join("input.loc");
+    let mut post_loc = std::fs::read(&post_loc_path).unwrap();
+    let slot1105 = FILE_HEADER_LEN + 1104 * 2;
+    assert_eq!(&post_loc[slot1105..slot1105 + 2], &2u16.to_le_bytes());
+    post_loc[slot1105..slot1105 + 2].copy_from_slice(&1u16.to_le_bytes());
+    std::fs::write(&post_loc_path, &post_loc).unwrap();
+    write_meta_ver(&post_cp_dir, 31);
+    let err1 = with_cold_seg_target_for_test(9000, || Store::open_tiny(&post_cp_dir));
+    assert!(matches!(err1, Err(StoreError::Corrupt(_))));
+    assert_eq!(
+        std::fs::metadata(Input::body_path(&post_cp_dir))
+            .unwrap()
+            .len(),
+        orig_body_len,
+        "failed migration must not shrink gen-0 input.body"
+    );
+    let err2 = with_cold_seg_target_for_test(9000, || Store::open_tiny(&post_cp_dir));
+    assert!(matches!(err2, Err(StoreError::Corrupt(_))));
+    let _ = std::fs::remove_dir_all(&post_cp_dir);
+
+    // 2. Legitimate Schema 31 crash with an unpublished tail on input.body +
+    //    txid.body (Class A skew) still migrates cleanly to Schema 32!
+    let skew_dir = tmp_dir("mig-skew-tail");
+    let exp_skew_edges;
+    {
+        let s = Store::create_tiny(&skew_dir).unwrap();
+        let (_, _, ed) = append_blocks(&s, 20, 60);
+        exp_skew_edges = ed;
+        s.flush_for_shutdown(true).unwrap();
+    }
+    // Simulate a crash where txid.body & input.body wrote 1 extra unpublished row
+    // past synced count=1200 (class_a.synced=1200, input.loc=1200).
+    {
+        let txid_tf =
+            rbitcoin_store::file::TableFile::open(skew_dir.join("txid.body"), TableKind::TxidBody)
+                .unwrap();
+        let len = txid_tf.logical_len();
+        txid_tf.write_at(len, &[0x42u8; 32]).unwrap();
+        txid_tf.flush().unwrap();
+        let body_tf =
+            rbitcoin_store::file::TableFile::open(Input::body_path(&skew_dir), TableKind::Input)
+                .unwrap();
+        let blen = body_tf.logical_len();
+        body_tf.write_at(blen, &[0u8; 8]).unwrap();
+        body_tf.flush().unwrap();
+    }
+    write_meta_ver(&skew_dir, 31);
+    let migrated_skew =
+        with_cold_seg_target_for_test(9000, || Store::open_tiny(&skew_dir).unwrap());
+    assert_eq!(check_meta(&skew_dir).unwrap(), SCHEMA_VERSION);
+    assert_reclaimed_gen0(&skew_dir);
+    assert_eq!(migrated_skew.txs.input.count(), 1200);
+    assert_eq!(
+        migrated_skew.txs.input.edges_span(1, 1200).unwrap(),
+        exp_skew_edges.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    drop(migrated_skew);
+    let _ = std::fs::remove_dir_all(&skew_dir);
+}
+
+fn manifest_raw_count(cold_dir: &Path, kind: TableKind) -> (ColdManifest, usize) {
+    let m = ColdManifest::decode(&std::fs::read(manifest_path(cold_dir)).unwrap(), kind).unwrap();
+    let raw = m.segments.iter().filter(|e| e.raw_tail_gen != 0).count();
+    (m, raw)
+}
+
+fn assert_bounded_sealed_recovery(
+    dir: &Path,
+    all_stats: &[TxStatRow],
+    all_edges: &[Vec<InputEdge>],
+) {
+    let tx_cold = TxStat::cold_dir(dir);
+    let in_cold = Input::cold_dir(dir);
+    assert!(tx_cold.join(seg_file_name(1)).is_file());
+    assert!(tx_cold.join(seg_file_name(2)).is_file());
+    assert!(in_cold.join(seg_file_name(1)).is_file());
+    assert!(in_cold.join(seg_file_name(2)).is_file());
+    let (tx_m, tx_raw) = manifest_raw_count(&tx_cold, TableKind::TxStat);
+    let (in_m, in_raw) = manifest_raw_count(&in_cold, TableKind::Input);
+    assert_eq!((tx_raw, in_raw), (0, 0));
+    assert!(tx_m.segments.len() >= 5);
+    assert!(in_m.segments.len() >= 5);
+    for seg in &tx_m.segments {
+        let seg_bytes = (seg.last_fk - seg.first_fk + 1) * 8;
+        assert!(
+            seg_bytes <= 512,
+            "seg {} exceeded 512 B ({seg_bytes} B)",
+            seg.seg_id
+        );
+    }
+    let reopened = Store::open_tiny(dir).unwrap();
+    assert_eq!(
+        reopened
+            .txs
+            .txstat
+            .get_range(1, all_stats.len() as u64, None)
+            .unwrap(),
+        all_stats.iter().copied().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reopened
+            .txs
+            .input
+            .edges_span(1, all_edges.len() as u64)
+            .unwrap(),
+        all_edges.iter().cloned().map(Some).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     let dir = tmp_dir("bg-seal-fail");
@@ -1068,32 +1196,27 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     std::fs::create_dir_all(&in_blocker2).unwrap();
 
     // Batch 1 triggers roll 1 (stays Raw), batch 2 triggers roll 2 (stays Raw),
-    // batches 3 & 4 cross 3rd+ targets while both blockers hold -> backlog MUST
-    // stay capped at MAX_UNSEALED_RAW_SEGS (2) instead of growing unboundedly,
-    // and active tail remains non-empty!
+    // batches 3..10 cross many targets while both blockers hold -> backlog MUST
+    // stay capped at MAX_UNSEALED_RAW_SEGS (2) while active tail grows, then
+    // recovery seals seg 1, seg 2, AND splits the oversized active tail into
+    // bounded <= 512 B chunks!
     let (h1, exp1, ed1) = append_blocks(&s, 4, 25);
     let (h2, exp2, ed2) = append_blocks(&s, 4, 25);
-    let (h3, exp3, ed3) = append_blocks(&s, 4, 25);
+    let (h3, exp3, ed3) = append_blocks(&s, 10, 25);
     let (h4, exp4, ed4) = append_blocks(&s, 1, 10);
     s.txs.flush().unwrap();
     s.txs.sync_class_a_data().unwrap();
     // Segments 1 and 2 stayed Raw (no seg.000001/2.zst yet), unsealed Raw count <= 2!
     assert!(!tx_cold.join(seg_file_name(1)).exists());
     assert!(!in_cold.join(seg_file_name(1)).exists());
-    let tx_m = ColdManifest::decode(
-        &std::fs::read(manifest_path(&tx_cold)).unwrap(),
-        TableKind::TxStat,
-    )
-    .unwrap();
-    let in_m = ColdManifest::decode(
-        &std::fs::read(manifest_path(&in_cold)).unwrap(),
-        TableKind::Input,
-    )
-    .unwrap();
-    let tx_raw_cnt = tx_m.segments.iter().filter(|e| e.raw_tail_gen != 0).count();
-    let in_raw_cnt = in_m.segments.iter().filter(|e| e.raw_tail_gen != 0).count();
+    let (_, tx_raw_cnt) = manifest_raw_count(&tx_cold, TableKind::TxStat);
+    let (_, in_raw_cnt) = manifest_raw_count(&in_cold, TableKind::Input);
     assert_eq!(tx_raw_cnt, 2, "txstat raw backlog should cap at 2");
     assert_eq!(in_raw_cnt, 2, "input raw backlog should cap at 2");
+    assert!(
+        s.txs.txstat.active_tail().file().logical_len() > TXSTAT_BODY_HEADER + 1024,
+        "oversized active tail should accumulate while backlog is capped"
+    );
 
     let mut all_stats = exp1;
     all_stats.extend(exp2);
@@ -1131,50 +1254,144 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     assert_eq!(rw_native.blocks[0].edges, all_edges);
     assert_eq!(rw_serial.blocks[0].edges, all_edges);
 
-    // Remove ALL obstructions -> ONE finish_pending_cold_seals retries and seals BOTH seg 1 and seg 2!
+    // Remove ALL obstructions -> ONE finish_pending_cold_seals seals seg 1,
+    // seg 2, AND rolls + splits the oversized active tail into bounded <= 512 B chunks!
     std::fs::remove_dir_all(&blocker).unwrap();
     std::fs::remove_dir_all(&blocker2).unwrap();
     std::fs::remove_dir_all(&in_blocker).unwrap();
     std::fs::remove_dir_all(&in_blocker2).unwrap();
     s.txs.finish_pending_cold_seals().unwrap();
-    assert!(tx_cold.join(seg_file_name(1)).is_file());
-    assert!(tx_cold.join(seg_file_name(2)).is_file());
-    assert!(in_cold.join(seg_file_name(1)).is_file());
-    assert!(in_cold.join(seg_file_name(2)).is_file());
-    let tx_m_after = ColdManifest::decode(
+    assert_eq!(
+        s.txs.txstat.active_tail().file().logical_len(),
+        TXSTAT_BODY_HEADER
+    );
+    assert_eq!(
+        s.txs.input.active_tail().file().logical_len(),
+        FILE_HEADER_LEN as u64
+    );
+    s.flush_for_shutdown(true).unwrap();
+    drop(s);
+
+    assert_bounded_sealed_recovery(&dir, &all_stats, &all_edges);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn txstat_lazy_stamp_on_raw_segment_and_replace_crash_orphan() {
+    let dir = tmp_dir("txstat-raw-stamp");
+    let s = Store::create_tiny(&dir).unwrap();
+    s.txs.txstat.set_cold_seg_target_bytes(512);
+    s.txs.input.set_cold_seg_target_bytes(1024 * 1024);
+
+    let tx_cold = TxStat::cold_dir(&dir);
+    rbitcoin_store::cold_seg::ensure_manifest_initialized(
+        &tx_cold,
+        &ColdManifest::empty(TableKind::TxStat, TXSTAT_BODY_HEADER),
+    )
+    .unwrap();
+    let blocker = tx_cold.join(format!("{}.tmp", seg_file_name(1)));
+    std::fs::create_dir_all(&blocker).unwrap();
+
+    let items: Vec<_> = (1..=100u64).map(|i| make_tx(i, None)).collect();
+    let stats: Vec<_> = (1..=100u64).map(make_stat).collect();
+    // Append 30 rows, zero out fk=20 and fk=30 (unstamped), then append 50 more rows
+    // so rows 1..=80 rotate into ColdSeg::Raw (blocked from sealing yet), and append
+    // 10 more rows into the active hot tail (81..=90).
+    s.txs
+        .put_full_batch_indexed_with_txstat(&items[..30], false, &stats[..30])
+        .unwrap();
+    s.txs
+        .txstat
+        .active_tail()
+        .file()
+        .write_at_pwrite(TXSTAT_BODY_HEADER + 19 * 8, &[0u8; 8])
+        .unwrap();
+    s.txs
+        .txstat
+        .active_tail()
+        .file()
+        .write_at_pwrite(TXSTAT_BODY_HEADER + 29 * 8, &[0u8; 8])
+        .unwrap();
+    s.txs
+        .put_full_batch_indexed_with_txstat(&items[30..80], false, &stats[30..80])
+        .unwrap();
+    s.txs
+        .put_full_batch_indexed_with_txstat(&items[80..90], false, &stats[80..90])
+        .unwrap();
+    assert!(!tx_cold.join(seg_file_name(1)).exists());
+    assert_eq!(s.txs.txstat.cold_end(), 80);
+
+    // 1. Lazy-stamping unstamped fk=20 while seg 1 is ColdSeg::Raw MUST succeed
+    //    (NOT Unavailable), immediately become readable, and reject conflicts.
+    assert_eq!(s.txs.txstat.get_cell(Fk(20)).unwrap(), [0u8; 8]);
+    s.txs.txstat.write_row(Fk(20), &stats[19]).unwrap();
+    assert_eq!(
+        rbitcoin_store::txstat::parse_cell(s.txs.txstat.get_cell(Fk(20)).unwrap()).unwrap(),
+        rbitcoin_store::txstat::CellParse::Complete(stats[19])
+    );
+    assert_eq!(
+        s.txs.txstat.get_range(19, 21, None).unwrap(),
+        vec![Some(stats[18]), Some(stats[19]), Some(stats[20])]
+    );
+    let mut bad = stats[19];
+    bad.fee_sat += 123;
+    assert!(s.txs.txstat.write_row(Fk(20), &bad).is_err());
+
+    // 2. write_block_rows covering unstamped ColdSeg::Raw fk=30 also succeeds.
+    s.txs
+        .txstat
+        .write_block_rows(Fk(1), 30, &stats[29..32])
+        .unwrap();
+    assert_eq!(
+        rbitcoin_store::txstat::parse_cell(s.txs.txstat.get_cell(Fk(30)).unwrap()).unwrap(),
+        rbitcoin_store::txstat::CellParse::Complete(stats[29])
+    );
+
+    // 3. Removing the blocker and draining seals publishes seg 1 AND flushes
+    //    both queued pending cold patches durably into the sealed segment!
+    std::fs::remove_dir_all(&blocker).unwrap();
+    s.txs.finish_pending_cold_seals().unwrap();
+    let m_after = ColdManifest::decode(
         &std::fs::read(manifest_path(&tx_cold)).unwrap(),
         TableKind::TxStat,
     )
     .unwrap();
-    let in_m_after = ColdManifest::decode(
-        &std::fs::read(manifest_path(&in_cold)).unwrap(),
-        TableKind::Input,
-    )
-    .unwrap();
     assert_eq!(
-        tx_m_after
+        m_after
             .segments
             .iter()
             .filter(|e| e.raw_tail_gen != 0)
             .count(),
         0
     );
-    assert_eq!(
-        in_m_after
-            .segments
-            .iter()
-            .filter(|e| e.raw_tail_gen != 0)
-            .count(),
-        0
+    // Simulate a crash between replace_sealed_segment manifest rename and old
+    // seg.000001.zst unlink by leaving an unreferenced seg.000001.zst behind.
+    let orphan_seg = tx_cold.join(seg_file_name(1));
+    assert!(
+        !orphan_seg.exists(),
+        "seg 1 should have been replaced & retired"
     );
-    assert_eq!(
-        s.txs
-            .txstat
-            .get_range(1, all_stats.len() as u64, None)
-            .unwrap(),
-        all_stats.iter().copied().map(Some).collect::<Vec<_>>()
-    );
+    std::fs::write(&orphan_seg, b"pre-unlink-crash-orphan").unwrap();
+
+    s.txs.sync_class_a_data().unwrap();
+    s.flush_for_shutdown(true).unwrap();
     drop(s);
+
+    // Reopen sweeps the unreferenced orphan AND preserves both lazy-stamped cells!
+    let reopened = Store::open_tiny(&dir).unwrap();
+    assert!(
+        !orphan_seg.exists(),
+        "reopen must sweep orphaned replaced segment"
+    );
+    assert_eq!(
+        rbitcoin_store::txstat::parse_cell(reopened.txs.txstat.get_cell(Fk(20)).unwrap()).unwrap(),
+        rbitcoin_store::txstat::CellParse::Complete(stats[19])
+    );
+    assert_eq!(
+        rbitcoin_store::txstat::parse_cell(reopened.txs.txstat.get_cell(Fk(30)).unwrap()).unwrap(),
+        rbitcoin_store::txstat::CellParse::Complete(stats[29])
+    );
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -9,8 +9,8 @@
 
 use crate::error::StoreError;
 use crate::file::{
-    fsync_parent_dir, handle_pread_all, write_synced_tmp_rename, GrowPolicy, TableFile,
-    FILE_HEADER_LEN,
+    fsync_parent_dir, handle_pread_all, write_file_synced_tmp_rename, write_synced_tmp_rename,
+    GrowPolicy, TableFile, FILE_HEADER_LEN,
 };
 use crate::input::{InputEdge, FK_LIMIT, VOUT_LIMIT};
 use rbitcoin_primitives::sha256::Sha256Engine;
@@ -40,6 +40,8 @@ pub const DEFAULT_OPEN_FD_CAP: usize = 64;
 pub const SCHEMA_COLD_SEGMENTS: u16 = 32;
 /// Target raw payload size before rotating the open tail and sealing in background.
 pub const COLD_SEG_TARGET_RAW_BYTES: u64 = 16 * 1024 * 1024;
+/// Backoff before retrying a failed background seal while raw backlog is capped.
+pub(crate) const COLD_SEAL_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 /// `ManifestSegEntry.raw_tail_gen` sentinel naming a frozen gen-0 `<dir>/<stem>.body`.
 pub const RAW_GEN0_SENTINEL: u32 = u32::MAX;
 const TAIL_COPY_CHUNK_BYTES: usize = 1024 * 1024;
@@ -428,14 +430,79 @@ impl ColdSegment {
         last_fk: u64,
         frames_in: &[(u64, Vec<u8>)],
     ) -> Result<Self, StoreError> {
-        if seg_id == 0 || first_fk == 0 || last_fk < first_fk || frames_in.is_empty() {
+        let mut iter = frames_in.iter();
+        Self::write_streaming(
+            cold_dir,
+            seg_id,
+            table_kind,
+            codec,
+            first_fk,
+            last_fk,
+            |buf| match iter.next() {
+                Some((fk, raw)) => {
+                    buf.clear();
+                    buf.extend_from_slice(raw);
+                    Ok(Some(*fk))
+                }
+                None => Ok(None),
+            },
+        )
+    }
+
+    pub(crate) fn write_streaming(
+        cold_dir: &Path,
+        seg_id: u32,
+        table_kind: TableKind,
+        codec: ColdCodec,
+        first_fk: u64,
+        last_fk: u64,
+        next_frame: impl FnMut(&mut Vec<u8>) -> Result<Option<u64>, StoreError>,
+    ) -> Result<Self, StoreError> {
+        if seg_id == 0 {
             return Err(StoreError::Corrupt("cold segment invalid arguments"));
         }
-        if frames_in[0].0 != first_fk {
-            return Err(StoreError::Corrupt("cold segment first frame fk mismatch"));
+        let out =
+            Self::encode_streaming(cold_dir, table_kind, codec, first_fk, last_fk, next_frame)?;
+        let path = cold_dir.join(seg_file_name(seg_id));
+        write_synced_tmp_rename(&path, &out)?;
+        Self::open(path, seg_id, table_kind, codec, first_fk, last_fk)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_staged_streaming(
+        cold_dir: &Path,
+        base_seg_id: u32,
+        part_idx: usize,
+        table_kind: TableKind,
+        codec: ColdCodec,
+        first_fk: u64,
+        last_fk: u64,
+        next_frame: impl FnMut(&mut Vec<u8>) -> Result<Option<u64>, StoreError>,
+    ) -> Result<StagedColdSegment, StoreError> {
+        let out =
+            Self::encode_streaming(cold_dir, table_kind, codec, first_fk, last_fk, next_frame)?;
+        let tmp_path = cold_dir.join(format!("seg.{base_seg_id:06}.part.{part_idx:04}.zst.tmp"));
+        write_file_synced_tmp_rename(&tmp_path, &out)?;
+        Ok(StagedColdSegment {
+            tmp_path: Some(tmp_path),
+            table_kind,
+            codec,
+            first_fk,
+            last_fk,
+        })
+    }
+
+    fn encode_streaming(
+        cold_dir: &Path,
+        table_kind: TableKind,
+        codec: ColdCodec,
+        first_fk: u64,
+        last_fk: u64,
+        mut next_frame: impl FnMut(&mut Vec<u8>) -> Result<Option<u64>, StoreError>,
+    ) -> Result<Vec<u8>, StoreError> {
+        if first_fk == 0 || last_fk < first_fk {
+            return Err(StoreError::Corrupt("cold segment invalid arguments"));
         }
-        let frame_count = u32::try_from(frames_in.len())
-            .map_err(|_| StoreError::Corrupt("cold segment frame count overflow"))?;
         let mut compressor = zstd::bulk::Compressor::new(COLD_ZSTD_LEVEL)
             .map_err(|e| StoreError::io(cold_dir, e))?;
         compressor
@@ -443,11 +510,15 @@ impl ColdSegment {
             .map_err(|e| StoreError::io(cold_dir, e))?;
 
         let mut out = vec![0u8; SEG_HEADER_LEN];
-        let mut entries = Vec::with_capacity(frames_in.len());
+        let mut entries = Vec::new();
         let mut raw_total_bytes = 0u64;
         let mut prev_fk = 0u64;
+        let mut raw = Vec::new();
 
-        for &(frame_fk, ref raw) in frames_in {
+        while let Some(frame_fk) = next_frame(&mut raw)? {
+            if entries.is_empty() && frame_fk != first_fk {
+                return Err(StoreError::Corrupt("cold segment first frame fk mismatch"));
+            }
             if frame_fk <= prev_fk || frame_fk > last_fk {
                 return Err(StoreError::Corrupt("cold segment frame fk out of range"));
             }
@@ -456,7 +527,7 @@ impl ColdSegment {
             }
             let comp_off = out.len() as u64;
             let comp = compressor
-                .compress(raw)
+                .compress(&raw)
                 .map_err(|e| StoreError::io(cold_dir, e))?;
             let comp_len = u32::try_from(comp.len())
                 .map_err(|_| StoreError::Corrupt("cold segment compressed frame overflow"))?;
@@ -474,6 +545,11 @@ impl ColdSegment {
                 .ok_or(StoreError::Corrupt("cold segment raw_total overflow"))?;
             prev_fk = frame_fk;
         }
+        if entries.is_empty() {
+            return Err(StoreError::Corrupt("cold segment invalid arguments"));
+        }
+        let frame_count = u32::try_from(entries.len())
+            .map_err(|_| StoreError::Corrupt("cold segment frame count overflow"))?;
 
         let index_offset = out.len() as u64;
         out[0..4].copy_from_slice(&COLD_SEG_MAGIC);
@@ -499,10 +575,7 @@ impl ColdSegment {
         out.extend_from_slice(&COLD_SEG_TRAILER_MAGIC);
         out.extend_from_slice(&digest);
         out.extend_from_slice(&0u32.to_le_bytes());
-
-        let path = cold_dir.join(seg_file_name(seg_id));
-        write_synced_tmp_rename(&path, &out)?;
-        Self::open(path, seg_id, table_kind, codec, first_fk, last_fk)
+        Ok(out)
     }
 
     pub fn open(
@@ -983,19 +1056,46 @@ impl ColdSeg {
 
 pub(crate) type RetireCallback = Option<Arc<dyn Fn() + Send + Sync>>;
 
+/// Synced `.zst.tmp` part written by a background seal when an oversized frozen
+/// raw tail splits into multiple bounded segments. Assigned a sequential
+/// `seg_id` and renamed into place under the foreground journal lock at publish.
+pub(crate) struct StagedColdSegment {
+    tmp_path: Option<PathBuf>,
+    pub table_kind: TableKind,
+    pub codec: ColdCodec,
+    pub first_fk: u64,
+    pub last_fk: u64,
+}
+
+impl Drop for StagedColdSegment {
+    fn drop(&mut self) {
+        if let Some(p) = self.tmp_path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Output of sealing one frozen `ColdSeg::Raw` range: always 1 `first` segment
+/// (named `seg.<raw_seg_id>.zst`), plus optional bounded `extras` when an
+/// oversized tail (accumulated under seal backpressure) was split into chunks.
+pub(crate) struct SealedRawBatch {
+    pub first: Arc<ColdSegment>,
+    pub extras: Vec<StagedColdSegment>,
+}
+
 /// Background zstd compression task for one frozen raw segment.
 ///
 /// Never mutates the manifest or `ArcSwap` directly; the foreground publishes
 /// `Raw -> Sealed` after joining, and `Drop` joins cleanly so no thread leaks.
 pub(crate) struct PendingSeal {
-    handle: Option<JoinHandle<Result<Arc<ColdSegment>, StoreError>>>,
+    handle: Option<JoinHandle<Result<SealedRawBatch, StoreError>>>,
 }
 
 impl PendingSeal {
     pub(crate) fn spawn(
         name: &str,
         ready: Arc<AtomicBool>,
-        work: impl FnOnce() -> Result<Arc<ColdSegment>, StoreError> + Send + 'static,
+        work: impl FnOnce() -> Result<SealedRawBatch, StoreError> + Send + 'static,
     ) -> Result<Self, StoreError> {
         ready.store(false, Ordering::Release);
         let handle = std::thread::Builder::new()
@@ -1011,7 +1111,7 @@ impl PendingSeal {
         })
     }
 
-    pub(crate) fn join(&mut self) -> Result<Arc<ColdSegment>, StoreError> {
+    pub(crate) fn join(&mut self) -> Result<SealedRawBatch, StoreError> {
         let Some(h) = self.handle.take() else {
             return Err(StoreError::Corrupt("cold seal handle already joined"));
         };
@@ -1259,30 +1359,89 @@ impl ColdStore {
         ))
     }
 
-    /// Flip a `Raw` segment entry to `Sealed` in the manifest and arm the old
-    /// frozen raw tail for retirement on last reader drop (skipped for gen-0
-    /// when `allow_gen0_retire` is false, e.g. before `meta = 32`).
+    /// Flip a `Raw` segment entry to one or more `Sealed` entries in the
+    /// manifest and arm the old frozen raw tail for retirement on last reader
+    /// drop (skipped for gen-0 when `allow_gen0_retire` is false, e.g. before
+    /// `meta = 32`).
     pub(crate) fn publish_sealed_raw(
         &self,
-        seg: Arc<ColdSegment>,
+        mut batch: SealedRawBatch,
         allow_gen0_retire: bool,
         on_reclaim: RetireCallback,
-    ) -> Result<Self, StoreError> {
+    ) -> Result<(Self, u64, u64), StoreError> {
+        let first = batch.first;
         let Some(pos) = self
             .manifest
             .segments
             .iter()
-            .position(|e| e.seg_id == seg.seg_id)
+            .position(|e| e.seg_id == first.seg_id)
         else {
             return Err(StoreError::Corrupt("cold seal target segment missing"));
         };
         let entry = self.manifest.segments[pos];
-        if entry.raw_tail_gen == 0 || entry.first_fk != seg.first_fk || entry.last_fk != seg.last_fk
-        {
+        if entry.raw_tail_gen == 0 || entry.first_fk != first.first_fk {
             return Err(StoreError::Corrupt("cold seal target segment mismatch"));
         }
+        let mut prev_last = first.last_fk;
+        for part in &batch.extras {
+            if part.first_fk != prev_last + 1 || part.last_fk < part.first_fk {
+                return Err(StoreError::Corrupt("cold seal chunk range discontinuous"));
+            }
+            prev_last = part.last_fk;
+        }
+        if prev_last != entry.last_fk {
+            return Err(StoreError::Corrupt("cold seal target segment mismatch"));
+        }
+
         let mut next_manifest = self.manifest.clone();
-        next_manifest.segments[pos].raw_tail_gen = 0;
+        let mut new_entries = Vec::with_capacity(1 + batch.extras.len());
+        let mut new_segs = Vec::with_capacity(1 + batch.extras.len());
+        new_entries.push(ManifestSegEntry {
+            seg_id: first.seg_id,
+            raw_tail_gen: 0,
+            first_fk: first.first_fk,
+            last_fk: first.last_fk,
+        });
+        new_segs.push(ColdSeg::Sealed(first));
+
+        if !batch.extras.is_empty() {
+            let mut next_id = next_manifest.next_seg_id;
+            for mut part in batch.extras.drain(..) {
+                let seg_id = next_id;
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or(StoreError::Corrupt("cold seg_id overflow"))?;
+                let tmp = part
+                    .tmp_path
+                    .take()
+                    .ok_or(StoreError::Corrupt("staged cold part path missing"))?;
+                let final_path = self.cold_dir.join(seg_file_name(seg_id));
+                match std::fs::remove_file(&final_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(StoreError::io(&final_path, e)),
+                }
+                std::fs::rename(&tmp, &final_path).map_err(|e| StoreError::io(&final_path, e))?;
+                let opened = ColdSegment::open(
+                    final_path,
+                    seg_id,
+                    part.table_kind,
+                    part.codec,
+                    part.first_fk,
+                    part.last_fk,
+                )?;
+                new_entries.push(ManifestSegEntry {
+                    seg_id,
+                    raw_tail_gen: 0,
+                    first_fk: part.first_fk,
+                    last_fk: part.last_fk,
+                });
+                new_segs.push(ColdSeg::Sealed(Arc::new(opened)));
+            }
+            fsync_parent_dir(&self.cold_dir).map_err(|e| StoreError::io(&self.cold_dir, e))?;
+            next_manifest.next_seg_id = next_id;
+        }
+        next_manifest.segments.splice(pos..=pos, new_entries);
         next_manifest.write_atomic(&self.cold_dir)?;
 
         let mut next_segs = self.segments.clone();
@@ -1291,8 +1450,12 @@ impl ColdStore {
                 tail.arm_retire(on_reclaim);
             }
         }
-        next_segs[pos] = ColdSeg::Sealed(seg);
-        Ok(self.with_updated(next_manifest, next_segs))
+        next_segs.splice(pos..=pos, new_segs);
+        Ok((
+            self.with_updated(next_manifest, next_segs),
+            entry.first_fk,
+            entry.last_fk,
+        ))
     }
 
     /// Replace an existing `Sealed` segment with a newly written `new_seg`
