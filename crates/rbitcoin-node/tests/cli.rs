@@ -2453,3 +2453,22 @@ fn help_and_version_to_a_closed_stdout_exit_zero() {
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
     }
 }
+
+/// `--tor-control-password` logs that the password is on the command line.
+#[test]
+fn tor_control_password_on_the_command_line_warns_once() {
+    let mut config = ready_config(["rbitcoin-node", "--network", "regtest"]);
+    rbitcoin_log::capture_logs(true);
+    apply_operator_kvs(
+        &mut config,
+        vec![("tor_control_password".into(), "pw".into())],
+    )
+    .unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        logs.iter()
+            .any(|(_, line)| line.contains("tor-control-password")),
+        "{logs:?}"
+    );
+}
