@@ -71,7 +71,7 @@ transaction.
   anywhere else before it builds the fence: a torn page comes back from its
   image, so such a null is not crash damage. The fix is a reindex. The cut
   stays in RAM until the spend delta has adopted a pre-30 `spent.body`: its
-  flush is a mark, which moves `meta` to 31, and a 31 datadir with a
+  flush is a mark, which moves `meta` to 32, and a 30+ datadir with a
   populated body and no `spent.delta/` refuses. A stop before that flush
   cuts again at the next open.
 - The tip window re-reads every height above the durable marker `D`
@@ -546,8 +546,10 @@ A `post/NN` **file**, or a spill whose first 8 B are not `SHPST01`, is **Corru
 - `header.body`;
 - `confirmed.body`;
 - `spent.body`;
-- `input.body`;
-- `seqsigwit.body`.
+- `txstat.body` (including a 24-byte `RCLM` reclaimed-gen0 stub);
+- `input.body` (including a 24-byte `RCLM` reclaimed-gen0 stub);
+- `seqsigwit.body`;
+- `input.cold/` or `txstat.cold/` (any non-empty cold catalog or unreadable entry/dangling symlink).
 
 That holds on the hot directory, or on the cold directory when the store is split. A file this open cannot parse still counts when any byte past its header is non-zero, or when that file cannot be read.
 

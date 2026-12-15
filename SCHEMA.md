@@ -87,13 +87,13 @@ index refuses Shared (file) scripthash.body; wipe store/scripthash* then restart
 index refuses pack8 Paged (mode 10) scripthash heads; wipe store/scripthash* then restart (Class A kept; SH rematerializes with --sh-index)
 ```  
 Table file headers **22–32** remain `schema_file_openable`. A 22 binary refuses 23 `meta`.
-**22→23 open:** occupied Class A rewrites `create.loc.ovf` 12 B rows (`fk:u64` + two u16) to 16 B (`fk:u64` + two u32) and `store/meta` to 31. Empty 22 rewrites `meta`. A 22 binary refuses 23 `meta`. Spent vin stays u16 (stripped input ≥ ~41 B ⇒ ≲24k vins in a 1 MB block; widening would bump the 8 B spent slot).
-**23→24 open** (schema 24/25 binaries): rewrote `header.body` 88 B rows to 96 B. This binary does not expand. An 88 B body stays 88 B and `meta` rewrites to 31.
-**24/25→26 open:** rewrite each 96 B `header.body` row to 88 B (drop trailing `size`/`weight`) via `header.body.grow` then rename; rewrite `meta` to 31. A body that is already 88 B is unchanged. A 25 binary refuses 26 `meta`. Crash with leftover `.grow` discards it and retries.
-**Pre-30 spend adoption:** an older `meta` first moves to 29 (synced), so every binary older than 29 refuses the datadir. Create `spent.delta/`, sync `store/`, write an empty `spent.delta/commit`, then create `seg.1`, `idx.0` and `log.0`. Then, when the opened `meta` is below 30 and `spent.body` reaches its published end, read it once: any pre-30 Class A filled it (a 22–28 store goes through this step too). A schema-30 `meta` with a populated `spent.body` and no `spent.delta/` refuses to open whatever the file's length, since a sparse schema-30 body can reach its end too. Then: each page wholly below the published end with a nonzero slot becomes a page that reads `spent.body`, with its count, and the page the end straddles becomes a record over zeroes of its nonzero slots below the end. All of it is one generation. `spent.body` is not written. A leftover `spend.pages.commit` is from a development build and is refused: its images may hold spends the body does not, so open the datadir once with 0.10 to adopt them. Uncommitted `spend.pages` images name no spends and are removed without being read. A delta that already published a generation skips the publish and only removes the 29 files. Right after that publish, rewrite `store/meta` to 31 and sync its directory, then remove `spend.pages.commit`, sync the directory, and remove the image files: a crash before the publish opens as pre-30 and adopts again, and once the delta has published no schema-29 binary can open the datadir and write spends it would not read. No Class A rewrite. A 29 binary refuses 30 `meta`.
-**27→28 open:** rewrite `store/meta` to 28 and sync its directory. No table rewrite. A 27 binary refuses 28 `meta`. That binary does not read `spend.pages`, so leaving it on 27 would let it write spends under a live log. This binary continues from 28 to 31.
-**26→27 open** (schema 27 binaries): rewrote `store/meta` to 27. No table rewrite. A 26 binary refuses 27 `meta`. The sync lands before a witness stem cut, so a crash cannot leave schema 26 beside an empty witness locator. This binary continues from 27 to 31.
-**24→25 open:** rewrite `meta` to 31; create or zero-extend `txstat.body` to `create.loc` count. Do **not** rewrite `txout.body`. Unlink leftover `txfixed.body`. A 24 binary refuses 25 `meta`.
+**22→23 open:** occupied Class A rewrites `create.loc.ovf` 12 B rows (`fk:u64` + two u16) to 16 B (`fk:u64` + two u32) and `store/meta` to 32. Empty 22 rewrites `meta`. A 22 binary refuses 23 `meta`. Spent vin stays u16 (stripped input ≥ ~41 B ⇒ ≲24k vins in a 1 MB block; widening would bump the 8 B spent slot).
+**23→24 open** (schema 24/25 binaries): rewrote `header.body` 88 B rows to 96 B. This binary does not expand. An 88 B body stays 88 B and `meta` rewrites to 32.
+**24/25→26 open:** rewrite each 96 B `header.body` row to 88 B (drop trailing `size`/`weight`) via `header.body.grow` then rename; rewrite `meta` to 32. A body that is already 88 B is unchanged. A 25 binary refuses 26 `meta`. Crash with leftover `.grow` discards it and retries.
+**Pre-30 spend adoption:** an older `meta` first moves to 29 (synced), so every binary older than 29 refuses the datadir. Create `spent.delta/`, sync `store/`, write an empty `spent.delta/commit`, then create `seg.1`, `idx.0` and `log.0`. Then, when the opened `meta` is below 30 and `spent.body` reaches its published end, read it once: any pre-30 Class A filled it (a 22–28 store goes through this step too). A schema-30 `meta` with a populated `spent.body` and no `spent.delta/` refuses to open whatever the file's length, since a sparse schema-30 body can reach its end too. Then: each page wholly below the published end with a nonzero slot becomes a page that reads `spent.body`, with its count, and the page the end straddles becomes a record over zeroes of its nonzero slots below the end. All of it is one generation. `spent.body` is not written. A leftover `spend.pages.commit` is from a development build and is refused: its images may hold spends the body does not, so open the datadir once with 0.10 to adopt them. Uncommitted `spend.pages` images name no spends and are removed without being read. A delta that already published a generation skips the publish and only removes the 29 files. Right after that publish, rewrite `store/meta` to 32 and sync its directory, then remove `spend.pages.commit`, sync the directory, and remove the image files: a crash before the publish opens as pre-30 and adopts again, and once the delta has published no schema-29 binary can open the datadir and write spends it would not read. No Class A rewrite. A 29 binary refuses 30 `meta`.
+**27→28 open:** rewrite `store/meta` to 28 and sync its directory. No table rewrite. A 27 binary refuses 28 `meta`. That binary does not read `spend.pages`, so leaving it on 27 would let it write spends under a live log. This binary continues from 28 to 32.
+**26→27 open** (schema 27 binaries): rewrote `store/meta` to 27. No table rewrite. A 26 binary refuses 27 `meta`. The sync lands before a witness stem cut, so a crash cannot leave schema 26 beside an empty witness locator. This binary continues from 27 to 32.
+**24→25 open:** rewrite `meta` to 32; create or zero-extend `txstat.body` to `create.loc` count. Do **not** rewrite `txout.body`. Unlink leftover `txfixed.body`. A 24 binary refuses 25 `meta`.
 **Endianness:** little-endian for all multi-byte integers.
 
 Older versions and migration notes live in [`SCHEMA_HISTORY.md`](./SCHEMA_HISTORY.md).
@@ -103,8 +103,8 @@ Older versions and migration notes live in [`SCHEMA_HISTORY.md`](./SCHEMA_HISTOR
 ## Schema 17 freeze
 
 Class A shape settled here at schema 17 and is still the live layout under
-the `SCHEMA_VERSION` at the top of this file (31). Schemas 18–31 already
-shipped. Meta 22–31 is what this binary opens (rules above). Earlier
+the `SCHEMA_VERSION` at the top of this file (32). Schemas 18–31 already
+shipped. Meta 22–32 is what this binary opens (rules above). Earlier
 layouts are history in
 [`SCHEMA_HISTORY.md`](./SCHEMA_HISTORY.md). A byte-incompatible change bumps
 from that live constant
@@ -310,7 +310,7 @@ and cuts it). `txout`, `txstat`, `input`, block filters, and tweaks are not prun
 | Offset | Size | Field |
 |--------|------|-------|
 | 0 | 4 | Magic `RBT1` |
-| 4 | 2 | Schema version (u16) — live **31** (`SCHEMA_VERSION`). Occupied files keep the version they were written; **22–31** remain `schema_file_openable` |
+| 4 | 2 | Schema version (u16) — live **32** (`SCHEMA_VERSION`). Occupied files keep the version they were written; **22–32** remain `schema_file_openable` |
 | 6 | 2 | Table kind (u16) |
 | 8 | 8 | Logical length (bytes), including this header |
 
