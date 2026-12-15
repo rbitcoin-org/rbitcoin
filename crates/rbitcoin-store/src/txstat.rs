@@ -27,7 +27,7 @@ use rbitcoin_primitives::{
     le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128, Fk, TableKind,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Bytes before first body cell (TableFile header 16 + pad to 32).
@@ -279,6 +279,10 @@ pub struct TxStat {
     /// compared against `pending_seal_gen` at publish so stale seals discard & reseal.
     raw_stamped_gen: Arc<AtomicU64>,
     pending_seal_gen: Arc<AtomicU64>,
+    /// Latched on any `ColdSeg::Raw` stamp write/sync IO failure so direct
+    /// `TxStat::write_row`/`write_block_rows` retries cannot treat an unsynced
+    /// matching Raw cell as durable until reopen.
+    raw_stamp_failed: AtomicBool,
     /// Serialises [`Self::put_header_blob`]'s read of the `ovf` end and its
     /// append. Readers stamp blocks too, so appends run on several threads.
     ovf_append: Mutex<()>,
@@ -473,6 +477,7 @@ impl TxStat {
             raw_tail_io: Arc::new(Mutex::new(())),
             raw_stamped_gen: Arc::new(AtomicU64::new(0)),
             pending_seal_gen: Arc::new(AtomicU64::new(0)),
+            raw_stamp_failed: AtomicBool::new(false),
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
         })
@@ -541,6 +546,7 @@ impl TxStat {
             raw_tail_io: Arc::new(Mutex::new(())),
             raw_stamped_gen: Arc::new(AtomicU64::new(0)),
             pending_seal_gen: Arc::new(AtomicU64::new(0)),
+            raw_stamp_failed: AtomicBool::new(false),
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
         };
@@ -1077,13 +1083,54 @@ impl TxStat {
         file: &TableFile,
         updates: &[(u64, [u8; 8])],
     ) -> Result<(), StoreError> {
+        if self.raw_stamp_failed.load(Ordering::Acquire) {
+            return Err(StoreError::io(
+                file.path(),
+                std::io::Error::other("txstat raw cold stamp failed earlier; reopen required"),
+            ));
+        }
         let _io = self.raw_tail_io.lock().unwrap_or_else(|e| e.into_inner());
         self.raw_stamped_gen.fetch_add(1, Ordering::Release);
-        for &(u_fk, u_cell) in updates {
-            let off = TXSTAT_BODY_HEADER + (u_fk - seg_first_fk) * TXSTAT_ENTRY_LEN;
-            file.write_at_pwrite(off, &u_cell)?;
+        let res = (|| -> Result<(), StoreError> {
+            for &(u_fk, u_cell) in updates {
+                let off = TXSTAT_BODY_HEADER + (u_fk - seg_first_fk) * TXSTAT_ENTRY_LEN;
+                file.write_at_pwrite(off, &u_cell)?;
+            }
+            file.sync_data_only()
+        })();
+        if res.is_err() {
+            self.raw_stamp_failed.store(true, Ordering::Release);
         }
-        file.sync_data_only()
+        res
+    }
+
+    fn refuse_if_raw_cold_stamp_failed(
+        &self,
+        st: &ColdStemState,
+        first_fk: u64,
+        last_fk: u64,
+    ) -> Result<(), StoreError> {
+        if !self.raw_stamp_failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut cursor = first_fk;
+        while cursor <= last_fk {
+            let Some(seg) = st.cold.find_segment(cursor) else {
+                break;
+            };
+            match seg {
+                ColdSeg::Raw { tail, .. } => {
+                    return Err(StoreError::io(
+                        tail.file().path(),
+                        std::io::Error::other(
+                            "txstat raw cold stamp failed earlier; reopen required",
+                        ),
+                    ));
+                }
+                ColdSeg::Sealed(s) => cursor = last_fk.min(s.last_fk) + 1,
+            }
+        }
+        Ok(())
     }
 
     /// Durably stamp previously unstamped (`[0u8; 8]`) cells inside immutable
@@ -1184,6 +1231,7 @@ impl TxStat {
         }
         let st = self.cold.load();
         if id < st.tail_first_fk {
+            self.refuse_if_raw_cold_stamp_failed(&st, id, id)?;
             let existing = self.get_cell_in(&st, id)?;
             if existing == cell {
                 return Ok(());
@@ -1240,6 +1288,7 @@ impl TxStat {
         let mut cold_patches: Vec<(u64, [u8; 8])> = Vec::new();
         if first_fk < st.tail_first_fk {
             let cold_hi = last.min(st.tail_first_fk - 1);
+            self.refuse_if_raw_cold_stamp_failed(&st, first_fk, cold_hi)?;
             let cold_count = (cold_hi - first_fk + 1) as usize;
             let existing = self.read_cells_range_in(&st, first_fk, cold_hi)?;
             let existing_ovf = match self.header_blob(header_fk) {

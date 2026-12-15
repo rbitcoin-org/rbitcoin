@@ -1708,3 +1708,56 @@ fn flush_during_unsettled_tail_filling_append_does_not_latch_class_a() {
     s.txs.sync_class_a_data().unwrap();
     assert_eq!((s.txs.txstat.tail_gen(), s.txs.input.tail_gen()), (0, 0));
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn txstat_raw_stamp_sync_failure_latches_direct_retries() {
+    let dir = tmp_dir("raw-stamp-sync-latch");
+    let s = Store::create_tiny(&dir).unwrap();
+    set_targets(&s, 512, 1024 * 1024);
+
+    // 1. Seal segment 1 (rows 1..=80) cleanly so we can verify Sealed fast path stays unaffected.
+    let items: Vec<_> = (1..=160u64).map(|i| make_tx(i, None)).collect();
+    let stats: Vec<_> = (1..=160u64).map(make_stat).collect();
+    s.txs
+        .put_full_batch_indexed_with_txstat(&items[..80], false, &stats[..80])
+        .unwrap();
+    s.txs.finish_pending_cold_seals().unwrap();
+    assert_eq!(s.txs.txstat.cold_end(), 80);
+
+    // 2. Block segment 2 sealing, leave fk=100 unstamped in tail 1, then roll tail 1 -> ColdSeg::Raw.
+    let tx_cold = TxStat::cold_dir(&dir);
+    std::fs::create_dir_all(tx_cold.join(format!("{}.tmp", seg_file_name(2)))).unwrap();
+    let tail1 = s.txs.txstat.active_tail();
+    let tail1_fd = tail1.file().read_fd();
+    s.txs
+        .put_full_batch_indexed_with_txstat(&items[80..110], false, &stats[80..110])
+        .unwrap();
+    tail1
+        .file()
+        .write_at_pwrite(TXSTAT_BODY_HEADER + 19 * 8, &[0u8; 8])
+        .unwrap();
+    s.txs
+        .put_full_batch_indexed_with_txstat(&items[110..160], false, &stats[110..160])
+        .unwrap();
+    assert_eq!(s.txs.txstat.cold_end(), 160);
+    assert_eq!(s.txs.txstat.get_cell(Fk(100)).unwrap(), [0u8; 8]);
+
+    // 3. Fail `sync_data_only` after `write_at_pwrite` lands the Raw cell bytes.
+    rbitcoin_store::io_handle::arm_fail_sync(tail1_fd, 1);
+    let err = s.txs.txstat.write_row(Fk(100), &stats[99]).unwrap_err();
+    assert!(matches!(err, StoreError::Io { .. }));
+
+    // Direct retries on the Raw segment MUST still refuse even though the written cell matches.
+    assert!(matches!(
+        s.txs.txstat.write_row(Fk(100), &stats[99]),
+        Err(StoreError::Io { .. })
+    ));
+    assert!(matches!(
+        s.txs.txstat.write_block_rows(Fk(2), 100, &stats[99..102]),
+        Err(StoreError::Io { .. })
+    ));
+
+    // Immutable Sealed segment idempotent write_row remains unaffected.
+    s.txs.txstat.write_row(Fk(2), &stats[1]).unwrap();
+}

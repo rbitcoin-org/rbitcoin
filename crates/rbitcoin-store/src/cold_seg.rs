@@ -1154,6 +1154,7 @@ pub struct ColdStore {
     pub cold_dir: PathBuf,
     pub manifest: ColdManifest,
     pub segments: Vec<ColdSeg>,
+    unsealed_raw: usize,
     cache: Arc<Mutex<BoundedCache<(u32, usize), CachedFrame>>>,
     fds: Arc<Mutex<BoundedCache<u32, Arc<File>>>>,
 }
@@ -1180,6 +1181,7 @@ impl ColdStore {
             cold_dir,
             manifest: ColdManifest::empty(table_kind, default_raw_base_off),
             segments: Vec::new(),
+            unsealed_raw: 0,
             cache: Arc::new(Mutex::new(BoundedCache::new(cache_cap))),
             fds: Arc::new(Mutex::new(BoundedCache::new(fd_cap))),
         }
@@ -1274,10 +1276,12 @@ impl ColdStore {
                 });
             }
         }
+        let unsealed_raw = segments.iter().filter(|s| !s.is_sealed()).count();
         Ok(Self {
             cold_dir,
             manifest,
             segments,
+            unsealed_raw,
             cache: Arc::new(Mutex::new(BoundedCache::new(cache_cap))),
             fds: Arc::new(Mutex::new(BoundedCache::new(fd_cap))),
         })
@@ -1303,11 +1307,17 @@ impl ColdStore {
                 .any(|s| s.raw_tail_gen == RAW_GEN0_SENTINEL)
     }
 
-    fn with_updated(&self, manifest: ColdManifest, segments: Vec<ColdSeg>) -> Self {
+    fn with_updated(
+        &self,
+        manifest: ColdManifest,
+        segments: Vec<ColdSeg>,
+        unsealed_raw: usize,
+    ) -> Self {
         Self {
             cold_dir: self.cold_dir.clone(),
             manifest,
             segments,
+            unsealed_raw,
             cache: Arc::clone(&self.cache),
             fds: Arc::clone(&self.fds),
         }
@@ -1387,7 +1397,7 @@ impl ColdStore {
             encode_reclaimed_gen0_stub(kind),
         ));
         Ok(RollTailOutcome::Rolled {
-            cold: self.with_updated(next_manifest, next_segs),
+            cold: self.with_updated(next_manifest, next_segs, self.unsealed_raw + 1),
             tail: next_tail,
             seg_id,
         })
@@ -1460,7 +1470,11 @@ impl ColdStore {
         }
         next_segs.splice(pos..=pos, new_segs);
         Ok(PublishSealedOutcome::Published {
-            cold: self.with_updated(next_manifest, next_segs),
+            cold: self.with_updated(
+                next_manifest,
+                next_segs,
+                self.unsealed_raw.saturating_sub(1),
+            ),
         })
     }
 
@@ -1476,19 +1490,20 @@ impl ColdStore {
             next_id = next_id
                 .checked_add(1)
                 .ok_or(StoreError::Corrupt("cold seg_id overflow"))?;
-            let tmp = part
-                .tmp_path
-                .take()
-                .ok_or(StoreError::Corrupt("staged cold part path missing"))?;
             let final_path = self.cold_dir.join(seg_file_name(seg_id));
             match std::fs::remove_file(&final_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Ok(Err(StoreError::io(&final_path, e))),
             }
-            if let Err(e) = std::fs::rename(&tmp, &final_path) {
+            let tmp = part
+                .tmp_path
+                .as_deref()
+                .ok_or(StoreError::Corrupt("staged cold part path missing"))?;
+            if let Err(e) = std::fs::rename(tmp, &final_path) {
                 return Ok(Err(StoreError::io(&final_path, e)));
             }
+            part.tmp_path = None;
             let opened = match ColdSegment::open(
                 final_path,
                 seg_id,
@@ -1568,11 +1583,11 @@ impl ColdStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove_where(|&(id, _)| id == old_seg_id);
-        Ok(self.with_updated(next_manifest, next_segs))
+        Ok(self.with_updated(next_manifest, next_segs, self.unsealed_raw))
     }
 
     pub(crate) fn unsealed_raw_count(&self) -> usize {
-        self.segments.iter().filter(|s| !s.is_sealed()).count()
+        self.unsealed_raw
     }
 
     /// Publish a one-time Schema 22–31 -> 32 migration (`segments` all sealed
@@ -1614,7 +1629,7 @@ impl ColdStore {
             gen0_path,
             encode_reclaimed_gen0_stub(kind),
         ));
-        Ok((self.with_updated(next_manifest, next_segs), next_tail))
+        Ok((self.with_updated(next_manifest, next_segs, 0), next_tail))
     }
 
     pub fn cold_end(&self) -> u64 {

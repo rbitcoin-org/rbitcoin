@@ -4429,35 +4429,8 @@ impl TxTable {
     /// finish. Any other thread waits until the count is zero, so a failure
     /// an append latched is seen before the seal.
     fn sync_class_a_quiescent(&self, named: Option<u64>) -> Result<(), StoreError> {
-        use std::sync::atomic::Ordering;
-        loop {
-            self.refuse_if_class_a_failed()?;
-            let mine = class_a_writer_depth(self as *const Self as *const ());
-            if self.class_a_writes.load(Ordering::Acquire) != mine {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-            let mut sealed = false;
-            self.class_a_latched(|| {
-                run_before_seal_hook(self);
-                let mine = class_a_writer_depth(self as *const Self as *const ());
-                if self.class_a_writes.load(Ordering::Acquire) != mine {
-                    return Ok(());
-                }
-                // A failed append latches before it drops its count. It may
-                // have done both since the check at entry, so check again
-                // after the count, before the seal.
-                self.refuse_if_class_a_failed()?;
-                // The sidecar only rises: a lower `named` leaves it.
-                let named = named.unwrap_or(0);
-                self.sync_class_a_stems(named)?;
-                sealed = true;
-                Ok(())
-            })?;
-            if sealed {
-                return Ok(());
-            }
-        }
+        let named = named.unwrap_or(0);
+        self.run_class_a_quiescent(true, &mut || self.sync_class_a_stems(named))
     }
 
     /// Run `sync` on Class A fds under the latch: refuse once one failed,
@@ -4564,6 +4537,14 @@ impl TxTable {
         &self,
         op: &mut dyn FnMut() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
+        self.run_class_a_quiescent(false, op)
+    }
+
+    fn run_class_a_quiescent(
+        &self,
+        before_seal_hook: bool,
+        op: &mut dyn FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         loop {
             self.refuse_if_class_a_failed()?;
@@ -4574,10 +4555,16 @@ impl TxTable {
             }
             let mut ran = false;
             self.class_a_latched(|| {
+                if before_seal_hook {
+                    run_before_seal_hook(self);
+                }
                 let mine = class_a_writer_depth(self as *const Self as *const ());
                 if self.class_a_writes.load(Ordering::Acquire) != mine {
                     return Ok(());
                 }
+                // A failed append latches before it drops its count. It may
+                // have done both since the check at entry, so check again
+                // after the count, before running `op`.
                 self.refuse_if_class_a_failed()?;
                 op()?;
                 ran = true;
