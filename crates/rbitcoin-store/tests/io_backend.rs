@@ -92,6 +92,13 @@ fn global_env_io_uring_off_and_aliases() {
     );
 }
 
+/// Uring stays uring only when the build has it. Pread never promotes.
+#[test]
+fn uring_selection_follows_the_built_backend() {
+    assert_eq!(effective_read(ReadIoBackend::Pread), ReadIoBackend::Pread);
+    assert_eq!(effective_read(ReadIoBackend::Uring), default_read());
+}
+
 #[test]
 fn effective_backends_demote_when_uring_disabled() {
     // effective_* only demotes when bulk_io reports uring off; still exercises match arms.
