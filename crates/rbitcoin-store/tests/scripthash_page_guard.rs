@@ -70,3 +70,16 @@ fn a_leftover_sh_tmp_is_not_a_mark() {
         "an unpublished arm wiped the index"
     );
 }
+
+/// Page count inside the old span. A zero base, a misaligned boundary, and a
+/// boundary past the span keep the old count.
+#[test]
+fn new_extent_n_counts_pages_inside_the_old_span() {
+    use rbitcoin_store::scripthash::unlink::new_extent_n;
+    use rbitcoin_store::scripthash_pages::SH_PAGE_SIZE;
+    let p = SH_PAGE_SIZE as u64;
+    assert_eq!(new_extent_n(0, 5, 0), 5);
+    assert_eq!(new_extent_n(p, 4, p + 1), 4);
+    assert_eq!(new_extent_n(p, 4, 3 * p), 3);
+    assert_eq!(new_extent_n(p, 2, 5 * p), 2);
+}
