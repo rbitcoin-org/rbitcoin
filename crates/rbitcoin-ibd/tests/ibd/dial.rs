@@ -656,6 +656,12 @@ fn dial_blocked_and_cooldown_expiry() {
     assert!(blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(1))));
     assert!(blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(2))));
     assert!(!blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(3))));
+    let ended = rbitcoin_net::NetAddr::from_socket(addr(4));
+    cooldown.insert(ended, now);
+    assert!(
+        !dial_blocked_addrs(&[], &cooldown, now).contains(&ended),
+        "a cooldown that ends now is open"
+    );
 
     expire_addr_cooldown(&mut cooldown, &mut HashMap::new(), &AddrMan::new(), now);
     assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(addr(2))));
@@ -1580,6 +1586,35 @@ fn disconnect_stalled_after_30s_without_rx() {
     assert!(inflight.is_empty());
 }
 
+/// A dead slot can still hold block hashes. It is not stalled again.
+#[test]
+fn disconnect_stalled_leaves_a_dead_peer() {
+    let a = addr(11);
+    let mut slot = dummy_slot(5, a, false);
+    let h = BlockHash::from_byte_array([0xee; 32]);
+    slot.in_flight.insert(h);
+    slot.rate.note_work_started(0);
+    let mut inflight = HashMap::new();
+    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(5));
+    let mut cooldown = HashMap::new();
+    let mut strikes = HashMap::new();
+    let freed = disconnect_stalled_block_peers_at(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
+        &mut cooldown,
+        &mut strikes,
+        Instant::now(),
+        Duration::from_secs(30),
+        30_001,
+        0,
+        &Default::default(),
+    );
+    assert!(freed.is_empty());
+    assert!(cooldown.is_empty());
+    assert!(inflight.contains_key(&h));
+}
+
 #[test]
 fn disconnect_stalled_not_when_rx_recent() {
     let a = addr(12);
@@ -2477,6 +2512,7 @@ fn stale_high_rates_do_not_evict_a_peer_that_just_sent() {
 
 #[test]
 fn kick_cooldown_escalates_on_repeat_strikes() {
+    assert_eq!(kick_cooldown_for(1), Duration::from_secs(600));
     assert_eq!(kick_cooldown_for(0), STALL_ADDR_COOLDOWN);
     assert_eq!(kick_cooldown_for(1), STALL_ADDR_COOLDOWN);
     assert_eq!(kick_cooldown_for(2), STALL_ADDR_COOLDOWN_2);
@@ -2655,6 +2691,19 @@ fn relative_slow_pick_keeps_the_quarter_median_boundary() {
         samp(7, 1_000, true),
     ];
     assert_eq!(relative_slow_pick(&faster_lower_id, 8), Some(5));
+
+    // Equal bps: the higher id arrives second. `<=` would replace the lower id.
+    let tie_later_higher_id = [
+        samp(1, 100, true),
+        samp(5, 100, true),
+        samp(0, 1_000, true),
+        samp(2, 1_000, true),
+        samp(3, 1_000, true),
+        samp(4, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&tie_later_higher_id, 8), Some(1));
 }
 
 fn mature_with_cmd(
