@@ -29,3 +29,12 @@ fn load_constants() {
     assert_eq!(MAX_LOAD_NUM, 7);
     assert_eq!(MAX_LOAD_DEN, 8);
 }
+
+/// Occupancy scan cap is 16 MiB. Adding a factor is not that cap.
+#[test]
+fn occ_scan_byte_cap_is_sixteen_mib() {
+    assert_eq!(
+        rbitcoin_store::scripthash_head::OCC_SCAN_BYTE_CAP,
+        16_777_216
+    );
+}
