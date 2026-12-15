@@ -4,6 +4,26 @@ use rbitcoin_query::Query;
 use rbitcoin_store::{decode_packed_tx_with_spender_rels_secret, IdxBodyMode};
 use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
 
+/// A later in-batch create is not an external parent. A missing txid is.
+#[test]
+fn later_in_batch_create_is_not_an_external_parent() {
+    use rbitcoin_query::confirm_run::lookup::{spend_needs_external_parent, BatchCopies};
+    let prev = [9u8; 32];
+    let mut latest = rbitcoin_query::TxidMap::default();
+    latest.insert(prev, 4);
+    let copies = BatchCopies {
+        latest,
+        repeats: rbitcoin_query::TxidMap::default(),
+    };
+    assert!(!spend_needs_external_parent(&copies, &prev, Fk(3), false));
+    assert!(spend_needs_external_parent(
+        &copies,
+        &[8u8; 32],
+        Fk(3),
+        false
+    ));
+}
+
 fn temp_query() -> (rbitcoin_query::testutil::TempDir, Query) {
     rbitcoin_query::testutil::tiny_query_labeled("combined")
 }
