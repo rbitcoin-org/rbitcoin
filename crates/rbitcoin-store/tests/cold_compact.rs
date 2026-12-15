@@ -1333,6 +1333,16 @@ fn reopen_reclaims_leftover_populated_gen0_body_when_tail_gen_gt_0() {
     }
 }
 
+fn assert_loc_off_unchanged(
+    loc_path: &std::path::Path,
+    off_path: &std::path::Path,
+    loc_before: &[u8],
+    off_before: &[u8],
+) {
+    assert_eq!(std::fs::read(loc_path).expect("loc"), loc_before);
+    assert_eq!(std::fs::read(off_path).expect("off"), off_before);
+}
+
 #[test]
 fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
     let dir = TempDir::new().expect("tempdir");
@@ -1373,9 +1383,14 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
     let off_path = dir.path().join("input.off");
     let loc_bytes_before = std::fs::read(&loc_path).expect("read loc");
     let off_bytes_before = std::fs::read(&off_path).expect("read off");
-    assert!(
-        off_bytes_before.len() > FILE_HEADER_LEN,
-        "expected populated checkpoint in input.off"
+    // Verify persisted logical_len == 24 (16 B header + 1 checkpoint) and first checkpoint == 8_208.
+    let off_logical_len = u64::from_le_bytes(off_bytes_before[8..16].try_into().unwrap());
+    let first_cp = u64::from_le_bytes(off_bytes_before[16..24].try_into().unwrap());
+    assert_eq!(off_logical_len, 24, "expected 1 persisted checkpoint slot");
+    assert_eq!(
+        first_cp,
+        FILE_HEADER_LEN as u64 + 1_024 * 8,
+        "expected first checkpoint offset 8,208"
     );
 
     // Case 1 (works on all platforms including root): replace input.cold with a regular file
@@ -1388,8 +1403,7 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
         panic!("ENOTDIR must fail open");
     };
     assert!(matches!(err, StoreError::Io { .. }), "got {err:?}");
-    assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_bytes_before);
-    assert_eq!(std::fs::read(&off_path).expect("off"), off_bytes_before);
+    assert_loc_off_unchanged(&loc_path, &off_path, &loc_bytes_before, &off_bytes_before);
     std::fs::remove_file(&cold_dir).expect("rm planted file");
     std::fs::rename(&cold_bak, &cold_dir).expect("restore input.cold");
 
@@ -1403,8 +1417,7 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
         std::fs::remove_file(&cold_dir).expect("rm dangling symlink");
         std::fs::rename(&cold_bak, &cold_dir).expect("restore input.cold");
         assert!(matches!(sym_res, Err(StoreError::Io { .. })));
-        assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_bytes_before);
-        assert_eq!(std::fs::read(&off_path).expect("off"), off_bytes_before);
+        assert_loc_off_unchanged(&loc_path, &off_path, &loc_bytes_before, &off_bytes_before);
     }
 
     // Case 3 (absent cold dir with durable named prefix): moving input.cold aside
@@ -1414,8 +1427,7 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
     let absent_res = Input::open_through(dir.path(), Some(1_500));
     std::fs::rename(&cold_bak, &cold_dir).expect("restore moved input.cold");
     assert!(matches!(absent_res, Err(StoreError::Corrupt(_))));
-    assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_bytes_before);
-    assert_eq!(std::fs::read(&off_path).expect("off"), off_bytes_before);
+    assert_loc_off_unchanged(&loc_path, &off_path, &loc_bytes_before, &off_bytes_before);
 
     // Case 4 (Unix non-root): chmod 0o000 on input.cold yields EACCES on lookup.
     #[cfg(unix)]
@@ -1427,8 +1439,7 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
         std::fs::set_permissions(&cold_dir, std::fs::Permissions::from_mode(0o755))
             .expect("restore 755");
         assert!(matches!(perm_res, Err(StoreError::Io { .. })));
-        assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_bytes_before);
-        assert_eq!(std::fs::read(&off_path).expect("off"), off_bytes_before);
+        assert_loc_off_unchanged(&loc_path, &off_path, &loc_bytes_before, &off_bytes_before);
     }
 
     // Restored store opens cleanly with all 1,500 rows intact.
@@ -1929,10 +1940,17 @@ fn short_input_off_checkpoint_refuses_without_destroying_cold_segments() {
     )
     .expect("truncate input.off");
 
+    // Both named (Some(2_000)) and standalone (None / Input::open) must refuse
+    // a short input.off below cold_end without destroying cold segments or manifest.
     let res = Input::open_through(dir.path(), Some(2_000));
     assert!(
         matches!(res, Err(StoreError::Corrupt(_))),
         "short input.off below durable prefix must refuse"
+    );
+    let standalone_res = Input::open(dir.path());
+    assert!(
+        matches!(standalone_res, Err(StoreError::Corrupt(_))),
+        "standalone Input::open must refuse short input.off below cold_end"
     );
     // Manifest, committed segments, gen-0 body, and input.loc must all remain bit-for-bit untouched.
     assert_eq!(
@@ -1951,6 +1969,40 @@ fn short_input_off_checkpoint_refuses_without_destroying_cold_segments() {
     assert_eq!(
         reopened.edges(Fk(1_500)).expect("fk 1500"),
         Some(rows[1_499].clone())
+    );
+    drop(reopened);
+
+    // Shortening input.loc below durable named prefix (1,700 < 2,000, still > cold_end = 1,500)
+    // must refuse BEFORE mutating input.off or shrinking the replacement tail.
+    let tail_path = dir.path().join("input.cold/tail.000001.body");
+    let tail_before = std::fs::read(&tail_path).expect("read tail");
+    let off_before_short_loc = std::fs::read(&off_path).expect("read off");
+    let mut short_loc = loc_before.clone();
+    short_loc[8..16].copy_from_slice(&(FILE_HEADER_LEN as u64 + 1_700 * 2).to_le_bytes());
+    std::fs::write(&loc_path, &short_loc).expect("shorten input.loc logical_len");
+    let short_loc_res = Input::open_through(dir.path(), Some(2_000));
+    assert!(
+        matches!(short_loc_res, Err(StoreError::Corrupt(_))),
+        "shortened compacted input.loc below durable prefix must refuse"
+    );
+    assert_eq!(
+        std::fs::read(&tail_path).expect("tail"),
+        tail_before,
+        "replacement tail must not be shortened on refusal"
+    );
+    assert_eq!(
+        std::fs::read(&off_path).expect("off"),
+        off_before_short_loc,
+        "input.off must not be shortened on refusal"
+    );
+    // Restoring ONLY input.loc recovers all 2,000 committed rows cleanly!
+    std::fs::write(&loc_path, &loc_before).expect("restore input.loc");
+    let recovered =
+        Input::open_through(dir.path(), Some(2_000)).expect("recover after loc restore");
+    assert_eq!(recovered.count(), 2_000);
+    assert_eq!(
+        recovered.edges(Fk(2_000)).expect("fk 2000"),
+        Some(rows[1_999].clone())
     );
 }
 

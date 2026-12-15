@@ -240,6 +240,20 @@ impl Input {
             return Err(StoreError::Corrupt("invariant: input.loc size"));
         }
         let full = loc_data / LOC_SLOT;
+        let cold_end = cold.cold_end();
+        if cold_end > full {
+            return Err(StoreError::Corrupt("invariant: input cold ahead of loc"));
+        }
+        let is_compacted = cold_end > 0 || tail_gen > 0;
+        if is_compacted {
+            if let Some(req) = keep_through {
+                if full < req {
+                    return Err(StoreError::Corrupt(
+                        "invariant: compacted input.loc shorter than durable prefix",
+                    ));
+                }
+            }
+        }
         let kept = keep_through.map_or(full, |k| full.min(k));
         let Some(count) = checkpoint_prefix(kept, off.data_len(), OFF_SLOT) else {
             return Err(StoreError::Corrupt("invariant: input.off size"));
@@ -250,6 +264,11 @@ impl Input {
                     "invariant: input.off shorter than durable prefix",
                 ));
             }
+        }
+        if count < cold_end.min(kept) {
+            return Err(StoreError::Corrupt(
+                "invariant: input.off shorter than cold_end",
+            ));
         }
         let n_win = count / LOC_WINDOW;
         let body_len = body.logical_len();
@@ -273,10 +292,6 @@ impl Input {
             for (i, row) in rows.iter().enumerate() {
                 checkpoints[i] = le_u64!(row, 0);
             }
-        }
-        let cold_end = cold.cold_end();
-        if cold_end > full {
-            return Err(StoreError::Corrupt("invariant: input cold ahead of loc"));
         }
         let global_body_len = tail_raw_base_off
             .checked_add(body_len - FILE_HEADER_LEN as u64)
