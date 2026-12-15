@@ -1618,25 +1618,64 @@ pub(crate) fn is_reclaimed_gen0_stub(
         && le_u16!(buf, 6) == expected_kind.as_u16())
 }
 
+pub(crate) fn needs_gen0_reclaim(
+    gen0_path: &Path,
+    kind: TableKind,
+    gen0_in_use: bool,
+) -> Result<bool, StoreError> {
+    if gen0_in_use {
+        return Ok(false);
+    }
+    let stub = encode_reclaimed_gen0_stub(kind);
+    match std::fs::metadata(gen0_path) {
+        Ok(m) if m.len() == stub.len() as u64 => {
+            Ok(std::fs::read(gen0_path).map_err(|e| StoreError::io(gen0_path, e))? != stub)
+        }
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(StoreError::io(gen0_path, e)),
+    }
+}
+
 pub(crate) fn reclaim_gen0_if_needed(
     gen0_path: &Path,
     kind: TableKind,
     gen0_in_use: bool,
 ) -> Result<(), StoreError> {
-    if gen0_in_use {
+    if needs_gen0_reclaim(gen0_path, kind, gen0_in_use)? {
+        let stub = encode_reclaimed_gen0_stub(kind);
+        write_synced_tmp_rename(gen0_path, &stub)?;
+    }
+    Ok(())
+}
+
+/// While `meta < 32`, legacy gen-0 `<stem>.body` is authoritative because an
+/// older schema-31 binary could still have opened and appended to it after an
+/// interrupted upgrade. Discard any leftover `<stem>.cold/` directory before
+/// opening unless gen-0 was already replaced by the reclaimed `RCLM` stub.
+pub(crate) fn discard_stale_cold_dir_for_upgrade(
+    cold_dir: &Path,
+    gen0_path: &Path,
+    kind: TableKind,
+) -> Result<(), StoreError> {
+    match std::fs::symlink_metadata(cold_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StoreError::io(cold_dir, e)),
+        Ok(_) => {}
+    }
+    if is_reclaimed_gen0_stub(gen0_path, kind)? {
         return Ok(());
     }
-    let stub = encode_reclaimed_gen0_stub(kind);
-    let needs_rewrite = match std::fs::metadata(gen0_path) {
-        Ok(m) if m.len() == stub.len() as u64 => {
-            std::fs::read(gen0_path).map_err(|e| StoreError::io(gen0_path, e))? != stub
+    rbitcoin_log::warn!(
+        "store: discarding interrupted pre-32 cold catalog {} (gen-0 {} is authoritative)",
+        cold_dir.display(),
+        gen0_path.display()
+    );
+    std::fs::remove_dir_all(cold_dir).map_err(|e| StoreError::io(cold_dir, e))?;
+    if let Some(parent) = cold_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
         }
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(e) => return Err(StoreError::io(gen0_path, e)),
-    };
-    if needs_rewrite {
-        write_synced_tmp_rename(gen0_path, &stub)?;
     }
     Ok(())
 }

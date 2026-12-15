@@ -786,7 +786,13 @@ impl Store {
             }),
         )?;
         finish_spend_delta_adoption(&path, meta_ver, &confirmed, hole_cut)?;
-        txs.reclaim_legacy_gen0_bodies()?;
+        if txs.needs_gen0_reclaim()? {
+            // Ensure `meta = 32` is durably synced on the hot filesystem even on
+            // resumed opens before writing `RCLM` stubs on a possibly separate
+            // cold filesystem.
+            crate::file::fsync_parent_dir(&path).map_err(|e| StoreError::io(&path, e))?;
+            txs.reclaim_legacy_gen0_bodies()?;
+        }
         if layout.is_split() {
             write_seqsigwit_reloc(&path)?;
         }
