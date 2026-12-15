@@ -777,6 +777,40 @@ impl Input {
                 checkpoints[i] = le_u64!(row, 0);
             }
         }
+        let (body_state, virtual_body_end) =
+            Self::open_cold_and_tail(dir, &loc, &checkpoints, count)?;
+        let opened = Self {
+            loc,
+            off,
+            state: ArcSwap::from_pointee(body_state),
+            checkpoints: RwLock::new(checkpoints),
+            count: AtomicU64::new(full),
+            body_end: AtomicU64::new(virtual_body_end),
+            dir: dir.to_path_buf(),
+            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
+            defer_trim: AtomicBool::new(defer_tail_trim),
+            min_roll_fk: AtomicU64::new(0),
+            seal_ready: Arc::new(AtomicBool::new(false)),
+            pending_seal: Mutex::new(None),
+            seal_backoff_until: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            seal_spawn_count: AtomicU64::new(0),
+            on_reclaim: Mutex::new(None),
+        };
+        opened.apply_open_tail_trim(full, count, n_win, defer_tail_trim)?;
+        opened.seal_unsealed_raw_segments(reclaim_gen0)?;
+        if reclaim_gen0 {
+            opened.reclaim_legacy_gen0()?;
+        }
+        Ok(opened)
+    }
+
+    fn open_cold_and_tail(
+        dir: &Path,
+        loc: &TableFile,
+        checkpoints: &[u64],
+        count: u64,
+    ) -> Result<(InputBodyState, u64), StoreError> {
         let body_path = Self::body_path(dir);
         let cold_dir = Self::cold_dir(dir);
         let cold = ColdStore::open_unreclaimed(
@@ -793,7 +827,7 @@ impl Input {
                         "input locator/checkpoints shorter than cold catalog",
                     ));
                 }
-                body_end_for_count_raw(&loc, &checkpoints, first_fk - 1)
+                body_end_for_count_raw(loc, checkpoints, first_fk - 1)
             },
         )?;
         let cold_end = cold.cold_end();
@@ -812,8 +846,8 @@ impl Input {
             } = seg
             {
                 validate_raw_input_segment(
-                    &loc,
-                    &checkpoints,
+                    loc,
+                    checkpoints,
                     *first_fk,
                     *last_fk,
                     *raw_base_off,
@@ -824,7 +858,7 @@ impl Input {
         let tail_gen = cold.manifest.tail_gen;
         let tail_first_fk = cold.manifest.tail_first_fk;
         let tail_raw_base_off = cold.manifest.tail_raw_base_off;
-        let expected_raw_base = body_end_for_count_raw(&loc, &checkpoints, tail_first_fk - 1)?;
+        let expected_raw_base = body_end_for_count_raw(loc, checkpoints, tail_first_fk - 1)?;
         if tail_raw_base_off != expected_raw_base {
             return Err(StoreError::Corrupt("input cold manifest raw base mismatch"));
         }
@@ -851,65 +885,53 @@ impl Input {
             body_path,
             encode_reclaimed_gen0_stub(TableKind::Input),
         ));
-        let opened = Self {
-            loc,
-            off,
-            state: ArcSwap::from_pointee(InputBodyState {
+        Ok((
+            InputBodyState {
                 cold,
                 tail,
                 tail_first_fk,
                 tail_raw_base_off,
-            }),
-            checkpoints: RwLock::new(checkpoints),
-            count: AtomicU64::new(full),
-            body_end: AtomicU64::new(virtual_body_end),
-            dir: dir.to_path_buf(),
-            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
-            defer_trim: AtomicBool::new(defer_tail_trim),
-            min_roll_fk: AtomicU64::new(0),
-            seal_ready: Arc::new(AtomicBool::new(false)),
-            pending_seal: Mutex::new(None),
-            seal_backoff_until: Mutex::new(None),
-            #[cfg(debug_assertions)]
-            seal_spawn_count: AtomicU64::new(0),
-            on_reclaim: Mutex::new(None),
-        };
+            },
+            virtual_body_end,
+        ))
+    }
+
+    fn apply_open_tail_trim(
+        &self,
+        full: u64,
+        count: u64,
+        n_win: u64,
+        defer_tail_trim: bool,
+    ) -> Result<(), StoreError> {
         // A short body header is the prefix that landed. The locator can
         // still name later creates. Keep the largest count this header covers.
-        let durable = opened.count_body_covers(count)?;
+        let durable = self.count_body_covers(count)?;
         if defer_tail_trim {
             // Defer all on-disk `input.loc` / `input.off` / tail body trims until
             // `TxTable::open` finishes open-time locator validation so any refusal
             // leaves `TableFile::logical_len()` unmodified on disk.
-            let expected_end = opened.body_end_for_count(durable)?;
-            opened.count.store(durable, Ordering::Release);
-            let mut cps = opened
-                .checkpoints
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let expected_end = self.body_end_for_count(durable)?;
+            self.count.store(durable, Ordering::Release);
+            let mut cps = self.checkpoints.write().unwrap_or_else(|e| e.into_inner());
             let keep_cp = (durable / LOC_WINDOW) as usize;
             if cps.len() > keep_cp {
                 cps.drain(keep_cp..);
             }
             drop(cps);
-            if expected_end < opened.body_end.load(Ordering::Acquire) {
-                opened.body_end.store(expected_end, Ordering::Release);
+            if expected_end < self.body_end.load(Ordering::Acquire) {
+                self.body_end.store(expected_end, Ordering::Release);
             }
         } else if durable < full {
-            opened.truncate_to_count(durable)?;
+            self.truncate_to_count(durable)?;
         } else {
             let need = FILE_HEADER_LEN as u64 + n_win * OFF_SLOT;
-            if opened.off.logical_len() > need {
-                opened.off.set_logical_len(need)?;
+            if self.off.logical_len() > need {
+                self.off.set_logical_len(need)?;
             }
-            let expected_end = opened.body_end_for_count(count)?;
-            opened.shrink_body_to(expected_end)?;
+            let expected_end = self.body_end_for_count(count)?;
+            self.shrink_body_to(expected_end)?;
         }
-        opened.seal_unsealed_raw_segments(reclaim_gen0)?;
-        if reclaim_gen0 {
-            opened.reclaim_legacy_gen0()?;
-        }
-        Ok(opened)
+        Ok(())
     }
 
     fn seal_unsealed_raw_segments(&self, allow_gen0_retire: bool) -> Result<(), StoreError> {

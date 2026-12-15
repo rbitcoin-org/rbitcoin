@@ -522,6 +522,35 @@ impl TxStat {
         if leftover.exists() {
             std::fs::remove_file(&leftover).map_err(|e| StoreError::io(&leftover, e))?;
         }
+        let (body_state, count) = Self::open_cold_and_tail(dir)?;
+        let (ovf, blk) = Self::open_sidecars(dir)?;
+        let opened = Self {
+            state: ArcSwap::from_pointee(body_state),
+            ovf,
+            blk,
+            count: AtomicU64::new(count),
+            dir: dir.to_path_buf(),
+            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
+            seal_ready: Arc::new(AtomicBool::new(false)),
+            pending_seal: Mutex::new(None),
+            seal_backoff_until: Mutex::new(None),
+            raw_tail_io: Arc::new(Mutex::new(())),
+            raw_stamped_gen: Arc::new(AtomicU64::new(0)),
+            pending_seal_gen: Arc::new(AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
+            seal_spawn_count: AtomicU64::new(0),
+            on_reclaim: Mutex::new(None),
+            ovf_append: Mutex::new(()),
+            journal: Mutex::new(()),
+        };
+        opened.seal_unsealed_raw_segments(reclaim_gen0)?;
+        if reclaim_gen0 {
+            opened.reclaim_legacy_gen0()?;
+        }
+        Ok(opened)
+    }
+
+    fn open_cold_and_tail(dir: &Path) -> Result<(TxStatBodyState, u64), StoreError> {
         let body_path = Self::body_path(dir);
         let cold_dir = Self::cold_dir(dir);
         let cold = ColdStore::open_unreclaimed(
@@ -574,6 +603,24 @@ impl TxStat {
             .checked_sub(1)
             .and_then(|p| p.checked_add(tail_rows))
             .ok_or(StoreError::Corrupt("txstat count overflow"))?;
+        cold.sync_and_sweep_orphans()?;
+        let tail = Arc::new(ColdTailFile::new(
+            body,
+            tail_gen,
+            body_path,
+            encode_reclaimed_gen0_stub(TableKind::TxStat),
+        ));
+        Ok((
+            TxStatBodyState {
+                cold,
+                tail,
+                tail_first_fk,
+            },
+            count,
+        ))
+    }
+
+    fn open_sidecars(dir: &Path) -> Result<(TableFile, TableFile), StoreError> {
         let ovf_path = Self::ovf_path(dir);
         let ovf = if ovf_path.exists() {
             let f = TableFile::open(ovf_path, TableKind::TxStatOvf)?;
@@ -598,41 +645,7 @@ impl TxStat {
             }
             f
         };
-        cold.sync_and_sweep_orphans()?;
-        let tail = Arc::new(ColdTailFile::new(
-            body,
-            tail_gen,
-            body_path,
-            encode_reclaimed_gen0_stub(TableKind::TxStat),
-        ));
-        let opened = Self {
-            state: ArcSwap::from_pointee(TxStatBodyState {
-                cold,
-                tail,
-                tail_first_fk,
-            }),
-            ovf,
-            blk,
-            count: AtomicU64::new(count),
-            dir: dir.to_path_buf(),
-            seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
-            seal_ready: Arc::new(AtomicBool::new(false)),
-            pending_seal: Mutex::new(None),
-            seal_backoff_until: Mutex::new(None),
-            raw_tail_io: Arc::new(Mutex::new(())),
-            raw_stamped_gen: Arc::new(AtomicU64::new(0)),
-            pending_seal_gen: Arc::new(AtomicU64::new(0)),
-            #[cfg(debug_assertions)]
-            seal_spawn_count: AtomicU64::new(0),
-            on_reclaim: Mutex::new(None),
-            ovf_append: Mutex::new(()),
-            journal: Mutex::new(()),
-        };
-        opened.seal_unsealed_raw_segments(reclaim_gen0)?;
-        if reclaim_gen0 {
-            opened.reclaim_legacy_gen0()?;
-        }
-        Ok(opened)
+        Ok((ovf, blk))
     }
 
     fn seal_unsealed_raw_segments(&self, allow_gen0_retire: bool) -> Result<(), StoreError> {
