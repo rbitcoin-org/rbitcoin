@@ -5833,3 +5833,90 @@ fn new_extent_n_counts_pages_through_a_boundary_inside_the_extent() {
     assert_eq!(new_extent_n(1, 4, 1 + page), 2);
     assert_eq!(new_extent_n(page, 1, page * 2), 1);
 }
+
+/// The unlink walk persists this prefix and undo record. The bytes and the
+/// read-back are the length checks and the page checks.
+#[test]
+fn undo_neighborhood_splits_prefix_and_record() {
+    use rbitcoin_store::scripthash::unlink::{
+        encode_undo, fill_alloc_prefix, persist_undo, read_undo, HeadWord, UndoRec, HEAD_MAIN,
+        UNDO_AT,
+    };
+    let mut state = AllocState {
+        live_count: 7,
+        bump: 9,
+        free_head: [0; SH_MAX_CLASS as usize + 1],
+    };
+    state.free_head[0] = 11;
+    state.free_head[1] = 22;
+    state.free_head[2] = 33;
+    let mut prefix = vec![0u8; UNDO_AT];
+    fill_alloc_prefix(&mut prefix, &state);
+    let head = |at: usize| u64::from_le_bytes(prefix[at..at + 8].try_into().unwrap());
+    assert_eq!(head(24), 11);
+    assert_eq!(head(32), 22);
+    assert_eq!(head(40), 33);
+
+    let page = SH_PAGE_SIZE as u64;
+    let good = UndoRec {
+        target: page,
+        image: page * 2,
+        word: Some(HeadWord {
+            tag: HEAD_MAIN,
+            index: 3,
+            off: 8,
+            old: [9u8; 8],
+        }),
+    };
+    assert!(encode_undo(&mut [0u8; 4], &good).is_err());
+
+    let dir = tmp();
+    let body = TableFile::create(dir.join("undo.body"), TableKind::ScriptHash).unwrap();
+    persist_undo(&body, &state, Some(&good)).unwrap();
+    match read_undo(&body) {
+        Err(StoreError::Corrupt(msg)) if msg.contains("not a page") => {}
+        Ok(_) => panic!("exact length accepted the record"),
+        Err(_) => panic!("exact length failed differently"),
+    }
+    body.set_logical_len(page * 4).unwrap();
+    let got = read_undo(&body).unwrap().expect("undo record");
+    assert_eq!(got.target, page);
+    assert_eq!(got.image, page * 2);
+    let word = got.word.expect("head word");
+    assert_eq!(word.tag, HEAD_MAIN);
+    assert_eq!(word.index, 3);
+
+    let short = TableFile::create(dir.join("short.body"), TableKind::ScriptHash).unwrap();
+    short.set_logical_len(224).unwrap();
+    assert!(read_undo(&short).unwrap().is_none());
+
+    let zero_image = UndoRec {
+        target: page,
+        image: 0,
+        word: None,
+    };
+    let past_image = UndoRec {
+        target: page,
+        image: page * 2,
+        word: None,
+    };
+    let past_target = UndoRec {
+        target: page * 2,
+        image: page,
+        word: None,
+    };
+    for (name, rec, len) in [
+        ("zero-image", &zero_image, page * 4),
+        ("past-image", &past_image, page * 2),
+        ("past-target", &past_target, page * 2),
+    ] {
+        let file = TableFile::create(dir.join(name), TableKind::ScriptHash).unwrap();
+        persist_undo(&file, &state, Some(rec)).unwrap();
+        file.set_logical_len(len).unwrap();
+        match read_undo(&file) {
+            Err(StoreError::Corrupt(msg)) if msg.contains("not a page") => {}
+            Err(_) => panic!("{name} failed with a different error"),
+            Ok(_) => panic!("{name} accepted the record"),
+        }
+    }
+}
