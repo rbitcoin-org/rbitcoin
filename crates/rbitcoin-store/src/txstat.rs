@@ -17,13 +17,14 @@
 //! tweaks do not open these files.
 
 use crate::cold_seg::{
-    ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed, should_cut_segment,
-    should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport,
-    ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
-    COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
+    encode_reclaimed_gen0_stub, ensure_manifest_initialized, finalize_staged_tail,
+    is_reclaimed_gen0_stub, reclaim_gen0_if_needed, should_cut_segment, should_reclaim_tail,
+    stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport, ColdSegment, ColdStore,
+    ColdTailFile, ManifestSegEntry, StemCompactOpts, COLD_FRAME_TARGET_BYTES,
+    DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::error::StoreError;
-use crate::file::{encode_leading_header, GrowPolicy, TableFile, FILE_HEADER_LEN};
+use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
 use arc_swap::ArcSwap;
 use rbitcoin_primitives::{
     le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128, Fk, TableKind,
@@ -227,15 +228,8 @@ pub fn tail_for_index(tails: &[(u16, Vec<u8>)], idx: u16) -> Result<&[u8], Store
     }
 }
 
-/// Marker written in bytes `16..24` of a reclaimed gen-0 `txstat.body` stub so
-/// reopen refuses to treat a missing `txstat.cold` catalog as an empty legacy file.
-const TXSTAT_RECLAIMED_MARKER: &[u8; 8] = b"CLDRCLM1";
-
-fn txstat_bare_header() -> Vec<u8> {
-    let mut hdr = encode_leading_header(TableKind::TxStat, TXSTAT_BODY_HEADER).to_vec();
-    hdr.extend_from_slice(TXSTAT_RECLAIMED_MARKER);
-    hdr.resize(TXSTAT_BODY_HEADER as usize, 0);
-    hdr
+fn txstat_reclaimed_stub() -> Vec<u8> {
+    encode_reclaimed_gen0_stub(TableKind::TxStat)
 }
 
 fn read_cold_cell(cold: &ColdStore, id: u64) -> Result<[u8; 8], StoreError> {
@@ -390,7 +384,12 @@ impl TxStat {
             None,
             DEFAULT_FRAME_CACHE_CAP,
         );
-        let tail = Arc::new(ColdTailFile::new(body, 0, body_path, txstat_bare_header()));
+        let tail = Arc::new(ColdTailFile::new(
+            body,
+            0,
+            body_path,
+            txstat_reclaimed_stub(),
+        ));
         let ovf = TableFile::create(Self::ovf_path(dir), TableKind::TxStatOvf)?;
         ovf.set_grow_policy(GrowPolicy::Tight1MiB);
         let blk = TableFile::create(Self::blk_path(dir), TableKind::TxStatBlk)?;
@@ -455,17 +454,12 @@ impl TxStat {
                 .try_exists()
                 .map_err(|e| StoreError::io(&body_path, e))?
             {
-                let b = TableFile::open(&body_path, TableKind::TxStat)?;
-                if b.logical_len() >= TXSTAT_BODY_HEADER {
-                    let mut marker = [0u8; 8];
-                    b.read_at(FILE_HEADER_LEN as u64, &mut marker)?;
-                    if &marker == TXSTAT_RECLAIMED_MARKER {
-                        return Err(StoreError::Corrupt(
-                            "txstat.body was reclaimed into txstat.cold; catalog missing",
-                        ));
-                    }
+                if is_reclaimed_gen0_stub(&body_path, TableKind::TxStat)? {
+                    return Err(StoreError::Corrupt(
+                        "txstat.body was reclaimed into txstat.cold; catalog missing",
+                    ));
                 }
-                b
+                TableFile::open(&body_path, TableKind::TxStat)?
             } else {
                 let b = TableFile::create(&body_path, TableKind::TxStat)?;
                 let pad = vec![0u8; (TXSTAT_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
@@ -543,12 +537,12 @@ impl TxStat {
         // validated: fsync `cold_dir` so the manifest rename is durable, then
         // sweep orphans and reclaim any leftover populated gen-0 body.
         cold.sync_and_sweep_orphans()?;
-        reclaim_gen0_if_needed(&body_path, &txstat_bare_header(), tail_gen)?;
+        reclaim_gen0_if_needed(&body_path, &txstat_reclaimed_stub(), tail_gen)?;
         let tail = Arc::new(ColdTailFile::new(
             body,
             tail_gen,
             body_path,
-            txstat_bare_header(),
+            txstat_reclaimed_stub(),
         ));
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -924,7 +918,7 @@ impl TxStat {
                     new_tail_file,
                     next_gen,
                     Self::body_path(&self.dir),
-                    txstat_bare_header(),
+                    txstat_reclaimed_stub(),
                 ));
                 let old = self.state.swap(Arc::new(TxStatBodyState {
                     cold: next_cold,
@@ -1029,7 +1023,7 @@ impl TxStat {
             new_tail_file,
             next_gen,
             Self::body_path(&self.dir),
-            txstat_bare_header(),
+            txstat_reclaimed_stub(),
         ));
         let old = self.state.swap(Arc::new(TxStatBodyState {
             cold: next_cold,

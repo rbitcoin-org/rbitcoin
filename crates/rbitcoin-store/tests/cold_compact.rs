@@ -1,7 +1,7 @@
 use rbitcoin_primitives::{merkle_root_from_txids, Fk, Height, SCHEMA_VERSION};
 use rbitcoin_store::cold_seg::{
     StemCompactOpts, COLD_SEG_TARGET_RAW_BYTES, DEFAULT_MIN_TAIL_RECLAIM_BYTES,
-    DEFAULT_STEADY_MIN_SEG_RAW_BYTES,
+    DEFAULT_STEADY_MIN_SEG_RAW_BYTES, RECLAIMED_STUB_LEN,
 };
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::FILE_HEADER_LEN;
@@ -264,11 +264,11 @@ fn txstat_cold_compaction_reclaims_disk_reopens_and_guards_unstamped() {
     assert!(rep.segments_written >= 1);
     assert_eq!(ts.cold_end(), total);
 
-    // Gen-0 txstat.body must now be the 32 B bare header.
+    // Gen-0 txstat.body must now be the 24 B reclaimed stub.
     let gen0_after = std::fs::metadata(TxStat::body_path(dir.path()))
         .expect("meta after")
         .len();
-    assert_eq!(gen0_after, TXSTAT_BODY_HEADER);
+    assert_eq!(gen0_after, RECLAIMED_STUB_LEN as u64);
     assert!(
         rep.compressed_bytes_written < raw_before / 2,
         "expected strong txstat compression: comp={} raw_before={raw_before}",
@@ -872,7 +872,7 @@ fn txstat_overlapping_lazy_stamp_not_lost_on_tail_swap() {
         std::fs::metadata(TxStat::body_path(dir.path()))
             .expect("gen0 meta")
             .len(),
-        TXSTAT_BODY_HEADER
+        RECLAIMED_STUB_LEN as u64
     );
 
     // Every stamped hot row must have survived every tail swap in RAM and on disk!
@@ -1314,15 +1314,15 @@ fn reopen_reclaims_leftover_populated_gen0_body_when_tail_gen_gt_0() {
     in_bytes.resize(4096, 0xCD);
     std::fs::write(&input_gen0, &in_bytes).expect("pad input gen0");
 
-    // Reopen must automatically shrink both leftover gen-0 bodies back to bare headers.
+    // Reopen must automatically shrink both leftover gen-0 bodies back to reclaimed stubs.
     let reopened = Store::open_tiny(dir.path()).expect("reopen reclaims gen0");
     assert_eq!(
         std::fs::metadata(&txstat_gen0).expect("ts meta").len(),
-        TXSTAT_BODY_HEADER
+        RECLAIMED_STUB_LEN as u64
     );
     assert_eq!(
         std::fs::metadata(&input_gen0).expect("in meta").len(),
-        FILE_HEADER_LEN as u64
+        RECLAIMED_STUB_LEN as u64
     );
     for &(fk, ref exp_e, exp_s) in truth.iter().step_by(29) {
         assert_eq!(
@@ -1420,13 +1420,15 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
         assert_loc_off_unchanged(&loc_path, &off_path, &loc_bytes_before, &off_bytes_before);
     }
 
-    // Case 3 (absent cold dir with durable named prefix): moving input.cold aside
-    // leaves bare gen-0 input.body; open_through(Some(1_500)) must refuse without
-    // modifying persisted header lengths or bytes in input.loc / input.off.
+    // Case 3 (absent cold dir): moving input.cold aside leaves the reclaimed gen-0
+    // stub; BOTH open_through(Some(1_500)) AND standalone Input::open must refuse
+    // without modifying input.loc / input.off, and restoring input.cold recovers cleanly.
     std::fs::rename(&cold_dir, &cold_bak).expect("move input.cold aside");
-    let absent_res = Input::open_through(dir.path(), Some(1_500));
+    let absent_named = Input::open_through(dir.path(), Some(1_500));
+    let absent_standalone = Input::open(dir.path());
     std::fs::rename(&cold_bak, &cold_dir).expect("restore moved input.cold");
-    assert!(matches!(absent_res, Err(StoreError::Corrupt(_))));
+    assert!(matches!(absent_named, Err(StoreError::Corrupt(_))));
+    assert!(matches!(absent_standalone, Err(StoreError::Corrupt(_))));
     assert_loc_off_unchanged(&loc_path, &off_path, &loc_bytes_before, &off_bytes_before);
 
     // Case 4 (Unix non-root): chmod 0o000 on input.cold yields EACCES on lookup.
@@ -1612,11 +1614,11 @@ fn reopen_syncs_manifest_dir_and_validates_tail_before_reclaiming_gen0() {
     let ts_ok = TxStat::open(dir.path()).expect("reopen txstat");
     assert_eq!(
         std::fs::metadata(&in_gen0).expect("in meta").len(),
-        FILE_HEADER_LEN as u64
+        RECLAIMED_STUB_LEN as u64
     );
     assert_eq!(
         std::fs::metadata(&ts_gen0).expect("ts meta").len(),
-        TXSTAT_BODY_HEADER
+        RECLAIMED_STUB_LEN as u64
     );
     assert_eq!(
         in_ok.edges(Fk(600)).expect("in 600"),
@@ -1995,14 +1997,15 @@ fn short_input_off_checkpoint_refuses_without_destroying_cold_segments() {
         off_before_short_loc,
         "input.off must not be shortened on refusal"
     );
-    // Restoring ONLY input.loc recovers all 2,000 committed rows cleanly!
+    // Restoring ONLY input.loc recovers every single committed row cleanly!
     std::fs::write(&loc_path, &loc_before).expect("restore input.loc");
     let recovered =
         Input::open_through(dir.path(), Some(2_000)).expect("recover after loc restore");
     assert_eq!(recovered.count(), 2_000);
+    let expected_all: Vec<Option<Vec<InputEdge>>> = rows.into_iter().map(Some).collect();
     assert_eq!(
-        recovered.edges(Fk(2_000)).expect("fk 2000"),
-        Some(rows[1_999].clone())
+        recovered.edges_span(1, 2_000).expect("edges_span 1..=2000"),
+        expected_all
     );
 }
 

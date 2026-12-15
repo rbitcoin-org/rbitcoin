@@ -156,7 +156,7 @@ During IBD, append-only tables (`txout.body`, `seqsigwit.body`, `txid.body`, `in
 
 ## Cold-segment compaction
 
-Once tip follow is active and any side-index catch-up (`rbtc-idx-wb`) has finished, a background worker (`rbtc-cold-cmp`) compacts buried `txstat.body` and `input.body` history (>10,000 blocks below the tip) into immutable 64 KiB zstd-framed cold segments under `txstat.cold/` and `input.cold/` (next to those files on `--datadir-cold` when split), rolls the active uncompacted tail to `tail.<gen:06>.body`, and replaces the legacy gen-0 body with its bare header. IBD and tip-follow appends stay raw; enabling `--block-filter-index` or `--sp-tweaks` later reads compacted cold segments seamlessly.
+Once tip follow is active and any side-index catch-up (`rbtc-idx-wb`) has finished, a background worker (`rbtc-cold-cmp`) compacts buried `txstat.body` and `input.body` history (>10,000 blocks below the tip) into immutable 64 KiB zstd-framed cold segments under `txstat.cold/` and `input.cold/` (next to those files on `--datadir-cold` when split), rolls the active uncompacted tail to `tail.<gen:06>.body`, and replaces the legacy gen-0 body with a 24-byte `RCLM` reclaimed stub. IBD and tip-follow appends stay raw; enabling `--block-filter-index` or `--sp-tweaks` later reads compacted cold segments seamlessly.
 
 ## Schema upgrade
 

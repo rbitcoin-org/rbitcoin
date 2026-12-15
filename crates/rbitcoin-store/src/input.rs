@@ -6,14 +6,15 @@
 //! window after the first.
 
 use crate::cold_seg::{
-    encode_input_frame, ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed,
-    should_cut_segment, should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec,
-    ColdCompactReport, ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
+    encode_input_frame, encode_reclaimed_gen0_stub, ensure_manifest_initialized,
+    finalize_staged_tail, is_reclaimed_gen0_stub, reclaim_gen0_if_needed, should_cut_segment,
+    should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport,
+    ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
     COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::delta_loc::{checkpoint_prefix, loc_window, loc_within, LOC_WINDOW};
 use crate::error::StoreError;
-use crate::file::{encode_leading_header, GrowPolicy, TableFile, FILE_HEADER_LEN};
+use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
 use arc_swap::ArcSwap;
 use rbitcoin_primitives::{le_u64, DisjointBits, Fk, TableKind};
 use std::path::{Path, PathBuf};
@@ -83,8 +84,8 @@ impl InputEdge {
     }
 }
 
-fn input_bare_header() -> Vec<u8> {
-    encode_leading_header(TableKind::Input, FILE_HEADER_LEN as u64).to_vec()
+fn input_reclaimed_stub() -> Vec<u8> {
+    encode_reclaimed_gen0_stub(TableKind::Input)
 }
 
 /// Consistent snapshot of compacted cold segments and the active raw tail.
@@ -181,7 +182,12 @@ impl Input {
             None,
             DEFAULT_FRAME_CACHE_CAP,
         );
-        let tail = Arc::new(ColdTailFile::new(body, 0, body_path, input_bare_header()));
+        let tail = Arc::new(ColdTailFile::new(
+            body,
+            0,
+            body_path,
+            input_reclaimed_stub(),
+        ));
         Ok(Self {
             dir: dir.to_path_buf(),
             loc,
@@ -228,6 +234,11 @@ impl Input {
         let tail_first_fk = cold.manifest.tail_first_fk;
         let tail_raw_base_off = cold.manifest.tail_raw_base_off;
         let body = if tail_gen == 0 {
+            if is_reclaimed_gen0_stub(&body_path, TableKind::Input)? {
+                return Err(StoreError::Corrupt(
+                    "input.body was reclaimed into input.cold; catalog missing",
+                ));
+            }
             TableFile::open(&body_path, TableKind::Input)?
         } else {
             let tp = cold_dir.join(tail_file_name(tail_gen));
@@ -300,7 +311,7 @@ impl Input {
             body,
             tail_gen,
             body_path.clone(),
-            input_bare_header(),
+            input_reclaimed_stub(),
         ));
         let opened = Self {
             dir: dir.to_path_buf(),
@@ -336,15 +347,18 @@ impl Input {
         }
         if tail_gen > 0 {
             if durable < count {
-                let gen0_populated = match std::fs::metadata(&body_path) {
-                    Ok(m) => m.len() > FILE_HEADER_LEN as u64,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                let gen0_reclaimed = is_reclaimed_gen0_stub(&body_path, TableKind::Input)?;
+                let gen0_missing = match std::fs::symlink_metadata(&body_path) {
+                    Ok(_) => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                     Err(e) => return Err(StoreError::io(&body_path, e)),
                 };
-                if gen0_populated {
-                    return Err(StoreError::Corrupt(
-                        "invariant: input replacement tail shorter than locator",
-                    ));
+                if !gen0_reclaimed {
+                    if !gen0_missing {
+                        return Err(StoreError::Corrupt(
+                            "invariant: input replacement tail shorter than locator",
+                        ));
+                    }
                 }
             }
         }
@@ -352,7 +366,7 @@ impl Input {
         // validated: fsync `cold_dir` so the manifest rename is durable, then
         // sweep orphans and reclaim any leftover populated gen-0 body.
         opened.state.load().cold.sync_and_sweep_orphans()?;
-        reclaim_gen0_if_needed(&body_path, &input_bare_header(), tail_gen)?;
+        reclaim_gen0_if_needed(&body_path, &input_reclaimed_stub(), tail_gen)?;
         if durable < full {
             opened.truncate_to_count(durable)?;
         } else {
@@ -830,7 +844,7 @@ impl Input {
                 new_tail_file,
                 next_gen,
                 self.dir.join("input.body"),
-                input_bare_header(),
+                input_reclaimed_stub(),
             ));
             let old = self.state.swap(Arc::new(InputBodyState {
                 cold: next_cold,
@@ -1032,7 +1046,7 @@ impl Input {
                 new_tail_file,
                 next_gen,
                 self.dir.join("input.body"),
-                input_bare_header(),
+                input_reclaimed_stub(),
             ));
             let old = self.state.swap(Arc::new(InputBodyState {
                 cold: next_cold,

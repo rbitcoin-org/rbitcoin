@@ -1697,9 +1697,63 @@ impl Drop for ColdTailFile {
     }
 }
 
-/// If `tail_gen > 0` and the legacy gen-0 file still holds payload past its
-/// bare header (e.g. crash right after manifest publish), replace it atomically
-/// with the bare header stub.
+/// Fixed 24-byte stub written over a reclaimed gen-0 `*.body` file once
+/// `tail_gen > 0` takes over under `<stem>.cold/`.
+///
+/// Layout: `b"RCLM"` (4 B) + `SCHEMA_VERSION` (u16 LE) + `TableKind` (u16 LE)
+/// + `0u64` (8 B) + `b"CLDRCLM1"` (8 B).
+///
+/// Because it uses distinct magic `b"RCLM"` (never `STORE_MAGIC = b"RBTC"`),
+/// it cannot collide with any live `TableFile` or truncated payload, causes
+/// missing-`meta` payload checks to fail closed, and lets `open_through` refuse
+/// a missing `<stem>.cold/` catalog before mutating locators or zero-extending.
+pub const RECLAIMED_STUB_LEN: usize = 24;
+const RECLAIMED_STUB_MAGIC: &[u8; 4] = b"RCLM";
+const RECLAIMED_STUB_TAIL: &[u8; 8] = b"CLDRCLM1";
+
+pub fn encode_reclaimed_gen0_stub(kind: TableKind) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(RECLAIMED_STUB_LEN);
+    buf.extend_from_slice(RECLAIMED_STUB_MAGIC);
+    buf.extend_from_slice(&SCHEMA_VERSION.to_le_bytes());
+    buf.extend_from_slice(&kind.as_u16().to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    buf.extend_from_slice(RECLAIMED_STUB_TAIL);
+    buf
+}
+
+pub fn is_reclaimed_gen0_stub(path: &Path, expected_kind: TableKind) -> Result<bool, StoreError> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(StoreError::io(path, e)),
+    };
+    let file_len = file.metadata().map_err(|e| StoreError::io(path, e))?.len();
+    if file_len != RECLAIMED_STUB_LEN as u64 {
+        return Ok(false);
+    }
+    let mut buf = [0u8; RECLAIMED_STUB_LEN];
+    let mut read = 0usize;
+    while read < buf.len() {
+        match std::io::Read::read(&mut file, &mut buf[read..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(StoreError::io(path, e)),
+        }
+    }
+    if &buf[0..4] != RECLAIMED_STUB_MAGIC {
+        return Ok(false);
+    }
+    if &buf[16..24] != RECLAIMED_STUB_TAIL {
+        return Ok(false);
+    }
+    let kind = u16::from_le_bytes([buf[6], buf[7]]);
+    Ok(kind == expected_kind.as_u16())
+}
+
+/// If `tail_gen > 0` and the legacy gen-0 file still holds payload (or lacks
+/// the reclaimed stub marker, e.g. crash right after manifest publish), replace
+/// it atomically with `bare_header`.
 pub fn reclaim_gen0_if_needed(
     gen0_path: &Path,
     bare_header: &[u8],

@@ -62,7 +62,7 @@ transaction.
   Open verifies every referenced segment's header, frame index SHA-256
   trailer, and length; sweeps unreferenced `.tmp`, `seg.*.zst`, and superseded
   `tail.*.body` files; replaces any leftover populated gen-0 body once
-  `tail_gen > 0` with its bare header; and refuses a cold directory that holds
+  `tail_gen > 0` with a 24-byte `RCLM` reclaimed stub; and refuses a cold directory that holds
   committed segment/tail files without a `manifest`.
 - `confirmed[]` has no null slot below the tip open keeps: the lower of the
   tip and the sealed tip, less a trailing null run. A binary without the
