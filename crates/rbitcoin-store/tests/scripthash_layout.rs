@@ -182,3 +182,24 @@ fn pack8_overflow_bounds() {
         Err(StoreError::Corrupt(_))
     ));
 }
+
+/// Every free-head word fits in the alloc prefix. Multiplying the cursor by 8
+/// stops after two words.
+#[test]
+fn alloc_prefix_stores_every_free_head() {
+    use rbitcoin_store::scripthash::unlink::{fill_alloc_prefix, UNDO_AT};
+    use rbitcoin_store::scripthash::AllocState;
+    let mut state = AllocState {
+        live_count: 1,
+        bump: 2,
+        free_head: [0; SH_MAX_CLASS as usize + 1],
+    };
+    for (i, word) in state.free_head.iter_mut().enumerate() {
+        *word = 1_000 + i as u64;
+    }
+    let mut buf = vec![0u8; UNDO_AT];
+    fill_alloc_prefix(&mut buf, &state);
+    let last = 24 + (state.free_head.len() - 1) * 8;
+    let got = u64::from_le_bytes(buf[last..last + 8].try_into().unwrap());
+    assert_eq!(got, 1_000 + state.free_head.len() as u64 - 1);
+}
