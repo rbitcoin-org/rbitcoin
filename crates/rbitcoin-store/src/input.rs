@@ -9,7 +9,7 @@ use crate::cold_seg::{
     copy_migration_tail, default_seg_target_raw_bytes, encode_input_row_into,
     encode_reclaimed_gen0_stub, ensure_manifest_initialized, needs_gen0_reclaim,
     open_stem_tail_body, reclaim_gen0_if_needed, ColdCodec, ColdSeg, ColdSegment, ColdStore,
-    ColdTailFile, PendingSeal, RetireCallback, SealOutcome, SealedRawBatch,
+    ColdTailFile, PendingSeal, RetireCallback, RollTailOutcome, SealOutcome, SealedRawBatch,
     COLD_FRAME_TARGET_BYTES, COLD_SEAL_RETRY_BACKOFF, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::delta_loc::{checkpoint_prefix, loc_window, LOC_WINDOW};
@@ -118,9 +118,11 @@ pub struct Input {
     seg_target_raw_bytes: AtomicU64,
     defer_trim: AtomicBool,
     min_roll_fk: AtomicU64,
+    has_unsealed_raw: AtomicBool,
     seal_ready: Arc<AtomicBool>,
-    pending_seal: Mutex<Option<PendingSeal>>,
+    pending_seal: Mutex<Option<PendingSeal<SealedRawBatch>>>,
     seal_backoff_until: Mutex<Option<Instant>>,
+    roll_backoff_until: Mutex<Option<Instant>>,
     #[cfg(debug_assertions)]
     seal_spawn_count: AtomicU64,
     on_reclaim: Mutex<RetireCallback>,
@@ -730,9 +732,11 @@ impl Input {
             seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
             defer_trim: AtomicBool::new(false),
             min_roll_fk: AtomicU64::new(0),
+            has_unsealed_raw: AtomicBool::new(false),
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
             seal_backoff_until: Mutex::new(None),
+            roll_backoff_until: Mutex::new(None),
             #[cfg(debug_assertions)]
             seal_spawn_count: AtomicU64::new(0),
             on_reclaim: Mutex::new(None),
@@ -779,6 +783,7 @@ impl Input {
         }
         let (body_state, virtual_body_end) =
             Self::open_cold_and_tail(dir, &loc, &checkpoints, count)?;
+        let has_raw = body_state.cold.unsealed_raw_count() > 0;
         let opened = Self {
             loc,
             off,
@@ -790,9 +795,11 @@ impl Input {
             seg_target_raw_bytes: AtomicU64::new(default_seg_target_raw_bytes()),
             defer_trim: AtomicBool::new(defer_tail_trim),
             min_roll_fk: AtomicU64::new(0),
+            has_unsealed_raw: AtomicBool::new(has_raw),
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
             seal_backoff_until: Mutex::new(None),
+            roll_backoff_until: Mutex::new(None),
             #[cfg(debug_assertions)]
             seal_spawn_count: AtomicU64::new(0),
             on_reclaim: Mutex::new(None),
@@ -954,10 +961,11 @@ impl Input {
                 ColdSeg::Sealed(_) => None,
             });
             let Some((seg_id, first_fk, last_fk, start_off, raw_tail)) = raw_job else {
+                self.has_unsealed_raw.store(false, Ordering::Release);
                 return Ok(());
             };
             let end_off = raw_segment_expected_end(start_off, raw_tail.file())?;
-            let batch = seal_input_chunks_from_file(
+            let batch = match seal_input_chunks_from_file(
                 &st.cold.cold_dir,
                 self.loc.path(),
                 self.off.path(),
@@ -969,10 +977,30 @@ impl Input {
                 raw_tail.file(),
                 FILE_HEADER_LEN as u64,
                 self.seg_target_raw_bytes.load(Ordering::Relaxed),
-            )?;
+            ) {
+                Ok(b) => b,
+                Err(e @ StoreError::Io { .. }) => {
+                    // Validated Raw segments remain readable; keep them Raw on
+                    // open-time capacity/IO errors so the store can still open
+                    // and retry compression once space is available.
+                    *self
+                        .seal_backoff_until
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
+                    self.has_unsealed_raw.store(true, Ordering::Release);
+                    rbitcoin_log::warn!(
+                        "cold_seg: input open recovery seal deferred (segment stays Raw for retry): {e}"
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             let (next_cold, _, _) =
                 st.cold
                     .publish_sealed_raw(batch, allow_gen0_retire, self.reclaim_cb())?;
+            self.has_unsealed_raw
+                .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
             self.state.store(Arc::new(InputBodyState {
                 cold: next_cold,
                 tail: Arc::clone(&st.tail),
@@ -1055,13 +1083,52 @@ impl Input {
         }
     }
 
+    fn in_seal_backoff(&self) -> bool {
+        self.seal_backoff_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn in_roll_backoff(&self) -> bool {
+        self.roll_backoff_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(crate) fn can_retry_unsealed_raw(&self) -> bool {
+        self.has_unsealed_raw.load(Ordering::Acquire)
+            && !self.has_pending_seal()
+            && !self.in_seal_backoff()
+    }
+
+    pub(crate) fn needs_runtime_roll(&self) -> bool {
+        self.needs_roll() && !self.in_roll_backoff()
+    }
+
     pub(crate) fn needs_cold_work(&self) -> bool {
-        self.seal_ready.load(Ordering::Acquire) || self.needs_roll()
+        self.seal_ready.load(Ordering::Acquire)
+            || self.needs_runtime_roll()
+            || self.can_retry_unsealed_raw()
     }
 
     pub(crate) fn needs_roll(&self) -> bool {
         self.count() >= self.min_roll_fk.load(Ordering::Acquire)
             && self.tail_payload_bytes() >= self.seg_target_raw_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn clear_seal_backoff_for_test(&self) {
+        *self
+            .seal_backoff_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .roll_backoff_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn unsealed_raw_count(&self) -> usize {
@@ -1191,6 +1258,8 @@ impl Input {
                 .ok_or(StoreError::Corrupt("input seal batch already published"))?;
             let st = self.state.load();
             let (next_cold, _, _) = st.cold.publish_sealed_raw(b, true, self.reclaim_cb())?;
+            self.has_unsealed_raw
+                .store(next_cold.unsealed_raw_count() > 0, Ordering::Release);
             self.state.store(Arc::new(InputBodyState {
                 cold: next_cold,
                 tail: Arc::clone(&st.tail),
@@ -1332,7 +1401,7 @@ impl Input {
                 "input locator/checkpoint mismatch during seal",
             )?;
         }
-        let (next_cold, next_tail, seg_id) = st.cold.roll_tail_to_raw(
+        let (next_cold, next_tail, seg_id) = match st.cold.roll_tail_to_raw(
             Arc::clone(&old_tail),
             old_first,
             old_raw_base,
@@ -1340,7 +1409,25 @@ impl Input {
             new_raw_base,
             FILE_HEADER_LEN as u64,
             Self::body_path(&self.dir),
-        )?;
+        )? {
+            RollTailOutcome::Rolled { cold, tail, seg_id } => (cold, tail, seg_id),
+            RollTailOutcome::Deferred(e) => {
+                *self
+                    .roll_backoff_until
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + COLD_SEAL_RETRY_BACKOFF);
+                rbitcoin_log::warn!(
+                    "cold_seg: input tail roll deferred before publish (active tail intact): {e}"
+                );
+                return Ok(None);
+            }
+        };
+        *self
+            .roll_backoff_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.has_unsealed_raw.store(true, Ordering::Release);
         let cold_dir = next_cold.cold_dir.clone();
         self.state.store(Arc::new(InputBodyState {
             cold: next_cold,
@@ -1658,10 +1745,7 @@ impl Input {
 
     /// Parent edges in vin order. `None` when unstamped.
     pub fn edges(&self, fk: Fk) -> Result<Option<Vec<InputEdge>>, StoreError> {
-        let Some(n) = self.n_in(fk)? else {
-            return Ok(None);
-        };
-        let id = fk.get().ok_or(StoreError::InvalidFk)?;
+        let id = self.checked_id(fk)?;
         let st = self.state.load();
         if id < st.tail_first_fk {
             let seg = st
@@ -1679,21 +1763,29 @@ impl Input {
                 ColdSeg::Raw {
                     raw_base_off, tail, ..
                 } => {
+                    let n = self.read_n_in(id)?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
                     let abs = self.body_abs(id)?;
                     let phys = FILE_HEADER_LEN as u64
                         + abs
                             .checked_sub(*raw_base_off)
                             .ok_or(StoreError::Corrupt("input raw offset underflow"))?;
-                    return Self::read_raw_edges_at(tail.file(), phys, n as usize);
+                    return Self::read_raw_edges_at(tail.file(), phys, usize::from(n));
                 }
             }
+        }
+        let n = self.read_n_in(id)?;
+        if n == 0 {
+            return Ok(None);
         }
         let abs = self.body_abs(id)?;
         let phys = FILE_HEADER_LEN as u64
             + abs
                 .checked_sub(st.tail_raw_base_off)
                 .ok_or(StoreError::Corrupt("input tail offset underflow"))?;
-        Self::read_raw_edges_at(st.tail.file(), phys, n as usize)
+        Self::read_raw_edges_at(st.tail.file(), phys, usize::from(n))
     }
 
     fn read_raw_edges_at(

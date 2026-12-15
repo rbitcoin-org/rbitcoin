@@ -8,23 +8,16 @@ use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::index_build_uring::{read_index_window, read_window, IndexHeight, Reader};
 use rbitcoin_store::input::{Input, InputEdge};
 use rbitcoin_store::store::{check_meta, Store, StoreLayout};
+use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::tx_table::{InputParent, InputRecord, OutputRecord, TxRecord};
 use rbitcoin_store::txstat::{TxStat, TxStatRow, TXSTAT_BODY_HEADER};
 use rbitcoin_store::ClassCWrite;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-fn tmp_dir(tag: &str) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-cold-compact-{tag}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn tmp_dir(tag: &str) -> TempDir {
+    TempDir::labeled(&format!("cold-compact-{tag}")).unwrap()
 }
 
 fn make_tx(i: u64, parent: Option<Fk>) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
@@ -379,10 +372,9 @@ fn schema_31_to_32_startup_migration_and_crash_restart() {
 
     // 2. Interrupted migration followed by a schema-31 binary appending new blocks
     //    to gen-0: stale *.cold/ is discarded and rebuilt from authoritative gen-0.
-    let stale_tx_cold = tmp_dir("stale-tx-cold");
-    let stale_in_cold = tmp_dir("stale-in-cold");
-    std::fs::remove_dir_all(&stale_tx_cold).unwrap();
-    std::fs::remove_dir_all(&stale_in_cold).unwrap();
+    let stale_stash = tmp_dir("stale-stash");
+    let stale_tx_cold = stale_stash.join("txstat.cold");
+    let stale_in_cold = stale_stash.join("input.cold");
     std::fs::rename(TxStat::cold_dir(&dir), &stale_tx_cold).unwrap();
     std::fs::rename(Input::cold_dir(&dir), &stale_in_cold).unwrap();
     std::fs::write(TxStat::body_path(&dir), &orig_txstat_body).unwrap();
@@ -621,7 +613,7 @@ fn manifest_dir_sync_eio_latches_class_a() {
 fn split_datadir_cold_and_missing_meta_wipe_guard() {
     let hot = tmp_dir("split-hot");
     let cold = tmp_dir("split-cold");
-    let layout = StoreLayout::tiny(hot.clone()).with_cold_dir(cold.clone());
+    let layout = StoreLayout::tiny(hot.to_path_buf()).with_cold_dir(cold.to_path_buf());
     {
         let s = Store::create_layout(layout.clone()).unwrap();
         s.txs.txstat.set_cold_seg_target_bytes(1024);
@@ -1888,5 +1880,235 @@ fn corrupt_cold_open_refusals_non_destructive() {
     assert!(ok.txs.txstat.cold_end() > 0);
     assert!(ok.txs.input.cold_end() > 0);
     drop(ok);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn raw_catalog_reopens_on_compression_io_error_and_sub_threshold_append_retries() {
+    // 1. Open-time recovery compression IO error (e.g. ENOSPC / read-only cold
+    //    dir preventing seg.*.zst.tmp creation) must keep a validated Raw
+    //    catalog open and readable, and
+    // 2. Once backoff clears, a tiny sub-threshold append retries the failed
+    //    seal without waiting for the next full tail.
+    let dir = tmp_dir("raw-reopen-retry");
+    let tx_cold = TxStat::cold_dir(&dir);
+    let in_cold = Input::cold_dir(&dir);
+    let tx_blocker = tx_cold.join(format!("{}.tmp", seg_file_name(1)));
+    let in_blocker = in_cold.join(format!("{}.tmp", seg_file_name(1)));
+    let (mut exp_stats, mut exp_edges);
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        s.txs.txstat.set_cold_seg_target_bytes(512);
+        s.txs.input.set_cold_seg_target_bytes(1024);
+        std::fs::create_dir_all(&tx_blocker).unwrap();
+        std::fs::create_dir_all(&in_blocker).unwrap();
+        let (_, st, ed) = append_blocks(&s, 3, 25);
+        exp_stats = st;
+        exp_edges = ed;
+        s.txs.flush().unwrap();
+        s.txs.sync_class_a_data().unwrap();
+        // Both stems rolled seg 1 to Raw and failed background compression.
+        assert_eq!(manifest_raw_count(&tx_cold, TableKind::TxStat).1, 1);
+        assert_eq!(manifest_raw_count(&in_cold, TableKind::Input).1, 1);
+    }
+    // Remove directory blockers so sweep_orphans succeeds cleanly.
+    std::fs::remove_dir_all(&tx_blocker).unwrap();
+    std::fs::remove_dir_all(&in_blocker).unwrap();
+
+    // On Unix, mark both cold dirs read-only (0o555) so creating seg.*.zst.tmp
+    // fails with IO error during open recovery compression while existing
+    // manifest + tail files remain openable and readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestoreWritable(Vec<std::path::PathBuf>);
+        impl Drop for RestoreWritable {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        let _restore = RestoreWritable(vec![tx_cold.clone(), in_cold.clone()]);
+        std::fs::set_permissions(&tx_cold, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&in_cold, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let reopened = Store::open_tiny(&dir).unwrap();
+        let n = exp_stats.len() as u64;
+        assert_eq!(
+            reopened.txs.txstat.get_range(1, n, None).unwrap(),
+            exp_stats.iter().copied().map(Some).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            reopened.txs.input.edges_span(1, n).unwrap(),
+            exp_edges.iter().cloned().map(Some).collect::<Vec<_>>()
+        );
+        assert_eq!(manifest_raw_count(&tx_cold, TableKind::TxStat).1, 1);
+        assert_eq!(manifest_raw_count(&in_cold, TableKind::Input).1, 1);
+        drop(reopened);
+        drop(_restore);
+    }
+
+    // Sub-threshold append retry (all platforms): block seg 1, open cleanly on
+    // Unix or create a fresh Raw segment via runtime roll, then remove blockers
+    // and verify a tiny 1-tx append retries and seals even with huge roll target.
+    let s2 = Store::open_tiny(&dir).unwrap();
+    let tx_b2 = tx_cold.join(format!("{}.tmp", seg_file_name(2)));
+    let in_b2 = in_cold.join(format!("{}.tmp", seg_file_name(2)));
+    std::fs::create_dir_all(&tx_b2).unwrap();
+    std::fs::create_dir_all(&in_b2).unwrap();
+    s2.txs.txstat.set_cold_seg_target_bytes(512);
+    s2.txs.input.set_cold_seg_target_bytes(1024);
+    let (_, st_r, ed_r) = append_blocks(&s2, 3, 25);
+    exp_stats.extend(st_r);
+    exp_edges.extend(ed_r);
+    s2.txs.flush().unwrap();
+    assert_eq!(manifest_raw_count(&tx_cold, TableKind::TxStat).1, 1);
+    assert_eq!(manifest_raw_count(&in_cold, TableKind::Input).1, 1);
+
+    std::fs::remove_dir_all(&tx_b2).unwrap();
+    std::fs::remove_dir_all(&in_b2).unwrap();
+    s2.txs.txstat.set_cold_seg_target_bytes(1024 * 1024);
+    s2.txs.input.set_cold_seg_target_bytes(1024 * 1024);
+    #[cfg(debug_assertions)]
+    {
+        s2.txs.txstat.clear_seal_backoff_for_test();
+        s2.txs.input.clear_seal_backoff_for_test();
+    }
+    let (_, st2, ed2) = append_blocks(&s2, 1, 1);
+    exp_stats.extend(st2);
+    exp_edges.extend(ed2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while manifest_raw_count(&tx_cold, TableKind::TxStat).1 > 0
+        || manifest_raw_count(&in_cold, TableKind::Input).1 > 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sub-threshold append did not retry and publish Raw segment"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let (_, st_n, ed_n) = append_blocks(&s2, 1, 1);
+        exp_stats.extend(st_n);
+        exp_edges.extend(ed_n);
+    }
+    assert!(tx_cold.join(seg_file_name(2)).is_file());
+    assert!(in_cold.join(seg_file_name(2)).is_file());
+    s2.flush_for_shutdown(true).unwrap();
+    drop(s2);
+    let verified = Store::open_tiny(&dir).unwrap();
+    let total = exp_stats.len() as u64;
+    assert_eq!(
+        verified.txs.txstat.get_range(1, total, None).unwrap(),
+        exp_stats.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        verified.txs.input.edges_span(1, total).unwrap(),
+        exp_edges.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    drop(verified);
+}
+
+#[test]
+fn deferred_pre_publish_roll_does_not_fail_or_latch_settled_append() {
+    let dir = tmp_dir("deferred-roll");
+    let tx_tail_blocker = TxStat::cold_dir(&dir).join(tail_file_name(1));
+    let in_tail_blocker = Input::cold_dir(&dir).join(tail_file_name(1));
+    let (mut exp_stats, mut exp_edges);
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        s.txs.txstat.set_cold_seg_target_bytes(512);
+        s.txs.input.set_cold_seg_target_bytes(512);
+        // Block creation of tail.000001.body so pre-publish roll fails with IO error.
+        std::fs::create_dir_all(&tx_tail_blocker).unwrap();
+        std::fs::create_dir_all(&in_tail_blocker).unwrap();
+        // Append crosses the 512 B target: roll must defer without failing the
+        // settled append or latching Class A.
+        let (_, st1, ed1) = append_blocks(&s, 4, 25);
+        exp_stats = st1;
+        exp_edges = ed1;
+        // Subsequent append must still succeed (Class A is not latched).
+        let (_, st2, ed2) = append_blocks(&s, 2, 10);
+        exp_stats.extend(st2);
+        exp_edges.extend(ed2);
+        assert_eq!(s.txs.txstat.tail_gen(), 0);
+        assert_eq!(s.txs.input.tail_gen(), 0);
+
+        // Remove blockers, clear roll backoff, and confirm the next append rolls
+        // and seals cleanly.
+        std::fs::remove_dir_all(&tx_tail_blocker).unwrap();
+        std::fs::remove_dir_all(&in_tail_blocker).unwrap();
+        #[cfg(debug_assertions)]
+        {
+            s.txs.txstat.clear_seal_backoff_for_test();
+            s.txs.input.clear_seal_backoff_for_test();
+        }
+        let (_, st3, ed3) = append_blocks(&s, 1, 5);
+        exp_stats.extend(st3);
+        exp_edges.extend(ed3);
+        s.flush_for_shutdown(true).unwrap();
+        assert!(s.txs.txstat.cold_end() > 0);
+        assert!(s.txs.input.cold_end() > 0);
+    }
+    let reopened = Store::open_tiny(&dir).unwrap();
+    let total = exp_stats.len() as u64;
+    assert_eq!(
+        reopened.txs.txstat.get_range(1, total, None).unwrap(),
+        exp_stats.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reopened.txs.input.edges_span(1, total).unwrap(),
+        exp_edges.into_iter().map(Some).collect::<Vec<_>>()
+    );
+    drop(reopened);
+}
+
+#[test]
+fn sealed_input_edges_and_write_block_rows_fk_zero_invariants() {
+    use rbitcoin_store::file::TableFile;
+
+    let dir = tmp_dir("sealed-edges-fk0");
+    let exp_edges;
+    {
+        let s = Store::create_tiny(&dir).unwrap();
+        s.txs.txstat.set_cold_seg_target_bytes(512);
+        s.txs.input.set_cold_seg_target_bytes(512);
+        let (_, _, ed) = append_blocks(&s, 4, 30);
+        exp_edges = ed;
+        // Thread 9: write_block_rows with first_fk == 0 and non-empty rows must
+        // preserve InvalidFk rather than returning Corrupt.
+        let row = TxStatRow {
+            fee_sat: 1000,
+            base: 200,
+            wit_extra: 0,
+        };
+        assert!(matches!(
+            s.txs.txstat.write_block_rows(Fk(1), 0, &[row]),
+            Err(StoreError::InvalidFk)
+        ));
+        s.flush_for_shutdown(true).unwrap();
+        assert!(s.txs.input.cold_end() >= 2);
+    }
+    // Thread 6: a zero-sum locator change (2,2 -> 0,4) inside a sealed segment
+    // preserves tail_raw_base_off; both `edges(Fk(2))` and `edges_span(2, 2)`
+    // must return the sealed frame's edges consistently.
+    {
+        let loc_tf = TableFile::open(dir.join("input.loc"), TableKind::InputLoc).unwrap();
+        loc_tf
+            .write_at(FILE_HEADER_LEN as u64 + 2, &0u16.to_le_bytes())
+            .unwrap();
+        loc_tf
+            .write_at(FILE_HEADER_LEN as u64 + 4, &4u16.to_le_bytes())
+            .unwrap();
+        loc_tf.flush().unwrap();
+    }
+    let input = Input::open(&dir).unwrap();
+    assert_eq!(
+        input.edges(Fk(2)).unwrap(),
+        Some(exp_edges[1].clone()),
+        "edges(fk) must read sealed rows from the sealed frame before locator-zero short-circuit"
+    );
+    assert_eq!(
+        input.edges_span(2, 2).unwrap(),
+        vec![Some(exp_edges[1].clone())]
+    );
+    drop(input);
 }

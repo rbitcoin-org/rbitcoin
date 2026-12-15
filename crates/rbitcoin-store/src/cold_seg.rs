@@ -1092,27 +1092,50 @@ pub(crate) struct SealedRawBatch {
     pub extras: Vec<StagedColdSegment>,
 }
 
+struct ReadyGuard(Arc<AtomicBool>);
+
+impl Drop for ReadyGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Outcome of [`ColdStore::roll_tail_to_raw`].
+pub(crate) enum RollTailOutcome {
+    Rolled {
+        cold: ColdStore,
+        tail: Arc<ColdTailFile>,
+        seg_id: u32,
+    },
+    /// Pre-publish IO failure (creating `cold_dir`, initializing an absent
+    /// gen-0 manifest, or creating the next empty tail file) left the existing
+    /// catalog and active tail untouched; caller retries later without latching
+    /// Class A or failing an already-settled append.
+    Deferred(StoreError),
+}
+
 /// Background zstd compression task for one frozen raw segment.
 ///
 /// Never mutates the manifest or `ArcSwap` directly; the foreground publishes
 /// `Raw -> Sealed` after joining, and `Drop` joins cleanly so no thread leaks.
-pub(crate) struct PendingSeal {
-    handle: Option<JoinHandle<Result<SealedRawBatch, StoreError>>>,
+#[doc(hidden)]
+pub struct PendingSeal<T> {
+    handle: Option<JoinHandle<Result<T, StoreError>>>,
 }
 
-impl PendingSeal {
-    pub(crate) fn spawn(
+impl<T: Send + 'static> PendingSeal<T> {
+    #[doc(hidden)]
+    pub fn spawn(
         name: &str,
         ready: Arc<AtomicBool>,
-        work: impl FnOnce() -> Result<SealedRawBatch, StoreError> + Send + 'static,
+        work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
     ) -> Result<Self, StoreError> {
         ready.store(false, Ordering::Release);
         let handle = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                let res = work();
-                ready.store(true, Ordering::Release);
-                res
+                let _guard = ReadyGuard(ready);
+                work()
             })
             .map_err(|e| StoreError::io(Path::new(name), e))?;
         Ok(Self {
@@ -1120,7 +1143,8 @@ impl PendingSeal {
         })
     }
 
-    pub(crate) fn join(&mut self) -> Result<SealedRawBatch, StoreError> {
+    #[doc(hidden)]
+    pub fn join(&mut self) -> Result<T, StoreError> {
         let Some(h) = self.handle.take() else {
             return Err(StoreError::Corrupt("cold seal handle already joined"));
         };
@@ -1129,7 +1153,7 @@ impl PendingSeal {
     }
 }
 
-impl Drop for PendingSeal {
+impl<T> Drop for PendingSeal<T> {
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -1312,9 +1336,14 @@ impl ColdStore {
         new_raw_base_off: u64,
         header_len: u64,
         gen0_path: PathBuf,
-    ) -> Result<(Self, Arc<ColdTailFile>, u32), StoreError> {
+    ) -> Result<RollTailOutcome, StoreError> {
         let kind = self.manifest.table_kind;
-        ensure_manifest_initialized(&self.cold_dir, &self.manifest)?;
+        if let Err(e) = ensure_manifest_initialized(&self.cold_dir, &self.manifest) {
+            if matches!(e, StoreError::Io { .. }) && !manifest_path(&self.cold_dir).exists() {
+                return Ok(RollTailOutcome::Deferred(e));
+            }
+            return Err(e);
+        }
         let seg_id = self.manifest.next_seg_id;
         let next_gen = self.manifest.next_tail_gen;
         let next_seg_id = seg_id
@@ -1329,7 +1358,14 @@ impl ColdStore {
             old_tail.tail_gen()
         };
         let new_tail_path = self.cold_dir.join(tail_file_name(next_gen));
-        let new_file = create_empty_tail_file(&new_tail_path, kind, header_len)?;
+        let new_file = match create_empty_tail_file(&new_tail_path, kind, header_len) {
+            Ok(f) => f,
+            Err(e @ StoreError::Io { .. }) => {
+                let _ = std::fs::remove_file(&new_tail_path);
+                return Ok(RollTailOutcome::Deferred(e));
+            }
+            Err(e) => return Err(e),
+        };
         let new_tail_first_fk = cur_count
             .checked_add(1)
             .ok_or(StoreError::Corrupt("cold tail_first_fk overflow"))?;
@@ -1361,11 +1397,11 @@ impl ColdStore {
             gen0_path,
             encode_reclaimed_gen0_stub(kind),
         ));
-        Ok((
-            self.with_updated(next_manifest, next_segs),
-            next_tail,
+        Ok(RollTailOutcome::Rolled {
+            cold: self.with_updated(next_manifest, next_segs),
+            tail: next_tail,
             seg_id,
-        ))
+        })
     }
 
     /// Flip a `Raw` segment entry to one or more `Sealed` entries in the

@@ -2,26 +2,19 @@ use rbitcoin_primitives::{Fk, TableKind, SCHEMA_VERSION};
 use rbitcoin_store::cold_seg::{
     cold_dir_has_payload, decode_input_frame, encode_input_frame, ensure_manifest_initialized,
     manifest_path, seg_file_name, tail_file_name, ColdCodec, ColdManifest, ColdSeg, ColdSegment,
-    ColdStore, ManifestSegEntry, RAW_GEN0_SENTINEL,
+    ColdStore, ManifestSegEntry, PendingSeal, RAW_GEN0_SENTINEL,
 };
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::index_build_uring::{run_on_session, ReadJob};
 use rbitcoin_store::input::{InputEdge, FK_LIMIT, VOUT_LIMIT};
 use rbitcoin_store::io_handle::IoHandle;
+use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::uring_session::UringSession;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-fn tmp_dir(tag: &str) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-cold-seg-{tag}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn tmp_dir(tag: &str) -> TempDir {
+    TempDir::labeled(&format!("cold-seg-{tag}")).unwrap()
 }
 
 #[test]
@@ -539,6 +532,26 @@ fn open_seg_file_for_session_two_sessions_smoke() {
         assert_eq!(dec.edges_for(1), Some(e1.as_slice()));
         assert_eq!(dec.edges_for(2), Some(e2.as_slice()));
     }
+}
 
-    let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn pending_seal_sets_ready_on_worker_panic() {
+    let ready = Arc::new(AtomicBool::new(false));
+    let mut seal = PendingSeal::<()>::spawn("test-panic-seal", Arc::clone(&ready), || {
+        panic!("simulated seal worker panic");
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ReadyGuard must set ready even when worker panics"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let err = seal.join().expect_err("panicked worker must fail join");
+    assert!(
+        err.to_string().contains("cold seal worker panicked"),
+        "unexpected join error: {err}"
+    );
 }

@@ -280,8 +280,15 @@ fn seqsigwit_input_count_from_payload(raw: &[u8]) -> Result<u16, StoreError> {
     let mut off = 0usize;
     let mut count = 0u32;
     while off < raw.len() && raw[off..].iter().any(|&b| b != 0) {
-        let (_, used) = InputRecord::decode_at(&raw[off..])?;
-        off += used;
+        let flags = raw[off];
+        off += 1;
+        packed::check_seqsigwit_flags(flags)?;
+        if let Some((create_fk, prev_index)) = packed::read_inline_prevout(raw, flags, &mut off)? {
+            if create_fk.is_null() && prev_index != u32::MAX {
+                return Err(StoreError::Corrupt("invariant: input parent sentinel"));
+            }
+        }
+        packed::skip_seq_script_witness(raw, flags, &mut off)?;
         count = count
             .checked_add(1)
             .ok_or(StoreError::Corrupt("seqsigwit input count overflow"))?;
@@ -4601,6 +4608,8 @@ impl TxTable {
             crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
         ) {
             let _ = self.txstat.retry_unsealed_raw_seal(false);
+        } else if self.txstat.can_retry_unsealed_raw() {
+            let _ = self.txstat.retry_unsealed_raw_seal(true);
         }
         if matches!(
             self.input
@@ -4608,9 +4617,11 @@ impl TxTable {
             crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
         ) {
             let _ = self.input.retry_unsealed_raw_seal(false);
+        } else if self.input.can_retry_unsealed_raw() {
+            let _ = self.input.retry_unsealed_raw_seal(true);
         }
-        let mut roll_txstat = self.txstat.needs_roll();
-        let mut roll_input = self.input.needs_roll();
+        let mut roll_txstat = self.txstat.needs_runtime_roll();
+        let mut roll_input = self.input.needs_runtime_roll();
         if !roll_txstat && !roll_input {
             return Ok(());
         }
