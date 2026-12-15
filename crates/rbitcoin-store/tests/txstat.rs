@@ -289,3 +289,39 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
     rbitcoin_store::io_handle::arm_fail_sync(t.body.io_handle(), 1);
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
 }
+
+/// `create_empty_then_extend_zeros` already enters the count updates. These
+/// cells are the pending-sync or, the truncate bound, the extend length, and
+/// the overflow key.
+#[test]
+fn txstat_neighborhood_splits_truncate_extend_and_append() {
+    let dir = TempDir::labeled("txstat-range").unwrap();
+    let t = TxStat::create(&dir).unwrap();
+    t.flush().unwrap();
+    t.put_header_blob(Fk(1), &[]).unwrap();
+    #[cfg(debug_assertions)]
+    assert!(t.pending_sync());
+    t.flush().unwrap();
+    #[cfg(debug_assertions)]
+    assert!(!t.pending_sync());
+    t.extend_or_truncate_to(4).unwrap();
+    #[cfg(debug_assertions)]
+    assert!(t.pending_sync());
+    drop(t);
+    let t = TxStat::open(&dir).unwrap();
+    assert_eq!(t.count(), 4);
+    assert!(t.truncate_to_count(4).is_ok());
+    assert!(t.truncate_to_count(5).is_err());
+    t.extend_or_truncate_to(1).unwrap();
+    assert_eq!(t.count(), 1);
+    let wide = TxStatRow {
+        fee_sat: u64::MAX,
+        base: 1,
+        wit_extra: 1,
+    };
+    let tails = t.append_batch(1, &[wide, wide]).unwrap();
+    assert_eq!(
+        tails.iter().map(|row| row.0).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+}
