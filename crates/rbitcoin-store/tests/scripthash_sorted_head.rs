@@ -240,3 +240,15 @@ fn read_idx_exact_header_with_zero_rows() {
     std::fs::write(&path, &hdr).unwrap();
     assert!(read_idx(&path).unwrap().is_empty());
 }
+
+/// Two-byte deltas fill a ver=1 page, then the next fk starts a new chunk.
+///
+/// The previous fk is `i - 1`. Reading the current fk makes the delta zero,
+/// and the first chunk then holds all 3000.
+#[test]
+fn chunk_ranges_two_byte_deltas_stop_at_the_ver1_page() {
+    use rbitcoin_store::scripthash_pages::sh_page_chunk_ranges;
+    let fks: Vec<Fk> = (0..3000).map(|i| Fk(2 + i * 128)).collect();
+    let chunks = sh_page_chunk_ranges(&fks).unwrap();
+    assert_eq!(chunks[0], (0, 2044));
+}
