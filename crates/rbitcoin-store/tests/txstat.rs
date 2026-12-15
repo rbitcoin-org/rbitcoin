@@ -286,6 +286,6 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
         t.get_cell(Fk(600)).unwrap(),
         pack_cell(&tiny(9, 9, 9)).unwrap().0
     );
-    rbitcoin_store::io_handle::arm_fail_sync(t.body.io_handle(), 1);
+    rbitcoin_store::io_handle::arm_fail_sync(t.active_body().file().io_handle(), 1);
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
 }

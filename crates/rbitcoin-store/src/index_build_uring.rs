@@ -19,7 +19,7 @@
 
 use crate::create_loc::CreateLocPair;
 use crate::error::StoreError;
-use crate::input::{decode_edges_span, EdgesPlan, InputEdge};
+use crate::input::{decode_edges_span, EdgesPlan, InputBodyState, InputEdge};
 use crate::io_handle::IoHandle;
 use crate::sp_tweaks_uring::LoadedTweakTx;
 use crate::tx_table::{
@@ -364,6 +364,8 @@ pub fn read_window(
     reader: &mut Reader<'_>,
 ) -> Result<IndexWindow, StoreError> {
     let want_txids = heights.iter().any(|h| h.tweaks);
+    let input_snap = table.input.snapshot();
+    let input_tail = input_snap.tail_file();
     let files = Files {
         body: (table.body.body_read_fd(), table.body.body_file_path()),
         seqsigwit: (
@@ -371,11 +373,18 @@ pub fn read_window(
             table.seqsigwit.body_file_path(),
         ),
         txid: (table.txids.body_read_fd(), table.txids.file_path()),
-        input_body: table.input.files().1,
+        input_body: (input_tail.read_fd(), input_tail.path()),
     };
     let locators = read_locators(table, heights, reader)?;
-    let (mut blocks, in_window) =
-        read_blocks(table, &files, heights, &locators, want_txids, reader)?;
+    let (mut blocks, in_window) = read_blocks(
+        table,
+        &files,
+        &input_snap,
+        heights,
+        &locators,
+        want_txids,
+        reader,
+    )?;
     let parent_fks = outside_parents(&blocks, &in_window);
     let (plocs, parent_txids) = read_witnesses_and_parent_locs(
         table,
@@ -432,7 +441,7 @@ pub fn read_locators(
     let sws_r = take_reads(&mut jobs, table.seqsigwit_loc.loc_file(), sws_plan.reads());
     let edge_r = take_reads(
         &mut jobs,
-        table.input.files().0,
+        table.input.loc_file(),
         edge_plans.iter_mut().map(|p| (p.loc_off, &mut p.loc)),
     );
     reader.run(&mut jobs)?;
@@ -452,9 +461,11 @@ pub fn read_locators(
 
 /// Stage 2: each block's `txout`, `input.body`, and (tweaks) `txid.body` spans.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn read_blocks(
     table: &TxTable,
     files: &Files<'_>,
+    input_snap: &InputBodyState,
     heights: &[IndexHeight],
     locators: &Locators,
     want_txids: bool,
@@ -463,6 +474,7 @@ pub fn read_blocks(
     let mut jobs = Vec::new();
     let mut spans = Vec::with_capacity(heights.len());
     let mut at = 0usize;
+    let cold_end = input_snap.cold.cold_end();
     for (h, plan) in heights.iter().zip(&locators.edge_plans) {
         let pairs = locators.locs[at..at + h.n as usize]
             .iter()
@@ -484,41 +496,52 @@ pub fn read_blocks(
         let span = hi
             .checked_sub(lo)
             .ok_or(StoreError::Corrupt("body span too large"))?;
-        spans.push((jobs.len(), lo, pairs));
+        let txout_job = jobs.len();
         // One compare against the body HWM. Not a fresh `published_meta` pair.
         require_body_hwm(table.body.body_logical_len(), hi)?;
         jobs.push(ReadJob::new(files.body, lo, span)?);
-        let (abs, len) = table.input.edges_body_read(plan)?;
-        jobs.push(ReadJob::new(files.input_body, abs, len)?);
-        if want_txids {
+        let input_job = if h.first.0 > cold_end {
+            let (global_abs, len) = table.input.edges_body_read(plan)?;
+            let file_off = input_snap.tail_file_off(global_abs)?;
+            let idx = jobs.len();
+            jobs.push(ReadJob::new(files.input_body, file_off, len)?);
+            Some(idx)
+        } else {
+            None
+        };
+        let txid_job = if want_txids {
             let off = TxidBody::entry_offset(h.first.0)?;
+            let idx = jobs.len();
             jobs.push(ReadJob::new(
                 files.txid,
                 off,
                 u64::from(h.n) * TXID_ENTRY_LEN,
             )?);
-        }
+            Some(idx)
+        } else {
+            None
+        };
+        spans.push((txout_job, input_job, txid_job, lo, pairs));
     }
     reader.run(&mut jobs)?;
     let mut blocks = Vec::with_capacity(heights.len());
     let mut in_window = U64Map::default();
-    for (bi, ((h, plan), (j, lo, pairs))) in heights
+    for (bi, ((h, plan), (txout_j, input_j, txid_j, lo, pairs))) in heights
         .iter()
         .zip(&locators.edge_plans)
         .zip(spans)
         .enumerate()
     {
-        let txids = want_txids.then(|| jobs[j + 2].buf.as_slice());
-        let block = decode_block(
-            table,
-            h,
-            plan,
-            &jobs[j].buf,
-            lo,
-            &pairs,
-            &jobs[j + 1].buf,
-            txids,
-        )?;
+        let raw_edges = match input_j {
+            Some(j) => decode_edges_span(plan, &jobs[j].buf)?,
+            None => table.input.edges_span_with_snap(
+                input_snap,
+                h.first.0,
+                h.first.0 + u64::from(h.n) - 1,
+            )?,
+        };
+        let txids = txid_j.map(|j| jobs[j].buf.as_slice());
+        let block = decode_block(table, h, &jobs[txout_j].buf, lo, &pairs, raw_edges, txids)?;
         for (ti, tx) in block.txs.iter().enumerate() {
             in_window.insert(tx.fk.0, (bi, ti));
         }
@@ -532,14 +555,13 @@ pub fn read_blocks(
 pub fn decode_block(
     table: &TxTable,
     h: &IndexHeight,
-    plan: &EdgesPlan,
     txout_span: &[u8],
     lo: u64,
     pairs: &[CreateLocPair],
-    edge_span: &[u8],
+    raw_edges: Vec<Option<Vec<InputEdge>>>,
     txids: Option<&[u8]>,
 ) -> Result<IndexBlock, StoreError> {
-    let edges = decode_edges_span(plan, edge_span)?
+    let edges = raw_edges
         .into_iter()
         .map(|e| e.ok_or_else(|| missing("invariant: index build input edges unstamped")))
         .collect::<Result<Vec<_>, _>>()?;

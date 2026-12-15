@@ -518,10 +518,10 @@ pub struct Store {
     /// Flag off never locks, so [`Self::spindle_wait`] returns immediately.
     pub spindle: Spindle,
     /// Last `size_on_disk` walk. Reused for [`DATADIR_BYTES_TTL`].
-    pub datadir_bytes_cache: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+    pub datadir_bytes_cache: std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, u64)>>>,
     /// Incremented on cache invalidation so an overlapping walk started
-    /// before prealloc trim cannot republish a pre-trim size.
-    datadir_bytes_gen: std::sync::atomic::AtomicU64,
+    /// before prealloc trim or cold compaction cannot republish a stale size.
+    datadir_bytes_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// `--datadir-hdd` write burst. The holder sets the flag; a reader waits.
@@ -732,8 +732,8 @@ impl Store {
             utxo_publish: std::sync::Mutex::new(()),
             spend_marker: std::sync::Mutex::new(()),
             spindle: Spindle::new(),
-            datadir_bytes_cache: std::sync::Mutex::new(None),
-            datadir_bytes_gen: std::sync::atomic::AtomicU64::new(0),
+            datadir_bytes_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            datadir_bytes_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             path: path.clone(),
             cold_path,
             head_scale: layout.head_scale,
@@ -809,8 +809,8 @@ impl Store {
             utxo_publish: std::sync::Mutex::new(()),
             spend_marker: std::sync::Mutex::new(()),
             spindle: Spindle::new(),
-            datadir_bytes_cache: std::sync::Mutex::new(None),
-            datadir_bytes_gen: std::sync::atomic::AtomicU64::new(0),
+            datadir_bytes_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            datadir_bytes_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             path,
             cold_path,
             head_scale: layout.head_scale,
@@ -929,6 +929,110 @@ impl Store {
 
     pub fn tip_height(&self) -> Option<Height> {
         self.confirmed.tip_height()
+    }
+
+    fn datadir_bytes_invalidator(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        let cache = std::sync::Arc::clone(&self.datadir_bytes_cache);
+        let gen = std::sync::Arc::clone(&self.datadir_bytes_gen);
+        std::sync::Arc::new(move || {
+            let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+            gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+            *slot = None;
+        })
+    }
+
+    /// Highest `create_fk` strictly below every confirmed block within
+    /// `burial_depth` heights of the current tip (clamped to Class A count).
+    ///
+    /// Returns `0` when the chain has fewer than `burial_depth` blocks or no
+    /// confirmed run lies strictly past `tip - burial_depth`.
+    pub fn eligible_cold_end(&self, burial_depth: u32) -> Result<u64, StoreError> {
+        let Some(tip) = self.confirmed.tip_height() else {
+            return Ok(0);
+        };
+        if tip.0 < burial_depth {
+            return Ok(0);
+        }
+        let buried_height = tip.0 - burial_depth;
+        let fence = self.height_fence.read().unwrap_or_else(|e| e.into_inner());
+        let min_unburied = fence
+            .runs
+            .iter()
+            .filter(|r| r.height > buried_height)
+            .map(|r| r.first_fk)
+            .min();
+        let Some(first_unburied) = min_unburied else {
+            return Ok(0);
+        };
+        let eligible = first_unburied.saturating_sub(1);
+        Ok(eligible.min(self.txs.count()))
+    }
+
+    /// Compact buried `txstat.body` and `input.body` prefixes into 64 KiB zstd
+    /// cold segments and reclaim superseded raw tails.
+    pub fn compact_cold_stems(
+        &self,
+        burial_depth: u32,
+        min_reclaim_bytes: u64,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<crate::cold_seg::StoreColdCompactReport, StoreError> {
+        let eligible_fk = self.eligible_cold_end(burial_depth)?;
+        let mut report = crate::cold_seg::StoreColdCompactReport {
+            eligible_fk,
+            ..Default::default()
+        };
+        if eligible_fk == 0 {
+            return Ok(report);
+        }
+        let invalidator = self.datadir_bytes_invalidator();
+        let txstat_res = self
+            .txs
+            .compact_cold_txstat(crate::cold_seg::StemCompactOpts {
+                target_fk: eligible_fk,
+                min_reclaim_bytes,
+                max_seg_raw_bytes: crate::cold_seg::COLD_SEG_TARGET_RAW_BYTES,
+                stop,
+                on_reclaim: Some(std::sync::Arc::clone(&invalidator)),
+            });
+        let txstat_rep = match txstat_res {
+            Ok(r) => r,
+            Err(e) => {
+                self.invalidate_datadir_bytes_cache();
+                return Err(e);
+            }
+        };
+        report.txstat = txstat_rep;
+        if report.txstat.tail_swapped {
+            self.invalidate_datadir_bytes_cache();
+        } else if report.txstat.segments_written > 0 {
+            self.invalidate_datadir_bytes_cache();
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(report);
+        }
+        let input_res = self
+            .txs
+            .compact_cold_input(crate::cold_seg::StemCompactOpts {
+                target_fk: eligible_fk,
+                min_reclaim_bytes,
+                max_seg_raw_bytes: crate::cold_seg::COLD_SEG_TARGET_RAW_BYTES,
+                stop,
+                on_reclaim: Some(invalidator),
+            });
+        let input_rep = match input_res {
+            Ok(r) => r,
+            Err(e) => {
+                self.invalidate_datadir_bytes_cache();
+                return Err(e);
+            }
+        };
+        report.input = input_rep;
+        if report.input.tail_swapped {
+            self.invalidate_datadir_bytes_cache();
+        } else if report.input.segments_written > 0 {
+            self.invalidate_datadir_bytes_cache();
+        }
+        Ok(report)
     }
 
     #[doc(hidden)]
@@ -3255,6 +3359,12 @@ fn dir_has_chain_payload(dir: &Path) -> bool {
         &dir.join("input.body"),
         rbitcoin_primitives::TableKind::Input,
         header,
+    ) || crate::cold_seg::cold_dir_has_payload(
+        &dir.join("input.cold"),
+        rbitcoin_primitives::TableKind::Input,
+    ) || crate::cold_seg::cold_dir_has_payload(
+        &dir.join("txstat.cold"),
+        rbitcoin_primitives::TableKind::TxStat,
     )
 }
 
@@ -3469,13 +3579,15 @@ pub fn drop_leftover_tx_height(path: &Path) {
 /// the old `spent.body` ([`open_layout_rewrite_current`]).
 const SCHEMA_BEFORE_SPEND_DELTA: u16 = 29;
 
-/// `meta` 30 to [`SCHEMA_VERSION`] before open writes anything else. A 30
-/// store already has its spend delta, so nothing waits on an adoption, and
-/// no page-guard mark is ever on disk beside a `meta` a 30 binary opens.
-/// Older `meta` reaches the current schema after the adoption
-/// ([`open_layout_rewrite_current`]); open arms no mark before that.
+/// `meta` 30 or 31 to [`SCHEMA_VERSION`] before open writes anything else.
+/// Those stores already have their spend delta, so nothing waits on an
+/// adoption, and no page-guard mark or cold segment is ever on disk beside a
+/// `meta` an older binary opens. Older `meta` reaches the current schema after
+/// the adoption ([`open_layout_rewrite_current`]); open arms no mark before that.
 fn open_layout_rewrite_spend_delta(path: &Path, meta_ver: u16) -> Result<(), StoreError> {
     if meta_ver == 30 {
+        write_meta(path)?;
+    } else if meta_ver == 31 {
         write_meta(path)?;
     }
     Ok(())

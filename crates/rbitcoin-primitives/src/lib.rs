@@ -156,20 +156,24 @@ pub const STORE_MAGIC: [u8; 4] = *b"RBT1";
 /// **23:** `create.loc.ovf` rows are 16 B (`fk:u64` + strides/`n_out` u32) so a
 ///         ~1 MiB consensus-valid txout (and `n_out > 65535`) stores. Occupied
 ///         22 Class A rewrites 12 B ovf rows and `meta`.
+/// **32:** `txstat.cold/` and `input.cold/` may hold zstd-framed immutable cold
+///         segments plus a generation-numbered active raw tail (`tail.<gen>.body`),
+///         with the legacy gen-0 body replaced by its bare header once swapped.
+///         Open rewrites 22–31 `meta` to 32; a 31 binary refuses 32 `meta`.
 /// **22:** `create.loc` + `seqsigwit.loc`; LAYOUT17 omits `output_count`. Spent
 ///         slot is flags + u40 spend fk + u16 vin. This is the oldest meta
 ///         this binary opens.
 /// **21 and older:** not opened. Meta below 22 is one wipe-and-IBD refuse.
 ///         Those layouts are archaeology in `SCHEMA_HISTORY.md`.
-pub const SCHEMA_VERSION: u16 = 31;
+pub const SCHEMA_VERSION: u16 = 32;
 
 /// True if `ver` may appear in store `meta` / table headers this binary can open.
 ///
-/// Schema **31** is current. Meta **22** through **31** opens. Occupied **22**
+/// Schema **32** is current. Meta **22** through **32** opens. Occupied **22**
 /// rewrites `create.loc.ovf` 12 B rows to 16 B. Occupied **24/25** strips
-/// trailing size/weight from 96 B `header.body` rows. Any meta below **31**
-/// is rewritten to 31; a short `txstat.body` is aligned to the loc count.
-/// An older binary refuses 31 `meta`.
+/// trailing size/weight from 96 B `header.body` rows. Any meta below **32**
+/// is rewritten to 32; a short `txstat.body` is aligned to the loc count.
+/// An older binary refuses 32 `meta`.
 /// Meta older than **22** is not
 /// openable: those Class A bodies (`tx.body`, `txout.body`, `inwit.body` /
 /// `seqsigwit.body`) were wiped, not rewritten.

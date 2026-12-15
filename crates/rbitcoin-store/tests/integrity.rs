@@ -962,7 +962,11 @@ fn failed_input_header_write_stops_class_a() {
 #[cfg(debug_assertions)]
 #[test]
 fn failed_txstat_header_write_stops_class_a() {
-    failed_header_write_stops_class_a(|s| s.txs.txstat.body.read_fd(), coinbase(1), false);
+    failed_header_write_stops_class_a(
+        |s| s.txs.txstat.active_body().file().read_fd(),
+        coinbase(1),
+        false,
+    );
 }
 
 /// An append publishes its bodies and locator before it writes `txid.body`,
@@ -1562,12 +1566,16 @@ const CLASS_A_FILES: [(&str, ClassAPick); 16] = [
     ("seqsigwit.loc.ovf", |s| s.txs.seqsigwit_loc.ovf.io_handle()),
     ("seqsigwit.off", |s| s.txs.seqsigwit_loc.off.io_handle()),
     ("txid.body", |s| s.txs.txids.file.io_handle()),
-    ("txstat.body", |s| s.txs.txstat.body.io_handle()),
+    ("txstat.body", |s| {
+        s.txs.txstat.active_body().file().io_handle()
+    }),
     ("txstat.ovf", |s| s.txs.txstat.ovf.io_handle()),
     ("txstat.blk", |s| s.txs.txstat.blk.io_handle()),
     ("input.loc", |s| s.txs.input.loc.io_handle()),
     ("input.off", |s| s.txs.input.off.io_handle()),
-    ("input.body", |s| s.txs.input.body.io_handle()),
+    ("input.body", |s| {
+        s.txs.input.active_body().file().io_handle()
+    }),
 ];
 
 /// Create 3 of the archive models: a spend of create 1 with a witness, so
@@ -1865,7 +1873,9 @@ fn every_torn_txstat_stamp_reads_unstamped_and_restamps() {
 #[test]
 fn failed_txstat_stamp_sync_latches_class_a() {
     let picks: [(&str, ClassAPick); 3] = [
-        ("txstat.body", |s| s.txs.txstat.body.io_handle()),
+        ("txstat.body", |s| {
+            s.txs.txstat.active_body().file().io_handle()
+        }),
         ("txstat.ovf", |s| s.txs.txstat.ovf.io_handle()),
         ("txstat.blk", |s| s.txs.txstat.blk.io_handle()),
     ];
@@ -1919,7 +1929,12 @@ fn stamped_txstat_of_an_unconfirmed_create_reads_unstamped() {
     let (cell, tail) = rbitcoin_store::txstat::pack_cell(&wide_txstat()).unwrap();
     assert!(tail.is_some());
     let off = rbitcoin_store::txstat::TxStat::entry_offset(fk.0).unwrap();
-    s.txs.txstat.body.write_at_pwrite(off, &cell).unwrap();
+    s.txs
+        .txstat
+        .active_body()
+        .file()
+        .write_at_pwrite(off, &cell)
+        .unwrap();
     assert_eq!(s.txstat_row(fk).unwrap(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

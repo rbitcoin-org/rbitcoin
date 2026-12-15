@@ -1900,9 +1900,11 @@ impl TxTable {
                 "txstat.body",
                 "txstat.ovf",
                 "txstat.blk",
+                "txstat.cold",
                 "input.loc",
                 "input.off",
                 "input.body",
+                "input.cold",
             ] {
                 if dir.join(name).exists() && !seqsigwit_dir.join(name).exists() {
                     return Err(StoreError::Layout(format!(
@@ -4495,9 +4497,11 @@ impl TxTable {
         Ok(())
     }
 
-    /// Every Class A stem file.
-    fn class_a_files(&self) -> [&crate::file::TableFile; 16] {
-        [
+    /// Run `f` with every live Class A stem file pinned across the call.
+    fn with_class_a_files<R>(&self, f: impl FnOnce(&[&crate::file::TableFile; 16]) -> R) -> R {
+        let txstat_body = self.txstat.active_body();
+        let input_body = self.input.active_body();
+        let files = [
             &self.body.body,
             &self.seqsigwit.body,
             &self.spent.body,
@@ -4508,13 +4512,14 @@ impl TxTable {
             &self.seqsigwit_loc.ovf,
             &self.seqsigwit_loc.off,
             &self.txids.file,
-            &self.txstat.body,
+            txstat_body.file(),
             &self.txstat.ovf,
             &self.txstat.blk,
             &self.input.loc,
             &self.input.off,
-            &self.input.body,
-        ]
+            input_body.file(),
+        ];
+        f(&files)
     }
 
     /// Store and sync the lengths open left pending on the stems: the cuts
@@ -4523,17 +4528,19 @@ impl TxTable {
     /// [`crate::file::TableFile::flush`] skips a file with nothing pending,
     /// so an open that writes no length syncs nothing.
     fn sync_open_lengths(&self) -> Result<(), StoreError> {
-        for file in self.class_a_files() {
-            file.flush()?;
-        }
-        Ok(())
+        self.with_class_a_files(|files| {
+            for file in files {
+                file.flush()?;
+            }
+            Ok(())
+        })
     }
 
     fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
-        crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
+        self.with_class_a_files(|files| crate::file::TableFile::sync_data_all_with(files, &[]))?;
         // The sidecar moves even with an append in flight: a spend commit
         // or scripthash mark on this thread names `named`, and open keeps
         // those creates.
@@ -4555,17 +4562,12 @@ impl TxTable {
         Ok(())
     }
 
-    pub(crate) fn trim_prealloc(
+    /// Run `f` while holding `class_a_sync` with zero other Class A writers in flight.
+    pub(crate) fn with_class_a_quiescent<T>(
         &self,
-        tighten_slab: bool,
-        released: &mut u64,
-    ) -> Result<(), StoreError> {
+        f: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         use std::sync::atomic::Ordering;
-        if tighten_slab {
-            for file in self.class_a_files() {
-                file.tighten_slab();
-            }
-        }
         loop {
             self.refuse_if_class_a_failed()?;
             let mine = class_a_writer_depth(self as *const Self as *const ());
@@ -4579,18 +4581,53 @@ impl TxTable {
                 continue;
             }
             self.refuse_if_class_a_failed()?;
+            return f();
+        }
+    }
+
+    pub(crate) fn compact_cold_txstat(
+        &self,
+        opts: crate::cold_seg::StemCompactOpts<'_>,
+    ) -> Result<crate::cold_seg::ColdCompactReport, StoreError> {
+        self.txstat
+            .compact_through(opts, |f| self.with_class_a_quiescent(f))
+    }
+
+    pub(crate) fn compact_cold_input(
+        &self,
+        opts: crate::cold_seg::StemCompactOpts<'_>,
+    ) -> Result<crate::cold_seg::ColdCompactReport, StoreError> {
+        self.input
+            .compact_through(opts, |f| self.with_class_a_quiescent(f))
+    }
+
+    pub(crate) fn trim_prealloc(
+        &self,
+        tighten_slab: bool,
+        released: &mut u64,
+    ) -> Result<(), StoreError> {
+        if tighten_slab {
+            self.with_class_a_files(|files| {
+                for file in files {
+                    file.tighten_slab();
+                }
+            });
+        }
+        self.with_class_a_quiescent(|| {
             let mut first_err: Option<StoreError> = None;
-            for file in self.class_a_files() {
-                match file.trim_prealloc() {
-                    Ok(n) => *released = released.saturating_add(n),
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
+            self.with_class_a_files(|files| {
+                for file in files {
+                    match file.trim_prealloc() {
+                        Ok(n) => *released = released.saturating_add(n),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
                         }
                     }
                 }
-            }
-            return first_err.map_or(Ok(()), Err);
-        }
+            });
+            first_err.map_or(Ok(()), Err)
+        })
     }
 }

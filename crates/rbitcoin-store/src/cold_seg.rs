@@ -9,7 +9,10 @@
 //!   strictly above the compacted prefix (`tail_gen == 0` uses `<dir>/<stem>.body`).
 
 use crate::error::StoreError;
-use crate::file::{fsync_parent_dir, handle_pread_all, write_synced_tmp_rename};
+use crate::file::{
+    fsync_parent_dir, handle_pread_all, write_synced_tmp_rename, GrowPolicy, TableFile,
+    FILE_HEADER_LEN,
+};
 use crate::input::{InputEdge, FK_LIMIT, VOUT_LIMIT};
 use crate::store_secret::StoreSecret;
 use rbitcoin_primitives::sha256::Sha256Engine;
@@ -19,6 +22,7 @@ use rbitcoin_primitives::{
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const COLD_SEG_MAGIC: [u8; 4] = *b"RBCS";
@@ -1181,4 +1185,218 @@ pub fn cold_dir_has_payload(cold_dir: &Path, expected_kind: TableKind) -> bool {
         return false;
     };
     !manifest.segments.is_empty()
+}
+
+/// Default minimum burial depth (blocks below tip) before Class A cold compaction.
+pub const DEFAULT_COLD_BURIAL_DEPTH: u32 = 10_000;
+/// Default minimum reclaimable raw tail bytes before rolling the active tail in steady state.
+pub const DEFAULT_MIN_TAIL_RECLAIM_BYTES: u64 = 64 * 1024 * 1024;
+const TAIL_COPY_CHUNK_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdCompactReport {
+    pub segments_written: u32,
+    pub raw_bytes_compacted: u64,
+    pub compressed_bytes_written: u64,
+    pub cold_end: u64,
+    pub tail_swapped: bool,
+    pub bytes_reclaimed: u64,
+    pub stopped_at_unstamped: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreColdCompactReport {
+    pub eligible_fk: u64,
+    pub txstat: ColdCompactReport,
+    pub input: ColdCompactReport,
+}
+
+/// Parameters controlling one cold-compaction pass on a single Class A stem.
+pub struct StemCompactOpts<'a> {
+    pub target_fk: u64,
+    pub min_reclaim_bytes: u64,
+    pub max_seg_raw_bytes: usize,
+    pub stop: &'a AtomicBool,
+    pub on_reclaim: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Owns an active raw tail [`TableFile`] and retires it safely on drop after
+/// every concurrent reader releases its snapshot.
+///
+/// The OS file handle is closed before unlink or bare-header replacement so
+/// retirement works identically on Linux, macOS, and Windows.
+pub struct ColdTailFile {
+    file: Option<TableFile>,
+    tail_gen: u32,
+    gen0_path: PathBuf,
+    gen0_bare_header: Vec<u8>,
+    retire: AtomicBool,
+    on_reclaim: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl ColdTailFile {
+    pub fn new(
+        file: TableFile,
+        tail_gen: u32,
+        gen0_path: PathBuf,
+        gen0_bare_header: Vec<u8>,
+    ) -> Self {
+        Self {
+            file: Some(file),
+            tail_gen,
+            gen0_path,
+            gen0_bare_header,
+            retire: AtomicBool::new(false),
+            on_reclaim: Mutex::new(None),
+        }
+    }
+
+    pub fn file(&self) -> &TableFile {
+        self.file.as_ref().expect("ColdTailFile live until drop")
+    }
+
+    pub fn tail_gen(&self) -> u32 {
+        self.tail_gen
+    }
+
+    /// Arm disk reclamation when the final `Arc<ColdTailFile>` drops.
+    pub fn arm_retire(&self, on_reclaim: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(cb) = on_reclaim {
+            *self.on_reclaim.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        }
+        self.retire.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ColdTailFile {
+    fn drop(&mut self) {
+        let path = self.file.as_ref().map(|f| f.path().to_path_buf());
+        // Close OS handle before unlink/rename (required on Windows).
+        drop(self.file.take());
+        if !self.retire.load(Ordering::Acquire) {
+            return;
+        }
+        if self.tail_gen == 0 {
+            let _ = write_synced_tmp_rename(&self.gen0_path, &self.gen0_bare_header);
+        } else if let Some(p) = path {
+            let _ = std::fs::remove_file(&p);
+            if let Some(parent) = p.parent() {
+                let _ = fsync_parent_dir(parent);
+            }
+        }
+        if let Some(cb) = self
+            .on_reclaim
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            cb();
+        }
+    }
+}
+
+/// If `tail_gen > 0` and the legacy gen-0 file still holds payload past its
+/// bare header (e.g. crash right after manifest publish), replace it atomically
+/// with the bare header stub.
+pub fn reclaim_gen0_if_needed(
+    gen0_path: &Path,
+    bare_header: &[u8],
+    tail_gen: u32,
+) -> Result<(), StoreError> {
+    if tail_gen == 0 {
+        return Ok(());
+    }
+    let meta = match std::fs::metadata(gen0_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return write_synced_tmp_rename(gen0_path, bare_header);
+        }
+        Err(e) => return Err(StoreError::io(gen0_path, e)),
+    };
+    if meta.len() > bare_header.len() as u64 {
+        write_synced_tmp_rename(gen0_path, bare_header)?;
+    }
+    Ok(())
+}
+
+/// Create a staging `TableFile` (`tail.<gen>.body.tmp`) with optional zero pad
+/// past the 16-byte `TableFile` header, and stream-copy `[src_start, src_end)`
+/// from `src` into `dst` starting at `header_len`.
+///
+/// Returns `Ok(None)` if `stop` is observed during copy (cleaning up `tmp_path`).
+#[allow(clippy::too_many_arguments)]
+pub fn stage_tail_copy(
+    tmp_path: &Path,
+    table_kind: TableKind,
+    header_len: u64,
+    src: &TableFile,
+    src_start: u64,
+    src_end: u64,
+    stop: &AtomicBool,
+) -> Result<Option<TableFile>, StoreError> {
+    if let Some(parent) = tmp_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
+    }
+    let _ = std::fs::remove_file(tmp_path);
+    let tmp = TableFile::create(tmp_path, table_kind)?;
+    tmp.set_grow_policy(GrowPolicy::Tight1MiB);
+    let pad_len = (header_len as usize).saturating_sub(FILE_HEADER_LEN);
+    if pad_len > 0 {
+        let pad = vec![0u8; pad_len];
+        tmp.write_uncommitted(FILE_HEADER_LEN as u64, &pad)?;
+    }
+    if src_end > src_start {
+        let mut buf = vec![0u8; TAIL_COPY_CHUNK_BYTES];
+        let mut src_at = src_start;
+        let mut dst_at = header_len;
+        while src_at < src_end {
+            if stop.load(Ordering::Relaxed) {
+                drop(tmp);
+                let _ = std::fs::remove_file(tmp_path);
+                return Ok(None);
+            }
+            let take = ((src_end - src_at) as usize).min(buf.len());
+            src.read_at(src_at, &mut buf[..take])?;
+            tmp.write_uncommitted(dst_at, &buf[..take])?;
+            src_at += take as u64;
+            dst_at += take as u64;
+        }
+    }
+    tmp.sync_data_only()?;
+    Ok(Some(tmp))
+}
+
+/// Sync all staged bytes, publish `final_len` (after data sync so write-probe
+/// classifies as `LEN_AFTER_SYNC`), trim excess prealloc, close, atomically
+/// rename to `final_path`, fsync directory, and reopen with `Tight1MiB`.
+pub fn finalize_staged_tail(
+    tmp: TableFile,
+    tmp_path: &Path,
+    final_path: &Path,
+    table_kind: TableKind,
+    final_len: u64,
+) -> Result<TableFile, StoreError> {
+    tmp.sync_data_only()?;
+    tmp.set_logical_len(final_len)?;
+    tmp.sync_data_only()?;
+    let _ = tmp.trim_prealloc();
+    drop(tmp);
+    std::fs::rename(tmp_path, final_path).map_err(|e| StoreError::io(final_path, e))?;
+    if let Some(parent) = final_path.parent() {
+        fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
+    }
+    let opened = TableFile::open(final_path, table_kind)?;
+    opened.set_grow_policy(GrowPolicy::Tight1MiB);
+    Ok(opened)
+}
+
+/// Ensure `<cold_dir>/manifest` exists before writing any segment or tail file.
+pub fn ensure_manifest_initialized(
+    cold_dir: &Path,
+    manifest: &ColdManifest,
+) -> Result<(), StoreError> {
+    if !manifest_path(cold_dir).exists() {
+        manifest.write_atomic(cold_dir)?;
+    }
+    Ok(())
 }

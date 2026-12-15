@@ -244,7 +244,10 @@ fn reopen_after_short_body_keeps_the_prefix_inputs() {
     write_hwm(&path.join("input.body"), header + 1023 * REC_LEN);
     let t = Input::open(&path).expect("a short body with a long locator opens");
     assert_eq!(t.count(), 1023);
-    assert_eq!(t.body.logical_len(), header + 1023 * REC_LEN);
+    assert_eq!(
+        t.active_body().file().logical_len(),
+        header + 1023 * REC_LEN
+    );
     assert_eq!(t.edges(Fk(1)).unwrap().unwrap(), vec![edge(1, 0)]);
     assert_eq!(t.edges(Fk(1023)).unwrap(), kept);
     drop(t);
@@ -288,7 +291,10 @@ fn long_body_reopen_cuts_back_to_the_locator_prefix() {
     write_hwm(&path.join("input.loc"), header + 1023 * LOC_SLOT);
     let t = Input::open(&path).expect("a long body with a short locator opens");
     assert_eq!(t.count(), 1023);
-    assert_eq!(t.body.logical_len(), header + 1023 * REC_LEN);
+    assert_eq!(
+        t.active_body().file().logical_len(),
+        header + 1023 * REC_LEN
+    );
     assert_eq!(t.edges(Fk(1023)).unwrap().unwrap(), vec![edge(1, 1022)]);
     t.append(&[vec![edge(9, 4)]]).unwrap();
     assert_eq!(t.edges(Fk(1024)).unwrap().unwrap(), vec![edge(9, 4)]);
@@ -347,7 +353,7 @@ fn short_locator_in_one_window_cuts_the_long_body() {
     write_hwm(&path.join("input.loc"), header + 40 * LOC_SLOT);
     let t = Input::open(&path).expect("a long body with a short locator opens");
     assert_eq!(t.count(), 40);
-    assert_eq!(t.body.logical_len(), header + 40 * REC_LEN);
+    assert_eq!(t.active_body().file().logical_len(), header + 40 * REC_LEN);
     assert_eq!(t.edges(Fk(40)).unwrap().unwrap(), vec![edge(1, 39)]);
     t.append(&[vec![edge(9, 4)]]).unwrap();
     assert_eq!(t.edges(Fk(41)).unwrap().unwrap(), vec![edge(9, 4)]);
@@ -361,7 +367,7 @@ fn append_body_enospc_reopens_at_the_prefix() {
     let t = Input::create(dir.path()).unwrap();
     let batch: Vec<_> = (0..10u32).map(|i| vec![edge(1, i)]).collect();
     t.append(&batch).unwrap();
-    let body = t.body.io_handle();
+    let body = t.active_body().file().io_handle();
     struct Disarm(rbitcoin_store::io_handle::IoHandle);
     impl Drop for Disarm {
         fn drop(&mut self) {

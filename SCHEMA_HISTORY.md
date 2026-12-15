@@ -1,7 +1,7 @@
 # Schema history
 
 Historic on-disk layouts for the rbitcoin chain store.  
-**Current layout:** [`SCHEMA.md`](./SCHEMA.md) (`SCHEMA_VERSION = 31`).
+**Current layout:** [`SCHEMA.md`](./SCHEMA.md) (`SCHEMA_VERSION = 32`).
 
 Until 1.0 there is **no in-place migration**: a new major layout generally means wipe the store and redo IBD. This file is for archaeology, code archaeology, and understanding why the current design looks the way it does.
 
@@ -13,7 +13,8 @@ Versions below are listed **newest → oldest** after the summary table.
 
 | Version | Headline change | Still in current tree as… |
 |--------:|-----------------|---------------------------|
-| **31** | A page-guard mark may exist under `store/guard/`. No table rewrite. Open rewrites 22–30 `meta` to 31. A 30 binary refuses 31 `meta`. | **Current** |
+| **32** | Optional `txstat.cold/` and `input.cold/` zstd-framed immutable cold segments (64 KiB frames, per-frame `xxHash32`, optional post-compress `store.secret` XOR, `InputDeltaV1` delta-packed parent edges) plus monotonic generation-numbered raw tails (`tail.<gen:06>.body`). Open rewrites 22–31 `meta` to 32 without wiping. A 31 binary refuses 32 `meta`. | **Current** |
+| **31** | A page-guard mark may exist under `store/guard/`. No table rewrite. Open rewrites 22–30 `meta` to 31. A 30 binary refuses 31 `meta`. | superseded by 32 |
 | **30** | `spent.delta/` records every spend: segments of page records, a directory base plus a log, and a commit. `spent.body` is sparse; only a fold writes it. Open adopts a 29 `spent.body` as the first delta generation; no release wrote a page log, and a committed leftover is refused rather than dropped. A 29 binary refuses 30 `meta`. | superseded by 31 |
 | **29** | Each `spend.pages` record names the generation file that holds that image. An unchanged page stays in the older file. A 28 binary would read every offset as the newest file, so it refuses 29 `meta`. Open rewrites 22–28 `meta` to 29. | superseded by 30 |
 | **28** | `meta` only. A 27 binary does not read `spend.pages` and would hide spends it wrote into `spent.body` under a live log, so it refuses 28 `meta`. A 28 binary rewrote 22–27 `meta` to 28. | Prior |
@@ -44,6 +45,10 @@ Versions below are listed **newest → oldest** after the summary table.
 | **≤3** | Early mmap store; fat heads; mixed prev encoding | Mostly gone |
 
 ---
+
+## v32 (cold-segment zstd compaction for `txstat` and `input`)
+
+Buried `txstat.body` and `input.body` creates (>10,000 blocks below tip) compact asynchronously into immutable 64 KiB zstd-framed segments (`seg.<id:06>.zst`, header magic `RBCS`, trailer magic `RBCF` with 8 B SHA-256 index digest, zstd per-frame `xxHash32`, and optional `FLAG_XOR_SECRET` post-compress `store.secret` XOR) cataloged by an atomic checksummed `manifest` (magic `RBCM`) under `txstat.cold/` and `input.cold/` (next to the stem on `--datadir-cold` when split). `txstat` stores raw 8-byte stamped cells (stopping strictly before any unstamped `[0u8; 8]` cell so legacy lazy stamps stay safe); `input` encodes `InputDeltaV1` (per-create `n_in` + delta-coded `parent_fk` + ULEB `vout`) while `input.loc` and `input.off` keep global offsets unchanged. Once a prefix is compacted, the active uncompacted tail rolls to a fresh monotonic `tail.<gen:06>.body` file and the legacy gen-0 body file is replaced with its bare header so space is reclaimed cross-platform without `FALLOC_FL_PUNCH_HOLE`. Open rewrites 22–31 `meta` to 32 and sweeps any unreferenced `.tmp`, `seg.*.zst`, or old `tail.*.body` files. A 31 binary refuses 32 `meta`.
 
 ## v31 (page-guard marks)
 

@@ -981,11 +981,11 @@ fn open_rebuilds_scripthash_on_a_corrupt_sh_mark_and_a_torn_body() {
         .is_file());
 }
 
-/// Meta 31 beside a 96-byte `header.body` is not a schema-24 store. Only
-/// meta 24/25 names the old width, so open refuses the length and does not
-/// rewrite the body.
+/// Current `meta` beside a 96-byte `header.body` is not a schema-24 store.
+/// Only meta 24/25 names the old width, so open refuses the length and does
+/// not rewrite the body.
 #[test]
-fn open_refuses_a_96_byte_header_body_when_meta_is_31() {
+fn open_refuses_a_96_byte_header_body_when_meta_is_current() {
     let dir = tmp();
     {
         let s = Store::create_tiny(&dir).unwrap();
@@ -993,11 +993,11 @@ fn open_refuses_a_96_byte_header_body_when_meta_is_31() {
         s.flush().unwrap();
     }
     widen_header_body_to_96(&dir);
-    write_store_meta_ver(&dir, 31);
+    write_store_meta_ver(&dir, SCHEMA_VERSION);
     let before = std::fs::read(dir.join("header.body")).unwrap();
     assert_refuses_header_body_size(&dir);
     assert_eq!(std::fs::read(dir.join("header.body")).unwrap(), before);
-    assert_eq!(read_store_meta_ver(&dir), 31);
+    assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
 }
 
 /// A corrupt length that reads as one 96-byte row must not send a modern
@@ -1006,7 +1006,7 @@ fn open_refuses_a_96_byte_header_body_when_meta_is_31() {
 fn open_does_not_convert_a_modern_header_body_by_its_length() {
     use rbitcoin_store::file::FILE_HEADER_LEN;
     use rbitcoin_store::header_table::HEADER_RECORD_LEN_V24;
-    for ver in [30u16, 31] {
+    for ver in [30u16, 31, SCHEMA_VERSION] {
         let dir = tmp();
         {
             let s = Store::create_tiny(&dir).unwrap();
@@ -1166,7 +1166,7 @@ fn plain_open_of_meta_30_rewrites_meta_to_31() {
     assert_eq!(read_store_meta_ver(&dir), 30);
     drop(Store::open_tiny(&dir).unwrap());
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 31);
+    assert_eq!(SCHEMA_VERSION, 32);
 }
 
 /// Open moves a schema-30 `meta` to 31 before anything else it writes, so
@@ -3388,12 +3388,14 @@ fn shutdown_flush_and_tip_trim_release_slab_prealloc() {
 
     // Pre-grow representative Slab files past their logical end.
     let slab = 4 * 1024 * 1024u64;
+    let input_body = s.txs.input.active_body();
+    let txstat_body = s.txs.txstat.active_body();
     for tf in [
         &s.txs.body.body,
         &s.txs.seqsigwit.body,
         &s.txs.txids.file,
-        &s.txs.input.body,
-        &s.txs.txstat.body,
+        input_body.file(),
+        txstat_body.file(),
         &s.headers.body,
         &s.spenders.body,
         &s.confirmed.arr.file,
