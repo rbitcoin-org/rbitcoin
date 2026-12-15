@@ -3390,6 +3390,10 @@ fn dir_has_chain_payload(dir: &Path) -> bool {
         rbitcoin_primitives::TableKind::Spent,
         header,
     ) || file_has_payload(
+        &dir.join("txstat.body"),
+        rbitcoin_primitives::TableKind::TxStat,
+        crate::txstat::TXSTAT_BODY_HEADER,
+    ) || file_has_payload(
         &dir.join("input.body"),
         rbitcoin_primitives::TableKind::Input,
         header,

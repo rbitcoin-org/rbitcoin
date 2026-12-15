@@ -2,7 +2,7 @@
 //!
 //! Runs after IBD reaches the tip and after any post-IBD side-index
 //! materialization (`rbtc-idx-wb`) has caught up. Compacts buried `txstat.body`
-//! and `input.body` prefixes (>10,000 blocks below tip) into immutable 64 KiB
+//! and `input.body` prefixes (at least 10,000 blocks below tip) into immutable 64 KiB
 //! zstd cold segments and reclaims superseded raw tails.
 
 use crate::index_writebehind::next_needed;

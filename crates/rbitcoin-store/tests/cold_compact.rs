@@ -2078,6 +2078,24 @@ fn missing_txstat_cold_refuses_reclaimed_gen0_stub_instead_of_zero_extending() {
         "moved txstat.cold.bak must survive missing-meta refusal"
     );
 
+    // Populated leftover gen-0 txstat.body (crash after manifest publish before
+    // gen-0 reclaim) must ALSO block missing-meta wipe and preserve txstat.cold.bak!
+    let mut pop_gen0 = rbitcoin_store::file::encode_leading_header(
+        rbitcoin_primitives::TableKind::TxStat,
+        TXSTAT_BODY_HEADER + 64,
+    )
+    .to_vec();
+    pop_gen0.resize(TXSTAT_BODY_HEADER as usize + 64, 0x42);
+    std::fs::write(dir.path().join("txstat.body"), &pop_gen0).expect("write populated gen0");
+    assert!(
+        Store::open_or_create_tiny(dir.path()).is_err(),
+        "populated gen-0 txstat.body must block missing-meta wipe"
+    );
+    assert!(
+        ts_cold_bak.join("manifest").is_file(),
+        "moved txstat.cold.bak must survive missing-meta refusal with populated gen-0"
+    );
+
     // Legitimate empty legacy txstat.body (all-zero header pad 16..32, no txstat.cold)
     // still opens and zero-extends cleanly.
     let leg_dir = TempDir::new().expect("legacy tempdir");

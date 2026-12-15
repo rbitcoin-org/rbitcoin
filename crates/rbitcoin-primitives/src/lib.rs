@@ -117,6 +117,11 @@ pub const STORE_MAGIC: [u8; 4] = *b"RBT1";
 /// Current on-disk schema version. Live layout: workspace `SCHEMA.md`.
 /// Historic versions: `SCHEMA_HISTORY.md`.
 ///
+/// **32:** `txstat.cold/` and `input.cold/` may hold zstd-framed immutable cold
+///         segments plus a generation-numbered active raw tail (`tail.<gen>.body`),
+///         with the legacy gen-0 body replaced by a 24-byte `RCLM` reclaimed stub
+///         once swapped. Open rewrites 22–31 `meta` to 32; a 31 binary refuses
+///         32 `meta`.
 /// **31:** A page-guard mark may exist under `store/guard/`. No table
 ///         rewrite. Open rewrites 22–30 `meta` to 31, and a new store is
 ///         created at 31. Files keep the stamp they were written with. A 30
@@ -156,10 +161,6 @@ pub const STORE_MAGIC: [u8; 4] = *b"RBT1";
 /// **23:** `create.loc.ovf` rows are 16 B (`fk:u64` + strides/`n_out` u32) so a
 ///         ~1 MiB consensus-valid txout (and `n_out > 65535`) stores. Occupied
 ///         22 Class A rewrites 12 B ovf rows and `meta`.
-/// **32:** `txstat.cold/` and `input.cold/` may hold zstd-framed immutable cold
-///         segments plus a generation-numbered active raw tail (`tail.<gen>.body`),
-///         with the legacy gen-0 body replaced by its bare header once swapped.
-///         Open rewrites 22–31 `meta` to 32; a 31 binary refuses 32 `meta`.
 /// **22:** `create.loc` + `seqsigwit.loc`; LAYOUT17 omits `output_count`. Spent
 ///         slot is flags + u40 spend fk + u16 vin. This is the oldest meta
 ///         this binary opens.
