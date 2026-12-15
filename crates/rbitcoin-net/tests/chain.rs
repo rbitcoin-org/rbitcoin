@@ -16,6 +16,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// One day, written as seconds, not the const expression.
+#[test]
+fn default_tip_age_is_one_day() {
+    assert_eq!(DEFAULT_MAX_TIP_AGE_SECS, 86_400);
+}
+
 #[test]
 fn fork_tips_drop_the_oldest_at_the_cap() {
     let mut tips = ForkTips::new();
