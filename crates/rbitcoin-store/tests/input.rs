@@ -589,3 +589,44 @@ fn input_loc_and_off_use_tight_grow_policy() {
     assert_eq!(loc_len2, need2 + (1 << 20));
     assert_eq!(off_len2, need2 + (1 << 20));
 }
+
+/// The previous page is one page below, and only when that page names this one.
+/// Base zero has no slow walk. An unaligned base does not take the page below
+/// unless the distance is a whole page. Adding the base reads past a short file.
+#[test]
+fn predecessor_uses_the_previous_page_only_on_the_grid() {
+    use rbitcoin_primitives::TableKind;
+    use rbitcoin_store::file::TableFile;
+    use rbitcoin_store::scripthash::unlink::predecessor;
+    use rbitcoin_store::scripthash_pages::{sh_page_init_empty, sh_page_set_next, SH_PAGE_SIZE};
+
+    let page = SH_PAGE_SIZE as u64;
+    let dir = TempDir::labeled("pred-pin").unwrap();
+
+    let linked = TableFile::create(dir.path().join("linked.body"), TableKind::ScriptHash).unwrap();
+    linked.set_logical_len(page * 2).unwrap();
+    let mut head = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut head);
+    sh_page_set_next(&mut head, page).unwrap();
+    linked.write_at(0, &head).unwrap();
+    assert_eq!(predecessor(&linked, 0, page).unwrap(), Some(0));
+
+    let offgrid =
+        TableFile::create(dir.path().join("offgrid.body"), TableKind::ScriptHash).unwrap();
+    offgrid.set_logical_len(page * 3).unwrap();
+    let mut mid = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut mid);
+    sh_page_set_next(&mut mid, page * 2).unwrap();
+    offgrid.write_at(page, &mid).unwrap();
+    assert_eq!(predecessor(&offgrid, 1, page * 2).unwrap(), None);
+
+    let short = TableFile::create(dir.path().join("short.body"), TableKind::ScriptHash).unwrap();
+    short.set_logical_len(1 + page).unwrap();
+    let mut at_one = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut at_one);
+    short.write_at(1, &at_one).unwrap();
+    assert!(
+        predecessor(&short, 1, 1 + page * 2).is_err(),
+        "the previous page is past the file"
+    );
+}
