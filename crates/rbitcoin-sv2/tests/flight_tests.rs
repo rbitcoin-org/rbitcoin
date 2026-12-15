@@ -304,3 +304,10 @@ fn template_build_runs_while_the_blocking_pool_is_parked() {
         parked.await.expect("parked");
     });
 }
+
+/// SubmitSolution is 20 fixed bytes, a 2-byte length, and at most 65535
+/// coinbase bytes. Multiplying either added term is a different cap.
+#[test]
+fn max_client_payload_is_one_submit_solution() {
+    assert_eq!(rbitcoin_sv2::transport::MAX_CLIENT_PAYLOAD, 65_557);
+}
