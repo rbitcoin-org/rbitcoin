@@ -52,6 +52,33 @@ fn check_blocks_apply_kv_zero_is_all() {
 }
 
 #[test]
+fn max_tip_age_rejects_a_negative_and_keeps_zero() {
+    let mut c = NodeConfig::default();
+    let err = c.apply_kv("max_tip_age", "-1").unwrap_err();
+    assert!(err.to_string().contains("max_tip_age"), "{err}");
+    assert_eq!(c.max_tip_age_secs, None);
+    assert_eq!(c.apply_kv("max_tip_age", "0").unwrap(), ConfApply::Applied);
+    assert_eq!(c.max_tip_age_secs, Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_datadir_cold_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp();
+    let cold = root.join("cold");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::set_permissions(&cold, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = root.join("data");
+    let mut c = NodeConfig::default().with_datadir(&data);
+    c.apply_kv("datadir_cold", cold.to_str().unwrap()).unwrap();
+    c.ensure_datadir().unwrap();
+    let mode = std::fs::metadata(&cold).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn prefillcompact_cli_conf_default_on() {
     let mut c = NodeConfig::default();
     assert!(c.prefill_compact);
