@@ -289,3 +289,18 @@ fn an_interior_stamp_arms_no_mark_and_is_synced() {
     rbitcoin_store::io_handle::arm_fail_sync(t.body.io_handle(), 1);
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
 }
+
+/// Sixteen mebibytes still fits when the file has that many bytes left.
+/// One byte past that ceiling does not, even when the file is longer.
+#[test]
+fn txstat_blob_ceiling_is_sixteen_mib() {
+    const CEILING: usize = 16_777_216;
+    assert_eq!(TXSTAT_BLOB_CEILING, CEILING);
+    assert_eq!(checked_blob_len(CEILING, CEILING as u64).unwrap(), CEILING);
+    let over = CEILING + 1;
+    let err = checked_blob_len(over, over as u64).expect_err("past ceiling");
+    match err {
+        StoreError::Corrupt(msg) => assert!(msg.contains("txstat"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+}
