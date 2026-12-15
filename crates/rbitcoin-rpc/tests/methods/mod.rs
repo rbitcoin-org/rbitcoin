@@ -2786,6 +2786,45 @@ fn stale_block_v1_carries_size_fields() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A stored header whose `bits` decode to a zero target carries all-ones
+/// work, as a corrupted record can. Chainwork through it saturates like
+/// `sum_header_work` instead of wrapping (or panicking in a debug build):
+/// on a side branch, and on the active chain, where the cold chain-work
+/// prefix is the first sum to reach it.
+#[test]
+fn corrupt_header_chainwork_saturates() {
+    let (ctx, _dir, hub) = ctx_regtest_hub();
+    let mined = dispatch(&ctx, "generate", vec![json!(3)]).unwrap();
+    let (parent_fk, parent) = ctx.query.header_at_height(Height(1)).unwrap().unwrap();
+    let mut bad = rbitcoin_store::HeaderRecord {
+        prev_fk: parent_fk,
+        bits: 0,
+        ..parent.clone()
+    };
+    bad.hash = wire_header_from_record(&bad, parent.hash)
+        .block_hash()
+        .to_byte_array();
+    let bad_fk = ctx.query.put_header(&bad).unwrap();
+    let saturated = json!("ff".repeat(32));
+    let bad_hex = BlockHash::from_byte_array(bad.hash).to_string();
+    let header = dispatch(&ctx, "getblockheader", vec![json!(bad_hex)]).unwrap();
+    assert_eq!(header["chainwork"], saturated, "{header}");
+    ctx.query
+        .store()
+        .confirmed
+        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(2), bad_fk)
+        .unwrap();
+    hub.test_clear_chain_work_prefix();
+    let start = mined[0].as_str().unwrap();
+    let (status, body) = rest_text(&ctx, &format!("/rest/headers/2/{start}.json"), "");
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let rows: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows[1]["hash"], json!(bad_hex), "{body}");
+    assert_eq!(rows[1]["chainwork"], saturated, "{body}");
+    let above = dispatch(&ctx, "getblockheader", vec![mined[2].clone()]).unwrap();
+    assert_eq!(above["chainwork"], saturated, "{above}");
+}
+
 /// Core `mediantime` on an inactive header is the median of that header and
 /// up to 10 ancestors, not the header's own timestamp.
 #[test]

@@ -28,6 +28,7 @@ use bitcoin::BlockHash;
 use bitcoin::CompactTarget;
 use bitcoin::Work;
 use rbitcoin_net::chain::ChainHub;
+use rbitcoin_net::most_work::saturating_add_work;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -448,7 +449,7 @@ pub fn load_origin(hub: &ChainHub, input: &OriginInput) -> OriginLoaded {
             if invalid.contains(next) {
                 report_epoch = None;
             }
-            work = work + hdr.work();
+            work = saturating_add_work(work, hdr.work());
             if input.milestone_height == *next_h {
                 let mut latch = WalkTip {
                     height: *next_h,
@@ -1672,7 +1673,7 @@ fn chain_work_after(parent: Work, headers: &[Header]) -> Work {
         if hdr.prev_blockhash != link {
             break;
         }
-        work = work + hdr.work();
+        work = saturating_add_work(work, hdr.work());
         link = hdr.block_hash();
     }
     work
@@ -1721,7 +1722,7 @@ pub fn push_header(tip: &mut WalkTip, hub: &ChainHub, hdr: &Header) -> bool {
     if hdr.prev_blockhash != cur {
         return false;
     }
-    tip.work = tip.work + hdr.work();
+    tip.work = saturating_add_work(tip.work, hdr.work());
     let next = wide_height(tip.height_wide, tip.height).saturating_add(1);
     tip.height_wide = next;
     tip.height = u32::try_from(next).unwrap_or(u32::MAX);
@@ -2219,7 +2220,7 @@ pub fn fold_stored_anchor(
         if hdr.prev_blockhash != prev {
             return None;
         }
-        work = work + hdr.work();
+        work = saturating_add_work(work, hdr.work());
         note_period_snap(&mut diff, hub, hdr, h);
         note_full_diff_snap(&mut diff, hub, &hdr, h);
         prev = next;

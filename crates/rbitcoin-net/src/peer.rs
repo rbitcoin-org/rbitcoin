@@ -2263,16 +2263,8 @@ pub async fn on_heartbeat(
             std::time::Instant::now(),
             session,
         ) {
-            drain_pending(
-                hub,
-                out_tx,
-                &mut follow.pending_blocks,
-                &mut follow.pending_headers,
-                &mut follow.requested_blocks,
-                getdata_use_compact(hub, follow.cmpct_version),
-                session,
-            )
-            .await?;
+            let compact = getdata_use_compact(hub, follow.cmpct_version);
+            drain_pending(hub, out_tx, follow, compact, session).await?;
             if !follow.requested_blocks.is_empty() {
                 *requested_since = Some(std::time::Instant::now());
             }
@@ -5776,10 +5768,99 @@ struct CollectedInv {
     tx_inv_hex: Option<String>,
 }
 
+/// The gate `collect_inv_items` applies to the tx items of one message:
+/// relay on (node-wide or the peer's `relay` permission) and not in IBD.
+/// Read once per message, so the choice of where the message is classified
+/// and the classification itself see the same answer.
+fn inv_tx_gate(hub: &ChainHub, session: Option<&crate::peers::LivePeer>) -> bool {
+    let relay_allowed = hub.mempool().is_some_and(|m| m.relay_enabled())
+        || session.is_some_and(|s| s.session_relay_perm());
+    relay_allowed && !hub.in_ibd()
+}
+
+/// A txid item is classified with Core `AlreadyHaveTx` by txid, which reads
+/// the store (Class A at tip) for a txid the mempool lacks. A `wtxidrelay`
+/// peer's txid items are skipped inside the job without a read.
+fn inv_reads_store(relay: bool, items: &[Inventory]) -> bool {
+    relay
+        && items.iter().any(|item| {
+            matches!(
+                item,
+                Inventory::Transaction(_) | Inventory::WitnessTransaction(_)
+            )
+        })
+}
+
+/// [`collect_inv_items`] with the tx gate read once. A message that can read
+/// the store is classified off the Tokio worker: on the blocking pool when
+/// the hub and the session are shared (a live node), else on a scoped thread
+/// the caller joins (a hub without [`ChainHub::into_arc`] is not a live
+/// node). A session no longer in its peer table is closing, and its txid
+/// items are not classified. The session applies the result in message
+/// order after the join. The job holds no decode permit: the session applies
+/// no later frame before it returns, so each session has at most one job in
+/// flight.
+async fn collect_inv_items_job(
+    hub: &ChainHub,
+    session: Option<&crate::peers::LivePeer>,
+    items: &[Inventory],
+) -> Result<CollectedInv, NetError> {
+    let relay = inv_tx_gate(hub, session);
+    hub.run_after_inv_gate();
+    let gate = InvTxGate {
+        relay,
+        classify_txids: true,
+    };
+    if !inv_reads_store(relay, items) {
+        return Ok(collect_inv_items(hub, session, items, gate));
+    }
+    let Some(owned_hub) = hub.shared_arc() else {
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _region = crate::reactor::BlockingRegion::enter();
+                    collect_inv_items(hub, session, items, gate)
+                })
+                .join()
+        })
+        .map_err(|_| NetError::Protocol("txid inv job join failed"));
+    };
+    let owned_session = match session {
+        None => None,
+        Some(s) => match s.peer_hub().and_then(|peers| peers.get(s.id)) {
+            Some(owned) => Some(owned),
+            None => {
+                let gate = InvTxGate {
+                    relay,
+                    classify_txids: false,
+                };
+                return Ok(collect_inv_items(hub, session, items, gate));
+            }
+        },
+    };
+    let items = items.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let _region = crate::reactor::BlockingRegion::enter();
+        collect_inv_items(&owned_hub, owned_session.as_deref(), &items, gate)
+    })
+    .await
+    .map_err(|_| NetError::Protocol("txid inv job join failed"))
+}
+
+/// The tx gate of one `inv` message, read by [`inv_tx_gate`].
+#[derive(Clone, Copy)]
+struct InvTxGate {
+    relay: bool,
+    /// False only where the message runs on the caller and its txid items
+    /// would read the store there.
+    classify_txids: bool,
+}
+
 fn collect_inv_items(
     hub: &ChainHub,
     session: Option<&crate::peers::LivePeer>,
     items: &[Inventory],
+    gate: InvTxGate,
 ) -> CollectedInv {
     let mut blocks = Vec::new();
     let mut want = Vec::new();
@@ -5788,9 +5869,6 @@ fn collect_inv_items(
     let mut tx_inv_hex: Option<String> = None;
     let mut seen_txids: HashSet<bitcoin::Txid> = HashSet::new();
     let mut seen_wtxids: HashSet<bitcoin::Wtxid> = HashSet::new();
-    let relay_allowed = hub.mempool().is_some_and(|m| m.relay_enabled())
-        || session.is_some_and(|s| s.session_relay_perm());
-    let mut relay: Option<bool> = None;
     let wtxid_peer_scan = std::cell::OnceCell::new();
     for item in items {
         match item {
@@ -5809,7 +5887,7 @@ fn collect_inv_items(
                 if !seen_txids.insert(*txid) {
                     continue;
                 }
-                let do_relay = *relay.get_or_insert_with(|| relay_allowed && !hub.in_ibd());
+                let do_relay = gate.relay && gate.classify_txids;
                 if let Some(inv) = on_inv_txid(
                     hub,
                     session,
@@ -5829,7 +5907,7 @@ fn collect_inv_items(
                 if !seen_wtxids.insert(*wtxid) {
                     continue;
                 }
-                let do_relay = *relay.get_or_insert_with(|| relay_allowed && !hub.in_ibd());
+                let do_relay = gate.relay;
                 if let Some(inv) = on_inv_wtxid(hub, session, do_relay, wtxid, &mut parent_capped) {
                     want.push(inv);
                     inv_tx_n = inv_tx_n.saturating_add(1);
@@ -6076,7 +6154,7 @@ pub async fn on_inv(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
-    let collected = collect_inv_items(hub, session, items);
+    let collected = collect_inv_items_job(hub, session, items).await?;
     if let Some(mp) = hub.mempool() {
         mp.note_inv_tx(collected.inv_tx_n);
         let gd_tx = collected
@@ -6151,6 +6229,9 @@ pub fn on_inv_txid(
     if !relay {
         return None;
     }
+    // `try_contains` below reads the store for a txid the mempool lacks, so
+    // a live node calls this on the blocking pool (`collect_inv_items_job`).
+    crate::reactor::assert_not_reactor("txid inv store lookup");
     let mp = hub.mempool()?;
     // Core `AlreadyHaveTx` (without the reconsiderable set): a recent reject
     // is not asked for again, from this peer or another. The child of a
@@ -7074,6 +7155,11 @@ fn forget_no_base(follow: &mut PeerFollowState, hash: &BlockHash) {
     unlink_no_base(no_base, &mut follow.pending_no_base_kids, hash);
 }
 
+fn remove_pending_header(follow: &mut PeerFollowState, hash: &BlockHash) {
+    follow.pending_headers.remove(hash);
+    forget_no_base(follow, hash);
+}
+
 fn apply_headers(
     apply: HeadersApply,
     hub: &ChainHub,
@@ -7093,8 +7179,7 @@ fn apply_headers(
     let prior_best = session.and_then(|s| s.best_known());
     let prior_work = session.and_then(|s| s.best_known_work());
     for hash in apply.evicts {
-        follow.pending_headers.remove(&hash);
-        forget_no_base(follow, &hash);
+        remove_pending_header(follow, &hash);
     }
     for hash in apply.from_peer {
         if let Some(s) = session {
@@ -7349,16 +7434,8 @@ async fn on_mutated_block(
     drop(ask);
     misbehaving(&mut follow.ban_score, session);
     if session.is_some_and(misbehavior_exempt) {
-        drain_pending(
-            hub,
-            out_tx,
-            &mut follow.pending_blocks,
-            &mut follow.pending_headers,
-            &mut follow.requested_blocks,
-            getdata_use_compact(hub, follow.cmpct_version),
-            session,
-        )
-        .await?;
+        let compact = getdata_use_compact(hub, follow.cmpct_version);
+        drain_pending(hub, out_tx, follow, compact, session).await?;
     }
     Ok(())
 }
@@ -7564,16 +7641,8 @@ async fn finish_block_accept(
         Err(e) if net_error_needs_parent(&e) => {
             drop(ask);
             follow.pending_blocks.insert(hash, block.clone(), None);
-            drain_pending(
-                hub,
-                out_tx,
-                &mut follow.pending_blocks,
-                &mut follow.pending_headers,
-                &mut follow.requested_blocks,
-                getdata_use_compact(hub, follow.cmpct_version),
-                session,
-            )
-            .await
+            let compact = getdata_use_compact(hub, follow.cmpct_version);
+            drain_pending(hub, out_tx, follow, compact, session).await
         }
         Err(e @ NetError::Store(_)) => {
             note_store_fault_keep_session(hash, &e);
@@ -7716,7 +7785,7 @@ pub async fn on_cmpctblock(
     // Core `invalid header via cmpctblock`: scored like a `headers` message.
     // A path that does not connect yet only waits for its parent.
     if connects && persisted.as_ref().is_err_and(header_reject_scores) {
-        follow.pending_headers.remove(&hash);
+        remove_pending_header(follow, &hash);
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
@@ -7917,16 +7986,8 @@ pub async fn on_cmpct_got_block(
     relay_new_pow_valid_block(hub, &block, session).await;
     let outcome = accept_received_from_peer(hub, block.clone(), session).await;
     apply_cmpct_accept(hub, out_tx, follow, session, hsi, hash, ask, block, outcome);
-    drain_pending(
-        hub,
-        out_tx,
-        &mut follow.pending_blocks,
-        &mut follow.pending_headers,
-        &mut follow.requested_blocks,
-        getdata_use_compact(hub, follow.cmpct_version),
-        session,
-    )
-    .await
+    let compact = getdata_use_compact(hub, follow.cmpct_version);
+    drain_pending(hub, out_tx, follow, compact, session).await
 }
 
 /// Compact accept outcomes for the body and its ask. A reject
@@ -8107,32 +8168,16 @@ pub async fn on_blocktxn_got_block(
             if let Some(ph) = session.and_then(|s| s.peer_hub()) {
                 ph.clear_cmpct_fill(hash);
             }
-            drain_pending(
-                hub,
-                out_tx,
-                &mut follow.pending_blocks,
-                &mut follow.pending_headers,
-                &mut follow.requested_blocks,
-                getdata_use_compact(hub, follow.cmpct_version),
-                session,
-            )
-            .await
+            let compact = getdata_use_compact(hub, follow.cmpct_version);
+            drain_pending(hub, out_tx, follow, compact, session).await
         }
         Ok(_) => {
             follow.requested_blocks.remove(&hash);
             if let Some(s) = session {
                 s.release_cmpct_taken(hash);
             }
-            drain_pending(
-                hub,
-                out_tx,
-                &mut follow.pending_blocks,
-                &mut follow.pending_headers,
-                &mut follow.requested_blocks,
-                getdata_use_compact(hub, follow.cmpct_version),
-                session,
-            )
-            .await
+            let compact = getdata_use_compact(hub, follow.cmpct_version);
+            drain_pending(hub, out_tx, follow, compact, session).await
         }
         Err(e) if net_error_needs_parent(&e) => {
             follow.requested_blocks.remove(&hash);
@@ -8141,16 +8186,8 @@ pub async fn on_blocktxn_got_block(
             if let Some(s) = session {
                 s.release_cmpct_taken(hash);
             }
-            drain_pending(
-                hub,
-                out_tx,
-                &mut follow.pending_blocks,
-                &mut follow.pending_headers,
-                &mut follow.requested_blocks,
-                getdata_use_compact(hub, follow.cmpct_version),
-                session,
-            )
-            .await
+            let compact = getdata_use_compact(hub, follow.cmpct_version);
+            drain_pending(hub, out_tx, follow, compact, session).await
         }
         Err(e) => {
             // Core asks no peer again for a body it holds invalid.
@@ -8530,22 +8567,13 @@ pub async fn drain_after_accept(
     select_hb: bool,
 ) -> Result<(), NetError> {
     follow.pending_blocks.remove(&hash);
-    follow.pending_headers.remove(&hash);
-    forget_no_base(follow, &hash);
+    remove_pending_header(follow, &hash);
     drop(ask);
     if select_hb {
         maybe_select_hb_if_relay(hub, session);
     }
-    drain_pending(
-        hub,
-        out_tx,
-        &mut follow.pending_blocks,
-        &mut follow.pending_headers,
-        &mut follow.requested_blocks,
-        getdata_use_compact(hub, follow.cmpct_version),
-        session,
-    )
-    .await
+    let compact = getdata_use_compact(hub, follow.cmpct_version);
+    drain_pending(hub, out_tx, follow, compact, session).await
 }
 
 #[derive(Debug)]
@@ -9317,16 +9345,7 @@ impl PathWorkMemo {
         fails
     }
 
-    /// [`Self::path_connects`] and not weaker than our tip.
-    fn better_path_connects(
-        &mut self,
-        hub: &ChainHub,
-        pending: &HashMap<BlockHash, bitcoin::block::Header>,
-        tip: BlockHash,
-    ) -> bool {
-        self.better_path_connects_in(hub, pending, tip, empty_no_base())
-    }
-
+    /// [`Self::path_connects_in`] and not weaker than our tip.
     fn better_path_connects_in(
         &mut self,
         hub: &ChainHub,
@@ -9917,14 +9936,6 @@ pub fn pending_header_leaves(
         .collect()
 }
 
-#[doc(hidden)]
-pub fn keep_pending_connecting_paths(
-    hub: &ChainHub,
-    pending: &HashMap<BlockHash, bitcoin::block::Header>,
-) -> Vec<BlockHash> {
-    keep_pending_connecting_paths_in(hub, pending, empty_no_base())
-}
-
 fn keep_pending_connecting_paths_in(
     hub: &ChainHub,
     pending: &HashMap<BlockHash, bitcoin::block::Header>,
@@ -9992,9 +10003,7 @@ fn release_asks_on_stored_cmpct(
 pub async fn drain_pending(
     hub: &ChainHub,
     out: &PeerOutTx,
-    pending_blocks: &mut PendingBlocks,
-    pending_headers: &mut HashMap<BlockHash, bitcoin::block::Header>,
-    requested_blocks: &mut RequestedBlocks,
+    follow: &mut PeerFollowState,
     compact: bool,
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
@@ -10002,80 +10011,84 @@ pub async fn drain_pending(
     // greedy pass already ran. Repeat until the tip is stable.
     loop {
         let tip_before = hub.tip_hash();
-        drain_pending_once(hub, pending_blocks, pending_headers, session).await?;
+        drain_pending_once(hub, follow, session).await?;
         if hub.tip_hash() == tip_before {
             break;
         }
     }
 
-    let keep = keep_pending_connecting_paths(hub, pending_headers);
-    let better = pending_leaf_paths(hub, pending_headers, PathWorkMemo::better_path_connects);
-    let mut missing = fetchable_bodies(hub, better, pending_blocks, requested_blocks.hashes());
-    release_asks_off_path(requested_blocks, &keep);
-    missing.retain(|h| !requested_blocks.contains(h));
+    let keep =
+        keep_pending_connecting_paths_in(hub, &follow.pending_headers, &follow.pending_no_base);
+    let better = pending_leaf_paths(hub, &follow.pending_headers, |memo, hub, pending, tip| {
+        memo.better_path_connects_in(hub, pending, tip, &follow.pending_no_base)
+    });
+    let mut missing = fetchable_bodies(
+        hub,
+        better,
+        &follow.pending_blocks,
+        follow.requested_blocks.hashes(),
+    );
+    release_asks_off_path(&mut follow.requested_blocks, &keep);
+    missing.retain(|h| !follow.requested_blocks.contains(h));
     for h in hub.held_missing_parents() {
         if !missing.contains(&h) {
             missing.push(h);
         }
     }
-    for b in pending_blocks.values() {
+    for b in follow.pending_blocks.values() {
         let prev = b.header.prev_blockhash;
         if prev.to_byte_array() != [0u8; 32]
             && !hub.is_connected(&prev)
-            && !pending_blocks.contains_key(&prev)
+            && !follow.pending_blocks.contains_key(&prev)
             && hub.held_body(&prev).is_none()
             && !missing.contains(&prev)
         {
             missing.push(prev);
         }
     }
-    missing.retain(|h| !requested_blocks.contains(h));
-    let room = MAX_SERVE_BLOCKS.saturating_sub(requested_blocks.len());
+    missing.retain(|h| !follow.requested_blocks.contains(h));
+    let room = MAX_SERVE_BLOCKS.saturating_sub(follow.requested_blocks.len());
     missing.truncate(room);
-    queue_block_getdata(hub, out, session, requested_blocks, &missing, compact)?;
+    queue_block_getdata(
+        hub,
+        out,
+        session,
+        &mut follow.requested_blocks,
+        &missing,
+        compact,
+    )?;
     Ok(())
 }
 
 pub fn drain_pending_now(
     hub: &ChainHub,
     out: &PeerOutTx,
-    pending_blocks: &mut PendingBlocks,
-    pending_headers: &mut HashMap<BlockHash, bitcoin::block::Header>,
-    requested_blocks: &mut RequestedBlocks,
+    follow: &mut PeerFollowState,
     compact: bool,
 ) -> Result<(), NetError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("drain_pending test runtime")
-        .block_on(drain_pending(
-            hub,
-            out,
-            pending_blocks,
-            pending_headers,
-            requested_blocks,
-            compact,
-            None,
-        ))
+        .block_on(drain_pending(hub, out, follow, compact, None))
 }
 
 /// Feed complete pending bodies into the hub receive path. Pending is a
 /// download window, not a second most-work assembler.
 pub async fn drain_pending_once(
     hub: &ChainHub,
-    pending_blocks: &mut PendingBlocks,
-    pending_headers: &mut HashMap<BlockHash, bitcoin::block::Header>,
+    follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
     let mut progress = true;
     while progress {
         progress = false;
-        let candidates: Vec<BlockHash> = pending_blocks.keys().copied().collect();
+        let candidates: Vec<BlockHash> = follow.pending_blocks.keys().copied().collect();
         for h in candidates {
-            let Some((block, ask)) = pending_blocks.take(&h) else {
+            let Some((block, ask)) = follow.pending_blocks.take(&h) else {
                 continue;
             };
-            pending_headers.remove(&h);
+            remove_pending_header(follow, &h);
             relay_new_pow_valid_block(hub, &block, session).await;
             match accept_received_from_peer(hub, block.clone(), session).await {
                 Ok(AcceptOutcome::Accepted { .. })
@@ -10084,7 +10097,7 @@ pub async fn drain_pending_once(
                     progress = true;
                 }
                 Err(e) if net_error_needs_parent(&e) => {
-                    pending_blocks.insert(h, block, ask);
+                    follow.pending_blocks.insert(h, block, ask);
                 }
                 // Invalid body: reject the block, keep the peer. BIP-152
                 // high-bandwidth can deliver PoW-valid-but-invalid blocks

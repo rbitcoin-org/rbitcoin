@@ -1186,8 +1186,8 @@ pub struct AdmitSpec {
 /// Who admits through [`MempoolHub::accept_with_utxo`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptPath {
-    /// Relay or a local submit: trims, pairs or parks an orphan, records a
-    /// failure, and may evict a TRUC sibling.
+    /// Relay or a local submit: trims, pairs an orphan (parks it only when
+    /// relayed), records a failure, and may evict a TRUC sibling.
     Relay,
     /// A `submitpackage` member. The caller trims afterwards, and an orphan
     /// comes back instead of being paired or parked.
@@ -1483,6 +1483,10 @@ pub struct MempoolHub {
     pub recent: Mutex<std::collections::VecDeque<RecentAccept>>,
     /// Recently confirmed txid/wtxid for INV AlreadyHave.
     pub recent_confirmed: Mutex<RecentConfirmed>,
+    /// Test hook. Runs once right after a store read in [`Self::try_contains`]
+    /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
     /// Core `m_lazy_recent_rejects` (wtxid). Forcerelay second-send skips ATMP.
     pub recent_rejects: Mutex<RecentRejects>,
     /// Lane for this node's own API clients' admits and tests (Esplora,
@@ -2079,6 +2083,8 @@ impl MempoolHub {
                 MEMPOOL_RECENT_CAP,
             )),
             recent_confirmed: Mutex::new(RecentConfirmed::new()),
+            #[cfg(debug_assertions)]
+            after_tip_txid_read: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
             api_script_lane: Arc::new(tokio::sync::Semaphore::new(api_script_lane_permits())),
             confirm_feerate_memory: Mutex::new(std::collections::VecDeque::with_capacity(64)),
@@ -3334,11 +3340,35 @@ impl MempoolHub {
         {
             return true;
         }
-        self.query
+        let confirmed = self
+            .query
             .tx_fk_by_txid_tip(&txid.to_byte_array())
             .ok()
             .flatten()
-            .is_some()
+            .is_some();
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .after_tip_txid_read
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        confirmed
+    }
+
+    /// Run `hook` once, right after the next store read in
+    /// [`Self::try_contains`].
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_tip_txid_read(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_tip_txid_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     pub fn get_tx(&self, txid: &Txid) -> Option<Transaction> {
@@ -3910,6 +3940,11 @@ impl MempoolHub {
                         let us = t0.elapsed().as_micros() as u64;
                         self.meter_accept_wall(us, true);
                         return Ok(r);
+                    }
+                    if matches!(origin, TxOrigin::Local) {
+                        let us = t0.elapsed().as_micros() as u64;
+                        self.meter_accept_stages(lock_us, stages);
+                        return self.finish_accept_err(us, e);
                     }
                     let parked = {
                         let mut g = self.lock_write();
@@ -5234,6 +5269,15 @@ impl MempoolHub {
                     .await;
                 }
                 Ok(None) => {}
+            }
+            if matches!(origin, TxOrigin::Local) {
+                let hub = Arc::clone(self);
+                return crate::reactor::off_pool(move || {
+                    let us = t0.elapsed().as_micros() as u64;
+                    hub.meter_accept_stages(lock_us, stages);
+                    hub.finish_accept_err(us, e)
+                })
+                .await;
             }
             let hub = Arc::clone(self);
             let tx_p = tx;

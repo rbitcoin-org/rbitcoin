@@ -137,21 +137,16 @@ async fn peer_catchup_compact_reorg() {
     assert_eq!(hub.tip_height(), Some(1));
     let peer_1 = block_at(&src, 1);
     let peer_2 = block_at(&src, 2);
-    let mut pb = PendingBlocks::new();
-    pb.insert(peer_1.block_hash(), peer_1.clone(), None);
-    pb.insert(peer_2.block_hash(), peer_2.clone(), None);
-    let mut ph = HashMap::new();
-    drain_pending(
-        &hub,
-        &out_tx,
-        &mut pb,
-        &mut ph,
-        &mut RequestedBlocks::default(),
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    let mut drain_follow = PeerFollowState::new();
+    drain_follow
+        .pending_blocks
+        .insert(peer_1.block_hash(), peer_1.clone(), None);
+    drain_follow
+        .pending_blocks
+        .insert(peer_2.block_hash(), peer_2.clone(), None);
+    drain_pending(&hub, &out_tx, &mut drain_follow, false, None)
+        .await
+        .unwrap();
     assert_eq!(hub.tip_height(), Some(2), "reorg plus child must connect");
     assert_eq!(hub.tip_hash().unwrap(), peer_2.block_hash());
     assert!(hub.is_connected(&peer_1.block_hash()));
@@ -707,53 +702,39 @@ async fn catchup_reorg_and_drain(
     );
 
     // A full getdata window must not starve the better header path.
-    let mut fork_headers = HashMap::new();
+    let mut drain_follow = PeerFollowState::new();
     for h in (FORK_PARENT + 1)..=heavy_tip {
         let block = block_at(src, h);
-        fork_headers.insert(block.block_hash(), block.header);
+        drain_follow
+            .pending_headers
+            .insert(block.block_hash(), block.header);
     }
-    let mut dummy_req = RequestedBlocks::default();
     for i in 0..MAX_SERVE_BLOCKS {
-        dummy_req.ask(hub, BlockHash::from_byte_array([i as u8 + 1; 32]));
+        drain_follow
+            .requested_blocks
+            .ask(hub, BlockHash::from_byte_array([i as u8 + 1; 32]));
     }
     let (drain_tx, mut drain_rx) = peer_out_channel();
-    let mut drain_blocks = PendingBlocks::new();
-    drain_pending(
-        hub,
-        &drain_tx,
-        &mut drain_blocks,
-        &mut fork_headers,
-        &mut dummy_req,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    drain_pending(hub, &drain_tx, &mut drain_follow, false, None)
+        .await
+        .unwrap();
     let drained = getdata_of(&take_msgs(&mut drain_rx));
     assert!(
         drained.iter().any(|(h, _)| *h == stem.block_hash()),
         "headers path must getdata the fork stem even when the serve window is full (got {drained:?})"
     );
-    assert!(dummy_req.contains(&stem.block_hash()));
-    drain_pending(
-        hub,
-        &drain_tx,
-        &mut drain_blocks,
-        &mut fork_headers,
-        &mut dummy_req,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    assert!(drain_follow.requested_blocks.contains(&stem.block_hash()));
+    drain_pending(hub, &drain_tx, &mut drain_follow, false, None)
+        .await
+        .unwrap();
     assert!(
-        dummy_req.contains(&stem.block_hash()),
+        drain_follow.requested_blocks.contains(&stem.block_hash()),
         "a later drain must not forget in-flight stem getdata"
     );
     let t2 = Instant::now();
     let mut since = Some(t2);
     assert!(maybe_expire_block_requests(
-        &mut dummy_req,
+        &mut drain_follow.requested_blocks,
         &mut since,
         t2 + BLOCK_GETDATA_TIMEOUT + Duration::from_millis(1),
         None,
@@ -972,20 +953,13 @@ async fn catchup_reorg_and_drain(
         }
     }
     let (miss_tx, mut miss_rx) = peer_out_channel();
-    let mut miss_blocks = PendingBlocks::new();
-    miss_blocks.insert(orphan.block_hash(), orphan, None);
-    let mut miss_headers = HashMap::new();
-    drain_pending(
-        hub,
-        &miss_tx,
-        &mut miss_blocks,
-        &mut miss_headers,
-        &mut RequestedBlocks::default(),
-        false,
-        None,
-    )
-    .await
-    .unwrap();
+    let mut miss_follow = PeerFollowState::new();
+    miss_follow
+        .pending_blocks
+        .insert(orphan.block_hash(), orphan, None);
+    drain_pending(hub, &miss_tx, &mut miss_follow, false, None)
+        .await
+        .unwrap();
     let miss = miss_rx.try_recv().expect("getdata for missing parent").expect_msg();
     match miss {
         NetworkMessage::GetData(inv) => {

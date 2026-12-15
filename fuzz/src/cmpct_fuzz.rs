@@ -14,12 +14,13 @@ use bitcoin::{
 use rbitcoin_consensus::{
     genesis_block, grind_regtest_pow, mine_regtest_paying, ChainParams, REGTEST_BLOCK_SPACING,
 };
+use rbitcoin_net::peer::PeerFollowState;
 use rbitcoin_net::send_queue::peer_out_channel;
 use rbitcoin_net::{
     drain_pending_now, encode_v2_contents, shortid_map_from_txs, try_reconstruct, ChainHub,
-    NetError, PendingBlocks,
+    NetError,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::block_diff::{
     same_hash_merkle_mutant, verdict_from_core_reply, BlockOracle, BlockStanding, CompareOne,
@@ -191,11 +192,11 @@ pub fn reconstructed_cmpct_block(case: &CmpctFuzzCase) -> Option<bitcoin::Block>
 
 fn drain_one(hub: &ChainHub, block: bitcoin::Block) -> Result<(), NetError> {
     let (tx, _rx) = peer_out_channel();
-    let mut pending = PendingBlocks::new();
-    pending.insert(block.block_hash(), block, None);
-    let mut headers = HashMap::new();
-    let mut requested = rbitcoin_net::peer::RequestedBlocks::default();
-    drain_pending_now(hub, &tx, &mut pending, &mut headers, &mut requested, true)
+    let mut follow = PeerFollowState::new();
+    follow
+        .pending_blocks
+        .insert(block.block_hash(), block, None);
+    drain_pending_now(hub, &tx, &mut follow, true)
 }
 
 /// `invalidateblock` sticks for the life of this `bitcoind`. The next
