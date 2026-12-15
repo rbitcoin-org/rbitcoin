@@ -632,3 +632,36 @@ async fn rejects_past_the_share_log_fewer_lines_than_rejects() {
     drop(opened);
     tp.shutdown().await;
 }
+
+/// The cap itself starts. One second past it is the refusal above.
+#[tokio::test]
+async fn stale_grace_at_the_cap_starts() {
+    let tc = shared_regtest(0);
+    let tp = run_sv2_tp({
+        let mut cfg = test_tp_config(Arc::clone(&tc.chain), [7; 32]);
+        cfg.stale_grace = MAX_STALE_GRACE;
+        cfg
+    })
+    .await
+    .expect("stale_grace at the cap starts");
+    tp.shutdown().await;
+}
+
+/// Shutdown aborts a session accepted before the latest one. Finished
+/// handles are the ones dropped from the list.
+#[tokio::test]
+async fn shutdown_aborts_the_earlier_live_session() {
+    let tc = shared_regtest(0);
+    let tp = run_sv2_tp(test_tp_config(Arc::clone(&tc.chain), [7; 32]))
+        .await
+        .expect("listen");
+    let (addr, pk) = (tp.local_addr, tp.authority_pubkey);
+    let mut first = setup_ok(addr, pk).await;
+    let _second = setup_ok(addr, pk).await;
+    tp.shutdown().await;
+    let closed = tokio::time::timeout(Duration::from_secs(3), first.recv()).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "shutdown must close the earlier session"
+    );
+}
