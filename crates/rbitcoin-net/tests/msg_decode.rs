@@ -85,3 +85,23 @@ fn decode_permits_follow_the_pool_for_a_fixed_core_count() {
     assert_eq!(block_decode_permits_for(None), 4);
     assert_eq!(ctrl_decode_permits_for(None), 4);
 }
+
+/// An 80-byte block payload is a header. `len < 80` still hashes it.
+/// `len <= 80` would drop that header.
+#[test]
+fn block_hash_from_header_accepts_an_80_byte_header() {
+    use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::consensus::serialize;
+    use bitcoin::p2p::Magic;
+    use bitcoin::Network;
+
+    let genesis = genesis_block(Network::Bitcoin);
+    let payload = serialize(&genesis.header);
+    assert_eq!(payload.len(), 80);
+    let frame = FramedMessage {
+        magic: Magic::from(Network::Bitcoin),
+        command: *b"block\0\0\0\0\0\0\0",
+        payload,
+    };
+    assert_eq!(frame.block_hash_from_header(), Some(genesis.block_hash()));
+}
