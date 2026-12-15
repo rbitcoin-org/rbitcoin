@@ -248,3 +248,14 @@ fn canonical_bind_unmaps_v4_in_v6_and_keeps_ipv6_scope() {
         "127.0.0.1:18444".parse().unwrap()
     );
 }
+
+/// Benchmarking is `198.18.0.0/15`. Link-local is not a peer address.
+#[test]
+fn benchmarking_slash_15_and_link_local_unroutable() {
+    use rbitcoin_net::netaddr::{ipv4_benchmarking, ipv4_unroutable};
+    use std::net::Ipv4Addr;
+    assert!(ipv4_benchmarking(Ipv4Addr::new(198, 18, 0, 1)));
+    assert!(ipv4_benchmarking(Ipv4Addr::new(198, 19, 0, 1)));
+    assert!(!ipv4_benchmarking(Ipv4Addr::new(198, 1, 0, 1)));
+    assert!(ipv4_unroutable(Ipv4Addr::new(169, 254, 1, 1)));
+}
