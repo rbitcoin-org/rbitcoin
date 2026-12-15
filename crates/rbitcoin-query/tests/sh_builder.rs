@@ -53,3 +53,16 @@ fn load_seal_reads_eight_and_ignores_short() {
     assert_eq!(load_seal(&dir), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Direct mode and the tip-follow sync raise SEAL when `include_hwm` is ahead.
+/// Equality already is the watermark, so it does not write again.
+#[test]
+fn direct_mode_and_sync_raise_seal_when_include_hwm_is_ahead() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-hwm-ahead");
+    q.store.scripthash.note_include_hwm(10).unwrap();
+    q.enter_direct_index_mode_sh(true).unwrap();
+    assert_eq!(q.sh_run.sealed_max_create_fk(), 10);
+    q.store.scripthash.note_include_hwm(20).unwrap();
+    q.sync_sh_seal_from_include_hwm().unwrap();
+    assert_eq!(q.sh_run.sealed_max_create_fk(), 20);
+}
