@@ -97,3 +97,17 @@ fn op_return_push_length_cells() {
     n75.extend(std::iter::repeat_n(0xee, 75));
     assert_eq!(canonical_op_return_push(&n75).unwrap().len(), 75);
 }
+
+/// An extent page splits a two-byte delta run before the extent stream fills.
+///
+/// The previous fk is `i - 1`. Reading the current fk makes every delta zero,
+/// and 3000 one-byte zeros still fit, so the chunk stays whole.
+#[test]
+fn split_last_chunk_stops_two_byte_deltas_at_the_extent_page() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_store::scripthash_pages::split_last_chunk_for_extent;
+    let fks: Vec<Fk> = (0..3000).map(|i| Fk(2 + i * 128)).collect();
+    let mut chunks = vec![(0, fks.len())];
+    split_last_chunk_for_extent(&fks, &mut chunks);
+    assert_eq!(chunks, vec![(0, 2036), (2036, 3000)]);
+}
