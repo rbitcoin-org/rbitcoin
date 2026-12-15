@@ -1,6 +1,8 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::compact::input_flags;
 use rbitcoin_store::tx_table::packed::*;
+use rbitcoin_store::tx_table::{OutputRecord, TxRecord};
+use rbitcoin_store::StoreError;
 
 fn witness_refs(items: &[Vec<u8>]) -> Vec<&[u8]> {
     items.iter().map(|i| i.as_slice()).collect()
@@ -103,5 +105,53 @@ fn xor_script_skips_inline_prev_only_without_either_location_bit() {
         secret.xor_bytes(0, &mut expect);
         assert_eq!(&buf[..script_at], prefix.as_slice(), "flags {flags:#x}");
         assert_eq!(&buf[script_at..], expect.as_slice(), "flags {flags:#x}");
+    }
+}
+
+/// One scripted output makes both adds in the estimate a different total.
+#[test]
+fn packed_len_pins_outs_estimate() {
+    let tx = TxRecord {
+        txid: [0x11; 32],
+        version: 1,
+        locktime: 0,
+        input_count: 0,
+        output_count: 1,
+    };
+    let outs = vec![OutputRecord::unspent(50_000, vec![0x51])];
+    let expect = 16 + TxRecord::BODY_META_LEN + outs[0].encoded_len();
+    let pin = std::sync::Arc::new((tx, outs));
+    assert_eq!(pin.packed_outs_est(), expect);
+}
+
+/// Script 3 and witness items 71, 33, and 1. The bound is not the encoded size.
+#[test]
+fn packed_len_pins_seqsigwit_upper() {
+    let upper = seqsigwit_input_len_upper(3, [71usize, 33, 1].into_iter());
+    assert_eq!(upper, 175);
+}
+
+/// A legacy null prevout is coinbase. Four bytes stops one short of a sequence.
+#[test]
+fn packed_len_pins_null_prev_and_short_sequence() {
+    let coin = vec![
+        input_flags::NULL_PREV
+            | input_flags::SEQ_FINAL
+            | input_flags::EMPTY_SCRIPT
+            | input_flags::EMPTY_WITNESS,
+    ];
+    let (rec, n) = InputRecord::decode_at(&coin).unwrap();
+    assert_eq!(n, 1);
+    assert!(rec.is_coinbase());
+
+    let short = vec![
+        input_flags::PREV_ON_INPUTS | input_flags::EMPTY_SCRIPT | input_flags::EMPTY_WITNESS,
+        1,
+        2,
+        3,
+    ];
+    match InputRecord::decode_at(&short) {
+        Err(StoreError::Corrupt("input sequence truncated")) => {}
+        other => panic!("{other:?}"),
     }
 }
