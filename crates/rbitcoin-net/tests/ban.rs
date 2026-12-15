@@ -1011,3 +1011,9 @@ fn ban_file_rows_dedupe_to_one_row_per_target() {
     ));
     assert!(hub.ban_list().1.is_empty(), "one removal clears the target");
 }
+
+/// One day is `24 * 60 * 60` seconds. Adding either factor is not that day.
+#[test]
+fn default_tip_age_is_one_day() {
+    assert_eq!(rbitcoin_net::chain::DEFAULT_MAX_TIP_AGE_SECS, 86_400);
+}
