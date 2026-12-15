@@ -250,3 +250,16 @@ fn popped_free_link_out_of_range_is_corrupt() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One byte short of an undo record is absence. Subtracting the record length
+/// from the offset treats that tail as present and reads past the logical end.
+#[test]
+fn undo_shorter_than_one_record_is_absent() {
+    use rbitcoin_store::file::FILE_HEADER_LEN;
+    use rbitcoin_store::scripthash::unlink::{read_undo, UNDO_AT, UNDO_LEN};
+    let dir = rbitcoin_store::testutil::TempDir::labeled("undo-short").unwrap();
+    let body = TableFile::create(dir.path.join("undo.body"), TableKind::ScriptHash).unwrap();
+    let at = FILE_HEADER_LEN as u64 + UNDO_AT as u64;
+    body.set_logical_len(at + UNDO_LEN as u64 - 1).unwrap();
+    assert!(read_undo(&body).unwrap().is_none());
+}
