@@ -124,3 +124,12 @@ fn any_rx_does_not_move_block_progress() {
     assert!(r.stalled(40_000, 30_000));
     assert!(!r.quiet(40_000, 30_000));
 }
+
+/// Ten minutes, then two hours. Adding the factors is neither window.
+#[test]
+fn stall_addr_cooldown_is_ten_minutes_then_two_hours() {
+    use rbitcoin_ibd::ibd::dial::{STALL_ADDR_COOLDOWN, STALL_ADDR_COOLDOWN_3};
+    use std::time::Duration;
+    assert_eq!(STALL_ADDR_COOLDOWN, Duration::from_secs(600));
+    assert_eq!(STALL_ADDR_COOLDOWN_3, Duration::from_secs(7_200));
+}
