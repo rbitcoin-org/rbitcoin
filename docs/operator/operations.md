@@ -568,9 +568,10 @@ mv /mnt/nvme/rbtc/store/seqsigwit.body /mnt/nvme/rbtc/store/seqsigwit.loc \
    /mnt/nvme/rbtc/store/input.loc /mnt/nvme/rbtc/store/input.off \
    /mnt/nvme/rbtc/store/input.body \
    /mnt/hdd/rbtc-cold/store/
-# if cold catalogs already exist:
-mv /mnt/nvme/rbtc/store/txstat.cold /mnt/nvme/rbtc/store/input.cold \
-   /mnt/hdd/rbtc-cold/store/
+# move each cold catalog that already exists (stems roll independently):
+for d in txstat.cold input.cold; do
+  [ -e "/mnt/nvme/rbtc/store/$d" ] && mv "/mnt/nvme/rbtc/store/$d" /mnt/hdd/rbtc-cold/store/
+done
 # only when those indexes already exist:
 mv /mnt/nvme/rbtc/store/blockfilter.idx /mnt/nvme/rbtc/store/blockfilter.body \
    /mnt/nvme/rbtc/store/sp_tweaks.idx /mnt/nvme/rbtc/store/sp_tweaks.body \

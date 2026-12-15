@@ -188,13 +188,19 @@ fn assert_index_windows_match(s: &Store, heights: &[IndexHeight], exp_edges: &[V
     assert_eq!(win_native.blocks.len(), heights.len());
     assert_eq!(win_serial.blocks.len(), heights.len());
     let mut flat_idx = 0usize;
-    for (bn, bs) in win_native.blocks.iter().zip(&win_serial.blocks) {
+    for ((h, bn), bs) in heights
+        .iter()
+        .zip(&win_native.blocks)
+        .zip(&win_serial.blocks)
+    {
+        assert_eq!(bn.edges.len(), h.n as usize);
         assert_eq!(bn.edges, bs.edges);
         for e in &bn.edges {
             assert_eq!(e, &exp_edges[flat_idx]);
             flat_idx += 1;
         }
     }
+    assert_eq!(flat_idx, exp_edges.len());
 }
 
 #[test]
@@ -547,12 +553,14 @@ fn deferred_tail_reclaim_holds_until_reader_drop_and_invalidates_cache() {
     assert!(held_tail.tail_gen() >= 1);
     assert!(held_path.is_file());
 
-    // Populate datadir_bytes_cache and trigger another roll + seal while `held_tail` is pinned.
-    *s.datadir_bytes_cache.lock().unwrap() = Some((std::time::Instant::now(), 123_456));
+    // Trigger another roll + seal while `held_tail` is pinned, then set
+    // datadir_bytes_cache right before dropping `held_tail` so an unrelated
+    // retirement during the second append cannot clear it first.
     append_blocks(&s, 8, 30);
     s.txs.finish_pending_cold_seals().unwrap();
     // Tail file must remain live while our Arc snapshot holds it.
     assert!(held_path.is_file());
+    *s.datadir_bytes_cache.lock().unwrap() = Some((std::time::Instant::now(), 123_456));
 
     // Dropping the last reader snapshot unlinks the retired tail and invalidates datadir_bytes_cache.
     drop(held_tail);
@@ -1207,13 +1215,23 @@ fn body_only_and_retried_crash_skew_migration_succeeds() {
         body_tf.flush().unwrap();
     }
     write_meta_ver(&skew_dir, 31);
-    #[cfg(unix)]
+    // Inject a deterministic migration dir-sync failure without relying on
+    // directory permissions (works even under root/CAP_DAC_OVERRIDE).
+    #[cfg(all(unix, debug_assertions))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&skew_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        rbitcoin_store::io_handle::arm_fail_dir_sync_after(0, 1);
         let fail_first = with_cold_seg_target_for_test(9000, || Store::open_tiny(&skew_dir));
-        std::fs::set_permissions(&skew_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        rbitcoin_store::io_handle::disarm_thread_writes();
         assert!(fail_first.is_err());
+        // Skew repair persisted and meta stayed at 31 before retry.
+        assert_eq!(check_meta(&skew_dir).unwrap(), 31);
+        assert_eq!(
+            rbitcoin_store::file::TableFile::open(skew_dir.join("txid.body"), TableKind::TxidBody)
+                .unwrap()
+                .data_len()
+                / 32,
+            1200
+        );
     }
     let migrated_skew =
         with_cold_seg_target_for_test(9000, || Store::open_tiny(&skew_dir).unwrap());
@@ -1650,24 +1668,50 @@ fn txstat_lazy_stamp_on_raw_segment_and_replace_crash_orphan() {
     // 3. Concurrent range readers MUST never lose visibility while Raw -> Sealed publishes!
     let store_arc = Arc::new(s);
     let stop_readers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let reader_store = Arc::clone(&store_arc);
     let reader_stop = Arc::clone(&stop_readers);
+    let reader_reads_bg = Arc::clone(&reader_reads);
     let want20 = stats[19];
     let want30 = stats[29];
-    let reader_handle = std::thread::spawn(move || {
-        while !reader_stop.load(Ordering::Relaxed) {
-            let range = reader_store.txs.txstat.get_range(1, 90, None).unwrap();
-            assert_eq!(range[19], Some(want20));
-            assert_eq!(range[29], Some(want30));
+    struct ReaderGuard {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for ReaderGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
         }
-    });
+    }
+    let mut reader_guard = ReaderGuard {
+        stop: Arc::clone(&stop_readers),
+        handle: Some(std::thread::spawn(move || {
+            while !reader_stop.load(Ordering::Acquire) {
+                let range = reader_store.txs.txstat.get_range(1, 90, None).unwrap();
+                assert_eq!(range[19], Some(want20));
+                assert_eq!(range[29], Some(want30));
+                reader_reads_bg.fetch_add(1, Ordering::Release);
+            }
+        })),
+    };
+    // Ensure the reader thread has started and verified pre-publication reads.
+    while reader_reads.load(Ordering::Acquire) == 0 {
+        std::thread::yield_now();
+    }
 
     // 4. Removing the blocker and draining seals publishes seg 1 with both
     //    durable stamps already baked into seg.000001.zst!
     std::fs::remove_dir_all(&blocker).unwrap();
     store_arc.txs.finish_pending_cold_seals().unwrap();
-    stop_readers.store(true, Ordering::Relaxed);
-    reader_handle.join().unwrap();
+    let reads_after_pub = reader_reads.load(Ordering::Acquire);
+    while reader_reads.load(Ordering::Acquire) <= reads_after_pub {
+        std::thread::yield_now();
+    }
+    stop_readers.store(true, Ordering::Release);
+    reader_guard.handle.take().unwrap().join().unwrap();
 
     let (_, raw_cnt) = manifest_raw_count(&tx_cold, TableKind::TxStat);
     assert_eq!(raw_cnt, 0);

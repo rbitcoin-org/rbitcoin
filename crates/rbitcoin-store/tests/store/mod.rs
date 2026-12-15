@@ -1006,7 +1006,7 @@ fn open_refuses_a_96_byte_header_body_when_meta_is_31() {
 fn open_does_not_convert_a_modern_header_body_by_its_length() {
     use rbitcoin_store::file::FILE_HEADER_LEN;
     use rbitcoin_store::header_table::HEADER_RECORD_LEN_V24;
-    for ver in [30u16, 31] {
+    for ver in [30u16, 31, SCHEMA_VERSION] {
         let dir = tmp();
         {
             let s = Store::create_tiny(&dir).unwrap();

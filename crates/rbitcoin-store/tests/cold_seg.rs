@@ -238,9 +238,23 @@ fn segment_and_manifest_corruption_table() {
         );
     }
 
-    // Compressed frame payload bit-flip caught by zstd checksum on read.
+    // Verify zstd frame Content_Checksum_flag (bit 2 of FHD byte at offset +4)
+    // is set, then flip a byte in the trailing 4-byte xxHash32 checksum.
+    let f0 = &seg.frames[0];
+    let comp_start = f0.comp_off as usize;
+    let comp_end = comp_start + f0.comp_len as usize;
+    assert_eq!(
+        &orig[comp_start..comp_start + 4],
+        &[0x28, 0xb5, 0x2f, 0xfd],
+        "expected zstd frame magic"
+    );
+    assert_ne!(
+        orig[comp_start + 4] & 0x04,
+        0,
+        "zstd Content_Checksum_flag must be enabled"
+    );
     let mut flip_frame = orig.clone();
-    flip_frame[52] ^= 0x55;
+    flip_frame[comp_end - 1] ^= 0x55;
     std::fs::write(&seg.path, &flip_frame).unwrap();
     let opened = ColdSegment::open(
         seg.path.clone(),
