@@ -1075,6 +1075,15 @@ impl Drop for StagedColdSegment {
     }
 }
 
+/// Result of finishing an in-flight background cold seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SealOutcome {
+    Idle,
+    Published,
+    Stale,
+    Failed,
+}
+
 /// Output of sealing one frozen `ColdSeg::Raw` range: always 1 `first` segment
 /// (named `seg.<raw_seg_id>.zst`), plus optional bounded `extras` when an
 /// oversized tail (accumulated under seal backpressure) was split into chunks.

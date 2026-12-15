@@ -276,6 +276,19 @@ pub fn edges_from_seqsigwit_payload(
     Ok(edges)
 }
 
+fn seqsigwit_input_count_from_payload(raw: &[u8]) -> Result<u16, StoreError> {
+    let mut off = 0usize;
+    let mut count = 0u32;
+    while off < raw.len() && raw[off..].iter().any(|&b| b != 0) {
+        let (_, used) = InputRecord::decode_at(&raw[off..])?;
+        off += used;
+        count = count
+            .checked_add(1)
+            .ok_or(StoreError::Corrupt("seqsigwit input count overflow"))?;
+    }
+    u16::try_from(count).map_err(|_| StoreError::Corrupt("seqsigwit input count u16 overflow"))
+}
+
 /// How many creates to locate per input-backfill step.
 #[doc(hidden)]
 pub const INPUT_BACKFILL_FKS: u64 = 16_384;
@@ -2111,10 +2124,14 @@ impl TxTable {
             let _ = t.input.n_in(Fk(1))?;
         }
         if upgrading_to_cold {
-            let allow_input_body_excess =
+            let allow_body_excess_without_seqsigwit =
                 had_class_a_skew || did_backfill || t.input.initial_loc_count() != t.input.count();
-            t.migrate_legacy_bodies_to_cold(allow_input_body_excess)?;
+            t.validate_input_loc_for_upgrade(stem_retired, allow_body_excess_without_seqsigwit)?;
+            // Once validated, land any deferred gen-0 `input.body` shrink in the
+            // same pass as Class A skew repair so a retried upgrade never sees
+            // stale excess bytes after other stems were already truncated.
             t.input.finish_deferred_gen0_shrink()?;
+            t.migrate_legacy_bodies_to_cold()?;
         }
         if need_rebuild {
             let bits = t.head_bits();
@@ -4578,16 +4595,18 @@ impl TxTable {
             .cold_roll_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self
-            .txstat
-            .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?
-        {
+        if matches!(
+            self.txstat
+                .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?,
+            crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
+        ) {
             let _ = self.txstat.retry_unsealed_raw_seal(false);
         }
-        if self
-            .input
-            .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?
-        {
+        if matches!(
+            self.input
+                .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?,
+            crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
+        ) {
             let _ = self.input.retry_unsealed_raw_seal(false);
         }
         let mut roll_txstat = self.txstat.needs_roll();
@@ -4673,15 +4692,19 @@ impl TxTable {
         let _ = self
             .input
             .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
-        let tx_raw_budget = self.txstat.unsealed_raw_count();
+        let tx_raw_budget = self.txstat.unsealed_raw_count().saturating_add(2);
         for _ in 0..tx_raw_budget {
+            if self.txstat.unsealed_raw_count() == 0 {
+                break;
+            }
             if !self.txstat.retry_unsealed_raw_seal(false) {
                 break;
             }
-            if !self
-                .txstat
-                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?
-            {
+            if matches!(
+                self.txstat
+                    .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?,
+                crate::cold_seg::SealOutcome::Failed
+            ) {
                 break;
             }
         }
@@ -4690,10 +4713,11 @@ impl TxTable {
             if !self.input.retry_unsealed_raw_seal(false) {
                 break;
             }
-            if !self
-                .input
-                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?
-            {
+            if matches!(
+                self.input
+                    .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?,
+                crate::cold_seg::SealOutcome::Failed
+            ) {
                 break;
             }
         }
@@ -4715,7 +4739,14 @@ impl TxTable {
             };
             self.with_class_a_quiescent_latched(&mut sync_and_roll)?;
             if let Some(job) = txstat_job {
-                if self.txstat.spawn_seal_best_effort(job) {
+                if self.txstat.spawn_seal_best_effort(job)
+                    && matches!(
+                        self.txstat
+                            .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?,
+                        crate::cold_seg::SealOutcome::Stale
+                    )
+                    && self.txstat.retry_unsealed_raw_seal(false)
+                {
                     let _ = self
                         .txstat
                         .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
@@ -4745,13 +4776,63 @@ impl TxTable {
         self.input.set_on_reclaim(cb);
     }
 
+    /// Validate `input.loc` before shrinking gen-0 `input.body` or checking the
+    /// Schema 32 migration threshold:
+    /// 1. Every complete 1,024-row `input.off` checkpoint window is checked in
+    ///    bounded 64 KiB scans.
+    /// 2. The trailing partial window (`<= 1,023` rows past the last checkpoint)
+    ///    is verified directly against `seqsigwit.body` input counts whenever
+    ///    `seqsigwit` covers `count` (allowing legitimate body-only crash tails
+    ///    while catching post-checkpoint locator damage even under unrelated
+    ///    Class A skew or below the migration threshold).
+    /// 3. When `seqsigwit` was retired (`--prune-seqsigwit`), falls back to
+    ///    comparing pre-open gen-0 `input.body` length against `input.loc`.
+    fn validate_input_loc_for_upgrade(
+        &self,
+        stem_retired: bool,
+        allow_body_excess_without_seqsigwit: bool,
+    ) -> Result<(), StoreError> {
+        let count = self.input.count();
+        if self.input.tail_gen() != 0 || count == 0 {
+            return Ok(());
+        }
+        self.input.validate_complete_checkpoints_for_upgrade()?;
+        let tail_start = (count / crate::delta_loc::LOC_WINDOW) * crate::delta_loc::LOC_WINDOW + 1;
+        if tail_start > count {
+            return Ok(());
+        }
+        if !stem_retired && self.seqsigwit_loc.count() >= count {
+            let n_ins = self.input.read_n_in_range(tail_start, count)?;
+            let fks: Vec<Fk> = (tail_start..=count).map(Fk).collect();
+            let ranges = self.seqsigwit_loc.range_batch(&fks)?;
+            let mut buf = Vec::new();
+            for (slot, &expected_n_in) in ranges.iter().zip(n_ins.iter()) {
+                let Some((off, len)) = *slot else {
+                    return Err(StoreError::Corrupt(
+                        "seqsigwit range missing during schema 32 upgrade validation",
+                    ));
+                };
+                self.seqsigwit
+                    .with_bytes_at_into(off, len, &mut buf, |_| Ok(()))?;
+                let actual = seqsigwit_input_count_from_payload(&buf)?;
+                if actual != expected_n_in {
+                    return Err(StoreError::Corrupt(
+                        "input locator does not match seqsigwit input count during upgrade",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        if !allow_body_excess_without_seqsigwit {
+            self.input.verify_pre_open_gen0_body_len()?;
+        }
+        Ok(())
+    }
+
     /// One-time Schema 22–31 -> 32 startup migration for legacy gen-0
     /// `txstat.body` / `input.body` >= 16 MiB. Legacy gen-0 files stay intact
     /// until [`Self::reclaim_legacy_gen0_bodies`] runs after `meta = 32`.
-    fn migrate_legacy_bodies_to_cold(
-        &self,
-        allow_input_body_excess: bool,
-    ) -> Result<(), StoreError> {
+    fn migrate_legacy_bodies_to_cold(&self) -> Result<(), StoreError> {
         let need_txstat = self.txstat.tail_gen() == 0 && self.txstat.needs_roll();
         let need_input = self.input.tail_gen() == 0 && self.input.needs_roll();
         if !need_txstat && !need_input {
@@ -4765,7 +4846,7 @@ impl TxTable {
             0
         };
         let input_rows = if need_input {
-            self.input.migrate_legacy_gen0(allow_input_body_excess)?
+            self.input.migrate_legacy_gen0()?
         } else {
             0
         };

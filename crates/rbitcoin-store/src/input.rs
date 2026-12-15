@@ -9,14 +9,15 @@ use crate::cold_seg::{
     copy_migration_tail, default_seg_target_raw_bytes, encode_input_row_into,
     encode_reclaimed_gen0_stub, ensure_manifest_initialized, needs_gen0_reclaim,
     open_stem_tail_body, reclaim_gen0_if_needed, ColdCodec, ColdSeg, ColdSegment, ColdStore,
-    ColdTailFile, PendingSeal, RetireCallback, SealedRawBatch, COLD_FRAME_TARGET_BYTES,
-    COLD_SEAL_RETRY_BACKOFF, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
+    ColdTailFile, PendingSeal, RetireCallback, SealOutcome, SealedRawBatch,
+    COLD_FRAME_TARGET_BYTES, COLD_SEAL_RETRY_BACKOFF, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::delta_loc::{checkpoint_prefix, loc_window, LOC_WINDOW};
 use crate::error::StoreError;
-use crate::file::{TableFile, FILE_HEADER_LEN};
+use crate::file::{handle_pread_all, TableFile, FILE_HEADER_LEN};
 use arc_swap::ArcSwap;
 use rbitcoin_primitives::{le_u64, DisjointBits, Fk, TableKind};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -87,13 +88,13 @@ impl InputEdge {
 
 pub(crate) struct InputSealJob {
     cold_dir: PathBuf,
+    loc_path: PathBuf,
+    off_path: PathBuf,
     seg_id: u32,
     first_fk: u64,
     last_fk: u64,
     start_off: u64,
     end_off: u64,
-    loc_bytes: Vec<u8>,
-    window_checkpoints: Vec<(u64, u64)>,
     raw_tail: Arc<ColdTailFile>,
     max_chunk_raw_bytes: u64,
 }
@@ -123,6 +124,8 @@ pub struct Input {
     seal_ready: Arc<AtomicBool>,
     pending_seal: Mutex<Option<PendingSeal>>,
     seal_backoff_until: Mutex<Option<Instant>>,
+    #[cfg(debug_assertions)]
+    seal_spawn_count: AtomicU64,
     on_reclaim: Mutex<RetireCallback>,
 }
 
@@ -153,72 +156,134 @@ fn body_end_for_count_raw(
     Ok(base + n_in * REC_LEN)
 }
 
-fn collect_window_checkpoints(
-    checkpoints: &[u64],
-    first_fk: u64,
-    last_fk: u64,
-) -> Result<Vec<(u64, u64)>, StoreError> {
-    let mut out = Vec::new();
-    let first_win = first_fk.div_ceil(LOC_WINDOW).max(1);
-    let last_win = last_fk / LOC_WINDOW;
-    for w in first_win..=last_win {
-        let cp = *checkpoints
-            .get((w - 1) as usize)
-            .ok_or(StoreError::Corrupt("invariant: input.off checkpoint"))?;
-        out.push((w * LOC_WINDOW, cp));
-    }
-    Ok(out)
-}
+const LOC_SCAN_SLOTS: usize = 32 * 1024;
 
-/// Verify that sequential `input.loc` counts across `first_fk..=last_fk` match
-/// every crossed `input.off` 1024-row checkpoint and sum to `end_off - start_off`.
-/// Stops a damaged locator slot from shifting edges across checkpoint boundaries
-/// and being sealed under valid zstd checksums.
-fn validate_input_loc_checkpoints(
+/// Stream `input.loc` across `first_fk..=last_fk` in bounded 64 KiB windows,
+/// verifying every crossed `input.off` 1024-row checkpoint and summing to
+/// `end_off - start_off`. Stops a damaged locator slot from shifting edges
+/// across checkpoint boundaries without allocating the full locator slice.
+fn validate_input_loc_stream(
+    loc: &TableFile,
+    checkpoints: &[u64],
     first_fk: u64,
     last_fk: u64,
     start_off: u64,
     end_off: u64,
-    loc_bytes: &[u8],
-    window_checkpoints: &[(u64, u64)],
 ) -> Result<(), StoreError> {
-    let expected_rows = usize::try_from(
-        last_fk
-            .checked_sub(first_fk)
-            .and_then(|d| d.checked_add(1))
-            .ok_or(StoreError::Corrupt("input loc checkpoint range"))?,
-    )
-    .map_err(|_| StoreError::Corrupt("input loc checkpoint range overflow"))?;
-    let (slots, rem) = loc_bytes.as_chunks::<{ LOC_SLOT as usize }>();
-    if !rem.is_empty() || slots.len() != expected_rows {
-        return Err(StoreError::Corrupt("input loc slice length mismatch"));
+    if first_fk == 0 || last_fk < first_fk {
+        return Err(StoreError::Corrupt("input loc checkpoint range"));
     }
+    let mut buf = vec![0u8; LOC_SCAN_SLOTS * LOC_SLOT as usize];
     let mut cur_off = start_off;
-    let mut cp_idx = 0usize;
-    for (i, slot) in slots.iter().enumerate() {
-        let fk = first_fk + i as u64;
-        let bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
-        cur_off = cur_off
-            .checked_add(bytes)
-            .ok_or(StoreError::Corrupt("input loc offset overflow"))?;
-        if fk.is_multiple_of(LOC_WINDOW) {
-            let &(cp_fk, cp_off) = window_checkpoints
-                .get(cp_idx)
-                .ok_or(StoreError::Corrupt("input checkpoint list short"))?;
-            if cp_fk != fk || cp_off != cur_off {
-                return Err(StoreError::Corrupt(
-                    "input locator/checkpoint mismatch during seal",
-                ));
+    let mut fk = first_fk;
+    while fk <= last_fk {
+        let take = ((last_fk - fk + 1) as usize).min(LOC_SCAN_SLOTS);
+        let bytes = take * LOC_SLOT as usize;
+        loc.read_at(
+            FILE_HEADER_LEN as u64 + (fk - 1) * LOC_SLOT,
+            &mut buf[..bytes],
+        )?;
+        let (slots, _) = buf[..bytes].as_chunks::<{ LOC_SLOT as usize }>();
+        for slot in slots {
+            let row_bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
+            cur_off = cur_off
+                .checked_add(row_bytes)
+                .ok_or(StoreError::Corrupt("input loc offset overflow"))?;
+            if fk.is_multiple_of(LOC_WINDOW) {
+                let cp = *checkpoints
+                    .get((fk / LOC_WINDOW - 1) as usize)
+                    .ok_or(StoreError::Corrupt("invariant: input.off checkpoint"))?;
+                if cp != cur_off {
+                    return Err(StoreError::Corrupt(
+                        "input locator/checkpoint mismatch during seal",
+                    ));
+                }
             }
-            cp_idx += 1;
+            fk += 1;
         }
     }
-    if cp_idx != window_checkpoints.len() || cur_off != end_off {
+    if cur_off != end_off {
         return Err(StoreError::Corrupt(
             "input locator sum does not match segment end offset",
         ));
     }
     Ok(())
+}
+
+/// Stream-validate `input.loc` against `input.off` from read-only file handles
+/// in bounded 64 KiB windows while partitioning `[first_fk, last_fk]` into
+/// `<= chunk_cap` byte chunks (32 B per chunk in RAM).
+#[allow(clippy::too_many_arguments)]
+fn validate_and_plan_input_chunks_from_files(
+    loc_file: &File,
+    loc_path: &Path,
+    off_file: &File,
+    off_path: &Path,
+    first_fk: u64,
+    last_fk: u64,
+    start_off: u64,
+    end_off: u64,
+    src_start_off: u64,
+    chunk_cap: u64,
+) -> Result<Vec<(u64, u64, u64, u64)>, StoreError> {
+    if first_fk == 0 || last_fk < first_fk {
+        return Err(StoreError::Corrupt("input loc checkpoint range"));
+    }
+    let mut buf = vec![0u8; LOC_SCAN_SLOTS * LOC_SLOT as usize];
+    let mut cur_off = start_off;
+    let mut chunks = Vec::new();
+    let mut c_first = first_fk;
+    let mut c_src_start = src_start_off;
+    let mut c_bytes = 0u64;
+    let mut fk = first_fk;
+    while fk <= last_fk {
+        let take = ((last_fk - fk + 1) as usize).min(LOC_SCAN_SLOTS);
+        let bytes = take * LOC_SLOT as usize;
+        handle_pread_all(
+            loc_file,
+            loc_path,
+            FILE_HEADER_LEN as u64 + (fk - 1) * LOC_SLOT,
+            &mut buf[..bytes],
+        )?;
+        let (slots, _) = buf[..bytes].as_chunks::<{ LOC_SLOT as usize }>();
+        for slot in slots {
+            let row_bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
+            cur_off = cur_off
+                .checked_add(row_bytes)
+                .ok_or(StoreError::Corrupt("input loc offset overflow"))?;
+            if fk.is_multiple_of(LOC_WINDOW) {
+                let win_idx = fk / LOC_WINDOW - 1;
+                let mut cp_buf = [0u8; OFF_SLOT as usize];
+                handle_pread_all(
+                    off_file,
+                    off_path,
+                    FILE_HEADER_LEN as u64 + win_idx * OFF_SLOT,
+                    &mut cp_buf,
+                )?;
+                let cp = le_u64!(&cp_buf, 0);
+                if cp != cur_off {
+                    return Err(StoreError::Corrupt(
+                        "input locator/checkpoint mismatch during seal",
+                    ));
+                }
+            }
+            if fk > c_first && c_bytes + row_bytes > chunk_cap {
+                chunks.push((c_first, fk - 1, c_src_start, c_src_start + c_bytes));
+                c_first = fk;
+                c_src_start += c_bytes;
+                c_bytes = 0;
+            }
+            c_bytes += row_bytes;
+            fk += 1;
+        }
+    }
+    if cur_off != end_off {
+        return Err(StoreError::Corrupt(
+            "input locator sum does not match segment end offset",
+        ));
+    }
+    chunks.push((c_first, last_fk, c_src_start, c_src_start + c_bytes));
+    Ok(chunks)
 }
 
 fn raw_segment_expected_end(start_off: u64, file: &TableFile) -> Result<u64, StoreError> {
@@ -243,38 +308,27 @@ fn validate_raw_input_segment(
     file: &TableFile,
 ) -> Result<(), StoreError> {
     let expected_end = raw_segment_expected_end(raw_base_off, file)?;
-    let loc_bytes = read_loc_slice(loc, first_fk, last_fk)?;
-    let w_cps = collect_window_checkpoints(checkpoints, first_fk, last_fk)?;
-    validate_input_loc_checkpoints(
+    validate_input_loc_stream(
+        loc,
+        checkpoints,
         first_fk,
         last_fk,
         raw_base_off,
         expected_end,
-        &loc_bytes,
-        &w_cps,
     )
-}
-
-fn read_loc_slice(loc: &TableFile, first_fk: u64, last_fk: u64) -> Result<Vec<u8>, StoreError> {
-    let rows = usize::try_from(
-        last_fk
-            .checked_sub(first_fk)
-            .and_then(|d| d.checked_add(1))
-            .ok_or(StoreError::Corrupt("input loc slice range"))?,
-    )
-    .map_err(|_| StoreError::Corrupt("input loc slice overflow"))?;
-    let mut buf = vec![0u8; rows * LOC_SLOT as usize];
-    loc.read_at(FILE_HEADER_LEN as u64 + (first_fk - 1) * LOC_SLOT, &mut buf)?;
-    Ok(buf)
 }
 
 /// Streaming encoder state producing `COLD_FRAME_TARGET_BYTES` input frames one
-/// at a time from a pre-validated `[first_fk, last_fk]` range of `src`.
+/// at a time from a pre-validated `[first_fk, last_fk]` range of `src`, reading
+/// `input.loc` in bounded 64 KiB windows (O(1) memory for any tail size).
 struct InputFrameStreamer<'a> {
-    first_fk: u64,
+    next_fk: u64,
     last_fk: u64,
-    slots: &'a [[u8; 2]],
-    slot_idx: usize,
+    loc_file: &'a File,
+    loc_path: &'a Path,
+    loc_buf: Vec<u8>,
+    loc_pos: usize,
+    loc_len: usize,
     src: &'a TableFile,
     src_at: u64,
     src_limit: u64,
@@ -285,10 +339,12 @@ struct InputFrameStreamer<'a> {
 }
 
 impl<'a> InputFrameStreamer<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         first_fk: u64,
         last_fk: u64,
-        loc_bytes: &'a [u8],
+        loc_file: &'a File,
+        loc_path: &'a Path,
         src: &'a TableFile,
         src_start_off: u64,
         src_end_off: u64,
@@ -297,15 +353,14 @@ impl<'a> InputFrameStreamer<'a> {
         if src_end_off > src.logical_len() {
             return Err(StoreError::Corrupt("input seal body short"));
         }
-        let (slots, rem) = loc_bytes.as_chunks::<{ LOC_SLOT as usize }>();
-        if !rem.is_empty() {
-            return Err(StoreError::Corrupt("input loc slice length mismatch"));
-        }
         Ok(Self {
-            first_fk,
+            next_fk: first_fk,
             last_fk,
-            slots,
-            slot_idx: 0,
+            loc_file,
+            loc_path,
+            loc_buf: vec![0u8; LOC_SCAN_SLOTS * LOC_SLOT as usize],
+            loc_pos: 0,
+            loc_len: 0,
             src,
             src_at: src_start_off,
             src_limit: src_end_off,
@@ -316,15 +371,34 @@ impl<'a> InputFrameStreamer<'a> {
         })
     }
 
+    fn next_n_in(&mut self) -> Result<usize, StoreError> {
+        if self.loc_pos == self.loc_len {
+            let remain_rows = (self.last_fk - self.next_fk + 1) as usize;
+            let take = remain_rows.min(LOC_SCAN_SLOTS);
+            let bytes = take * LOC_SLOT as usize;
+            handle_pread_all(
+                self.loc_file,
+                self.loc_path,
+                FILE_HEADER_LEN as u64 + (self.next_fk - 1) * LOC_SLOT,
+                &mut self.loc_buf[..bytes],
+            )?;
+            self.loc_pos = 0;
+            self.loc_len = bytes;
+        }
+        let n_in = u16::from_le_bytes([self.loc_buf[self.loc_pos], self.loc_buf[self.loc_pos + 1]]);
+        self.loc_pos += LOC_SLOT as usize;
+        Ok(n_in as usize)
+    }
+
     fn next_frame(&mut self, buf: &mut Vec<u8>) -> Result<Option<u64>, StoreError> {
-        if self.slot_idx >= self.slots.len() {
+        if self.next_fk > self.last_fk {
             return Ok(None);
         }
         buf.clear();
-        let frame_first = self.first_fk + self.slot_idx as u64;
-        while self.slot_idx < self.slots.len() {
-            let fk = self.first_fk + self.slot_idx as u64;
-            let n_in = u16::from_le_bytes(self.slots[self.slot_idx]) as usize;
+        let frame_first = self.next_fk;
+        while self.next_fk <= self.last_fk {
+            let fk = self.next_fk;
+            let n_in = self.next_n_in()?;
             let need_bytes = n_in * REC_LEN as usize;
             self.row_edges.clear();
             if n_in > 0 {
@@ -363,7 +437,7 @@ impl<'a> InputFrameStreamer<'a> {
             } else {
                 encode_input_row_into(buf, fk, None)?;
             }
-            self.slot_idx += 1;
+            self.next_fk += 1;
             if buf.len() >= COLD_FRAME_TARGET_BYTES && fk < self.last_fk {
                 break;
             }
@@ -380,29 +454,25 @@ fn seal_input_range_from_file(
     last_fk: u64,
     start_off: u64,
     end_off: u64,
-    loc_bytes: &[u8],
-    window_checkpoints: &[(u64, u64)],
+    loc: &TableFile,
+    checkpoints: &[u64],
     src: &TableFile,
     src_start_off: u64,
 ) -> Result<Arc<ColdSegment>, StoreError> {
-    validate_input_loc_checkpoints(
-        first_fk,
-        last_fk,
-        start_off,
-        end_off,
-        loc_bytes,
-        window_checkpoints,
-    )?;
+    validate_input_loc_stream(loc, checkpoints, first_fk, last_fk, start_off, end_off)?;
     let payload_bytes = end_off
         .checked_sub(start_off)
         .ok_or(StoreError::Corrupt("input seal offset underflow"))?;
     let src_end_off = src_start_off
         .checked_add(payload_bytes)
         .ok_or(StoreError::Corrupt("input seal source end overflow"))?;
+    let loc_path = loc.path();
+    let loc_file = File::open(loc_path).map_err(|e| StoreError::io(loc_path, e))?;
     let mut streamer = InputFrameStreamer::new(
         first_fk,
         last_fk,
-        loc_bytes,
+        &loc_file,
+        loc_path,
         src,
         src_start_off,
         src_end_off,
@@ -420,30 +490,22 @@ fn seal_input_range_from_file(
 }
 
 /// Seal a frozen raw `input` range into one or more bounded `<= max_chunk_raw_bytes`
-/// segments, streaming one frame at a time so recovery of an oversized tail stays
-/// bounded in both segment size and peak RAM.
+/// segments, streaming both `input.loc` (64 KiB windows) and frames one at a time
+/// so recovery of an oversized tail stays bounded in both segment size and peak RAM.
 #[allow(clippy::too_many_arguments)]
 fn seal_input_chunks_from_file(
     cold_dir: &Path,
+    loc_path: &Path,
+    off_path: &Path,
     seg_id: u32,
     first_fk: u64,
     last_fk: u64,
     start_off: u64,
     end_off: u64,
-    loc_bytes: &[u8],
-    window_checkpoints: &[(u64, u64)],
     src: &TableFile,
     src_start_off: u64,
     max_chunk_raw_bytes: u64,
 ) -> Result<SealedRawBatch, StoreError> {
-    validate_input_loc_checkpoints(
-        first_fk,
-        last_fk,
-        start_off,
-        end_off,
-        loc_bytes,
-        window_checkpoints,
-    )?;
     let payload_bytes = end_off
         .checked_sub(start_off)
         .ok_or(StoreError::Corrupt("input seal offset underflow"))?;
@@ -453,32 +515,26 @@ fn seal_input_chunks_from_file(
     if src_end_off > src.logical_len() {
         return Err(StoreError::Corrupt("input seal body short"));
     }
+    let loc_file = File::open(loc_path).map_err(|e| StoreError::io(loc_path, e))?;
+    let off_file = File::open(off_path).map_err(|e| StoreError::io(off_path, e))?;
     let chunk_cap = max_chunk_raw_bytes.max(REC_LEN);
-    let (slots, _) = loc_bytes.as_chunks::<{ LOC_SLOT as usize }>();
-    let mut chunks: Vec<(usize, usize, u64, u64)> = Vec::new();
-    let mut start_i = 0usize;
-    let mut c_src_start = src_start_off;
-    let mut c_bytes = 0u64;
-    for (i, slot) in slots.iter().enumerate() {
-        let row_bytes = u64::from(u16::from_le_bytes(*slot)) * REC_LEN;
-        if i > start_i && c_bytes + row_bytes > chunk_cap {
-            chunks.push((start_i, i - 1, c_src_start, c_src_start + c_bytes));
-            start_i = i;
-            c_src_start += c_bytes;
-            c_bytes = 0;
-        }
-        c_bytes += row_bytes;
-    }
-    if start_i < slots.len() {
-        chunks.push((start_i, slots.len() - 1, c_src_start, c_src_start + c_bytes));
-    }
-    let (s0, e0, off0, end0) = *chunks
+    let chunks = validate_and_plan_input_chunks_from_files(
+        &loc_file,
+        loc_path,
+        &off_file,
+        off_path,
+        first_fk,
+        last_fk,
+        start_off,
+        end_off,
+        src_start_off,
+        chunk_cap,
+    )?;
+    let (c0_first, c0_last, off0, end0) = *chunks
         .first()
         .ok_or(StoreError::Corrupt("input seal empty chunk list"))?;
-    let c0_first = first_fk + s0 as u64;
-    let c0_last = first_fk + e0 as u64;
-    let c0_loc = &loc_bytes[s0 * LOC_SLOT as usize..(e0 + 1) * LOC_SLOT as usize];
-    let mut streamer0 = InputFrameStreamer::new(c0_first, c0_last, c0_loc, src, off0, end0)?;
+    let mut streamer0 =
+        InputFrameStreamer::new(c0_first, c0_last, &loc_file, loc_path, src, off0, end0)?;
     let first = Arc::new(ColdSegment::write_streaming(
         cold_dir,
         seg_id,
@@ -490,11 +546,9 @@ fn seal_input_chunks_from_file(
     )?);
 
     let mut extras = Vec::with_capacity(chunks.len().saturating_sub(1));
-    for (part_idx, &(si, ei, off_i, end_i)) in chunks.iter().enumerate().skip(1) {
-        let ci_first = first_fk + si as u64;
-        let ci_last = first_fk + ei as u64;
-        let ci_loc = &loc_bytes[si * LOC_SLOT as usize..(ei + 1) * LOC_SLOT as usize];
-        let mut streamer = InputFrameStreamer::new(ci_first, ci_last, ci_loc, src, off_i, end_i)?;
+    for (part_idx, &(ci_first, ci_last, off_i, end_i)) in chunks.iter().enumerate().skip(1) {
+        let mut streamer =
+            InputFrameStreamer::new(ci_first, ci_last, &loc_file, loc_path, src, off_i, end_i)?;
         let staged = ColdSegment::write_staged_streaming(
             cold_dir,
             seg_id,
@@ -663,6 +717,8 @@ impl Input {
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
             seal_backoff_until: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            seal_spawn_count: AtomicU64::new(0),
             on_reclaim: Mutex::new(None),
         })
     }
@@ -798,6 +854,8 @@ impl Input {
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
             seal_backoff_until: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            seal_spawn_count: AtomicU64::new(0),
             on_reclaim: Mutex::new(None),
         };
         // A short body header is the prefix that landed. The locator can
@@ -852,20 +910,15 @@ impl Input {
                 return Ok(());
             };
             let end_off = raw_segment_expected_end(start_off, raw_tail.file())?;
-            let loc_bytes = read_loc_slice(&self.loc, first_fk, last_fk)?;
-            let w_cps = {
-                let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
-                collect_window_checkpoints(&cps, first_fk, last_fk)?
-            };
             let batch = seal_input_chunks_from_file(
                 &st.cold.cold_dir,
+                self.loc.path(),
+                self.off.path(),
                 seg_id,
                 first_fk,
                 last_fk,
                 start_off,
                 end_off,
-                &loc_bytes,
-                &w_cps,
                 raw_tail.file(),
                 FILE_HEADER_LEN as u64,
                 self.seg_target_raw_bytes.load(Ordering::Relaxed),
@@ -917,6 +970,12 @@ impl Input {
             .store(bytes.max(REC_LEN), Ordering::Relaxed);
     }
 
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn seal_spawn_count_for_test(&self) -> u64 {
+        self.seal_spawn_count.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_on_reclaim(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.on_reclaim.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
@@ -961,6 +1020,68 @@ impl Input {
         self.initial_loc_count
     }
 
+    /// Validate all complete 1,024-row `input.off` checkpoint windows in bounded
+    /// 64 KiB `input.loc` scans (called during Schema 22–31 -> 32 upgrade before
+    /// any gen-0 shrink or migration threshold check).
+    pub(crate) fn validate_complete_checkpoints_for_upgrade(&self) -> Result<(), StoreError> {
+        let cur = self.count();
+        let cp_end = (cur / LOC_WINDOW) * LOC_WINDOW;
+        if cp_end == 0 {
+            return Ok(());
+        }
+        let cps = self
+            .checkpoints
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let expected_end = *cps
+            .get((cp_end / LOC_WINDOW - 1) as usize)
+            .ok_or(StoreError::Corrupt("invariant: input.off checkpoint"))?;
+        validate_input_loc_stream(
+            &self.loc,
+            &cps,
+            1,
+            cp_end,
+            FILE_HEADER_LEN as u64,
+            expected_end,
+        )
+    }
+
+    /// Verify that the on-disk pre-shrink gen-0 `input.body` length matches the
+    /// locator sum across `1..=count` (fallback when `seqsigwit` is retired).
+    pub(crate) fn verify_pre_open_gen0_body_len(&self) -> Result<(), StoreError> {
+        let st = self.state.load();
+        if st.tail.tail_gen() != 0 {
+            return Ok(());
+        }
+        let expected_on_disk = self.body_end_for_count(self.count())?;
+        if self.initial_gen0_body_len != Some(expected_on_disk) {
+            return Err(StoreError::Corrupt(
+                "input locator total does not match pre-open body length during migration",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read `n_in` values for a small contiguous create range (bounded to the
+    /// `<= 1,023`-row trailing partial window during upgrade validation).
+    pub(crate) fn read_n_in_range(
+        &self,
+        first_fk: u64,
+        last_fk: u64,
+    ) -> Result<Vec<u16>, StoreError> {
+        if first_fk == 0 || last_fk < first_fk || last_fk > self.count() {
+            return Err(StoreError::Corrupt("input n_in range out of bounds"));
+        }
+        let rows = usize::try_from(last_fk - first_fk + 1)
+            .map_err(|_| StoreError::Corrupt("input n_in range overflow"))?;
+        let mut raw = vec![0u8; rows * LOC_SLOT as usize];
+        self.loc
+            .read_at(FILE_HEADER_LEN as u64 + (first_fk - 1) * LOC_SLOT, &mut raw)?;
+        let (slots, _) = raw.as_chunks::<{ LOC_SLOT as usize }>();
+        Ok(slots.iter().map(|s| u16::from_le_bytes(*s)).collect())
+    }
+
     pub(crate) fn finish_deferred_gen0_shrink(&self) -> Result<(), StoreError> {
         let st = self.state.load();
         if st.tail.tail_gen() != 0 {
@@ -973,9 +1094,9 @@ impl Input {
     pub(crate) fn try_finish_pending_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<SealOutcome, StoreError> {
         if !self.seal_ready.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(SealOutcome::Idle);
         }
         self.wait_and_finish_seal(quiescent)
     }
@@ -988,12 +1109,12 @@ impl Input {
     pub(crate) fn wait_and_finish_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<SealOutcome, StoreError> {
         let mut pending = {
             let mut slot = self.pending_seal.lock().unwrap_or_else(|e| e.into_inner());
             let Some(p) = slot.take() else {
                 self.seal_ready.store(false, Ordering::Release);
-                return Ok(false);
+                return Ok(SealOutcome::Idle);
             };
             self.seal_ready.store(false, Ordering::Release);
             p
@@ -1009,7 +1130,7 @@ impl Input {
                 rbitcoin_log::warn!(
                     "cold_seg: input background seal failed (segment stays Raw for retry): {e}"
                 );
-                return Ok(false);
+                return Ok(SealOutcome::Failed);
             }
         };
         let mut batch = Some(batch);
@@ -1032,7 +1153,7 @@ impl Input {
             .seal_backoff_until
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(true)
+        Ok(SealOutcome::Published)
     }
 
     /// Re-derive and re-spawn a background seal for the oldest unsealed
@@ -1104,20 +1225,15 @@ impl Input {
         raw_tail: Arc<ColdTailFile>,
     ) -> Result<InputSealJob, StoreError> {
         let end_off = raw_segment_expected_end(start_off, raw_tail.file())?;
-        let loc_bytes = read_loc_slice(&self.loc, first_fk, last_fk)?;
-        let window_checkpoints = {
-            let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
-            collect_window_checkpoints(&cps, first_fk, last_fk)?
-        };
         Ok(InputSealJob {
             cold_dir,
+            loc_path: self.loc.path().to_path_buf(),
+            off_path: self.off.path().to_path_buf(),
             seg_id,
             first_fk,
             last_fk,
             start_off,
             end_off,
-            loc_bytes,
-            window_checkpoints,
             raw_tail,
             max_chunk_raw_bytes: self.seg_target_raw_bytes.load(Ordering::Relaxed),
         })
@@ -1152,19 +1268,10 @@ impl Input {
         let old_first = st.tail_first_fk;
         let old_raw_base = st.tail_raw_base_off;
         let new_raw_base = self.body_end.load(Ordering::Acquire);
-        let loc_bytes = read_loc_slice(&self.loc, old_first, cur)?;
-        let window_checkpoints = {
+        {
             let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
-            collect_window_checkpoints(&cps, old_first, cur)?
-        };
-        validate_input_loc_checkpoints(
-            old_first,
-            cur,
-            old_raw_base,
-            new_raw_base,
-            &loc_bytes,
-            &window_checkpoints,
-        )?;
+            validate_input_loc_stream(&self.loc, &cps, old_first, cur, old_raw_base, new_raw_base)?;
+        }
         let (next_cold, next_tail, seg_id) = st.cold.roll_tail_to_raw(
             Arc::clone(&old_tail),
             old_first,
@@ -1183,13 +1290,13 @@ impl Input {
         }));
         Ok(Some(InputSealJob {
             cold_dir,
+            loc_path: self.loc.path().to_path_buf(),
+            off_path: self.off.path().to_path_buf(),
             seg_id,
             first_fk: old_first,
             last_fk: cur,
             start_off: old_raw_base,
             end_off: new_raw_base,
-            loc_bytes,
-            window_checkpoints,
             raw_tail: old_tail,
             max_chunk_raw_bytes: target,
         }))
@@ -1197,16 +1304,18 @@ impl Input {
 
     pub(crate) fn spawn_seal_best_effort(&self, job: InputSealJob) -> bool {
         let ready = Arc::clone(&self.seal_ready);
+        #[cfg(debug_assertions)]
+        self.seal_spawn_count.fetch_add(1, Ordering::AcqRel);
         match PendingSeal::spawn("input-cold-seal", ready, move || {
             seal_input_chunks_from_file(
                 &job.cold_dir,
+                &job.loc_path,
+                &job.off_path,
                 job.seg_id,
                 job.first_fk,
                 job.last_fk,
                 job.start_off,
                 job.end_off,
-                &job.loc_bytes,
-                &job.window_checkpoints,
                 job.raw_tail.file(),
                 FILE_HEADER_LEN as u64,
                 job.max_chunk_raw_bytes,
@@ -1233,7 +1342,7 @@ impl Input {
     /// One-time Schema 22–31 -> 32 migration for legacy gen-0 `input.body`
     /// `>= seg_target_raw_bytes`. Leaves legacy gen-0 untouched until
     /// [`Self::reclaim_legacy_gen0`] runs after `meta = 32` is durable.
-    pub(crate) fn migrate_legacy_gen0(&self, allow_body_excess: bool) -> Result<u64, StoreError> {
+    pub(crate) fn migrate_legacy_gen0(&self) -> Result<u64, StoreError> {
         let st = self.state.load();
         if st.tail.tail_gen() != 0 {
             return Ok(0);
@@ -1246,14 +1355,6 @@ impl Input {
             .saturating_sub(FILE_HEADER_LEN as u64);
         if total_raw < target {
             return Ok(0);
-        }
-        if !allow_body_excess {
-            let expected_on_disk = FILE_HEADER_LEN as u64 + total_raw;
-            if self.initial_gen0_body_len != Some(expected_on_disk) {
-                return Err(StoreError::Corrupt(
-                    "input locator total does not match pre-open body length during migration",
-                ));
-            }
         }
         let cps = self
             .checkpoints
@@ -1269,8 +1370,6 @@ impl Input {
         ensure_manifest_initialized(&st.cold.cold_dir, &st.cold.manifest)?;
         let mut sealed = Vec::with_capacity(n_segs);
         for (idx, seg_plan) in planned.iter().enumerate() {
-            let loc_bytes = read_loc_slice(&self.loc, seg_plan.first_fk, seg_plan.last_fk)?;
-            let w_cps = collect_window_checkpoints(&cps, seg_plan.first_fk, seg_plan.last_fk)?;
             let seg = seal_input_range_from_file(
                 &st.cold.cold_dir,
                 seg_plan.seg_id,
@@ -1278,8 +1377,8 @@ impl Input {
                 seg_plan.last_fk,
                 seg_plan.start_off,
                 seg_plan.end_off,
-                &loc_bytes,
-                &w_cps,
+                &self.loc,
+                &cps,
                 st.tail.file(),
                 seg_plan.start_off,
             )?;

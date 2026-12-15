@@ -20,8 +20,8 @@ use crate::cold_seg::{
     copy_migration_tail, default_seg_target_raw_bytes, encode_reclaimed_gen0_stub,
     ensure_manifest_initialized, needs_gen0_reclaim, open_stem_tail_body, reclaim_gen0_if_needed,
     ColdCodec, ColdSeg, ColdSegment, ColdStore, ColdTailFile, PendingSeal, RetireCallback,
-    SealedRawBatch, COLD_FRAME_TARGET_BYTES, COLD_SEAL_RETRY_BACKOFF, DEFAULT_FRAME_CACHE_CAP,
-    DEFAULT_OPEN_FD_CAP,
+    SealOutcome, SealedRawBatch, COLD_FRAME_TARGET_BYTES, COLD_SEAL_RETRY_BACKOFF,
+    DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::error::StoreError;
 use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
@@ -29,7 +29,6 @@ use arc_swap::ArcSwap;
 use rbitcoin_primitives::{
     le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128, Fk, TableKind,
 };
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -282,11 +281,16 @@ pub struct TxStat {
     seal_ready: Arc<AtomicBool>,
     pending_seal: Mutex<Option<PendingSeal>>,
     seal_backoff_until: Mutex<Option<Instant>>,
-    /// Lazy stamps targeting cells inside a frozen `ColdSeg::Raw` segment while
-    /// background compression runs; overlaid on reads and flushed atomically
-    /// when `Raw -> Sealed` publishes under `self.journal`.
-    pending_cold_patches: Mutex<BTreeMap<u64, [u8; 8]>>,
-    has_pending_cold_patches: AtomicBool,
+    /// Serialises background reads of a frozen `ColdSeg::Raw` tail against
+    /// sector-atomic lazy stamps on that tail. Lock order:
+    /// `class_a_sync -> journal -> raw_tail_io` (background seal holds only `raw_tail_io`).
+    raw_tail_io: Arc<Mutex<()>>,
+    /// Incremented whenever a lazy stamp writes to a `ColdSeg::Raw` tail on disk;
+    /// compared against `pending_seal_gen` at publish so stale seals discard & reseal.
+    raw_stamped_gen: Arc<AtomicU64>,
+    pending_seal_gen: Arc<AtomicU64>,
+    #[cfg(debug_assertions)]
+    seal_spawn_count: AtomicU64,
     on_reclaim: Mutex<RetireCallback>,
     /// Serialises [`Self::put_header_blob`]'s read of the `ovf` end and its
     /// append. Readers stamp blocks too, so appends run on several threads.
@@ -480,8 +484,11 @@ impl TxStat {
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
             seal_backoff_until: Mutex::new(None),
-            pending_cold_patches: Mutex::new(BTreeMap::new()),
-            has_pending_cold_patches: AtomicBool::new(false),
+            raw_tail_io: Arc::new(Mutex::new(())),
+            raw_stamped_gen: Arc::new(AtomicU64::new(0)),
+            pending_seal_gen: Arc::new(AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
+            seal_spawn_count: AtomicU64::new(0),
             on_reclaim: Mutex::new(None),
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
@@ -603,8 +610,11 @@ impl TxStat {
             seal_ready: Arc::new(AtomicBool::new(false)),
             pending_seal: Mutex::new(None),
             seal_backoff_until: Mutex::new(None),
-            pending_cold_patches: Mutex::new(BTreeMap::new()),
-            has_pending_cold_patches: AtomicBool::new(false),
+            raw_tail_io: Arc::new(Mutex::new(())),
+            raw_stamped_gen: Arc::new(AtomicU64::new(0)),
+            pending_seal_gen: Arc::new(AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
+            seal_spawn_count: AtomicU64::new(0),
             on_reclaim: Mutex::new(None),
             ovf_append: Mutex::new(()),
             journal: Mutex::new(()),
@@ -701,6 +711,12 @@ impl TxStat {
             .store(bytes.max(TXSTAT_ENTRY_LEN), Ordering::Relaxed);
     }
 
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn seal_spawn_count_for_test(&self) -> u64 {
+        self.seal_spawn_count.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_on_reclaim(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.on_reclaim.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
@@ -744,9 +760,9 @@ impl TxStat {
     pub(crate) fn try_finish_pending_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<SealOutcome, StoreError> {
         if !self.seal_ready.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(SealOutcome::Idle);
         }
         self.wait_and_finish_seal(quiescent)
     }
@@ -759,12 +775,12 @@ impl TxStat {
     pub(crate) fn wait_and_finish_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<SealOutcome, StoreError> {
         let mut pending = {
             let mut slot = self.pending_seal.lock().unwrap_or_else(|e| e.into_inner());
             let Some(p) = slot.take() else {
                 self.seal_ready.store(false, Ordering::Release);
-                return Ok(false);
+                return Ok(SealOutcome::Idle);
             };
             self.seal_ready.store(false, Ordering::Release);
             p
@@ -780,24 +796,29 @@ impl TxStat {
                 rbitcoin_log::warn!(
                     "cold_seg: txstat background seal failed (segment stays Raw for retry): {e}"
                 );
-                return Ok(false);
+                return Ok(SealOutcome::Failed);
             }
         };
         let mut batch = Some(batch);
+        let mut stale = false;
         let mut publish = || -> Result<(), StoreError> {
             let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+            if self.raw_stamped_gen.load(Ordering::Acquire)
+                != self.pending_seal_gen.load(Ordering::Acquire)
+            {
+                stale = true;
+                return Ok(());
+            }
             let b = batch
                 .take()
                 .ok_or(StoreError::Corrupt("txstat seal batch already published"))?;
             let st = self.state.load();
-            let (next_cold, pub_first, pub_last) =
-                st.cold.publish_sealed_raw(b, true, self.reclaim_cb())?;
+            let (next_cold, _, _) = st.cold.publish_sealed_raw(b, true, self.reclaim_cb())?;
             self.state.store(Arc::new(TxStatBodyState {
                 cold: next_cold,
                 tail: Arc::clone(&st.tail),
                 tail_first_fk: st.tail_first_fk,
             }));
-            self.flush_pending_cold_patches_locked(pub_first, pub_last)?;
             Ok(())
         };
         quiescent(&mut publish)?;
@@ -805,7 +826,11 @@ impl TxStat {
             .seal_backoff_until
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(true)
+        if stale {
+            rbitcoin_log::info!("cold_seg: txstat raw tail stamped during seal; resealing");
+            return Ok(SealOutcome::Stale);
+        }
+        Ok(SealOutcome::Published)
     }
 
     /// Re-derive and re-spawn a background seal for the oldest unsealed
@@ -907,7 +932,14 @@ impl TxStat {
 
     pub(crate) fn spawn_seal_best_effort(&self, job: TxStatSealJob) -> bool {
         let ready = Arc::clone(&self.seal_ready);
+        let raw_io = Arc::clone(&self.raw_tail_io);
+        let stamped_gen = Arc::clone(&self.raw_stamped_gen);
+        let seal_gen = Arc::clone(&self.pending_seal_gen);
+        #[cfg(debug_assertions)]
+        self.seal_spawn_count.fetch_add(1, Ordering::AcqRel);
         match PendingSeal::spawn("txstat-cold-seal", ready, move || {
+            let _io = raw_io.lock().unwrap_or_else(|e| e.into_inner());
+            seal_gen.store(stamped_gen.load(Ordering::Acquire), Ordering::Release);
             seal_txstat_chunks_from_file(
                 &job.cold_dir,
                 job.seg_id,
@@ -1090,16 +1122,6 @@ impl TxStat {
     }
 
     fn get_cell_in(&self, st: &TxStatBodyState, id: u64) -> Result<[u8; 8], StoreError> {
-        if id < st.tail_first_fk && self.has_pending_cold_patches.load(Ordering::Acquire) {
-            if let Some(&patched) = self
-                .pending_cold_patches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&id)
-            {
-                return Ok(patched);
-            }
-        }
         if id >= st.tail_first_fk {
             let off = Self::tail_offset(st.tail_first_fk, id)?;
             let mut buf = [0u8; 8];
@@ -1197,17 +1219,6 @@ impl TxStat {
                     tail.file().read_at(off, dst)?;
                     cursor = run_end + 1;
                 }
-            }
-        }
-        if first < st.tail_first_fk && self.has_pending_cold_patches.load(Ordering::Acquire) {
-            let cold_hi = last.min(st.tail_first_fk - 1);
-            let patches = self
-                .pending_cold_patches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (&fk, cell) in patches.range(first..=cold_hi) {
-                let dst_off = ((fk - first) * TXSTAT_ENTRY_LEN) as usize;
-                raw[dst_off..dst_off + TXSTAT_ENTRY_LEN as usize].copy_from_slice(cell);
             }
         }
         Ok(raw)
@@ -1317,51 +1328,31 @@ impl TxStat {
         Ok(tails)
     }
 
-    /// Flush any queued lazy stamps whose frozen `ColdSeg::Raw` range just
-    /// published as `ColdSeg::Sealed`. Caller holds `self.journal`.
-    fn flush_pending_cold_patches_locked(
+    /// Durably stamp unstamped cells directly onto a frozen `ColdSeg::Raw` tail
+    /// under `raw_tail_io` and bump `raw_stamped_gen` so any seal that started
+    /// before this write discards and reseals. Caller holds `self.journal`.
+    fn stamp_raw_cold_cells(
         &self,
-        first_fk: u64,
-        last_fk: u64,
+        seg_first_fk: u64,
+        file: &TableFile,
+        updates: &[(u64, [u8; 8])],
     ) -> Result<(), StoreError> {
-        if !self.has_pending_cold_patches.load(Ordering::Acquire) {
-            return Ok(());
+        let _io = self.raw_tail_io.lock().unwrap_or_else(|e| e.into_inner());
+        self.raw_stamped_gen.fetch_add(1, Ordering::Release);
+        for &(u_fk, u_cell) in updates {
+            let off = TXSTAT_BODY_HEADER + (u_fk - seg_first_fk) * TXSTAT_ENTRY_LEN;
+            file.write_at_pwrite(off, &u_cell)?;
         }
-        let updates: Vec<(u64, [u8; 8])> = {
-            let patches = self
-                .pending_cold_patches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            patches
-                .range(first_fk..=last_fk)
-                .map(|(&fk, &cell)| (fk, cell))
-                .collect()
-        };
-        if updates.is_empty() {
-            return Ok(());
-        }
-        self.patch_unstamped_cold_cells(&updates)?;
-        let mut patches = self
-            .pending_cold_patches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for &(fk, _) in &updates {
-            patches.remove(&fk);
-        }
-        if patches.is_empty() {
-            self.has_pending_cold_patches
-                .store(false, Ordering::Release);
-        }
-        Ok(())
+        file.sync_data_only()
     }
 
-    /// Durably patch previously unstamped (`[0u8; 8]`) cells inside immutable
-    /// cold `txstat` segments by atomically replacing each affected sealed
-    /// segment (`seg.<next_seg_id:06>.zst`) and retiring the old segment file
-    /// once active readers drop. Updates targeting a frozen `ColdSeg::Raw`
-    /// segment are retained in `pending_cold_patches` (immediately visible on
-    /// reads) and flushed atomically when `Raw -> Sealed` publishes. Caller
-    /// holds `self.journal`.
+    /// Durably stamp previously unstamped (`[0u8; 8]`) cells inside immutable
+    /// cold `txstat` segments. For `ColdSeg::Raw`, stamps directly onto the
+    /// durable frozen raw tail under `raw_tail_io` (sector-atomic pwrite +
+    /// `sync_data_only`) and bumps `raw_stamped_gen` so any concurrent seal
+    /// discards & reseals. For `ColdSeg::Sealed`, atomically writes a
+    /// replacement `seg.<next_seg_id:06>.zst` and retires the old file on last
+    /// reader drop. Caller holds `self.journal`.
     fn patch_unstamped_cold_cells(&self, updates: &[(u64, [u8; 8])]) -> Result<(), StoreError> {
         let mut cursor = 0usize;
         while cursor < updates.len() {
@@ -1373,27 +1364,17 @@ impl TxStat {
                 .ok_or(StoreError::Corrupt("txstat cold segment missing"))?;
             let old_seg = match seg {
                 ColdSeg::Sealed(s) => s,
-                ColdSeg::Raw { last_fk, .. } => {
+                ColdSeg::Raw {
+                    first_fk,
+                    last_fk,
+                    tail,
+                    ..
+                } => {
                     let mut end = cursor + 1;
                     while end < updates.len() && updates[end].0 <= *last_fk {
                         end += 1;
                     }
-                    let mut patches = self
-                        .pending_cold_patches
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    for &(u_fk, u_cell) in &updates[cursor..end] {
-                        if let Some(&prev) = patches.get(&u_fk) {
-                            if prev != u_cell {
-                                return Err(StoreError::Corrupt(
-                                    "txstat cold cell mismatch during lazy stamp",
-                                ));
-                            }
-                        } else {
-                            patches.insert(u_fk, u_cell);
-                        }
-                    }
-                    self.has_pending_cold_patches.store(true, Ordering::Release);
+                    self.stamp_raw_cold_cells(*first_fk, tail.file(), &updates[cursor..end])?;
                     cursor = end;
                     continue;
                 }
