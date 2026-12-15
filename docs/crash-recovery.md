@@ -56,6 +56,14 @@ transaction.
 - A `txstat` stamp writes no image (the sector rule, below). Open refuses any
   entry named `txstat.body.ahead`, or one it cannot stat, instead of
   replaying it.
+- Cold segments under `txstat.cold/` and `input.cold/` (schema 32) publish by
+  synced temp-rename of each immutable `seg.<id:06>.zst` and staged
+  `tail.<gen:06>.body` before the checksummed `manifest` renames into place.
+  Open verifies every referenced segment's header, frame index SHA-256
+  trailer, and length; sweeps unreferenced `.tmp`, `seg.*.zst`, and superseded
+  `tail.*.body` files; replaces any leftover populated gen-0 body once
+  `tail_gen > 0` with its bare header; and refuses a cold directory that holds
+  committed segment/tail files without a `manifest`.
 - `confirmed[]` has no null slot below the tip open keeps: the lower of the
   tip and the sealed tip, less a trailing null run. A binary without the
   image rewrote the 4 KiB block that holds that tip on every barrier, so

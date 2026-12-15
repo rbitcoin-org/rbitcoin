@@ -17,9 +17,10 @@
 //! tweaks do not open these files.
 
 use crate::cold_seg::{
-    ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed, stage_tail_copy,
-    tail_file_name, ColdCodec, ColdCompactReport, ColdSegment, ColdStore, ColdTailFile,
-    ManifestSegEntry, StemCompactOpts, COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP,
+    ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed, should_reclaim_tail,
+    stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport, ColdSegment, ColdStore,
+    ColdTailFile, ManifestSegEntry, StemCompactOpts, COLD_FRAME_TARGET_BYTES,
+    DEFAULT_FRAME_CACHE_CAP,
 };
 use crate::error::StoreError;
 use crate::file::{encode_leading_header, GrowPolicy, TableFile, FILE_HEADER_LEN};
@@ -674,16 +675,18 @@ impl TxStat {
                 .saturating_add(1)
                 .saturating_sub(snap.tail_first_fk);
             let reclaim_bytes = reclaim_rows.saturating_mul(TXSTAT_ENTRY_LEN);
-            if reclaim_bytes == 0 {
-                return Ok(());
-            }
-            if reclaim_bytes < opts.min_reclaim_bytes {
-                return Ok(());
-            }
-
             let gen_before = self.stamp_gen.load(Ordering::Acquire);
             let snap_count = self.count();
             if snap_count < cold_end {
+                return Ok(());
+            }
+            let remaining_tail_bytes = (snap_count - cold_end).saturating_mul(TXSTAT_ENTRY_LEN);
+            if !should_reclaim_tail(
+                snap.tail.tail_gen(),
+                reclaim_bytes,
+                remaining_tail_bytes,
+                opts.min_reclaim_bytes,
+            ) {
                 return Ok(());
             }
             let new_tail_first_fk = cold_end + 1;

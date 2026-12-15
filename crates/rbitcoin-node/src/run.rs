@@ -1324,6 +1324,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let mut tip_follow_ready = false;
     let mut sh_tip_ready = false;
     let mut index_writebehind = None;
+    let mut cold_compactor = None;
     let mut enter_tip_mode_now = false;
     if catch_up.is_complete() {
         if !shutdown.requested() {
@@ -1401,6 +1402,10 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                     },
                 ));
             }
+            cold_compactor = Some(rbitcoin_query::spawn_cold_compactor(
+                Arc::clone(&node.hub.query),
+                Arc::clone(&shutdown.flag),
+            ));
             let live = match sync_tx_relay(&node, &config, &mempool).await {
                 Ok(()) => mempool_blocking(&mempool, MempoolHub::live_count).await,
                 Err(e) => Err(e),
@@ -2097,6 +2102,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let _ = h.join();
     }
     if let Some(h) = index_writebehind {
+        let _ = h.join();
+    }
+    if let Some(h) = cold_compactor {
         let _ = h.join();
     }
     let writebehind = lap();

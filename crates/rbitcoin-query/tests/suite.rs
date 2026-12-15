@@ -13,6 +13,7 @@ mod block_filter;
 mod block_pipeline;
 mod bq_lock_pin;
 mod catchup;
+mod cold_compact;
 mod combined_stage;
 mod confirm_error;
 mod confirm_parent_cache;

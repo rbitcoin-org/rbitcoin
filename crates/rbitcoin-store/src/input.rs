@@ -7,9 +7,9 @@
 
 use crate::cold_seg::{
     encode_input_frame, ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed,
-    stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport, ColdSegment, ColdStore,
-    ColdTailFile, ManifestSegEntry, StemCompactOpts, COLD_FRAME_TARGET_BYTES,
-    DEFAULT_FRAME_CACHE_CAP,
+    should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport,
+    ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
+    COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP,
 };
 use crate::delta_loc::{checkpoint_prefix, loc_window, loc_within, LOC_WINDOW};
 use crate::error::StoreError;
@@ -657,14 +657,17 @@ impl Input {
         }
         let new_raw_base_off = self.body_end_for_count(cold_end)?;
         let reclaim_bytes = new_raw_base_off.saturating_sub(snap.tail_raw_base_off);
-        if reclaim_bytes == 0 {
-            return Ok(());
-        }
-        if reclaim_bytes < opts.min_reclaim_bytes {
-            return Ok(());
-        }
         let snap_global_end = self.body_end.load(Ordering::Acquire);
         if snap_global_end < new_raw_base_off {
+            return Ok(());
+        }
+        let remaining_tail_bytes = snap_global_end - new_raw_base_off;
+        if !should_reclaim_tail(
+            snap.tail.tail_gen(),
+            reclaim_bytes,
+            remaining_tail_bytes,
+            opts.min_reclaim_bytes,
+        ) {
             return Ok(());
         }
         let next_gen = snap.cold.manifest.next_tail_gen;
@@ -913,11 +916,9 @@ impl Input {
             let mut raw = Vec::new();
             if new_count > kept_cold_end {
                 let rows = self.edges_span_with_snap(&snap, new_tail_first_fk, new_count)?;
-                for row in rows {
-                    if let Some(edges) = row {
-                        for edge in edges {
-                            raw.extend_from_slice(&edge.pack()?);
-                        }
+                for edges in rows.into_iter().flatten() {
+                    for edge in edges {
+                        raw.extend_from_slice(&edge.pack()?);
                     }
                 }
                 if !raw.is_empty() {

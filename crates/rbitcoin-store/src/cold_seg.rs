@@ -758,7 +758,8 @@ impl DecodedInputFrame {
 /// - `code >= 2` → let `s = code - 2`, `diff = (s >> 1) + 1`:
 ///   - `s & 1 == 0`: `parent = ref_fk - diff`, then `uleb(vout)`
 ///   - `s & 1 == 1`: `parent = ref_fk + diff`, then `uleb(vout)`
-/// where `ref_fk` starts at `fk` for input 0 and tracks the last non-null parent.
+///
+/// `ref_fk` starts at `fk` for input 0 and tracks the last non-null parent.
 pub fn encode_input_frame(
     first_fk: u64,
     rows: &[Option<&[InputEdge]>],
@@ -1191,7 +1192,43 @@ pub fn cold_dir_has_payload(cold_dir: &Path, expected_kind: TableKind) -> bool {
 pub const DEFAULT_COLD_BURIAL_DEPTH: u32 = 10_000;
 /// Default minimum reclaimable raw tail bytes before rolling the active tail in steady state.
 pub const DEFAULT_MIN_TAIL_RECLAIM_BYTES: u64 = 64 * 1024 * 1024;
+/// Minimum reclaimable bytes for initial gen-0 tail adoption or small-chain 2x-bounded rolls.
+pub const INITIAL_TAIL_RECLAIM_MIN_BYTES: u64 = 1024 * 1024;
 const TAIL_COPY_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Decide whether rolling the active raw tail is worthwhile.
+///
+/// - Never rolls when `reclaim_bytes == 0`.
+/// - Always rolls when `min_reclaim_bytes == 0` (explicit immediate reclaim / tests).
+/// - Always rolls once `reclaim_bytes >= min_reclaim_bytes` (64 MiB default on mainnet).
+/// - On initial gen-0 adoption (`tail_gen == 0`), rolls once `reclaim_bytes >= 1 MiB`
+///   so smaller networks like Signet reclaim their legacy monolithic body immediately.
+/// - In steady state (`tail_gen > 0`), also rolls once `reclaim_bytes >= 1 MiB` AND
+///   `reclaim_bytes >= remaining_tail_bytes` (bounding copy write-amplification <= 2x
+///   on smaller networks without rolling too often on mainnet).
+pub fn should_reclaim_tail(
+    tail_gen: u32,
+    reclaim_bytes: u64,
+    remaining_tail_bytes: u64,
+    min_reclaim_bytes: u64,
+) -> bool {
+    if reclaim_bytes == 0 {
+        return false;
+    }
+    if min_reclaim_bytes == 0 {
+        return true;
+    }
+    if reclaim_bytes >= min_reclaim_bytes {
+        return true;
+    }
+    if reclaim_bytes < INITIAL_TAIL_RECLAIM_MIN_BYTES {
+        return false;
+    }
+    if tail_gen == 0 {
+        return true;
+    }
+    reclaim_bytes >= remaining_tail_bytes
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColdCompactReport {

@@ -51,6 +51,13 @@ fn make_spend_input(parent: Fk, vout: u32) -> InputRecord {
     }
 }
 
+struct AppendedBlock {
+    hfk: Fk,
+    hash: [u8; 32],
+    first_fk: Fk,
+    rows: Vec<(Fk, Vec<InputEdge>, TxStatRow)>,
+}
+
 fn append_test_block(
     store: &Store,
     height: u32,
@@ -58,7 +65,7 @@ fn append_test_block(
     prev_hash: [u8; 32],
     txs_per_block: usize,
     mark_counter: &mut u64,
-) -> (Fk, [u8; 32], Fk, Vec<(Fk, Vec<InputEdge>, TxStatRow)>) {
+) -> AppendedBlock {
     let base_fk = store.txs.count();
     let mut items = Vec::with_capacity(txs_per_block);
     let mut stats = Vec::with_capacity(txs_per_block);
@@ -160,7 +167,53 @@ fn append_test_block(
         .write()
         .unwrap()
         .extend(height, fks[0], txs_per_block as u32);
-    (hfk, hash, fks[0], expected)
+    AppendedBlock {
+        hfk,
+        hash,
+        first_fk: fks[0],
+        rows: expected,
+    }
+}
+
+fn assert_txstat_reads_and_stamps(ts: &TxStat, rows: &[TxStatRow], total: u64) {
+    for probe in [1u64, 2, 8_192, 8_193, 16_384, total, total + 1, total + 10] {
+        let cell = ts.get_cell(Fk(probe)).expect("get_cell");
+        if probe <= total {
+            let (exp_cell, _) = pack_cell(&rows[(probe - 1) as usize]).expect("pack");
+            assert_eq!(cell, exp_cell, "cell mismatch at fk {probe}");
+        } else {
+            assert_eq!(cell, [0u8; 8], "unstamped cell mismatch at fk {probe}");
+        }
+    }
+    let straddle = ts
+        .get_range(total - 5, total + 5, None)
+        .expect("straddle range");
+    assert_eq!(straddle.len(), 11);
+    for (idx, got) in straddle.iter().enumerate() {
+        let fk = total - 5 + idx as u64;
+        if fk <= total {
+            assert_eq!(*got, Some(rows[(fk - 1) as usize]));
+        } else {
+            assert_eq!(*got, None);
+        }
+    }
+    ts.write_row(Fk(100), &rows[99])
+        .expect("idempotent write_row on cold cell");
+    let conflict = TxStatRow {
+        fee_sat: 999_999,
+        base: 250,
+        wit_extra: 0,
+    };
+    assert!(matches!(
+        ts.write_row(Fk(100), &conflict),
+        Err(StoreError::Corrupt(_))
+    ));
+    ts.write_row(Fk(total + 1), &conflict)
+        .expect("stamp hot unstamped cell");
+    assert_eq!(
+        ts.get_range(total + 1, total + 1, None).expect("hot read"),
+        vec![Some(conflict)]
+    );
 }
 
 #[test]
@@ -216,48 +269,13 @@ fn txstat_cold_compaction_reclaims_disk_reopens_and_guards_unstamped() {
         rep.compressed_bytes_written
     );
 
-    // Verify cold, straddling, and hot-unstamped reads.
-    for probe in [1u64, 2, 8_192, 8_193, 16_384, total, total + 1, total + 10] {
-        let cell = ts.get_cell(Fk(probe)).expect("get_cell");
-        if probe <= total {
-            let (exp_cell, _) = pack_cell(&rows[(probe - 1) as usize]).expect("pack");
-            assert_eq!(cell, exp_cell, "cell mismatch at fk {probe}");
-        } else {
-            assert_eq!(cell, [0u8; 8], "unstamped cell mismatch at fk {probe}");
-        }
-    }
-    let straddle = ts
-        .get_range(total - 5, total + 5, None)
-        .expect("straddle range");
-    assert_eq!(straddle.len(), 11);
-    for (idx, got) in straddle.iter().enumerate() {
-        let fk = total - 5 + idx as u64;
-        if fk <= total {
-            assert_eq!(*got, Some(rows[(fk - 1) as usize]));
-        } else {
-            assert_eq!(*got, None);
-        }
-    }
-
-    // Idempotent write_row on compacted cell succeeds; conflicting write_row refuses.
-    ts.write_row(Fk(100), &rows[99])
-        .expect("idempotent write_row on cold cell");
+    // Verify cold, straddling, and hot-unstamped reads + stamp guards.
+    assert_txstat_reads_and_stamps(&ts, &rows, total);
     let conflict = TxStatRow {
         fee_sat: 999_999,
         base: 250,
         wit_extra: 0,
     };
-    assert!(matches!(
-        ts.write_row(Fk(100), &conflict),
-        Err(StoreError::Corrupt(_))
-    ));
-    // Hot unstamped cell can still be stamped normally.
-    ts.write_row(Fk(total + 1), &conflict)
-        .expect("stamp hot unstamped cell");
-    assert_eq!(
-        ts.get_range(total + 1, total + 1, None).expect("hot read"),
-        vec![Some(conflict)]
-    );
 
     // Reopen and verify persistence.
     drop(ts);
@@ -320,12 +338,11 @@ fn input_and_txstat_cold_compaction_reopens_and_feeds_index_build_uring() {
     let total_blocks = 30u32;
 
     for h in 0..total_blocks {
-        let (hfk, hash, first_fk, rows) =
-            append_test_block(&store, h, prev, prev_hash, txs_per_block, &mut mark);
-        prev = hfk;
-        prev_hash = hash;
-        block_meta.push((h, hfk, first_fk, txs_per_block as u32));
-        ground_truth.extend(rows);
+        let blk = append_test_block(&store, h, prev, prev_hash, txs_per_block, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        block_meta.push((h, blk.hfk, blk.first_fk, txs_per_block as u32));
+        ground_truth.extend(blk.rows);
     }
     store.flush_class_c_tip().expect("flush tip");
     // Prime datadir_bytes_cache to verify invalidation after compaction.
@@ -355,16 +372,30 @@ fn input_and_txstat_cold_compaction_reopens_and_feeds_index_build_uring() {
 
     // Append 3 more blocks onto the compacted tail (tip-follow path).
     for h in total_blocks..total_blocks + 3 {
-        let (hfk, hash, first_fk, rows) =
-            append_test_block(&store, h, prev, prev_hash, txs_per_block, &mut mark);
-        prev = hfk;
-        prev_hash = hash;
-        block_meta.push((h, hfk, first_fk, txs_per_block as u32));
-        ground_truth.extend(rows);
+        let blk = append_test_block(&store, h, prev, prev_hash, txs_per_block, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        block_meta.push((h, blk.hfk, blk.first_fk, txs_per_block as u32));
+        ground_truth.extend(blk.rows);
     }
     store.flush_class_c_tip().expect("flush after tip append");
 
-    // Spot-check edges & txstat across cold, boundary, and hot creates.
+    verify_compacted_store_reads(&store, eligible, &block_meta, &ground_truth);
+
+    // Reopen Store and re-verify cold segments + index_build_uring!
+    drop(store);
+    let reopened = Store::open_tiny(dir.path()).expect("reopen store");
+    assert_eq!(reopened.txs.txstat.cold_end(), eligible);
+    assert_eq!(reopened.txs.input.cold_end(), eligible);
+    verify_compacted_store_reads(&reopened, eligible, &block_meta, &ground_truth);
+}
+
+fn verify_compacted_store_reads(
+    store: &Store,
+    eligible: u64,
+    block_meta: &[(u32, Fk, Fk, u32)],
+    ground_truth: &[(Fk, Vec<InputEdge>, TxStatRow)],
+) {
     for &(fk, ref exp_edges, exp_stat) in ground_truth.iter().step_by(37) {
         assert_eq!(
             store.input_edges(fk).expect("edges"),
@@ -372,7 +403,6 @@ fn input_and_txstat_cold_compaction_reopens_and_feeds_index_build_uring() {
         );
         assert_eq!(store.txstat_row(fk).expect("txstat"), Some(exp_stat));
     }
-    // Straddling edges_span across cold_end boundary.
     let span = store
         .input_edges_span(eligible - 3, eligible + 3)
         .expect("straddling edges_span");
@@ -381,8 +411,6 @@ fn input_and_txstat_cold_compaction_reopens_and_feeds_index_build_uring() {
         let fk = eligible - 3 + idx as u64;
         assert_eq!(*got, Some(ground_truth[(fk - 1) as usize].1.clone()));
     }
-
-    // Exercise `index_build_uring::read_index_window` on cold blocks + hot blocks!
     let index_heights = vec![
         IndexHeight {
             height: Height(1),
@@ -425,17 +453,6 @@ fn input_and_txstat_cold_compaction_reopens_and_feeds_index_build_uring() {
             );
         }
     }
-
-    // Reopen Store and re-verify cold segments + index_build_uring!
-    drop(store);
-    let reopened = Store::open_tiny(dir.path()).expect("reopen store");
-    assert_eq!(reopened.txs.txstat.cold_end(), eligible);
-    assert_eq!(reopened.txs.input.cold_end(), eligible);
-    let win2 = read_index_window(&reopened.txs, &index_heights).expect("read_index_window reopen");
-    assert_eq!(win2.blocks.len(), 4);
-    for (b1, b2) in win.blocks.iter().zip(&win2.blocks) {
-        assert_eq!(b1.txs.len(), b2.txs.len());
-    }
 }
 
 #[test]
@@ -446,9 +463,9 @@ fn schema_31_datadir_upgrades_to_32_on_open_and_compacts() {
     let mut prev_hash = [0u8; 32];
     let mut mark = 0u64;
     for h in 0..15u32 {
-        let (hfk, hash, _, _) = append_test_block(&store, h, prev, prev_hash, 200, &mut mark);
-        prev = hfk;
-        prev_hash = hash;
+        let blk = append_test_block(&store, h, prev, prev_hash, 200, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
     }
     store.flush_class_c_tip().expect("flush");
     drop(store);
@@ -496,10 +513,10 @@ fn cold_compaction_concurrent_reads_and_reclaims_stay_consistent() {
     let mut expected_edges = Vec::new();
     let mut expected_stats = Vec::new();
     for h in 0..25u32 {
-        let (hfk, hash, _, rows) = append_test_block(&store, h, prev, prev_hash, 100, &mut mark);
-        prev = hfk;
-        prev_hash = hash;
-        for (_, e, st) in rows {
+        let blk = append_test_block(&store, h, prev, prev_hash, 100, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        for (_, e, st) in blk.rows {
             expected_edges.push(e);
             expected_stats.push(st);
         }

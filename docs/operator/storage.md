@@ -154,9 +154,13 @@ After 60 failed checkpoints in a row (the sync thread retries about once a secon
 
 During IBD, append-only tables (`txout.body`, `seqsigwit.body`, `txid.body`, `input.body`, `txstat.body`, `header.body`, `spent.ovf`, Class C arrays, and side-index bodies) preallocate in slabs up to 1 GiB ahead to limit `fallocate` churn. Once catch-up reaches tip follow, when `rbtc-idx-wb` finishes catching up, and on a clean shutdown flush, the node truncates excess preallocated tails to a 4 KiB boundary without rewriting file headers and switches those tables to 1 MiB growth for tip follow. `input.loc` and `input.off` use 1 MiB growth throughout, matching `create.loc` and `seqsigwit.loc`.
 
+## Cold-segment compaction
+
+Once tip follow is active and any side-index catch-up (`rbtc-idx-wb`) has finished, a background worker (`rbtc-cold-cmp`) compacts buried `txstat.body` and `input.body` history (>10,000 blocks below the tip) into immutable 64 KiB zstd-framed cold segments under `txstat.cold/` and `input.cold/` (next to those files on `--datadir-cold` when split), rolls the active uncompacted tail to `tail.<gen:06>.body`, and replaces the legacy gen-0 body with its bare header. IBD and tip-follow appends stay raw; enabling `--block-filter-index` or `--sp-tweaks` later reads compacted cold segments seamlessly.
+
 ## Schema upgrade
 
-Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 31`).
+Live bytes: [`SCHEMA.md`](../../SCHEMA.md) (`SCHEMA_VERSION = 32`).
 
 This section is the operator copy-paste only — do not treat it as a second layout map.
 
@@ -164,23 +168,24 @@ Open **never silently wipes** a populated store (policy: [`SCHEMA.md`](../../SCH
 
 An older `store/meta` either rewrites `meta` (payload-only) or **refuses** with a one-line message that names the dirs. Corrupt files are **not** repaired in-process.
 
-Schema 31 adds page-guard marks under `store/guard/` and changes no table. Meta **30** is rewritten to 31 before anything else is written.
+Schema 32 adds optional zstd-framed cold segments under `txstat.cold/` and `input.cold/` plus monotonic generation-numbered raw tails. Meta **30** or **31** is rewritten to 32 before anything else is written.
 
-Meta **below 29** is rewritten to 29 before the spend delta adopts `spent.body`, and to 31 only after that adoption. A kill before the second rewrite opens again and adopts again. After it, a 30 binary refuses the directory.
+Meta **below 29** is rewritten to 29 before the spend delta adopts `spent.body`, and to 32 only after that adoption. A kill before the second rewrite opens again and adopts again. After it, a 31 binary refuses the directory.
 
 | Incoming `meta` | What this binary does |
 |-----------------|------------------------|
-| **31** | Open. Page-guard marks may exist under `store/guard/`. No table change. |
-| **30** | Rewrite `meta` to 31 before anything else is written. No table change. `spent.delta/` already records every spend; `spent.body` holds only folded pages. A `spent.delta` from an earlier build of schema 30 refuses with `spent.delta is from an earlier schema-30 build; wipe datadir and redo IBD`. A 30 binary then refuses the directory. |
-| **29** | Read `spent.body` once to take its pages as folded and publish them as the first spend delta generation, then rewrite `meta` to 31 and remove the 29 files. A committed `spend.pages` log is refused; open once with 0.10 to adopt it. Uncommitted images are removed without being read. `spent.body` is not written. No Class A rewrite. A 29 binary then refuses the directory. |
-| **28** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded and publish them as the first spend delta generation. No table rewrite. A committed `spend.pages` log is refused; open once with 0.10 to adopt it. Uncommitted images are removed without being read. Then rewrite `meta` to 31 and remove the 28 files. A schema-28 binary then refuses the directory. |
-| **27** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 31. A 0.9.2 binary then refuses the directory. |
-| **26** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 31. A 0.9.0 binary then refuses the directory. |
-| **25** | If `header.body` is still 96 B, rewrite each row to 88 B (`header.body.grow`, then rename), dropping trailing size and weight, before any `meta` write. An 88 B body is left alone. Then the same `meta` 29 stamp, spend adoption, and `meta` 31 as 28. |
-| **24** | Same header shrink as 25, before any `meta` write. Zero-extend `txstat.body` to the `create.loc` count (no `txout.body` rewrite). Unlink leftover `txfixed.body`. Then the same `meta` 29 stamp, spend adoption, and `meta` 31 as 28. |
-| **23** | Headers stay 88 B. Rewrite `meta` to 29. `txstat.body` is created and aligned to the loc count when it is missing or short. Then adopt the spend delta and rewrite `meta` to 31. |
-| **22**, occupied Class A | Rewrite `create.loc.ovf` 12 B→16 B. Headers stay 88 B. Then the same `meta` rewrite, `txstat` align, spend adoption, and `meta` 31 as 23. |
-| **22**, empty Class A | Rewrite `meta` to 29, then to 31, and open. |
+| **32** | Open. `txstat.cold/` and `input.cold/` may hold zstd cold segments and active raw tails. |
+| **31** | Rewrite `meta` to 32 before anything else is written. No table rewrite; background compaction runs after catch-up reaches tip follow. A 31 binary then refuses the directory. |
+| **30** | Rewrite `meta` to 32 before anything else is written. No table change. `spent.delta/` already records every spend; `spent.body` holds only folded pages. A `spent.delta` from an earlier build of schema 30 refuses with `spent.delta is from an earlier schema-30 build; wipe datadir and redo IBD`. A 30 binary then refuses the directory. |
+| **29** | Read `spent.body` once to take its pages as folded and publish them as the first spend delta generation, then rewrite `meta` to 32 and remove the 29 files. A committed `spend.pages` log is refused; open once with 0.10 to adopt it. Uncommitted images are removed without being read. `spent.body` is not written. No Class A rewrite. A 29 binary then refuses the directory. |
+| **28** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded and publish them as the first spend delta generation. No table rewrite. A committed `spend.pages` log is refused; open once with 0.10 to adopt it. Uncommitted images are removed without being read. Then rewrite `meta` to 32 and remove the 28 files. A schema-28 binary then refuses the directory. |
+| **27** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 32. A 0.9.2 binary then refuses the directory. |
+| **26** | Rewrite `meta` to 29 and sync the store directory, then read `spent.body` once to take its pages as folded spend delta pages. No table rewrite. Then rewrite `meta` to 32. A 0.9.0 binary then refuses the directory. |
+| **25** | If `header.body` is still 96 B, rewrite each row to 88 B (`header.body.grow`, then rename), dropping trailing size and weight, before any `meta` write. An 88 B body is left alone. Then the same `meta` 29 stamp, spend adoption, and `meta` 32 as 28. |
+| **24** | Same header shrink as 25, before any `meta` write. Zero-extend `txstat.body` to the `create.loc` count (no `txout.body` rewrite). Unlink leftover `txfixed.body`. Then the same `meta` 29 stamp, spend adoption, and `meta` 32 as 28. |
+| **23** | Headers stay 88 B. Rewrite `meta` to 29. `txstat.body` is created and aligned to the loc count when it is missing or short. Then adopt the spend delta and rewrite `meta` to 32. |
+| **22**, occupied Class A | Rewrite `create.loc.ovf` 12 B→16 B. Headers stay 88 B. Then the same `meta` rewrite, `txstat` align, spend adoption, and `meta` 32 as 23. |
+| **22**, empty Class A | Rewrite `meta` to 29, then to 32, and open. |
 | **Below 22**, empty or occupied | **Refuse.** One line: `schema before 22 refuses this datadir; wipe datadir and redo IBD`. Wipe the datadir and redo IBD. No per-version rewrite. |
 
 On every open of meta 22–25 the node also renames leftover `inwit.*` to `seqsigwit.*` and `inputs.*` to `input.*`. A missing `input.loc` with seqsigwit prevouts backfills parent edges.
@@ -189,7 +194,7 @@ A crash during the 96 B→88 B rewrite leaves the old `meta`; the next open 
 
 A `txstat.body` cell written as four ULEBs starting with `n_in` (an unreleased 25 experiment) is not detected and is not rewritten. Resync that datadir.
 
-A **30 binary** refuses 31 `meta`. A **26 binary** refuses 27 `meta`. A **25 binary** refuses 26 `meta`. A **24 binary** refuses 25 `meta` (do not downgrade in place). A **23 binary** refuses 24+ `meta`. A **22 binary** refuses 23+ `meta`. A **21 binary** refuses 22+ `meta`. A **19 binary** refuses 20+ `meta`.
+A **31 binary** refuses 32 `meta`. A **30 binary** refuses 31+ `meta`. A **26 binary** refuses 27 `meta`. A **25 binary** refuses 26 `meta`. A **24 binary** refuses 25 `meta` (do not downgrade in place). A **23 binary** refuses 24+ `meta`. A **22 binary** refuses 23+ `meta`. A **21 binary** refuses 22+ `meta`. A **19 binary** refuses 20+ `meta`.
 
 When meta is below 22, the log line is:
 

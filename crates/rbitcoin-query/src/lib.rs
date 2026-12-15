@@ -13,6 +13,8 @@ pub mod catchup;
 #[doc(hidden)]
 pub mod chain_view;
 #[doc(hidden)]
+pub mod cold_compact;
+#[doc(hidden)]
 pub mod combined_stage;
 #[doc(hidden)]
 pub mod confirm_load;
@@ -78,6 +80,9 @@ mod seqsigwit_keep;
 pub mod sp_read;
 pub mod versionbits;
 
+pub use cold_compact::{
+    spawn_cold_compactor, ColdCompactConfig, ColdCompactStep, ColdCompactWorker,
+};
 pub use combined_stage::{load_creates_once, CombinedCreate};
 pub use confirm_error::ConfirmError;
 pub use connect_facade::*;

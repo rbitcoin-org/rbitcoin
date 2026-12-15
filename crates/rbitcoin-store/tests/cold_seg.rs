@@ -445,9 +445,9 @@ fn cold_store_frame_cache_bounds_memory_and_serves_hits() {
 
     let store = ColdStore::open(cold_dir, TableKind::TxStat, 0, None, 4).expect("open");
     let seg = store.find_segment(1).expect("seg");
-    for idx in 0..10usize {
+    for (idx, (_, expected_frame)) in frames.iter().enumerate() {
         let got = store.read_frame_cached(seg, idx).expect("read frame");
-        assert_eq!(&*got, &frames[idx].1);
+        assert_eq!(&*got, expected_frame);
         assert!(store.cached_frame_count() <= 4);
     }
     assert_eq!(store.cached_frame_count(), 4);
