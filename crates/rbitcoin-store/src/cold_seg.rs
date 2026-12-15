@@ -384,6 +384,37 @@ pub struct ColdSegment {
     pub last_fk: u64,
     pub raw_total_bytes: u64,
     pub frames: Vec<FrameEntry>,
+    retire_fds: Mutex<Option<Arc<Mutex<FdCache>>>>,
+}
+
+impl Drop for ColdSegment {
+    fn drop(&mut self) {
+        let Some(fds) = self
+            .retire_fds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        fds.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict(self.seg_id);
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {
+                if let Some(parent) = self.path.parent() {
+                    let _ = fsync_parent_dir(parent);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                rbitcoin_log::warn!(
+                    "cold_compact: failed to unlink retired seg={}: {e}",
+                    self.seg_id
+                );
+            }
+        }
+    }
 }
 
 impl ColdSegment {
@@ -588,7 +619,12 @@ impl ColdSegment {
             last_fk: parsed.last_fk,
             raw_total_bytes: parsed.raw_total_bytes,
             frames,
+            retire_fds: Mutex::new(None),
         })
+    }
+
+    fn arm_retire(&self, fds: Arc<Mutex<FdCache>>) {
+        *self.retire_fds.lock().unwrap_or_else(|e| e.into_inner()) = Some(fds);
     }
 
     /// Locate the frame containing `fk`. Returns `(frame_idx, frame_first_fk, frame_last_fk)`.
@@ -1262,11 +1298,20 @@ impl ColdStore {
         }
     }
 
+    #[doc(hidden)]
     pub fn evict_fd(&self, seg_id: u32) {
         self.fds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .evict(seg_id);
+    }
+
+    /// Arm each dropped segment to evict its cached FD and unlink its file once
+    /// the final snapshot `Arc<ColdSegment>` drops.
+    pub(crate) fn arm_retire_segments(&self, dropped: &[Arc<ColdSegment>]) {
+        for seg in dropped {
+            seg.arm_retire(Arc::clone(&self.fds));
+        }
     }
 
     pub fn cold_end(&self) -> u64 {
@@ -1623,7 +1668,7 @@ pub struct ColdCompactReport {
 }
 
 impl ColdCompactReport {
-    pub fn record_tail_retire_outcome(&mut self, outcome: u8, reclaim_bytes: u64) {
+    pub(crate) fn record_tail_retire_outcome(&mut self, outcome: u8, reclaim_bytes: u64) {
         self.tail_swapped = true;
         match outcome {
             RETIRE_OK => self.bytes_reclaimed = reclaim_bytes,
@@ -1697,7 +1742,10 @@ impl ColdTailFile {
 
     /// Arm disk reclamation when the final `Arc<ColdTailFile>` drops and return
     /// a status handle updated to [`RETIRE_OK`] or [`RETIRE_ERR`] once cleanup runs.
-    pub fn arm_retire(&self, on_reclaim: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<AtomicU8> {
+    pub(crate) fn arm_retire(
+        &self,
+        on_reclaim: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Arc<AtomicU8> {
         let status = Arc::new(AtomicU8::new(RETIRE_PENDING));
         *self.retire_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&status));
         if let Some(cb) = on_reclaim {
@@ -1742,14 +1790,6 @@ impl Drop for ColdTailFile {
                 if let Some(st) = status {
                     st.store(RETIRE_OK, Ordering::Release);
                 }
-                if let Some(cb) = self
-                    .on_reclaim
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                {
-                    cb();
-                }
             }
             Err(e) => {
                 rbitcoin_log::warn!(
@@ -1760,6 +1800,17 @@ impl Drop for ColdTailFile {
                     st.store(RETIRE_ERR, Ordering::Release);
                 }
             }
+        }
+        // Conservatively invalidate any size-on-disk cache even on dir-sync
+        // failure, because the preceding unlink or rename may already have
+        // changed the directory entry.
+        if let Some(cb) = self
+            .on_reclaim
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            cb();
         }
     }
 }

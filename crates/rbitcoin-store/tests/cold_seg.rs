@@ -594,7 +594,7 @@ fn cold_seg_codec_mismatch_fk_limit_and_decode_oom_guard() {
     // Opening a RawBytes segment while expecting InputDeltaV1 must refuse.
     assert!(matches!(
         ColdSegment::open(
-            seg.path,
+            seg.path.clone(),
             1,
             TableKind::Input,
             ColdCodec::InputDeltaV1,

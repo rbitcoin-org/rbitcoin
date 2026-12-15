@@ -2335,7 +2335,11 @@ fn deferred_tail_retirement_reports_pending_until_reader_drops() {
         assert!(rep2.tail_swapped);
         assert_eq!(rep2.bytes_reclaimed, 0);
         assert_eq!(rep2.bytes_reclaim_pending, 0);
-        assert_eq!(fail_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fail_hits.load(Ordering::SeqCst),
+            1,
+            "size cache invalidator must still run when retirement altered directory before dir-sync failed"
+        );
     }
 
     // An unpinned swap with no failure completes synchronously and reports bytes_reclaimed > 0.
@@ -2465,5 +2469,72 @@ fn cold_input_truncation_keeps_gen0_tail_and_is_crash_restartable() {
     assert_eq!(
         reconciled.edges(Fk(1)).expect("fk 1 reconciled"),
         Some(rows[0].clone())
+    );
+}
+
+#[test]
+fn dropped_cold_segments_stay_readable_until_pinned_snapshot_drops() {
+    let dir = TempDir::new().expect("tempdir");
+    let input = Input::create(dir.path()).expect("create input");
+    let rows = vec![
+        vec![InputEdge::coinbase()],
+        vec![InputEdge {
+            parent: Fk(1),
+            vout: 0,
+        }],
+        vec![InputEdge {
+            parent: Fk(2),
+            vout: 0,
+        }],
+    ];
+    input.append(&rows).expect("append 3 rows");
+    input.flush().expect("flush");
+
+    let stop = AtomicBool::new(false);
+    let rep = input
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 2,
+                min_reclaim_bytes: u64::MAX,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+                before_first_write: None,
+            },
+            noop_quiescent,
+        )
+        .expect("compact seg 1 without rolling gen-0");
+    assert_eq!(rep.cold_end, 2);
+    let seg_path = dir.path().join("input.cold/seg.000001.zst");
+    assert!(seg_path.exists());
+
+    // Pin a reader snapshot of the cold segment before truncating below cold_end.
+    let pinned = input.snapshot();
+    input.truncate_to_count(1).expect("truncate gen-0 to 1");
+    assert!(
+        seg_path.exists(),
+        "dropped segment must stay on disk while a reader snapshot still references it"
+    );
+    // Evict cached FD and read uncached directly via the pinned snapshot.
+    pinned.cold.evict_fd(1);
+    let seg = pinned.cold.find_segment(1).expect("pinned seg 1");
+    let f = pinned
+        .cold
+        .open_seg_file(seg)
+        .expect("uncached reopen via pinned snapshot must succeed");
+    let raw = seg
+        .read_frame_with_file(&f, 0, None)
+        .expect("decode pinned cold frame");
+    drop(f);
+    let dec = rbitcoin_store::cold_seg::decode_input_frame(1, 2, &raw).expect("decode edges");
+    assert_eq!(dec.edges_for(1), Some(rows[0].as_slice()));
+    assert_eq!(dec.edges_for(2), Some(rows[1].as_slice()));
+
+    // Once the final pinned snapshot drops, the retired segment is unlinked.
+    drop(pinned);
+    assert!(
+        !seg_path.exists(),
+        "retired segment must be unlinked once its last snapshot drops"
     );
 }

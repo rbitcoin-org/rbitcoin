@@ -929,9 +929,11 @@ impl Input {
         let snap = self.state.load_full();
         let cold_end = snap.cold.cold_end();
         if new_count < cold_end {
-            if self.truncate_below_cold_end(&snap, new_count)? {
+            if self.truncate_below_cold_end(snap, new_count)? {
                 return Ok(());
             }
+        } else {
+            drop(snap);
         }
 
         // Off and the locator land before the body. A kill before the body
@@ -956,13 +958,17 @@ impl Input {
     ///
     /// When the active tail is still gen-0 (`input.body`), all raw rows `1..=count`
     /// remain intact on disk; update only the manifest's segment list and return
-    /// `Ok(false)` so the caller runs the standard locator-before-body shrink
-    /// (every crash point recovers cleanly on standalone open). When `tail_gen > 0`,
-    /// gen-0 was already reclaimed to the 24-byte `RCLM` stub; materialize the new
+    /// `Ok(false)` so a crash between manifest publication and locator shrink
+    /// leaves the full gen-0 prefix openable rather than refusing a short
+    /// replacement tail, and subsequent locator/body truncation follows the
+    /// existing raw `Input::truncate_to_count` path. When `tail_gen > 0`, gen-0
+    /// was already reclaimed to the 24-byte `RCLM` stub; materialize the new
     /// replacement tail, publish manifest, shrink locators, and return `Ok(true)`.
+    /// Dropped cold segments are armed for retirement on last snapshot drop so
+    /// pinned readers keep reading uncached frames until their snapshot releases.
     fn truncate_below_cold_end(
         &self,
-        snap: &Arc<InputBodyState>,
+        snap: Arc<InputBodyState>,
         new_count: u64,
     ) -> Result<bool, StoreError> {
         let cold_dir = Self::cold_dir(&self.dir);
@@ -974,7 +980,7 @@ impl Input {
                 kept_entries.push(*entry);
                 kept_segs.push(Arc::clone(seg));
             } else {
-                dropped.push((entry.seg_id, seg.path.clone()));
+                dropped.push(Arc::clone(seg));
             }
         }
         if snap.tail.tail_gen() == 0 {
@@ -988,10 +994,9 @@ impl Input {
                 tail_first_fk: snap.tail_first_fk,
                 tail_raw_base_off: snap.tail_raw_base_off,
             }));
-            for (seg_id, p) in dropped {
-                snap.cold.evict_fd(seg_id);
-                let _ = std::fs::remove_file(&p);
-            }
+            snap.cold.arm_retire_segments(&dropped);
+            drop(dropped);
+            drop(snap);
             return Ok(false);
         }
         let kept_cold_end = kept_entries.last().map_or(0, |s| s.last_fk);
@@ -1016,7 +1021,7 @@ impl Input {
         };
         let mut raw = Vec::new();
         if new_count > kept_cold_end {
-            let rows = self.edges_span_with_snap(snap, new_tail_first_fk, new_count)?;
+            let rows = self.edges_span_with_snap(&snap, new_tail_first_fk, new_count)?;
             for edges in rows.into_iter().flatten() {
                 for edge in edges {
                     raw.extend_from_slice(&edge.pack()?);
@@ -1069,10 +1074,9 @@ impl Input {
         self.count.store(new_count, Ordering::Release);
         let _ = old.tail.arm_retire(None);
         drop(old);
-        for (seg_id, p) in dropped {
-            snap.cold.evict_fd(seg_id);
-            let _ = std::fs::remove_file(&p);
-        }
+        snap.cold.arm_retire_segments(&dropped);
+        drop(dropped);
+        drop(snap);
         Ok(true)
     }
 

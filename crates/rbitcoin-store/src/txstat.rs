@@ -886,7 +886,7 @@ impl TxStat {
                 kept_entries.push(*entry);
                 kept_segs.push(Arc::clone(seg));
             } else {
-                dropped.push((entry.seg_id, seg.path.clone()));
+                dropped.push(Arc::clone(seg));
             }
         }
         let kept_cold_end = kept_entries.last().map_or(0, |s| s.last_fk);
@@ -944,10 +944,8 @@ impl TxStat {
         self.count.store(new_count, Ordering::Release);
         let _ = old.tail.arm_retire(None);
         drop(old);
-        for (seg_id, p) in dropped {
-            snap.cold.evict_fd(seg_id);
-            let _ = std::fs::remove_file(&p);
-        }
+        snap.cold.arm_retire_segments(&dropped);
+        drop(dropped);
         drop(snap);
         Ok(())
     }
