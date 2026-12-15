@@ -54,6 +54,14 @@ fn soft_confirm_window_and_band_at_rate() {
     assert!(soft_assign_restricted(over));
 }
 
+/// A rate of `1e-9` is not above the floor, and an equal band high under the
+/// assign stop is the height below `path_lo`.
+#[test]
+fn soft_window_rejects_the_rate_floor_and_an_equal_stopped_band() {
+    assert_eq!(soft_confirm_window_n(Some(1e-9)), 0);
+    assert_eq!(soft_densify_band_hi(10, 10, 100, Some(5.0), 50, None), 9);
+}
+
 #[allow(clippy::cognitive_complexity)] // one fixture, many progress arms
 #[test]
 fn pct_tip_hole_and_format_surface() {
