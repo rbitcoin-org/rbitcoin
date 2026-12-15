@@ -9,6 +9,7 @@ mod bulk_io;
 mod chain;
 mod class_a_tail;
 mod class_c_ahead;
+mod cold_seg;
 mod compact;
 mod coord_io;
 mod create_loc;

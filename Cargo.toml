@@ -66,6 +66,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 socket2 = { version = "0.6", features = ["all"] }
 # Lock-free Arc publish for immutable pin outs/layout halves
 arc-swap = "1"
+# Cold-segment compression (vendored C zstd via cc; no pkg-config for static musl/macOS/Windows)
+zstd = { version = "0.13", default-features = false }
 # Process-wide heap for product binaries (musl static + glibc). Replaces the
 # platform default (musl/glibc malloc) via #[global_allocator] in each bin.
 # `v3` is mimalloc 3. libmimalloc-sys2 builds v2 unless that feature is set.
