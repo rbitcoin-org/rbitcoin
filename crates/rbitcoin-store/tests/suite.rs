@@ -42,6 +42,7 @@ mod scripthash_head;
 mod scripthash_layout;
 mod scripthash_materialize;
 mod scripthash_mphf;
+mod tip_revalidate_log;
 // Every test here fails a guard clear through a debug-only hook.
 #[cfg(debug_assertions)]
 mod scripthash_page_guard;
