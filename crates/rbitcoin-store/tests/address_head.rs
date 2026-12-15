@@ -1022,3 +1022,19 @@ fn snapshot_image_reads_the_footer_before_the_slots() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+/// Reopen counts cells past the 32-byte header, eight bytes each.
+#[test]
+fn txstat_reopen_counts_cells_past_the_header() {
+    use rbitcoin_store::testutil::TempDir;
+    use rbitcoin_store::txstat::TxStat;
+
+    let dir = TempDir::labeled("txstat-reopen").unwrap();
+    {
+        let t = TxStat::create(&dir).unwrap();
+        t.extend_or_truncate_to(2).unwrap();
+        assert_eq!(t.count(), 2);
+    }
+    let t = TxStat::open(&dir).unwrap();
+    assert_eq!(t.count(), 2);
+}
