@@ -251,16 +251,63 @@ fn ibd_roll_and_seal_bounds_raw_tail_and_serves_all_readers() {
         );
     }
 
-    // Uncached completion-session index builder (native + serial) on a freshly
-    // reopened store AND with a block straddling cold -> hot tail boundary.
+    // Uncached completion-session index builder (native + serial) on freshly
+    // reopened stores BEFORE any edges_span warm-up, AND with a block explicitly
+    // straddling the cold -> hot tail boundary.
     s.flush_for_shutdown(true).unwrap();
     drop(s);
 
-    let reopened = Store::open_tiny(&dir).unwrap();
+    let reopened_native = Store::open_tiny(&dir).unwrap();
     assert_eq!(
-        (reopened.txs.txstat.count(), reopened.txs.input.count()),
+        (
+            reopened_native.txs.txstat.count(),
+            reopened_native.txs.input.count()
+        ),
         (total, total)
     );
+    let tail_first = reopened_native.txs.input.tail_first_fk();
+    assert!(tail_first > 5 && tail_first <= total);
+    let straddle = IndexHeight {
+        height: heights[0].height,
+        header_fk: heights[0].header_fk,
+        first: Fk(tail_first - 3),
+        n: 6.min((total - (tail_first - 3) + 1) as u32),
+        tweaks: false,
+    };
+    assert!(straddle.first.0 < tail_first);
+    assert!(straddle.first.0 + u64::from(straddle.n) > tail_first);
+    let start_i = (straddle.first.0 - 1) as usize;
+    let straddle_exp = &exp_edges[start_i..start_i + straddle.n as usize];
+
+    // 1. Fresh uncached native read_index_window (full range + straddle).
+    let win_native = read_index_window(&reopened_native.txs, &heights).unwrap();
+    assert_eq!(
+        win_native
+            .blocks
+            .iter()
+            .flat_map(|b| b.edges.iter())
+            .cloned()
+            .collect::<Vec<_>>(),
+        exp_edges
+    );
+    let win_native_straddle = read_index_window(&reopened_native.txs, &[straddle]).unwrap();
+    assert_eq!(win_native_straddle.blocks[0].edges, straddle_exp);
+    drop(reopened_native);
+
+    // 2. Fresh uncached serial read_window (full range + straddle), then point/span reads.
+    let reopened = Store::open_tiny(&dir).unwrap();
+    let win_serial = read_window(&reopened.txs, &heights, &mut Reader::Serial).unwrap();
+    assert_eq!(
+        win_serial
+            .blocks
+            .iter()
+            .flat_map(|b| b.edges.iter())
+            .cloned()
+            .collect::<Vec<_>>(),
+        exp_edges
+    );
+    let win_serial_straddle = read_window(&reopened.txs, &[straddle], &mut Reader::Serial).unwrap();
+    assert_eq!(win_serial_straddle.blocks[0].edges, straddle_exp);
     assert_eq!(
         reopened.txs.txstat.get_range(1, total, None).unwrap(),
         exp_stats.iter().copied().map(Some).collect::<Vec<_>>()
@@ -270,22 +317,7 @@ fn ibd_roll_and_seal_bounds_raw_tail_and_serves_all_readers() {
         exp_edges.iter().cloned().map(Some).collect::<Vec<_>>()
     );
     assert_index_windows_match(&reopened, &heights, &exp_edges);
-
-    let tail_first = reopened.txs.input.tail_first_fk();
-    assert!(tail_first > 5 && tail_first <= total);
-    let straddle = IndexHeight {
-        height: heights[0].height,
-        header_fk: heights[0].header_fk,
-        first: Fk(tail_first - 3),
-        n: 6.min((total - (tail_first - 3) + 1) as u32),
-        tweaks: false,
-    };
-    let start_i = (straddle.first.0 - 1) as usize;
-    assert_index_windows_match(
-        &reopened,
-        &[straddle],
-        &exp_edges[start_i..start_i + straddle.n as usize],
-    );
+    assert_index_windows_match(&reopened, &[straddle], straddle_exp);
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -723,10 +755,11 @@ fn txstat_cold_unstamped_and_overflow_write_guards() {
         .txstat
         .write_block_rows(Fk(1), 1, &stats[..10])
         .unwrap();
-    // Leave row 21 unstamped via zero-extension, then append 80 more rows -> must still roll!
-    s.txs.txstat.extend_or_truncate_to(21).unwrap();
-    s.txs.txstat.truncate_to_count(20).unwrap();
-    // Stamp an explicit unstamped zero-cell row in the active tail via write_at_pwrite.
+    // Leave rows fk=20 and fk=25 unstamped ([0u8; 8]) in the active tail before rolling;
+    // rolling must still proceed and bound disk.
+    s.txs
+        .put_full_batch_indexed_with_txstat(&items[20..30], false, &stats[20..30])
+        .unwrap();
     s.txs
         .txstat
         .active_tail()
@@ -734,7 +767,13 @@ fn txstat_cold_unstamped_and_overflow_write_guards() {
         .write_at_pwrite(TXSTAT_BODY_HEADER + 19 * 8, &[0u8; 8])
         .unwrap();
     s.txs
-        .put_full_batch_indexed_with_txstat(&items[20..], false, &stats[20..])
+        .txstat
+        .active_tail()
+        .file()
+        .write_at_pwrite(TXSTAT_BODY_HEADER + 24 * 8, &[0u8; 8])
+        .unwrap();
+    s.txs
+        .put_full_batch_indexed_with_txstat(&items[30..], false, &stats[30..])
         .unwrap();
     s.txs.finish_pending_cold_seals().unwrap();
     assert!(s.txs.txstat.cold_end() >= 80);
@@ -765,7 +804,7 @@ fn txstat_cold_unstamped_and_overflow_write_guards() {
         Some(wide_128)
     );
 
-    // 3. Missing overflow tail on a cold block can still be repaired cleanly.
+    // 3. Missing OR malformed/truncated-ULEB overflow tail on a cold block can be repaired cleanly.
     s.txs.txstat.put_header_blob(Fk(1), &[]).unwrap();
     assert_eq!(s.txs.txstat.get_row_merged(Fk(1), 1, &[]).unwrap(), None);
     s.txs
@@ -777,12 +816,92 @@ fn txstat_cold_unstamped_and_overflow_write_guards() {
         s.txs.txstat.get_row_merged(Fk(1), 1, &repaired).unwrap(),
         Some(wide_128)
     );
+    // Syntactically valid overflow blob whose per-row ULEB128 tail is truncated ([0x80]):
+    // `merge_tail` returns None so repair MUST succeed and restore wide_128.
+    let truncated_uleb_blob =
+        rbitcoin_store::txstat::encode_ovf_blob(&[(0u16, vec![0x80u8])]).unwrap();
+    s.txs
+        .txstat
+        .put_header_blob(Fk(1), &truncated_uleb_blob)
+        .unwrap();
+    assert_eq!(
+        s.txs
+            .txstat
+            .get_row_merged(Fk(1), 1, &truncated_uleb_blob)
+            .unwrap(),
+        None
+    );
+    s.txs
+        .txstat
+        .write_block_rows(Fk(1), 1, &stats[..10])
+        .unwrap();
+    let repaired2 = s.txs.txstat.header_blob(Fk(1)).unwrap();
+    assert_eq!(
+        s.txs.txstat.get_row_merged(Fk(1), 1, &repaired2).unwrap(),
+        Some(wide_128)
+    );
 
-    // 4. Unstamped cold cell (fk 20) stays readable as None and write_row is a safe no-op.
+    // 4. Lazy stamping of unstamped cold cells (both write_row on fk=20 and
+    //    write_block_rows with overflow on fk=25) durably replaces the sealed
+    //    segment, retires the old segment file, and persists across reopen!
+    let tx_cold = TxStat::cold_dir(&dir);
+    let m_before = ColdManifest::decode(
+        &std::fs::read(manifest_path(&tx_cold)).unwrap(),
+        TableKind::TxStat,
+    )
+    .unwrap();
+    let old_seg_20 = m_before
+        .segments
+        .iter()
+        .find(|e| e.first_fk <= 20 && 20 <= e.last_fk)
+        .unwrap()
+        .seg_id;
     assert_eq!(s.txs.txstat.get_cell(Fk(20)).unwrap(), [0u8; 8]);
-    s.txs.txstat.write_row(Fk(20), &stats[19]).unwrap();
+    assert_eq!(s.txs.txstat.get_cell(Fk(25)).unwrap(), [0u8; 8]);
 
+    s.txs.txstat.write_row(Fk(20), &stats[19]).unwrap();
+    assert_eq!(
+        rbitcoin_store::txstat::parse_cell(s.txs.txstat.get_cell(Fk(20)).unwrap()).unwrap(),
+        rbitcoin_store::txstat::CellParse::Complete(stats[19])
+    );
+    // Replaced segment file was retired/unlinked immediately (no pinned readers).
+    assert!(!tx_cold.join(seg_file_name(old_seg_20)).exists());
+
+    // Once stamped, a conflicting write_row on fk=20 must fail closed.
+    let mut conflict20 = stats[19];
+    conflict20.fee_sat += 777;
+    assert!(s.txs.txstat.write_row(Fk(20), &conflict20).is_err());
+
+    // Lazy-stamp unstamped cold fk=25 with an overflow row via write_block_rows.
+    s.txs
+        .txstat
+        .write_block_rows(Fk(2), 25, &[wide_128])
+        .unwrap();
+    let blob25 = s.txs.txstat.header_blob(Fk(2)).unwrap();
+    assert_eq!(
+        s.txs.txstat.get_row_merged(Fk(25), 25, &blob25).unwrap(),
+        Some(wide_128)
+    );
+
+    s.flush_for_shutdown(true).unwrap();
     drop(s);
+
+    // Reopen and verify both lazy-stamped cold cells persist durably!
+    let reopened = Store::open_tiny(&dir).unwrap();
+    assert_eq!(
+        rbitcoin_store::txstat::parse_cell(reopened.txs.txstat.get_cell(Fk(20)).unwrap()).unwrap(),
+        rbitcoin_store::txstat::CellParse::Complete(stats[19])
+    );
+    let reopened_blob25 = reopened.txs.txstat.header_blob(Fk(2)).unwrap();
+    assert_eq!(
+        reopened
+            .txs
+            .txstat
+            .get_row_merged(Fk(25), 25, &reopened_blob25)
+            .unwrap(),
+        Some(wide_128)
+    );
+    drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -824,6 +943,97 @@ fn damaged_input_loc_across_checkpoint_refuses_seal_and_migration() {
     assert!(matches!(roll_err, Err(StoreError::Corrupt(_))));
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Mid-window damaged-locator migration: 1,024 single-edge rows (8,192 B),
+    //    target 6,144 B -> last planned segment ends at row 768 (partway through
+    //    the 1,024-row checkpoint window). Corrupting fk=10 (1 -> 0) MUST STILL
+    //    be detected before publishing or reclaiming gen-0!
+    let mid_dir = tmp_dir("bad-loc-mid-window");
+    {
+        let s = Store::create_tiny(&mid_dir).unwrap();
+        let items: Vec<_> = (1..=1024u64).map(|i| make_tx(i, None)).collect();
+        let stats: Vec<_> = (1..=1024u64).map(make_stat).collect();
+        let fks = s
+            .txs
+            .put_full_batch_indexed_with_txstat(&items, true, &stats)
+            .unwrap();
+        let w = ClassCWrite::for_test();
+        let hdr = make_header(Fk::NULL, [0u8; 32], 0);
+        let hfk = s.put_header(&hdr).unwrap();
+        s.header_txs
+            .put_range(&w, hfk, fks[0], fks.len() as u32)
+            .unwrap();
+        s.confirmed.set(&w, Height(0), hfk).unwrap();
+        s.strong_tx
+            .set_strong_range(&w, fks[0], fks.len() as u32, hfk)
+            .unwrap();
+        assert_eq!(s.txs.input.count(), 1024);
+        s.flush_for_shutdown(true).unwrap();
+    }
+    let mid_loc_path = mid_dir.join("input.loc");
+    let mut mid_loc = std::fs::read(&mid_loc_path).unwrap();
+    let slot10 = FILE_HEADER_LEN + 9 * 2;
+    assert_eq!(&mid_loc[slot10..slot10 + 2], &1u16.to_le_bytes());
+    mid_loc[slot10..slot10 + 2].copy_from_slice(&0u16.to_le_bytes());
+    std::fs::write(&mid_loc_path, &mid_loc).unwrap();
+    write_meta_ver(&mid_dir, 31);
+    let mid_err = with_cold_seg_target_for_test(6144, || Store::open_tiny(&mid_dir));
+    assert!(matches!(mid_err, Err(StoreError::Corrupt(_))));
+    assert!(
+        std::fs::metadata(Input::body_path(&mid_dir)).unwrap().len() > RECLAIMED_STUB_LEN as u64,
+        "failed migration must never reclaim gen-0"
+    );
+    let _ = std::fs::remove_dir_all(&mid_dir);
+
+    // 3. Post-checkpoint decreased locator on an unsealed ColdSeg::Raw segment:
+    //    reopen/retry MUST derive expected raw end from the raw file length
+    //    (not from input.loc) and reject rather than discarding trailing edges!
+    let raw_dir = tmp_dir("bad-loc-raw-retry");
+    {
+        let s = Store::create_tiny(&raw_dir).unwrap();
+        s.txs.txstat.set_cold_seg_target_bytes(1024 * 1024);
+        s.txs.input.set_cold_seg_target_bytes(9000);
+        let in_cold = Input::cold_dir(&raw_dir);
+        rbitcoin_store::cold_seg::ensure_manifest_initialized(
+            &in_cold,
+            &ColdManifest::empty(TableKind::Input, FILE_HEADER_LEN as u64),
+        )
+        .unwrap();
+        // Block seg.000001.zst.tmp so the 1,200-row rolled segment remains Raw.
+        std::fs::create_dir_all(in_cold.join(format!("{}.tmp", seg_file_name(1)))).unwrap();
+        let items: Vec<_> = (1..=1200u64).map(|i| make_tx(i, None)).collect();
+        let stats: Vec<_> = (1..=1200u64).map(make_stat).collect();
+        let fks = s
+            .txs
+            .put_full_batch_indexed_with_txstat(&items, true, &stats)
+            .unwrap();
+        let w = ClassCWrite::for_test();
+        let hdr = make_header(Fk::NULL, [0u8; 32], 0);
+        let hfk = s.put_header(&hdr).unwrap();
+        s.header_txs
+            .put_range(&w, hfk, fks[0], fks.len() as u32)
+            .unwrap();
+        s.confirmed.set(&w, Height(0), hfk).unwrap();
+        s.strong_tx
+            .set_strong_range(&w, fks[0], fks.len() as u32, hfk)
+            .unwrap();
+        assert_eq!(s.txs.input.cold_end(), 1200);
+        s.flush_for_shutdown(true).unwrap();
+    }
+    // Remove blocker and corrupt fk=1100 (past checkpoint 1024, inside Raw seg 1..=1200) 1 -> 0.
+    std::fs::remove_dir_all(Input::cold_dir(&raw_dir).join(format!("{}.tmp", seg_file_name(1))))
+        .unwrap();
+    let raw_loc_path = raw_dir.join("input.loc");
+    let mut raw_loc = std::fs::read(&raw_loc_path).unwrap();
+    let slot1100 = FILE_HEADER_LEN + 1099 * 2;
+    assert_eq!(&raw_loc[slot1100..slot1100 + 2], &1u16.to_le_bytes());
+    raw_loc[slot1100..slot1100 + 2].copy_from_slice(&0u16.to_le_bytes());
+    std::fs::write(&raw_loc_path, &raw_loc).unwrap();
+    assert!(matches!(
+        Store::open_tiny(&raw_dir),
+        Err(StoreError::Corrupt(_))
+    ));
+    let _ = std::fs::remove_dir_all(&raw_dir);
 }
 
 #[test]
@@ -842,7 +1052,9 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     )
     .unwrap();
     let blocker = tx_cold.join(format!("{}.tmp", seg_file_name(1)));
+    let blocker2 = tx_cold.join(format!("{}.tmp", seg_file_name(2)));
     std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::create_dir_all(&blocker2).unwrap();
 
     let in_cold = Input::cold_dir(&dir);
     rbitcoin_store::cold_seg::ensure_manifest_initialized(
@@ -851,23 +1063,50 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     )
     .unwrap();
     let in_blocker = in_cold.join(format!("{}.tmp", seg_file_name(1)));
+    let in_blocker2 = in_cold.join(format!("{}.tmp", seg_file_name(2)));
     std::fs::create_dir_all(&in_blocker).unwrap();
+    std::fs::create_dir_all(&in_blocker2).unwrap();
 
-    // Batch 1 triggers roll -> background seals fail on blockers.
+    // Batch 1 triggers roll 1 (stays Raw), batch 2 triggers roll 2 (stays Raw),
+    // batches 3 & 4 cross 3rd+ targets while both blockers hold -> backlog MUST
+    // stay capped at MAX_UNSEALED_RAW_SEGS (2) instead of growing unboundedly,
+    // and active tail remains non-empty!
     let (h1, exp1, ed1) = append_blocks(&s, 4, 25);
-    // Batch 2 & flush must STILL succeed (never breaking an already-settled append or skipping flush).
-    let (h2, exp2, ed2) = append_blocks(&s, 2, 25);
+    let (h2, exp2, ed2) = append_blocks(&s, 4, 25);
+    let (h3, exp3, ed3) = append_blocks(&s, 4, 25);
+    let (h4, exp4, ed4) = append_blocks(&s, 1, 10);
     s.txs.flush().unwrap();
     s.txs.sync_class_a_data().unwrap();
-    // Segment 1 stayed Raw (no seg.000001.zst yet), and every row reads back intact!
+    // Segments 1 and 2 stayed Raw (no seg.000001/2.zst yet), unsealed Raw count <= 2!
     assert!(!tx_cold.join(seg_file_name(1)).exists());
     assert!(!in_cold.join(seg_file_name(1)).exists());
+    let tx_m = ColdManifest::decode(
+        &std::fs::read(manifest_path(&tx_cold)).unwrap(),
+        TableKind::TxStat,
+    )
+    .unwrap();
+    let in_m = ColdManifest::decode(
+        &std::fs::read(manifest_path(&in_cold)).unwrap(),
+        TableKind::Input,
+    )
+    .unwrap();
+    let tx_raw_cnt = tx_m.segments.iter().filter(|e| e.raw_tail_gen != 0).count();
+    let in_raw_cnt = in_m.segments.iter().filter(|e| e.raw_tail_gen != 0).count();
+    assert_eq!(tx_raw_cnt, 2, "txstat raw backlog should cap at 2");
+    assert_eq!(in_raw_cnt, 2, "input raw backlog should cap at 2");
+
     let mut all_stats = exp1;
     all_stats.extend(exp2);
+    all_stats.extend(exp3);
+    all_stats.extend(exp4);
     let mut all_edges = ed1;
     all_edges.extend(ed2);
+    all_edges.extend(ed3);
+    all_edges.extend(ed4);
     let mut all_h = h1;
     all_h.extend(h2);
+    all_h.extend(h3);
+    all_h.extend(h4);
     assert_eq!(
         s.txs
             .txstat
@@ -875,7 +1114,9 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
             .unwrap(),
         all_stats.iter().copied().map(Some).collect::<Vec<_>>()
     );
-    // Straddling read_index_window (native + serial) spanning ColdSeg::Raw -> active tail!
+    // Straddling read_index_window (native + serial) explicitly spanning ColdSeg::Raw -> non-empty active tail!
+    let tail_first = s.txs.input.tail_first_fk();
+    assert!(tail_first > 1 && tail_first <= all_edges.len() as u64);
     let raw_straddle = IndexHeight {
         height: all_h[0].height,
         header_fk: all_h[0].header_fk,
@@ -883,17 +1124,49 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
         n: all_edges.len() as u32,
         tweaks: false,
     };
+    assert!(raw_straddle.first.0 < tail_first);
+    assert!(raw_straddle.first.0 + u64::from(raw_straddle.n) > tail_first);
     let rw_native = read_index_window(&s.txs, &[raw_straddle]).unwrap();
     let rw_serial = read_window(&s.txs, &[raw_straddle], &mut Reader::Serial).unwrap();
     assert_eq!(rw_native.blocks[0].edges, all_edges);
     assert_eq!(rw_serial.blocks[0].edges, all_edges);
 
-    // Remove the obstructions -> finish_pending_cold_seals retries and seals seg.000001.zst!
+    // Remove ALL obstructions -> ONE finish_pending_cold_seals retries and seals BOTH seg 1 and seg 2!
     std::fs::remove_dir_all(&blocker).unwrap();
+    std::fs::remove_dir_all(&blocker2).unwrap();
     std::fs::remove_dir_all(&in_blocker).unwrap();
+    std::fs::remove_dir_all(&in_blocker2).unwrap();
     s.txs.finish_pending_cold_seals().unwrap();
     assert!(tx_cold.join(seg_file_name(1)).is_file());
+    assert!(tx_cold.join(seg_file_name(2)).is_file());
     assert!(in_cold.join(seg_file_name(1)).is_file());
+    assert!(in_cold.join(seg_file_name(2)).is_file());
+    let tx_m_after = ColdManifest::decode(
+        &std::fs::read(manifest_path(&tx_cold)).unwrap(),
+        TableKind::TxStat,
+    )
+    .unwrap();
+    let in_m_after = ColdManifest::decode(
+        &std::fs::read(manifest_path(&in_cold)).unwrap(),
+        TableKind::Input,
+    )
+    .unwrap();
+    assert_eq!(
+        tx_m_after
+            .segments
+            .iter()
+            .filter(|e| e.raw_tail_gen != 0)
+            .count(),
+        0
+    );
+    assert_eq!(
+        in_m_after
+            .segments
+            .iter()
+            .filter(|e| e.raw_tail_gen != 0)
+            .count(),
+        0
+    );
     assert_eq!(
         s.txs
             .txstat
@@ -903,6 +1176,86 @@ fn failed_background_seal_does_not_break_append_or_flush_and_retries() {
     );
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn multi_checkpoint_roll_raw_reopen_and_migration() {
+    use rbitcoin_store::cold_seg::with_cold_seg_target_for_test;
+
+    // 1. Positive IBD roll + seal crossing multiple 1,024-row input.off checkpoints (2,560 rows).
+    let dir_ibd = tmp_dir("multi-cp-ibd");
+    let (heights, exp_stats, exp_edges);
+    {
+        let s = Store::create_tiny(&dir_ibd).unwrap();
+        s.txs.txstat.set_cold_seg_target_bytes(10_000);
+        s.txs.input.set_cold_seg_target_bytes(10_000);
+        let (h, st, ed) = append_blocks(&s, 40, 64);
+        heights = h;
+        exp_stats = st;
+        exp_edges = ed;
+        assert_eq!(s.txs.input.count(), 2560);
+        s.flush_for_shutdown(true).unwrap();
+    }
+    let reopened = Store::open_tiny(&dir_ibd).unwrap();
+    assert!(reopened.txs.input.cold_end() > 2048);
+    assert_eq!(
+        reopened.txs.txstat.get_range(1, 2560, None).unwrap(),
+        exp_stats.iter().copied().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        reopened.txs.input.edges_span(1, 2560).unwrap(),
+        exp_edges.iter().cloned().map(Some).collect::<Vec<_>>()
+    );
+    assert_index_windows_match(&reopened, &heights, &exp_edges);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir_ibd);
+
+    // 2. Positive Schema 31->32 migration across multiple 1,024-row checkpoints,
+    //    followed by post-migration runtime roll + seal + reopen.
+    let dir_mig = tmp_dir("multi-cp-mig");
+    let (mut mig_h, mut mig_st, mut mig_ed);
+    {
+        let s = Store::create_tiny(&dir_mig).unwrap();
+        let (h, st, ed) = append_blocks(&s, 40, 64);
+        mig_h = h;
+        mig_st = st;
+        mig_ed = ed;
+        assert_eq!(s.txs.input.count(), 2560);
+        s.flush_for_shutdown(true).unwrap();
+    }
+    write_meta_ver(&dir_mig, 31);
+    {
+        let s = with_cold_seg_target_for_test(10_000, || Store::open_tiny(&dir_mig).unwrap());
+        assert_eq!(check_meta(&dir_mig).unwrap(), SCHEMA_VERSION);
+        assert!(s.txs.input.cold_end() > 2048);
+        assert_reclaimed_gen0(&dir_mig);
+        assert_eq!(
+            s.txs.input.edges_span(1, 2560).unwrap(),
+            mig_ed.iter().cloned().map(Some).collect::<Vec<_>>()
+        );
+        // Trigger a subsequent runtime roll + seal on top of the migrated segments.
+        s.txs.txstat.set_cold_seg_target_bytes(4096);
+        s.txs.input.set_cold_seg_target_bytes(4096);
+        let (h2, st2, ed2) = append_blocks(&s, 10, 40);
+        mig_h.extend(h2);
+        mig_st.extend(st2);
+        mig_ed.extend(ed2);
+        s.flush_for_shutdown(true).unwrap();
+    }
+    let final_s = Store::open_tiny(&dir_mig).unwrap();
+    let total = mig_st.len() as u64;
+    assert_eq!(
+        final_s.txs.txstat.get_range(1, total, None).unwrap(),
+        mig_st.iter().copied().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        final_s.txs.input.edges_span(1, total).unwrap(),
+        mig_ed.iter().cloned().map(Some).collect::<Vec<_>>()
+    );
+    assert_index_windows_match(&final_s, &mig_h, &mig_ed);
+    drop(final_s);
+    let _ = std::fs::remove_dir_all(&dir_mig);
 }
 
 #[test]

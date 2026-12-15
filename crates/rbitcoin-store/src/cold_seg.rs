@@ -36,6 +36,8 @@ const COLD_MAX_FRAME_RAW_BYTES: usize = 16 * 1024 * 1024;
 const COLD_ZSTD_LEVEL: i32 = 3;
 pub const DEFAULT_FRAME_CACHE_CAP: usize = 32;
 pub const DEFAULT_OPEN_FD_CAP: usize = 64;
+/// Schema version that introduced IBD-sealed cold segments (`txstat.cold/`, `input.cold/`).
+pub const SCHEMA_COLD_SEGMENTS: u16 = 32;
 /// Target raw payload size before rotating the open tail and sealing in background.
 pub const COLD_SEG_TARGET_RAW_BYTES: u64 = 16 * 1024 * 1024;
 /// `ManifestSegEntry.raw_tail_gen` sentinel naming a frozen gen-0 `<dir>/<stem>.body`.
@@ -376,6 +378,44 @@ pub struct ColdSegment {
     pub first_fk: u64,
     pub last_fk: u64,
     pub frames: Vec<FrameEntry>,
+    retiring: AtomicBool,
+    retire: Mutex<Option<RetireCallback>>,
+}
+
+impl ColdSegment {
+    pub(crate) fn arm_retire(&self, on_reclaim: RetireCallback) {
+        *self.retire.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_reclaim);
+        self.retiring.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_retiring(&self) -> bool {
+        self.retiring.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ColdSegment {
+    fn drop(&mut self) {
+        let Some(on_reclaim) = self.retire.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let res = match std::fs::remove_file(&self.path) {
+            Ok(()) => match self.path.parent() {
+                Some(parent) => fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e)),
+                None => Ok(()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::io(&self.path, e)),
+        };
+        if let Err(e) = res {
+            rbitcoin_log::warn!(
+                "cold_seg: failed to retire replaced segment seg_id={}: {e}",
+                self.seg_id
+            );
+        }
+        if let Some(cb) = on_reclaim {
+            cb();
+        }
+    }
 }
 
 impl ColdSegment {
@@ -528,6 +568,8 @@ impl ColdSegment {
             first_fk: parsed.first_fk,
             last_fk: parsed.last_fk,
             frames,
+            retiring: AtomicBool::new(false),
+            retire: Mutex::new(None),
         })
     }
 
@@ -890,6 +932,10 @@ impl<K: PartialEq, V: Clone> BoundedCache<K, V> {
         self.entries.push((key, val));
     }
 
+    fn remove_where(&mut self, pred: impl Fn(&K) -> bool) {
+        self.entries.retain(|(k, _)| !pred(k));
+    }
+
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1249,6 +1295,66 @@ impl ColdStore {
         Ok(self.with_updated(next_manifest, next_segs))
     }
 
+    /// Replace an existing `Sealed` segment with a newly written `new_seg`
+    /// covering the exact same `[first_fk, last_fk]` range (used for durable
+    /// lazy stamping of historical unstamped `txstat` cells), advancing
+    /// `next_seg_id` and arming the old segment file for deferred unlink on
+    /// last reader drop.
+    pub(crate) fn replace_sealed_segment(
+        &self,
+        old_seg_id: u32,
+        new_seg: Arc<ColdSegment>,
+        on_reclaim: RetireCallback,
+    ) -> Result<Self, StoreError> {
+        let Some(pos) = self
+            .manifest
+            .segments
+            .iter()
+            .position(|e| e.seg_id == old_seg_id)
+        else {
+            return Err(StoreError::Corrupt("cold replace target segment missing"));
+        };
+        let entry = self.manifest.segments[pos];
+        if entry.raw_tail_gen != 0
+            || entry.first_fk != new_seg.first_fk
+            || entry.last_fk != new_seg.last_fk
+            || new_seg.seg_id < self.manifest.next_seg_id
+        {
+            return Err(StoreError::Corrupt("cold replace target segment mismatch"));
+        }
+        let next_seg_id = new_seg
+            .seg_id
+            .checked_add(1)
+            .ok_or(StoreError::Corrupt("cold seg_id overflow"))?;
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.next_seg_id = next_seg_id;
+        next_manifest.segments[pos].seg_id = new_seg.seg_id;
+        next_manifest.write_atomic(&self.cold_dir)?;
+
+        let mut next_segs = self.segments.clone();
+        if let ColdSeg::Sealed(old_seg) = &next_segs[pos] {
+            old_seg.arm_retire(on_reclaim);
+        }
+        next_segs[pos] = ColdSeg::Sealed(new_seg);
+
+        // Evict cached FDs & frames AFTER arming retirement so concurrent
+        // readers cannot re-insert an open handle for the retiring segment
+        // (keeps Windows unlink-on-drop clean).
+        self.fds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_where(|&id| id == old_seg_id);
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_where(|&(id, _)| id == old_seg_id);
+        Ok(self.with_updated(next_manifest, next_segs))
+    }
+
+    pub(crate) fn unsealed_raw_count(&self) -> usize {
+        self.segments.iter().filter(|s| !s.is_sealed()).count()
+    }
+
     /// Publish a one-time Schema 22–31 -> 32 migration (`segments` all sealed
     /// and remaining `< 16 MiB` `tail.000001.body`). Legacy gen-0 stays
     /// untouched until `meta = 32` is durably written.
@@ -1316,7 +1422,9 @@ impl ColdStore {
         }
         let opened = Arc::new(File::open(&seg.path).map_err(|e| StoreError::io(&seg.path, e))?);
         let mut fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
-        fds.insert(seg.seg_id, Arc::clone(&opened));
+        if !seg.is_retiring() {
+            fds.insert(seg.seg_id, Arc::clone(&opened));
+        }
         Ok(opened)
     }
 
@@ -1354,7 +1462,9 @@ impl ColdStore {
         let file = self.open_seg_file(seg)?;
         let raw = Arc::new(seg.read_frame_with_file(&file, frame_idx)?);
         let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        c.insert(key, CachedFrame::Raw(Arc::clone(&raw)));
+        if !seg.is_retiring() {
+            c.insert(key, CachedFrame::Raw(Arc::clone(&raw)));
+        }
         Ok(raw)
     }
 

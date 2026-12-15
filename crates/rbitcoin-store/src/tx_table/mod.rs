@@ -1920,7 +1920,7 @@ impl TxTable {
             }
         }
         let reclaim_gen0 = store.is_none();
-        if store.is_some_and(|s| s.schema < rbitcoin_primitives::SCHEMA_VERSION) {
+        if store.is_some_and(|s| s.schema < crate::cold_seg::SCHEMA_COLD_SEGMENTS) {
             crate::cold_seg::discard_stale_cold_dir_for_upgrade(
                 &crate::txstat::TxStat::cold_dir(seqsigwit_dir),
                 &crate::txstat::TxStat::body_path(seqsigwit_dir),
@@ -2101,7 +2101,7 @@ impl TxTable {
         if n_bodies > 0 {
             let _ = t.input.n_in(Fk(1))?;
         }
-        if store.is_some_and(|s| s.schema < rbitcoin_primitives::SCHEMA_VERSION) {
+        if store.is_some_and(|s| s.schema < crate::cold_seg::SCHEMA_COLD_SEGMENTS) {
             t.migrate_legacy_bodies_to_cold()?;
         }
         if need_rebuild {
@@ -4558,6 +4558,7 @@ impl TxTable {
     /// (0 body bytes copied), spawning background zstd compression so peak
     /// setup disk stays bounded alongside steady-state run disk.
     pub(crate) fn maybe_roll_cold_stems(&self) -> Result<(), StoreError> {
+        const MAX_UNSEALED_RAW_SEGS: usize = 2;
         if !self.txstat.needs_cold_work() && !self.input.needs_cold_work() {
             return Ok(());
         }
@@ -4569,30 +4570,42 @@ impl TxTable {
             .txstat
             .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?
         {
-            self.txstat.retry_unsealed_raw_seal();
+            let _ = self.txstat.retry_unsealed_raw_seal();
         }
         if self
             .input
             .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?
         {
-            self.input.retry_unsealed_raw_seal();
+            let _ = self.input.retry_unsealed_raw_seal();
         }
-        let roll_txstat = self.txstat.needs_roll();
-        let roll_input = self.input.needs_roll();
+        let mut roll_txstat = self.txstat.needs_roll();
+        let mut roll_input = self.input.needs_roll();
         if !roll_txstat && !roll_input {
             return Ok(());
         }
-        // Finish any still-running seal on a stem about to roll so raw disk per
-        // stem stays bounded at 1 active tail + 1 sealing raw tail (~32 MiB).
+        // Wait out any still-running seal on a stem about to roll, and bound
+        // unsealed raw backlog under repeated seal failures (explicit
+        // backpressure: retry oldest Raw instead of accumulating raw tails/FDs).
         if roll_txstat {
             let _ = self
                 .txstat
                 .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+            if self.txstat.unsealed_raw_count() >= MAX_UNSEALED_RAW_SEGS {
+                let _ = self.txstat.retry_unsealed_raw_seal();
+                roll_txstat = false;
+            }
         }
         if roll_input {
             let _ = self
                 .input
                 .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+            if self.input.unsealed_raw_count() >= MAX_UNSEALED_RAW_SEGS {
+                let _ = self.input.retry_unsealed_raw_seal();
+                roll_input = false;
+            }
+        }
+        if !roll_txstat && !roll_input {
+            return Ok(());
         }
         let mut txstat_job = None;
         let mut input_job = None;
@@ -4610,21 +4623,31 @@ impl TxTable {
             Ok(())
         };
         self.with_class_a_quiescent_latched(&mut sync_and_roll)?;
+        // Prioritize oldest unsealed Raw segment if a prior seal failed; else
+        // spawn sealing for the newly rotated segment immediately.
         if let Some(job) = txstat_job {
-            self.txstat.spawn_seal_best_effort(job);
+            if self.txstat.unsealed_raw_count() > 1 {
+                let _ = self.txstat.retry_unsealed_raw_seal();
+            } else {
+                let _ = self.txstat.spawn_seal_best_effort(job);
+            }
         } else if roll_txstat {
-            self.txstat.retry_unsealed_raw_seal();
+            let _ = self.txstat.retry_unsealed_raw_seal();
         }
         if let Some(job) = input_job {
-            self.input.spawn_seal_best_effort(job);
+            if self.input.unsealed_raw_count() > 1 {
+                let _ = self.input.retry_unsealed_raw_seal();
+            } else {
+                let _ = self.input.spawn_seal_best_effort(job);
+            }
         } else if roll_input {
-            self.input.retry_unsealed_raw_seal();
+            let _ = self.input.retry_unsealed_raw_seal();
         }
         Ok(())
     }
 
     /// Wait for any in-flight background cold-segment seals and publish them,
-    /// retrying once for any unsealed `Raw` segment left by a transient error.
+    /// retrying each remaining unsealed `Raw` segment once per stem.
     pub fn finish_pending_cold_seals(&self) -> Result<(), StoreError> {
         let _roll = self
             .cold_roll_lock
@@ -4636,14 +4659,30 @@ impl TxTable {
         let _ = self
             .input
             .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
-        self.txstat.retry_unsealed_raw_seal();
-        self.input.retry_unsealed_raw_seal();
-        let _ = self
-            .txstat
-            .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
-        let _ = self
-            .input
-            .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        let tx_raw_budget = self.txstat.unsealed_raw_count();
+        for _ in 0..tx_raw_budget {
+            if !self.txstat.retry_unsealed_raw_seal() {
+                break;
+            }
+            if !self
+                .txstat
+                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?
+            {
+                break;
+            }
+        }
+        let in_raw_budget = self.input.unsealed_raw_count();
+        for _ in 0..in_raw_budget {
+            if !self.input.retry_unsealed_raw_seal() {
+                break;
+            }
+            if !self
+                .input
+                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?
+            {
+                break;
+            }
+        }
         Ok(())
     }
 

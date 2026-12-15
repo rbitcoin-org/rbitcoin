@@ -625,6 +625,17 @@ impl TxStat {
         self.tail_payload_bytes() >= self.seg_target_raw_bytes.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn unsealed_raw_count(&self) -> usize {
+        self.state.load().cold.unsealed_raw_count()
+    }
+
+    pub(crate) fn has_pending_seal(&self) -> bool {
+        self.pending_seal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     pub(crate) fn try_finish_pending_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
@@ -679,16 +690,12 @@ impl TxStat {
         Ok(true)
     }
 
-    /// Re-derive and re-spawn a background seal for any unsealed `ColdSeg::Raw`
-    /// segment left by an earlier transient seal or spawn error.
-    pub(crate) fn retry_unsealed_raw_seal(&self) {
-        if self
-            .pending_seal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
-            return;
+    /// Re-derive and re-spawn a background seal for the oldest unsealed
+    /// `ColdSeg::Raw` segment left by an earlier transient seal or spawn error.
+    /// Returns `true` if a seal thread was spawned.
+    pub(crate) fn retry_unsealed_raw_seal(&self) -> bool {
+        if self.has_pending_seal() {
+            return false;
         }
         let st = self.state.load();
         let raw_job = st.cold.segments.iter().find_map(|s| match s {
@@ -707,8 +714,9 @@ impl TxStat {
             }),
             ColdSeg::Sealed(_) => None,
         });
-        if let Some(job) = raw_job {
-            self.spawn_seal_best_effort(job);
+        match raw_job {
+            Some(job) => self.spawn_seal_best_effort(job),
+            None => false,
         }
     }
 
@@ -766,7 +774,7 @@ impl TxStat {
         }))
     }
 
-    pub(crate) fn spawn_seal_best_effort(&self, job: TxStatSealJob) {
+    pub(crate) fn spawn_seal_best_effort(&self, job: TxStatSealJob) -> bool {
         let ready = Arc::clone(&self.seal_ready);
         match PendingSeal::spawn("txstat-cold-seal", ready, move || {
             seal_txstat_range_from_file(
@@ -780,11 +788,13 @@ impl TxStat {
         }) {
             Ok(seal) => {
                 *self.pending_seal.lock().unwrap_or_else(|e| e.into_inner()) = Some(seal);
+                true
             }
             Err(e) => {
                 rbitcoin_log::warn!(
                     "cold_seg: txstat seal thread spawn failed (segment stays Raw for retry): {e}"
                 );
+                false
             }
         }
     }
@@ -1148,6 +1158,78 @@ impl TxStat {
         Ok(tails)
     }
 
+    /// Durably patch previously unstamped (`[0u8; 8]`) cells inside immutable
+    /// cold `txstat` segments by atomically replacing each affected sealed
+    /// segment (`seg.<next_seg_id:06>.zst`) and retiring the old segment file
+    /// once active readers drop. Caller holds `self.journal`.
+    fn patch_unstamped_cold_cells(&self, updates: &[(u64, [u8; 8])]) -> Result<(), StoreError> {
+        let mut cursor = 0usize;
+        while cursor < updates.len() {
+            let st = self.state.load();
+            let fk = updates[cursor].0;
+            let seg = st
+                .cold
+                .find_segment(fk)
+                .ok_or(StoreError::Corrupt("txstat cold segment missing"))?;
+            let ColdSeg::Sealed(old_seg) = seg else {
+                // Frozen raw tail is currently sealing on a background thread;
+                // callers retry lazily once it becomes Sealed.
+                return Err(StoreError::Unavailable);
+            };
+            let mut end = cursor + 1;
+            while end < updates.len() && updates[end].0 <= old_seg.last_fk {
+                end += 1;
+            }
+            let seg_updates = &updates[cursor..end];
+            let file = st.cold.open_seg_file(old_seg)?;
+            let mut frames_in = Vec::with_capacity(old_seg.frames.len());
+            for frame_idx in 0..old_seg.frames.len() {
+                let (f_first, f_last) = old_seg
+                    .frame_fk_range(frame_idx)
+                    .ok_or(StoreError::Corrupt("txstat cold frame range missing"))?;
+                let mut raw = old_seg.read_frame_with_file(&file, frame_idx)?;
+                for &(u_fk, u_cell) in seg_updates {
+                    if u_fk < f_first || u_fk > f_last {
+                        continue;
+                    }
+                    let pos = ((u_fk - f_first) * TXSTAT_ENTRY_LEN) as usize;
+                    let dst = raw
+                        .get_mut(pos..pos + TXSTAT_ENTRY_LEN as usize)
+                        .ok_or(StoreError::Corrupt("txstat cold frame short"))?;
+                    if dst != [0u8; 8] && dst != u_cell {
+                        return Err(StoreError::Corrupt(
+                            "txstat cold cell mismatch during lazy stamp",
+                        ));
+                    }
+                    dst.copy_from_slice(&u_cell);
+                }
+                frames_in.push((f_first, raw));
+            }
+            let new_seg_id = st.cold.manifest.next_seg_id;
+            let new_seg = ColdSegment::write_frames(
+                &st.cold.cold_dir,
+                new_seg_id,
+                TableKind::TxStat,
+                ColdCodec::RawBytes,
+                old_seg.first_fk,
+                old_seg.last_fk,
+                &frames_in,
+            )?;
+            let next_cold = st.cold.replace_sealed_segment(
+                old_seg.seg_id,
+                Arc::new(new_seg),
+                self.reclaim_cb(),
+            )?;
+            self.state.store(Arc::new(TxStatBodyState {
+                cold: next_cold,
+                tail: Arc::clone(&st.tail),
+                tail_first_fk: st.tail_first_fk,
+            }));
+            cursor = end;
+        }
+        Ok(())
+    }
+
     pub fn write_row(&self, fk: Fk, row: &TxStatRow) -> Result<(), StoreError> {
         let _journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let id = fk.get().ok_or(StoreError::InvalidFk)?;
@@ -1161,8 +1243,11 @@ impl TxStat {
         let st = self.state.load();
         if id < st.tail_first_fk {
             let existing = Self::get_cell_in(&st, id)?;
-            if existing == [0u8; 8] || existing == cell {
+            if existing == cell {
                 return Ok(());
+            }
+            if existing == [0u8; 8] {
+                return self.patch_unstamped_cold_cells(&[(id, cell)]);
             }
             return Err(StoreError::Corrupt(
                 "txstat write_row on immutable cold segment",
@@ -1202,6 +1287,7 @@ impl TxStat {
         }
         let st = self.state.load();
         let mut existing_blob_bytes: Option<Vec<u8>> = None;
+        let mut cold_patches: Vec<(u64, [u8; 8])> = Vec::new();
         if first_fk < st.tail_first_fk {
             let cold_hi = last.min(st.tail_first_fk - 1);
             let cold_count = (cold_hi - first_fk + 1) as usize;
@@ -1222,11 +1308,12 @@ impl TxStat {
             let (existing_cells, _) = existing.as_chunks::<{ TXSTAT_ENTRY_LEN as usize }>();
             let (new_cells, _) = blob[..cold_count * TXSTAT_ENTRY_LEN as usize]
                 .as_chunks::<{ TXSTAT_ENTRY_LEN as usize }>();
-            let mut unstamped_cold = Vec::new();
             for (i, (old_cell, new_cell)) in existing_cells.iter().zip(new_cells.iter()).enumerate()
             {
                 if *old_cell == [0u8; 8] {
-                    unstamped_cold.push(i as u16);
+                    if *new_cell != [0u8; 8] {
+                        cold_patches.push((first_fk + i as u64, *new_cell));
+                    }
                     continue;
                 }
                 if old_cell != new_cell {
@@ -1236,9 +1323,11 @@ impl TxStat {
                 }
                 if let CellParse::NeedTail = parse_cell(*old_cell)? {
                     if let Some(ref old_tails) = existing_ovf {
-                        if let Ok(old_t) = tail_for_index(old_tails, i as u16) {
-                            let new_t = tail_for_index(&tails, i as u16)?;
-                            if old_t != new_t {
+                        // Reject only when an already-valid decoded row differs;
+                        // a missing or malformed/truncated overflow tail is
+                        // unstamped under `merge_tail` and may be repaired.
+                        if let Some(existing_row) = merge_tail(*old_cell, old_tails, i as u16) {
+                            if existing_row != rows[i] {
                                 return Err(StoreError::Corrupt(
                                     "txstat write_block_rows overflow mismatch on immutable cold segment",
                                 ));
@@ -1247,9 +1336,9 @@ impl TxStat {
                     }
                 }
             }
-            if !unstamped_cold.is_empty() {
-                tails.retain(|(idx, _)| !unstamped_cold.contains(idx));
-            }
+        }
+        if !cold_patches.is_empty() {
+            self.patch_unstamped_cold_cells(&cold_patches)?;
         }
         if last >= st.tail_first_fk {
             let hot_lo = first_fk.max(st.tail_first_fk);
@@ -1258,7 +1347,10 @@ impl TxStat {
             stamp(st.tail.file(), start, &blob[skip_bytes..])?;
         }
         let raw = encode_ovf_blob(&tails)?;
-        if last < st.tail_first_fk && existing_blob_bytes.as_deref() == Some(raw.as_slice()) {
+        if last < st.tail_first_fk
+            && cold_patches.is_empty()
+            && existing_blob_bytes.as_deref() == Some(raw.as_slice())
+        {
             return Ok(());
         }
         self.put_header_blob(header_fk, &raw)

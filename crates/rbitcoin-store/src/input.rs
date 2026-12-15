@@ -213,6 +213,19 @@ fn validate_input_loc_checkpoints(
     Ok(())
 }
 
+fn raw_segment_expected_end(start_off: u64, file: &TableFile) -> Result<u64, StoreError> {
+    let len = file.logical_len();
+    let payload = len
+        .checked_sub(FILE_HEADER_LEN as u64)
+        .ok_or(StoreError::Corrupt("input raw segment header truncated"))?;
+    if !payload.is_multiple_of(REC_LEN) {
+        return Err(StoreError::Corrupt("input raw segment file misaligned"));
+    }
+    start_off
+        .checked_add(payload)
+        .ok_or(StoreError::Corrupt("input raw segment end overflow"))
+}
+
 fn validate_raw_input_segment(
     loc: &TableFile,
     checkpoints: &[u64],
@@ -221,18 +234,17 @@ fn validate_raw_input_segment(
     raw_base_off: u64,
     file: &TableFile,
 ) -> Result<(), StoreError> {
-    let end_off = body_end_for_count_raw(loc, checkpoints, last_fk)?;
-    let payload = end_off
-        .checked_sub(raw_base_off)
-        .ok_or(StoreError::Corrupt("input raw segment offset underflow"))?;
-    let need = FILE_HEADER_LEN as u64 + payload;
-    let len = file.logical_len();
-    if len < need || !(len - FILE_HEADER_LEN as u64).is_multiple_of(REC_LEN) {
-        return Err(StoreError::Corrupt("input raw segment file truncated"));
-    }
+    let expected_end = raw_segment_expected_end(raw_base_off, file)?;
     let loc_bytes = read_loc_slice(loc, first_fk, last_fk)?;
     let w_cps = collect_window_checkpoints(checkpoints, first_fk, last_fk)?;
-    validate_input_loc_checkpoints(first_fk, last_fk, raw_base_off, end_off, &loc_bytes, &w_cps)
+    validate_input_loc_checkpoints(
+        first_fk,
+        last_fk,
+        raw_base_off,
+        expected_end,
+        &loc_bytes,
+        &w_cps,
+    )
 }
 
 fn read_loc_slice(loc: &TableFile, first_fk: u64, last_fk: u64) -> Result<Vec<u8>, StoreError> {
@@ -386,7 +398,10 @@ fn plan_migration_segments(
     const SCAN_SLOTS: usize = 32 * 1024;
     let mut buf = vec![0u8; SCAN_SLOTS * LOC_SLOT as usize];
     let mut fk = 1u64;
-    while fk <= count && remaining >= target {
+    // Scan every slot through `count` even after planning the final segment so
+    // any damaged locator between the last segment end and the next checkpoint
+    // (or body end) is rejected before publishing or reclaiming gen-0.
+    while fk <= count {
         let take = ((count - fk + 1) as usize).min(SCAN_SLOTS);
         let bytes = take * LOC_SLOT as usize;
         loc.read_at(
@@ -408,28 +423,33 @@ fn plan_migration_segments(
                     ));
                 }
             }
-            chunk_bytes += row_bytes;
-            if chunk_bytes >= target {
-                segs.push(PlannedMigrationSeg {
-                    seg_id,
-                    first_fk: seg_first,
-                    last_fk: fk,
-                    start_off: seg_start_off,
-                    end_off: cur_off,
-                });
-                seg_id = seg_id
-                    .checked_add(1)
-                    .ok_or(StoreError::Corrupt("input migration seg_id overflow"))?;
-                seg_first = fk + 1;
-                seg_start_off = cur_off;
-                remaining = remaining.saturating_sub(chunk_bytes);
-                chunk_bytes = 0;
-                if remaining < target {
-                    break;
+            if remaining >= target {
+                chunk_bytes += row_bytes;
+                if chunk_bytes >= target {
+                    segs.push(PlannedMigrationSeg {
+                        seg_id,
+                        first_fk: seg_first,
+                        last_fk: fk,
+                        start_off: seg_start_off,
+                        end_off: cur_off,
+                    });
+                    seg_id = seg_id
+                        .checked_add(1)
+                        .ok_or(StoreError::Corrupt("input migration seg_id overflow"))?;
+                    seg_first = fk + 1;
+                    seg_start_off = cur_off;
+                    remaining = remaining.saturating_sub(chunk_bytes);
+                    chunk_bytes = 0;
                 }
             }
             fk += 1;
         }
+    }
+    let expected_end = FILE_HEADER_LEN as u64 + total_raw;
+    if cur_off != expected_end {
+        return Err(StoreError::Corrupt(
+            "input locator total does not match body end during migration",
+        ));
     }
     Ok(segs)
 }
@@ -671,7 +691,7 @@ impl Input {
             let Some((seg_id, first_fk, last_fk, start_off, raw_tail)) = raw_job else {
                 return Ok(());
             };
-            let end_off = self.body_end_for_count(last_fk)?;
+            let end_off = raw_segment_expected_end(start_off, raw_tail.file())?;
             let loc_bytes = read_loc_slice(&self.loc, first_fk, last_fk)?;
             let w_cps = {
                 let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
@@ -765,6 +785,17 @@ impl Input {
         self.tail_payload_bytes() >= self.seg_target_raw_bytes.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn unsealed_raw_count(&self) -> usize {
+        self.state.load().cold.unsealed_raw_count()
+    }
+
+    pub(crate) fn has_pending_seal(&self) -> bool {
+        self.pending_seal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     pub(crate) fn try_finish_pending_seal(
         &self,
         quiescent: impl FnOnce(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>,
@@ -819,16 +850,12 @@ impl Input {
         Ok(true)
     }
 
-    /// Re-derive and re-spawn a background seal for any unsealed `ColdSeg::Raw`
-    /// segment left by an earlier transient seal or spawn error.
-    pub(crate) fn retry_unsealed_raw_seal(&self) {
-        if self
-            .pending_seal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
-            return;
+    /// Re-derive and re-spawn a background seal for the oldest unsealed
+    /// `ColdSeg::Raw` segment left by an earlier transient seal or spawn error.
+    /// Returns `true` if a seal thread was spawned.
+    pub(crate) fn retry_unsealed_raw_seal(&self) -> bool {
+        if self.has_pending_seal() {
+            return false;
         }
         let st = self.state.load();
         let raw_info = st.cold.segments.iter().find_map(|s| match s {
@@ -848,7 +875,7 @@ impl Input {
             ColdSeg::Sealed(_) => None,
         });
         let Some((seg_id, first_fk, last_fk, start_off, raw_tail)) = raw_info else {
-            return;
+            return false;
         };
         let prep = self.prepare_seal_job(
             st.cold.cold_dir.clone(),
@@ -860,7 +887,10 @@ impl Input {
         );
         match prep {
             Ok(j) => self.spawn_seal_best_effort(j),
-            Err(e) => rbitcoin_log::warn!("cold_seg: input retry seal prep failed: {e}"),
+            Err(e) => {
+                rbitcoin_log::warn!("cold_seg: input retry seal prep failed: {e}");
+                false
+            }
         }
     }
 
@@ -873,7 +903,7 @@ impl Input {
         start_off: u64,
         raw_tail: Arc<ColdTailFile>,
     ) -> Result<InputSealJob, StoreError> {
-        let end_off = self.body_end_for_count(last_fk)?;
+        let end_off = raw_segment_expected_end(start_off, raw_tail.file())?;
         let loc_bytes = read_loc_slice(&self.loc, first_fk, last_fk)?;
         let window_checkpoints = {
             let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
@@ -963,7 +993,7 @@ impl Input {
         }))
     }
 
-    pub(crate) fn spawn_seal_best_effort(&self, job: InputSealJob) {
+    pub(crate) fn spawn_seal_best_effort(&self, job: InputSealJob) -> bool {
         let ready = Arc::clone(&self.seal_ready);
         match PendingSeal::spawn("input-cold-seal", ready, move || {
             seal_input_range_from_file(
@@ -981,11 +1011,13 @@ impl Input {
         }) {
             Ok(seal) => {
                 *self.pending_seal.lock().unwrap_or_else(|e| e.into_inner()) = Some(seal);
+                true
             }
             Err(e) => {
                 rbitcoin_log::warn!(
                     "cold_seg: input seal thread spawn failed (segment stays Raw for retry): {e}"
                 );
+                false
             }
         }
     }
