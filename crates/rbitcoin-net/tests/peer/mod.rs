@@ -124,6 +124,22 @@ fn p2p_serve_line_names_tx_bytes_wall() {
     assert!(line.contains("max_us="), "{line}");
 }
 
+/// Wall and max are microseconds: nanoseconds divided by 1_000.
+#[test]
+fn format_serve_perf_divides_wall_and_max_by_one_thousand() {
+    let s = rbitcoin_net::serve_perf::ServePerfSample {
+        n: 4,
+        bytes: 80,
+        tx_count: 2,
+        wall_ns: 8_000_000,
+        max_ns: 5_000_000,
+    };
+    assert_eq!(
+        rbitcoin_net::serve_perf::format_serve_perf(&s),
+        "serve n=4 bytes=80 tx=2 avg_us=2000 max_us=5000"
+    );
+}
+
 #[test]
 fn misbehavior_disconnect_log_is_not_banlist() {
     let line = misbehavior_disconnect_log("7", 100);
