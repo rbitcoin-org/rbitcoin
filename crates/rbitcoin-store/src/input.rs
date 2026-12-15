@@ -9,7 +9,7 @@ use crate::cold_seg::{
     encode_input_frame, ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed,
     should_cut_segment, should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec,
     ColdCompactReport, ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
-    COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP,
+    COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::delta_loc::{checkpoint_prefix, loc_window, loc_within, LOC_WINDOW};
 use crate::error::StoreError;
@@ -156,6 +156,50 @@ impl Input {
         self.state.load().cold.cold_end()
     }
 
+    /// Cheap preflight check whether `compact_through` has work to publish
+    /// (a new cold segment or a tail swap), avoiding unnecessary Class A sync
+    /// barriers on below-threshold blocks.
+    pub fn would_compact(
+        &self,
+        target_fk: u64,
+        min_seg_raw_bytes: usize,
+        min_reclaim_bytes: u64,
+    ) -> Result<bool, StoreError> {
+        let snap = self.state.load();
+        let cur_cold_end = snap.cold.cold_end();
+        let avail_end = target_fk.min(self.count());
+        let had_segments = !snap.cold.manifest.segments.is_empty();
+        if avail_end > cur_cold_end {
+            let uncompacted = self
+                .body_end_for_count(avail_end)?
+                .saturating_sub(self.body_end_for_count(cur_cold_end)?);
+            if should_cut_segment(
+                had_segments,
+                false,
+                uncompacted,
+                min_seg_raw_bytes,
+                min_reclaim_bytes,
+            ) {
+                return Ok(true);
+            }
+        }
+        if cur_cold_end > 0 {
+            let new_raw_base_off = self.body_end_for_count(cur_cold_end)?;
+            let reclaim_bytes = new_raw_base_off.saturating_sub(snap.tail_raw_base_off);
+            let snap_global_end = self.body_end.load(Ordering::Acquire);
+            let remaining = snap_global_end.saturating_sub(new_raw_base_off);
+            if should_reclaim_tail(
+                snap.tail.tail_gen(),
+                reclaim_bytes,
+                remaining,
+                min_reclaim_bytes,
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     #[cfg(debug_assertions)]
     pub fn pending_sync(&self) -> bool {
         if self.loc.pending_sync() {
@@ -214,13 +258,14 @@ impl Input {
         let off = TableFile::open(dir.join("input.off"), TableKind::ArrayLink)?;
         off.set_grow_tight(true);
         let cold_dir = Self::cold_dir(dir);
-        let cold = ColdStore::open(
+        let cold = ColdStore::open_unreclaimed(
             cold_dir.clone(),
             TableKind::Input,
             ColdCodec::InputDeltaV1,
             FILE_HEADER_LEN as u64,
             None,
             DEFAULT_FRAME_CACHE_CAP,
+            DEFAULT_OPEN_FD_CAP,
         )?;
         let body_path = dir.join("input.body");
         let tail_gen = cold.manifest.tail_gen;
@@ -229,7 +274,6 @@ impl Input {
         let body = if tail_gen == 0 {
             TableFile::open(&body_path, TableKind::Input)?
         } else {
-            reclaim_gen0_if_needed(&body_path, &input_bare_header(), tail_gen)?;
             let tp = cold_dir.join(tail_file_name(tail_gen));
             let b = TableFile::open(&tp, TableKind::Input)?;
             b.set_grow_policy(GrowPolicy::Tight1MiB);
@@ -271,11 +315,13 @@ impl Input {
         if cold_end > full {
             return Err(StoreError::Corrupt("invariant: input cold ahead of loc"));
         }
-        let global_body_len = tail_raw_base_off + (body_len - FILE_HEADER_LEN as u64);
+        let global_body_len = tail_raw_base_off
+            .checked_add(body_len - FILE_HEADER_LEN as u64)
+            .ok_or(StoreError::Corrupt("invariant: input body_end overflow"))?;
         let tail = Arc::new(ColdTailFile::new(
             body,
             tail_gen,
-            body_path,
+            body_path.clone(),
             input_bare_header(),
         ));
         let opened = Self {
@@ -293,15 +339,18 @@ impl Input {
             body_end: AtomicU64::new(global_body_len),
             compact_lock: Mutex::new(()),
         };
-        if tail_gen > 0 {
-            let tail_base_fk = tail_first_fk - 1;
-            if count >= tail_base_fk {
-                let expected_base = opened.body_end_for_count(tail_base_fk)?;
-                if expected_base != tail_raw_base_off {
-                    return Err(StoreError::Corrupt("invariant: input cold base mismatch"));
-                }
+        let tail_base_fk = tail_first_fk - 1;
+        if count >= tail_base_fk {
+            let expected_base = opened.body_end_for_count(tail_base_fk)?;
+            if expected_base != tail_raw_base_off {
+                return Err(StoreError::Corrupt("invariant: input cold base mismatch"));
             }
         }
+        // Only after manifest, segments, and replacement tail are validated:
+        // fsync `cold_dir` so the manifest rename is durable, then sweep orphans
+        // and reclaim any leftover populated gen-0 body.
+        opened.state.load().cold.sync_and_sweep_orphans()?;
+        reclaim_gen0_if_needed(&body_path, &input_bare_header(), tail_gen)?;
         // A short body header is the prefix that landed. The locator can
         // still name later creates. Keep the largest count this header covers.
         let durable = opened.count_body_covers(count)?;
@@ -491,6 +540,7 @@ impl Input {
         let cold_dir = Self::cold_dir(&self.dir);
         let target_fk = opts.target_fk.min(self.count());
         let max_seg_bytes = opts.max_seg_raw_bytes.max(COLD_FRAME_TARGET_BYTES);
+        let had_segments_at_start = !self.state.load().cold.manifest.segments.is_empty();
 
         // Phase 1: encode & write immutable cold segments outside write locks.
         loop {
@@ -509,18 +559,18 @@ impl Input {
             if avail_end < seg_first {
                 break;
             }
-            if snap.tail.tail_gen() > 0 {
-                if opts.min_seg_raw_bytes > 0 {
-                    let uncompacted_bytes = self
-                        .body_end_for_count(avail_end)?
-                        .saturating_sub(self.body_end_for_count(cur_cold_end)?);
-                    if !should_cut_segment(
-                        snap.tail.tail_gen(),
-                        uncompacted_bytes,
-                        opts.min_seg_raw_bytes,
-                    ) {
-                        break;
-                    }
+            if opts.min_seg_raw_bytes > 0 {
+                let uncompacted_bytes = self
+                    .body_end_for_count(avail_end)?
+                    .saturating_sub(self.body_end_for_count(cur_cold_end)?);
+                if !should_cut_segment(
+                    had_segments_at_start,
+                    report.segments_written > 0,
+                    uncompacted_bytes,
+                    opts.min_seg_raw_bytes,
+                    opts.min_reclaim_bytes,
+                ) {
+                    break;
                 }
             }
             // Read at most 262,144 creates per candidate scan (~512 KiB of input.loc).

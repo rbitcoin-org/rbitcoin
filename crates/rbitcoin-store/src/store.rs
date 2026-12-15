@@ -1006,11 +1006,22 @@ impl Store {
         if eligible_fk == 0 {
             return Ok(report);
         }
-        let need_sync =
-            eligible_fk > self.txs.txstat.cold_end() || eligible_fk > self.txs.input.cold_end();
-        if need_sync {
-            self.txs.sync_class_a_named(eligible_fk)?;
+        let txstat_work =
+            self.txs
+                .txstat
+                .would_compact(eligible_fk, min_seg_raw_bytes, min_reclaim_bytes)?;
+        let input_work =
+            self.txs
+                .input
+                .would_compact(eligible_fk, min_seg_raw_bytes, min_reclaim_bytes)?;
+        if !txstat_work {
+            if !input_work {
+                report.txstat.cold_end = self.txs.txstat.cold_end();
+                report.input.cold_end = self.txs.input.cold_end();
+                return Ok(report);
+            }
         }
+        self.txs.sync_class_a_named(eligible_fk)?;
         let invalidator = self.datadir_bytes_invalidator();
         let txstat_res = self
             .txs

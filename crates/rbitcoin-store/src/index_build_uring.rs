@@ -487,7 +487,8 @@ pub fn read_blocks<'p>(
 ) -> Result<(Vec<IndexBlock>, InWindow), StoreError> {
     let mut jobs: Vec<ReadJob<'p>> = Vec::new();
     let mut spans = Vec::with_capacity(heights.len());
-    let mut held_cold_files: Vec<std::sync::Arc<std::fs::File>> = Vec::new();
+    let mut held_cold_files: std::collections::HashMap<u32, std::sync::Arc<std::fs::File>> =
+        std::collections::HashMap::new();
     let mut cached_cold: std::collections::HashMap<
         (u32, usize),
         std::sync::Arc<DecodedInputFrame>,
@@ -545,9 +546,17 @@ pub fn read_blocks<'p>(
                             ce.insert(dec);
                         } else {
                             let entry = seg.frames[frame_idx];
-                            let file = input_snap.cold.open_seg_file(seg)?;
+                            let file = match held_cold_files.entry(seg.seg_id) {
+                                std::collections::hash_map::Entry::Occupied(e) => {
+                                    std::sync::Arc::clone(e.get())
+                                }
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    let opened = input_snap.cold.open_seg_file_for_session(seg)?;
+                                    e.insert(std::sync::Arc::clone(&opened));
+                                    opened
+                                }
+                            };
                             let fd = IoHandle::from_file(&file);
-                            held_cold_files.push(file);
                             let jidx = jobs.len();
                             jobs.push(ReadJob::new(
                                 (fd, seg.path.as_path()),

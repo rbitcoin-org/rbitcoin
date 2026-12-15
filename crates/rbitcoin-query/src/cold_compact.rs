@@ -164,11 +164,14 @@ impl ColdCompactWorker {
                 return ColdCompactStep::Idle;
             }
         };
+        if eligible_fk < self.last_attempted_eligible {
+            self.last_attempted_eligible = eligible_fk;
+        }
         if eligible_fk == 0 {
             self.settled_tip = Some(tip_h);
             return ColdCompactStep::Idle;
         }
-        if eligible_fk <= self.last_attempted_eligible {
+        if eligible_fk == self.last_attempted_eligible {
             self.settled_tip = Some(tip_h);
             return ColdCompactStep::Idle;
         }

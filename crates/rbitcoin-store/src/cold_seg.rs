@@ -1132,7 +1132,37 @@ impl ColdStore {
         cache_cap: usize,
         fd_cap: usize,
     ) -> Result<Self, StoreError> {
-        if !cold_dir.exists() {
+        let store = Self::open_unreclaimed(
+            cold_dir,
+            table_kind,
+            expected_codec,
+            default_raw_base_off,
+            secret,
+            cache_cap,
+            fd_cap,
+        )?;
+        store.sync_and_sweep_orphans()?;
+        Ok(store)
+    }
+
+    /// Open and validate the manifest and every referenced cold segment without
+    /// deleting orphans or modifying files. Callers that must also validate an
+    /// active tail file before reclaiming prior generations call this, validate
+    /// the tail, and then call [`Self::sync_and_sweep_orphans`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_unreclaimed(
+        cold_dir: PathBuf,
+        table_kind: TableKind,
+        expected_codec: ColdCodec,
+        default_raw_base_off: u64,
+        secret: Option<StoreSecret>,
+        cache_cap: usize,
+        fd_cap: usize,
+    ) -> Result<Self, StoreError> {
+        if !cold_dir
+            .try_exists()
+            .map_err(|e| StoreError::io(&cold_dir, e))?
+        {
             return Ok(Self::empty_with_fd_cap(
                 cold_dir,
                 table_kind,
@@ -1143,7 +1173,7 @@ impl ColdStore {
             ));
         }
         let mp = manifest_path(&cold_dir);
-        if !mp.exists() {
+        if !mp.try_exists().map_err(|e| StoreError::io(&mp, e))? {
             sweep_uninitialized_cold_dir(&cold_dir)?;
             return Ok(Self::empty_with_fd_cap(
                 cold_dir,
@@ -1170,7 +1200,6 @@ impl ColdStore {
             )?;
             segments.push(Arc::new(seg));
         }
-        sweep_orphans(&cold_dir, &manifest)?;
         Ok(Self {
             cold_dir,
             manifest,
@@ -1179,6 +1208,18 @@ impl ColdStore {
             fds: Arc::new(Mutex::new(FdCache::new(fd_cap))),
             secret,
         })
+    }
+
+    /// Ensure the committed `manifest` directory entry is durable on disk before
+    /// sweeping unreferenced segments/tails (and before the caller reclaims any
+    /// previous generation-zero body file).
+    pub fn sync_and_sweep_orphans(&self) -> Result<(), StoreError> {
+        let mp = manifest_path(&self.cold_dir);
+        if !mp.try_exists().map_err(|e| StoreError::io(&mp, e))? {
+            return Ok(());
+        }
+        fsync_parent_dir(&self.cold_dir).map_err(|e| StoreError::io(&self.cold_dir, e))?;
+        sweep_orphans(&self.cold_dir, &self.manifest)
     }
 
     /// Derive a new [`ColdStore`] view with updated manifest and segments while
@@ -1239,6 +1280,30 @@ impl ColdStore {
         let mut fds = self.fds.lock().unwrap_or_else(|e| e.into_inner());
         fds.insert(seg.seg_id, Arc::clone(&opened));
         Ok(opened)
+    }
+
+    /// Open a segment handle suitable for an async completion session (`io_uring`
+    /// on Unix, IOCP on Windows).
+    ///
+    /// Windows IOCP requires `FILE_FLAG_OVERLAPPED` and a handle not already
+    /// associated with another thread's completion port, so Windows opens a
+    /// private overlapped handle owned by the calling window. Unix reuses the
+    /// bounded LRU descriptor cache.
+    pub fn open_seg_file_for_session(&self, seg: &ColdSegment) -> Result<Arc<File>, StoreError> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(crate::file::FILE_FLAG_OVERLAPPED)
+                .open(&seg.path)
+                .map_err(|e| StoreError::io(&seg.path, e))?;
+            Ok(Arc::new(file))
+        }
+        #[cfg(not(windows))]
+        {
+            self.open_seg_file(seg)
+        }
     }
 
     pub fn read_frame_cached(
@@ -1475,13 +1540,22 @@ pub fn should_reclaim_tail(
 }
 
 /// Decide whether enough uncompacted buried bytes have accumulated to cut a new
-/// cold segment. Initial adoption (`tail_gen == 0`) or explicit `min_seg_raw_bytes == 0`
-/// compacts any non-empty buried range; steady state (`tail_gen > 0`) accumulates
-/// until `uncompacted_raw_bytes >= min_seg_raw_bytes` to avoid 1-segment-per-block churn.
+/// cold segment.
+///
+/// - Explicit `min_seg_raw_bytes == 0` compacts any non-empty buried range.
+/// - Initial empty-catalog adoption (`!had_segments_at_start`) waits until
+///   buried bytes reach `INITIAL_TAIL_RECLAIM_MIN_BYTES` (unless
+///   `min_reclaim_bytes == 0` or a segment was already cut in this adoption
+///   pass, so an upgrade compacts its entire buried prefix down to `target_fk`
+///   and immediately reclaims gen-0).
+/// - Once any segment exists (whether `tail_gen == 0` or `tail_gen > 0`),
+///   compaction accumulates until `uncompacted_raw_bytes >= min_seg_raw_bytes`.
 pub fn should_cut_segment(
-    tail_gen: u32,
+    had_segments_at_start: bool,
+    cut_any_in_pass: bool,
     uncompacted_raw_bytes: u64,
     min_seg_raw_bytes: usize,
+    min_reclaim_bytes: u64,
 ) -> bool {
     if uncompacted_raw_bytes == 0 {
         return false;
@@ -1489,8 +1563,14 @@ pub fn should_cut_segment(
     if min_seg_raw_bytes == 0 {
         return true;
     }
-    if tail_gen == 0 {
-        return true;
+    if !had_segments_at_start {
+        if cut_any_in_pass {
+            return true;
+        }
+        if min_reclaim_bytes == 0 {
+            return true;
+        }
+        return uncompacted_raw_bytes >= INITIAL_TAIL_RECLAIM_MIN_BYTES;
     }
     uncompacted_raw_bytes >= min_seg_raw_bytes as u64
 }
@@ -1699,7 +1779,8 @@ pub fn ensure_manifest_initialized(
     cold_dir: &Path,
     manifest: &ColdManifest,
 ) -> Result<(), StoreError> {
-    if !manifest_path(cold_dir).exists() {
+    let mp = manifest_path(cold_dir);
+    if !mp.try_exists().map_err(|e| StoreError::io(&mp, e))? {
         std::fs::create_dir_all(cold_dir).map_err(|e| StoreError::io(cold_dir, e))?;
         if let Some(parent) = cold_dir.parent() {
             if !parent.as_os_str().is_empty() {

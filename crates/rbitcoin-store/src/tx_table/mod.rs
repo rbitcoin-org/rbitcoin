@@ -1916,12 +1916,15 @@ impl TxTable {
             }
         }
         let txstat = crate::txstat::TxStat::open(seqsigwit_dir)?;
+        let input_cold_path = seqsigwit_dir.join("input.cold");
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {
             crate::input::Input::open_through(seqsigwit_dir, named)?
         } else if seqsigwit_dir.join("input.body").exists()
             || seqsigwit_dir.join("input.off").exists()
-            || seqsigwit_dir.join("input.cold").exists()
+            || input_cold_path
+                .try_exists()
+                .map_err(|e| StoreError::io(&input_cold_path, e))?
         {
             return Err(StoreError::Corrupt("invariant: input stems partial"));
         } else {

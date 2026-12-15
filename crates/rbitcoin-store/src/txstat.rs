@@ -20,7 +20,7 @@ use crate::cold_seg::{
     ensure_manifest_initialized, finalize_staged_tail, reclaim_gen0_if_needed, should_cut_segment,
     should_reclaim_tail, stage_tail_copy, tail_file_name, ColdCodec, ColdCompactReport,
     ColdSegment, ColdStore, ColdTailFile, ManifestSegEntry, StemCompactOpts,
-    COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP,
+    COLD_FRAME_TARGET_BYTES, DEFAULT_FRAME_CACHE_CAP, DEFAULT_OPEN_FD_CAP,
 };
 use crate::error::StoreError;
 use crate::file::{encode_leading_header, GrowPolicy, TableFile, FILE_HEADER_LEN};
@@ -422,23 +422,30 @@ impl TxStat {
             Err(e) => return Err(StoreError::io(&ahead, e)),
         }
         let leftover = dir.join("txfixed.body");
-        if leftover.exists() {
+        if leftover
+            .try_exists()
+            .map_err(|e| StoreError::io(&leftover, e))?
+        {
             std::fs::remove_file(&leftover).map_err(|e| StoreError::io(&leftover, e))?;
         }
         let cold_dir = Self::cold_dir(dir);
-        let cold = ColdStore::open(
+        let cold = ColdStore::open_unreclaimed(
             cold_dir.clone(),
             TableKind::TxStat,
             ColdCodec::RawBytes,
             0,
             None,
             DEFAULT_FRAME_CACHE_CAP,
+            DEFAULT_OPEN_FD_CAP,
         )?;
         let body_path = Self::body_path(dir);
         let tail_gen = cold.manifest.tail_gen;
         let tail_first_fk = cold.manifest.tail_first_fk;
         let body = if tail_gen == 0 {
-            if body_path.exists() {
+            if body_path
+                .try_exists()
+                .map_err(|e| StoreError::io(&body_path, e))?
+            {
                 TableFile::open(&body_path, TableKind::TxStat)?
             } else {
                 let b = TableFile::create(&body_path, TableKind::TxStat)?;
@@ -449,7 +456,6 @@ impl TxStat {
                 b
             }
         } else {
-            reclaim_gen0_if_needed(&body_path, &txstat_bare_header(), tail_gen)?;
             let tp = cold_dir.join(tail_file_name(tail_gen));
             let b = TableFile::open(&tp, TableKind::TxStat)?;
             b.set_grow_policy(GrowPolicy::Tight1MiB);
@@ -465,14 +471,11 @@ impl TxStat {
         if count < cold.cold_end() {
             return Err(StoreError::Corrupt("txstat tail shorter than cold_end"));
         }
-        let tail = Arc::new(ColdTailFile::new(
-            body,
-            tail_gen,
-            body_path,
-            txstat_bare_header(),
-        ));
         let ovf_path = Self::ovf_path(dir);
-        let ovf = if ovf_path.exists() {
+        let ovf = if ovf_path
+            .try_exists()
+            .map_err(|e| StoreError::io(&ovf_path, e))?
+        {
             let f = TableFile::open(ovf_path, TableKind::TxStatOvf)?;
             f.set_grow_policy(GrowPolicy::Tight1MiB);
             f
@@ -482,7 +485,10 @@ impl TxStat {
             f
         };
         let blk_path = Self::blk_path(dir);
-        let blk = if blk_path.exists() {
+        let blk = if blk_path
+            .try_exists()
+            .map_err(|e| StoreError::io(&blk_path, e))?
+        {
             let f = TableFile::open(blk_path, TableKind::TxStatBlk)?;
             f.set_grow_policy(GrowPolicy::Tight1MiB);
             f
@@ -495,6 +501,17 @@ impl TxStat {
             }
             f
         };
+        // Only after manifest, segments, replacement tail, and overflow stems are
+        // validated: fsync `cold_dir` so the manifest rename is durable, then
+        // sweep orphans and reclaim any leftover populated gen-0 body.
+        cold.sync_and_sweep_orphans()?;
+        reclaim_gen0_if_needed(&body_path, &txstat_bare_header(), tail_gen)?;
+        let tail = Arc::new(ColdTailFile::new(
+            body,
+            tail_gen,
+            body_path,
+            txstat_bare_header(),
+        ));
         Ok(Self {
             dir: dir.to_path_buf(),
             state: ArcSwap::from_pointee(TxStatBodyState {
@@ -537,6 +554,57 @@ impl TxStat {
         self.state.load().cold.cold_end()
     }
 
+    /// Cheap preflight check whether `compact_through` has work to publish
+    /// (a new cold segment or a tail swap), avoiding unnecessary Class A sync
+    /// barriers on below-threshold blocks or when halted at an unstamped cell.
+    pub fn would_compact(
+        &self,
+        target_fk: u64,
+        min_seg_raw_bytes: usize,
+        min_reclaim_bytes: u64,
+    ) -> Result<bool, StoreError> {
+        let snap = self.state.load();
+        let cur_cold_end = snap.cold.cold_end();
+        let cur_count = self.count();
+        let avail_end = target_fk.min(cur_count);
+        let had_segments = !snap.cold.manifest.segments.is_empty();
+        if avail_end > cur_cold_end {
+            let uncompacted = (avail_end - cur_cold_end).saturating_mul(TXSTAT_ENTRY_LEN);
+            if should_cut_segment(
+                had_segments,
+                false,
+                uncompacted,
+                min_seg_raw_bytes,
+                min_reclaim_bytes,
+            ) {
+                let first_off = snap.tail_offset(cur_cold_end + 1)?;
+                let mut cell = [0u8; 8];
+                snap.tail.file().read_at(first_off, &mut cell)?;
+                if cell != [0u8; 8] {
+                    return Ok(true);
+                }
+            }
+        }
+        if cur_cold_end > 0 {
+            let reclaim_bytes = cur_cold_end
+                .saturating_add(1)
+                .saturating_sub(snap.tail_first_fk)
+                .saturating_mul(TXSTAT_ENTRY_LEN);
+            let remaining = cur_count
+                .saturating_sub(cur_cold_end)
+                .saturating_mul(TXSTAT_ENTRY_LEN);
+            if should_reclaim_tail(
+                snap.tail.tail_gen(),
+                reclaim_bytes,
+                remaining,
+                min_reclaim_bytes,
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Compact buried `txstat.body` cells through `opts.target_fk` into 64 KiB
     /// zstd cold segments and reclaim the raw tail once enough bytes are buried.
     pub fn compact_through(
@@ -550,6 +618,9 @@ impl TxStat {
         let target_fk = opts.target_fk.min(self.count());
         let max_rows_per_seg = (opts.max_seg_raw_bytes / TXSTAT_ENTRY_LEN as usize).max(1) as u64;
         let rows_per_frame = (COLD_FRAME_TARGET_BYTES / TXSTAT_ENTRY_LEN as usize).max(1);
+        let had_segments_at_start = !self.state.load().cold.manifest.segments.is_empty();
+        const MAX_STAMP_RETRIES: usize = 3;
+        let mut stamp_retries = 0usize;
 
         // Phase 1: write immutable cold segments outside write locks.
         loop {
@@ -570,12 +641,17 @@ impl TxStat {
             }
             let remaining_buried_bytes = (avail_end - cur_cold_end) * TXSTAT_ENTRY_LEN;
             if !should_cut_segment(
-                snap.tail.tail_gen(),
+                had_segments_at_start,
+                report.segments_written > 0,
                 remaining_buried_bytes,
                 opts.min_seg_raw_bytes,
+                opts.min_reclaim_bytes,
             ) {
                 break;
             }
+            let Some(gen_before) = self.wait_even_stamp_gen(opts.stop) else {
+                break;
+            };
             let seg_last_want = seg_first
                 .saturating_add(max_rows_per_seg - 1)
                 .min(avail_end);
@@ -586,6 +662,7 @@ impl TxStat {
 
             // Never compact an unstamped `[0u8; 8]` cell so legacy lazy stamps remain safe.
             let mut stamped_rows = want_rows;
+            let mut hit_unstamped = false;
             for (idx, cell) in raw
                 .as_chunks::<{ TXSTAT_ENTRY_LEN as usize }>()
                 .0
@@ -594,11 +671,12 @@ impl TxStat {
             {
                 if *cell == [0u8; 8] {
                     stamped_rows = idx;
-                    report.stopped_at_unstamped = true;
+                    hit_unstamped = true;
                     break;
                 }
             }
             if stamped_rows == 0 {
+                report.stopped_at_unstamped = hit_unstamped;
                 break;
             }
             let seg_last = seg_first + stamped_rows as u64 - 1;
@@ -629,12 +707,18 @@ impl TxStat {
                 .len();
 
             let mut published = false;
+            let mut retry_for_stamp = false;
             quiescent(&mut || {
+                let _j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
                 let cur_state = self.state.load_full();
                 if cur_state.cold.cold_end() != cur_cold_end {
                     return Ok(());
                 }
                 if self.count() < seg_last {
+                    return Ok(());
+                }
+                if self.stamp_gen.load(Ordering::Acquire) != gen_before {
+                    retry_for_stamp = true;
                     return Ok(());
                 }
                 let mut next_manifest = cur_state.cold.manifest.clone();
@@ -662,8 +746,15 @@ impl TxStat {
                 let seg_path = seg.path.clone();
                 drop(seg);
                 let _ = std::fs::remove_file(&seg_path);
+                if retry_for_stamp {
+                    if stamp_retries < MAX_STAMP_RETRIES {
+                        stamp_retries += 1;
+                        continue;
+                    }
+                }
                 break;
             }
+            stamp_retries = 0;
             report.segments_written += 1;
             report.raw_bytes_compacted = report
                 .raw_bytes_compacted
@@ -671,7 +762,8 @@ impl TxStat {
             report.compressed_bytes_written =
                 report.compressed_bytes_written.saturating_add(seg_disk_len);
             report.cold_end = seg_last;
-            if report.stopped_at_unstamped {
+            if hit_unstamped {
+                report.stopped_at_unstamped = true;
                 break;
             }
         }
@@ -679,6 +771,27 @@ impl TxStat {
         // Phase 2: swap active tail file to reclaim the compacted prefix.
         self.maybe_swap_tail(&cold_dir, &opts, &mut report, &mut quiescent)?;
         Ok(report)
+    }
+
+    fn wait_even_stamp_gen(&self, stop: &AtomicBool) -> Option<u64> {
+        let mut gen = self.stamp_gen.load(Ordering::Acquire);
+        let mut spins = 0u32;
+        while (gen & 1) != 0 {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if spins >= 64 {
+                return None;
+            }
+            spins += 1;
+            if spins <= 8 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            gen = self.stamp_gen.load(Ordering::Acquire);
+        }
+        Some(gen)
     }
 
     fn maybe_swap_tail(
@@ -703,23 +816,9 @@ impl TxStat {
                 .saturating_add(1)
                 .saturating_sub(snap.tail_first_fk);
             let reclaim_bytes = reclaim_rows.saturating_mul(TXSTAT_ENTRY_LEN);
-            let mut gen_before = self.stamp_gen.load(Ordering::Acquire);
-            let mut spins = 0u32;
-            while (gen_before & 1) != 0 {
-                if opts.stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if spins >= 64 {
-                    return Ok(());
-                }
-                spins += 1;
-                if spins <= 8 {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                gen_before = self.stamp_gen.load(Ordering::Acquire);
-            }
+            let Some(gen_before) = self.wait_even_stamp_gen(opts.stop) else {
+                return Ok(());
+            };
             let snap_count = self.count();
             if snap_count < cold_end {
                 return Ok(());
@@ -1152,6 +1251,16 @@ impl TxStat {
         }
         let snap = self.state.load();
         let cold_end = snap.cold.cold_end();
+        let existing_cold_ovf = if first_fk <= cold_end {
+            let existing_raw = self.header_blob_or_empty(header_fk)?;
+            if existing_raw.is_empty() {
+                None
+            } else {
+                decode_ovf_blob(&existing_raw).ok()
+            }
+        } else {
+            None
+        };
         let mut hot_blob = Vec::new();
         let mut hot_first_fk: Option<u64> = None;
         let mut tails = Vec::new();
@@ -1172,6 +1281,17 @@ impl TxStat {
             if let Some(t) = tail {
                 let idx =
                     u16::try_from(i).map_err(|_| StoreError::Corrupt("txstat overflow index"))?;
+                if fk_id <= cold_end {
+                    if let Some(ref existing_tails) = existing_cold_ovf {
+                        if let Ok(old_tail) = tail_for_index(existing_tails, idx) {
+                            if old_tail != t.as_slice() {
+                                return Err(StoreError::Corrupt(
+                                    "txstat overwrite of compacted overflow",
+                                ));
+                            }
+                        }
+                    }
+                }
                 tails.push((idx, t));
             }
         }

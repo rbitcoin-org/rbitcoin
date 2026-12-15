@@ -311,27 +311,26 @@ fn cold_compact_worker_skips_eligible_scan_when_idle_or_waiting_and_tracks_reorg
     assert_eq!(eligible_scans.load(Ordering::Relaxed), 1);
     assert_eq!(runs.load(Ordering::Relaxed), 1);
 
-    // 4. Downward reorg clamps rep.eligible_fk (e.g. settled_count lowered to 4_200):
-    // cursor records rep.eligible_fk (4_200), so when tip re-advances to 4_600 it compacts!
+    // 4. Ordinary downward reorg (5_000 -> 4_200 -> 4_600) lowers the cursor
+    // when eligibility retreats so subsequent advancement to 4_600 still compacts.
     let step = worker.step_lazy(
-        Some(101),
+        Some(95),
         false,
         &stop,
         || {
             eligible_scans.fetch_add(1, Ordering::Relaxed);
-            Ok(5_200)
+            Ok(4_200)
         },
         |_| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(StoreColdCompactReport {
-                eligible_fk: 4_200,
-                ..Default::default()
-            })
+            Ok(StoreColdCompactReport::default())
         },
     );
-    assert!(matches!(step, ColdCompactStep::Compacted(r) if r.eligible_fk == 4_200));
+    assert_eq!(step, ColdCompactStep::Idle);
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+
     let step = worker.step_lazy(
-        Some(102),
+        Some(98),
         false,
         &stop,
         || {
@@ -347,5 +346,39 @@ fn cold_compact_worker_skips_eligible_scan_when_idle_or_waiting_and_tracks_reorg
         },
     );
     assert!(matches!(step, ColdCompactStep::Compacted(r) if r.eligible_fk == 4_600));
+    assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+    // 5. Deep reorg dropping eligibility to 0 resets the cursor so later recovery compacts.
+    let step = worker.step_lazy(
+        Some(5),
+        false,
+        &stop,
+        || {
+            eligible_scans.fetch_add(1, Ordering::Relaxed);
+            Ok(0)
+        },
+        |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(StoreColdCompactReport::default())
+        },
+    );
+    assert_eq!(step, ColdCompactStep::Idle);
+    let step = worker.step_lazy(
+        Some(15),
+        false,
+        &stop,
+        || {
+            eligible_scans.fetch_add(1, Ordering::Relaxed);
+            Ok(500)
+        },
+        |el| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(StoreColdCompactReport {
+                eligible_fk: el,
+                ..Default::default()
+            })
+        },
+    );
+    assert!(matches!(step, ColdCompactStep::Compacted(r) if r.eligible_fk == 500));
     assert_eq!(runs.load(Ordering::Relaxed), 3);
 }
