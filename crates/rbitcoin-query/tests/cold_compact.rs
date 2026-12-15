@@ -189,10 +189,16 @@ fn cold_compact_worker_bounded_retries_and_resets_on_tip_advance() {
 
     // Fail 3 times at tip 100 -> exhausts retries at tip 100.
     for _ in 0..ColdCompactWorker::MAX_RETRIES {
-        let step = worker.step_with(Some(100), false, 5_000, &stop, || {
-            attempts.fetch_add(1, Ordering::Relaxed);
-            Err(StoreError::Corrupt("injected transient failure"))
-        });
+        let step = worker.step_lazy(
+            Some(100),
+            false,
+            &stop,
+            || Ok(5_000),
+            |_| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                Err(StoreError::Corrupt("injected transient failure"))
+            },
+        );
         assert!(matches!(
             step,
             ColdCompactStep::Idle | ColdCompactStep::RetryExhausted
@@ -200,10 +206,16 @@ fn cold_compact_worker_bounded_retries_and_resets_on_tip_advance() {
     }
     assert_eq!(attempts.load(Ordering::Relaxed), 3);
     // Fourth call at tip 100 does not call closure again.
-    let step = worker.step_with(Some(100), false, 5_000, &stop, || {
-        attempts.fetch_add(1, Ordering::Relaxed);
-        Ok(StoreColdCompactReport::default())
-    });
+    let step = worker.step_lazy(
+        Some(100),
+        false,
+        &stop,
+        || Ok(5_000),
+        |_| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Ok(StoreColdCompactReport::default())
+        },
+    );
     assert_eq!(step, ColdCompactStep::RetryExhausted);
     assert_eq!(attempts.load(Ordering::Relaxed), 3);
 
@@ -219,10 +231,16 @@ fn cold_compact_worker_bounded_retries_and_resets_on_tip_advance() {
             ..Default::default()
         },
     };
-    let step = worker.step_with(Some(101), false, 5_100, &stop, || {
-        attempts.fetch_add(1, Ordering::Relaxed);
-        Ok(ok_rep)
-    });
+    let step = worker.step_lazy(
+        Some(101),
+        false,
+        &stop,
+        || Ok(5_100),
+        |_| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Ok(ok_rep)
+        },
+    );
     assert_eq!(step, ColdCompactStep::Compacted(ok_rep));
     assert_eq!(attempts.load(Ordering::Relaxed), 4);
 }

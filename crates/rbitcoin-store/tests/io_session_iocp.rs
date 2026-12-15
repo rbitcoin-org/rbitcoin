@@ -170,7 +170,15 @@ fn two_threads_bulk_pread_same_handle_completes() {
 /// port (`ERROR_INVALID_PARAMETER`).
 #[test]
 fn with_thread_local_growing_entries_keeps_iocp_port_and_handle() {
+    use rbitcoin_store::bulk_io::{io_uring_enabled, resolved_session_kind};
     use rbitcoin_store::uring_session::{pack_ud, with_thread_local, SessionKind, KIND_BULK_PREAD};
+
+    if !io_uring_enabled() {
+        return;
+    }
+    if resolved_session_kind() != SessionKind::Iocp {
+        return;
+    }
 
     let path = tmp("grow-entries-iocp");
     let f = open_overlapped(&path);

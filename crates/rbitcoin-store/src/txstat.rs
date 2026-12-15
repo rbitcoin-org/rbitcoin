@@ -739,6 +739,7 @@ impl TxStat {
             ) {
                 return Ok(());
             }
+            let snap_tail_gen = snap.tail.tail_gen();
             let new_tail_first_fk = cold_end + 1;
             let next_gen = snap.cold.manifest.next_tail_gen;
             let tmp_path = cold_dir.join(format!("{}.tmp", tail_file_name(next_gen)));
@@ -765,6 +766,7 @@ impl TxStat {
             else {
                 return Ok(());
             };
+            drop(snap);
 
             let mut tmp_slot = Some(tmp);
             let mut retired: Option<Arc<TxStatBodyState>> = None;
@@ -781,7 +783,7 @@ impl TxStat {
                     let _ = std::fs::remove_file(&tmp_path);
                     return Ok(());
                 }
-                if cur_state.tail.tail_gen() != snap.tail.tail_gen() {
+                if cur_state.tail.tail_gen() != snap_tail_gen {
                     drop(tmp_file);
                     let _ = std::fs::remove_file(&tmp_path);
                     return Ok(());
@@ -840,10 +842,9 @@ impl TxStat {
             })?;
 
             if let Some(old) = retired {
-                old.tail.arm_retire(opts.on_reclaim.clone());
+                let outcome = old.tail.arm_retire(opts.on_reclaim.clone());
                 drop(old);
-                report.tail_swapped = true;
-                report.bytes_reclaimed = reclaim_bytes;
+                report.record_tail_retire_outcome(outcome.load(Ordering::Acquire), reclaim_bytes);
                 return Ok(());
             }
             if !retry_for_stamp {
@@ -941,7 +942,7 @@ impl TxStat {
             tail_first_fk: new_tail_first_fk,
         }));
         self.count.store(new_count, Ordering::Release);
-        old.tail.arm_retire(None);
+        let _ = old.tail.arm_retire(None);
         drop(old);
         for (seg_id, p) in dropped {
             snap.cold.evict_fd(seg_id);

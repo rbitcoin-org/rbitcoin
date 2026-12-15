@@ -448,14 +448,20 @@ fn verify_compacted_store_reads(
         },
     ];
     let win = read_index_window(&store.txs, &index_heights).expect("read_index_window");
-    assert_eq!(win.blocks.len(), 4);
-    for blk in &win.blocks {
-        for (tx, got_edges) in blk.txs.iter().zip(&blk.edges) {
-            let expected_edges = &ground_truth[(tx.fk.0 - 1) as usize].1;
+    assert_eq!(win.blocks.len(), index_heights.len());
+    for (req, blk) in index_heights.iter().zip(&win.blocks) {
+        assert_eq!(blk.height, req.height);
+        assert_eq!(blk.header_fk, req.header_fk);
+        assert_eq!(blk.txs.len(), req.n as usize);
+        assert_eq!(blk.edges.len(), req.n as usize);
+        for (ti, (tx, got_edges)) in blk.txs.iter().zip(&blk.edges).enumerate() {
+            let want_fk = Fk(req.first.0 + ti as u64);
+            assert_eq!(tx.fk, want_fk);
+            let expected_edges = &ground_truth[(want_fk.0 - 1) as usize].1;
             assert_eq!(
                 got_edges, expected_edges,
                 "uring mismatch at fk {}",
-                tx.fk.0
+                want_fk.0
             );
         }
     }
@@ -950,16 +956,20 @@ fn index_build_uring_reads_block_straddling_cold_end() {
     ];
     let check_window = |s: &Store| {
         let win = read_index_window(&s.txs, &heights).expect("read_index_window straddling");
-        assert_eq!(win.blocks.len(), 3);
-        for blk in &win.blocks {
-            assert_eq!(blk.txs.len(), txs_per_block);
-            assert_eq!(blk.edges.len(), txs_per_block);
-            for (tx, got_edges) in blk.txs.iter().zip(&blk.edges) {
-                let exp = &truth[(tx.fk.0 - 1) as usize].1;
+        assert_eq!(win.blocks.len(), heights.len());
+        for (req, blk) in heights.iter().zip(&win.blocks) {
+            assert_eq!(blk.height, req.height);
+            assert_eq!(blk.header_fk, req.header_fk);
+            assert_eq!(blk.txs.len(), req.n as usize);
+            assert_eq!(blk.edges.len(), req.n as usize);
+            for (ti, (tx, got_edges)) in blk.txs.iter().zip(&blk.edges).enumerate() {
+                let want_fk = Fk(req.first.0 + ti as u64);
+                assert_eq!(tx.fk, want_fk);
+                let exp = &truth[(want_fk.0 - 1) as usize].1;
                 assert_eq!(
                     got_edges, exp,
                     "straddling uring mismatch at fk {}",
-                    tx.fk.0
+                    want_fk.0
                 );
             }
         }
@@ -1431,17 +1441,44 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
     assert!(matches!(absent_standalone, Err(StoreError::Corrupt(_))));
     assert_loc_off_unchanged(&loc_path, &off_path, &loc_bytes_before, &off_bytes_before);
 
-    // Case 4 (Unix non-root): chmod 0o000 on input.cold yields EACCES on lookup.
+    // Case 4 (Unix): probe mode-000 enforcement on a disposable dir rather than
+    // inspecting USER (containers may run as root with USER unset).
     #[cfg(unix)]
-    if std::env::var("USER").as_deref() != Ok("root") {
+    {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cold_dir, std::fs::Permissions::from_mode(0o000))
-            .expect("chmod 000");
-        let perm_res = Input::open_through(dir.path(), None);
-        std::fs::set_permissions(&cold_dir, std::fs::Permissions::from_mode(0o755))
-            .expect("restore 755");
-        assert!(matches!(perm_res, Err(StoreError::Io { .. })));
-        assert_loc_off_unchanged(&loc_path, &off_path, &loc_bytes_before, &off_bytes_before);
+        let probe_dir = dir.path().join("perm_probe");
+        let probe_child = probe_dir.join("probe");
+        std::fs::create_dir(&probe_dir).expect("mkdir probe");
+        std::fs::write(&probe_child, b"x").expect("write probe");
+        std::fs::set_permissions(&probe_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 probe");
+        let denies_list = matches!(
+            std::fs::read_dir(&probe_dir),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        let denies_lookup = matches!(
+            std::fs::symlink_metadata(&probe_child),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&probe_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore probe 755");
+        std::fs::remove_dir_all(&probe_dir).expect("rm probe");
+        if denies_list {
+            if denies_lookup {
+                std::fs::set_permissions(&cold_dir, std::fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000");
+                let perm_res = Input::open_through(dir.path(), None);
+                std::fs::set_permissions(&cold_dir, std::fs::Permissions::from_mode(0o755))
+                    .expect("restore 755");
+                assert!(matches!(perm_res, Err(StoreError::Io { .. })));
+                assert_loc_off_unchanged(
+                    &loc_path,
+                    &off_path,
+                    &loc_bytes_before,
+                    &off_bytes_before,
+                );
+            }
+        }
     }
 
     // Restored store opens cleanly with all 1,500 rows intact.
@@ -2199,4 +2236,234 @@ fn store_sparse_txstat_gap_issues_zero_class_a_sync_barriers() {
     assert_eq!(rep.txstat.cold_end, 1);
     assert_eq!(rep.input.segments_written, 0);
     let _ = watched;
+}
+
+#[test]
+fn deferred_tail_retirement_reports_pending_until_reader_drops() {
+    let dir = TempDir::new().expect("tempdir");
+    let input = Input::create(dir.path()).expect("create input");
+    let rows: Vec<Vec<InputEdge>> = (1..=300u64)
+        .map(|i| {
+            if i == 1 {
+                vec![InputEdge::coinbase()]
+            } else {
+                vec![InputEdge {
+                    parent: Fk(i - 1),
+                    vout: 0,
+                }]
+            }
+        })
+        .collect();
+    input.append(&rows).expect("append");
+    input.flush().expect("flush");
+
+    // Hold a live reader snapshot across the tail swap so retirement defers.
+    let pinned = input.snapshot();
+    let cb_hits = Arc::new(AtomicUsize::new(0));
+    let cb_hits_clone = Arc::clone(&cb_hits);
+    let stop = AtomicBool::new(false);
+    let rep = input
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 200,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: Some(Arc::new(move || {
+                    cb_hits_clone.fetch_add(1, Ordering::SeqCst);
+                })),
+                before_first_write: None,
+            },
+            noop_quiescent,
+        )
+        .expect("compact while reader pinned");
+    assert!(rep.tail_swapped);
+    assert_eq!(
+        rep.bytes_reclaimed, 0,
+        "deferred tail swap must not report completed reclamation while reader holds old tail"
+    );
+    assert!(
+        rep.bytes_reclaim_pending > 0,
+        "deferred tail swap must report pending reclamation bytes"
+    );
+    assert_eq!(cb_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        std::fs::metadata(dir.path().join("input.body"))
+            .expect("gen0 meta")
+            .len()
+            > RECLAIMED_STUB_LEN as u64
+    );
+
+    // Dropping the last reader snapshot retires gen-0 and fires on_reclaim.
+    drop(pinned);
+    assert_eq!(cb_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::metadata(dir.path().join("input.body"))
+            .expect("gen0 meta after drop")
+            .len(),
+        RECLAIMED_STUB_LEN as u64
+    );
+
+    // A failed retirement (dir-sync failure on gen-1 -> gen-2) must not report
+    // completed reclamation or invoke on_reclaim.
+    #[cfg(all(unix, debug_assertions))]
+    {
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+        let fail_hits_clone = Arc::clone(&fail_hits);
+        // Fail only the final retirement dir-sync:
+        // 1: seg write dir-sync, 2: seg manifest dir-sync, 3: staged tail rename dir-sync,
+        // 4: tail-swap manifest dir-sync, 5: retirement of tail.000001.body dir-sync.
+        rbitcoin_store::io_handle::arm_fail_dir_sync_after(4, 1);
+        let rep2 = input
+            .compact_through(
+                StemCompactOpts {
+                    target_fk: 280,
+                    min_reclaim_bytes: 0,
+                    min_seg_raw_bytes: 0,
+                    max_seg_raw_bytes: 64 * 1024,
+                    stop: &stop,
+                    on_reclaim: Some(Arc::new(move || {
+                        fail_hits_clone.fetch_add(1, Ordering::SeqCst);
+                    })),
+                    before_first_write: None,
+                },
+                noop_quiescent,
+            )
+            .expect("compact succeeds even if post-commit retirement dir-sync fails");
+        rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(0);
+        assert!(rep2.tail_swapped);
+        assert_eq!(rep2.bytes_reclaimed, 0);
+        assert_eq!(rep2.bytes_reclaim_pending, 0);
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 0);
+    }
+
+    // An unpinned swap with no failure completes synchronously and reports bytes_reclaimed > 0.
+    let ok_hits = Arc::new(AtomicUsize::new(0));
+    let ok_hits_clone = Arc::clone(&ok_hits);
+    let rep3 = input
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 300,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: Some(Arc::new(move || {
+                    ok_hits_clone.fetch_add(1, Ordering::SeqCst);
+                })),
+                before_first_write: None,
+            },
+            noop_quiescent,
+        )
+        .expect("unpinned swap");
+    assert!(rep3.tail_swapped);
+    assert!(rep3.bytes_reclaimed > 0);
+    assert_eq!(rep3.bytes_reclaim_pending, 0);
+    assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cold_input_truncation_keeps_gen0_tail_and_is_crash_restartable() {
+    let dir = TempDir::new().expect("tempdir");
+    let input = Input::create(dir.path()).expect("create input");
+    let rows = vec![
+        vec![InputEdge::coinbase()],
+        vec![InputEdge {
+            parent: Fk(1),
+            vout: 0,
+        }],
+        vec![InputEdge {
+            parent: Fk(2),
+            vout: 0,
+        }],
+    ];
+    input.append(&rows).expect("append 3 rows");
+    input.flush().expect("flush");
+
+    // Compact through FK 2 WITHOUT rolling gen-0 (tail_gen remains 0).
+    let stop = AtomicBool::new(false);
+    let rep = input
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 2,
+                min_reclaim_bytes: u64::MAX,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+                before_first_write: None,
+            },
+            noop_quiescent,
+        )
+        .expect("compact without tail roll");
+    assert_eq!(rep.cold_end, 2);
+    assert!(!rep.tail_swapped);
+
+    // Snapshot input.loc / input.off / input.body before truncation so we can
+    // also verify crash recovery between manifest commit and locator shrink.
+    let loc_before = std::fs::read(dir.path().join("input.loc")).expect("read loc");
+    let off_before = std::fs::read(dir.path().join("input.off")).expect("read off");
+    let body_before = std::fs::read(dir.path().join("input.body")).expect("read body");
+
+    // Truncate below cold_end (2 -> 1). Because tail_gen is still 0, truncation
+    // must keep gen-0 intact instead of publishing a shorter replacement tail.
+    input.truncate_to_count(1).expect("truncate to 1");
+    input.flush().expect("flush truncated");
+    assert_eq!(input.count(), 1);
+    assert_eq!(input.edges(Fk(1)).expect("fk 1"), Some(rows[0].clone()));
+    assert!(!dir.path().join("input.cold/tail.000001.body").exists());
+    drop(input);
+
+    // Simulate crash right after manifest commit and BEFORE input.loc/off/body shrank:
+    // restore pre-truncate loc/off/body while keeping the post-truncate manifest.
+    std::fs::write(dir.path().join("input.loc"), &loc_before).expect("restore loc");
+    std::fs::write(dir.path().join("input.off"), &off_before).expect("restore off");
+    std::fs::write(dir.path().join("input.body"), &body_before).expect("restore body");
+    let recovered = Input::open(dir.path()).expect("standalone reopen must recover cleanly");
+    assert_eq!(recovered.count(), 3);
+    for (idx, want) in rows.iter().enumerate() {
+        assert_eq!(
+            recovered.edges(Fk(1 + idx as u64)).expect("edge"),
+            Some(want.clone())
+        );
+    }
+
+    // Now test the rolled-tail case (tail_gen = 1, gen-0 already 24 B RCLM stub):
+    // compact through FK 2 WITH tail roll, then truncate to FK 1 and simulate a
+    // crash between manifest publication and locator shrink.
+    let rep2 = recovered
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 2,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+                before_first_write: None,
+            },
+            noop_quiescent,
+        )
+        .expect("compact with tail roll");
+    assert!(rep2.tail_swapped);
+    let loc_rolled = std::fs::read(dir.path().join("input.loc")).expect("read loc rolled");
+    let off_rolled = std::fs::read(dir.path().join("input.off")).expect("read off rolled");
+    recovered
+        .truncate_to_count(1)
+        .expect("truncate rolled to 1");
+    recovered.flush().expect("flush rolled");
+    drop(recovered);
+
+    // Restore pre-truncate loc/off (3 rows) against committed tail.000002.body (1 row)
+    // and reclaimed gen-0 stub -> standalone Input::open must reconcile to 1 row.
+    std::fs::write(dir.path().join("input.loc"), &loc_rolled).expect("restore loc rolled");
+    std::fs::write(dir.path().join("input.off"), &off_rolled).expect("restore off rolled");
+    let reconciled =
+        Input::open(dir.path()).expect("standalone reopen must finish rolled truncation");
+    assert_eq!(reconciled.count(), 1);
+    assert_eq!(
+        reconciled.edges(Fk(1)).expect("fk 1 reconciled"),
+        Some(rows[0].clone())
+    );
 }

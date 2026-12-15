@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const COLD_SEG_MAGIC: [u8; 4] = *b"RBCS";
@@ -1606,6 +1606,10 @@ pub fn should_cut_segment(
     uncompacted_raw_bytes >= min_seg_raw_bytes as u64
 }
 
+const RETIRE_PENDING: u8 = 0;
+const RETIRE_OK: u8 = 1;
+const RETIRE_ERR: u8 = 2;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ColdCompactReport {
     pub segments_written: u32,
@@ -1614,7 +1618,19 @@ pub struct ColdCompactReport {
     pub cold_end: u64,
     pub tail_swapped: bool,
     pub bytes_reclaimed: u64,
+    pub bytes_reclaim_pending: u64,
     pub stopped_at_unstamped: bool,
+}
+
+impl ColdCompactReport {
+    pub fn record_tail_retire_outcome(&mut self, outcome: u8, reclaim_bytes: u64) {
+        self.tail_swapped = true;
+        match outcome {
+            RETIRE_OK => self.bytes_reclaimed = reclaim_bytes,
+            RETIRE_PENDING => self.bytes_reclaim_pending = reclaim_bytes,
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1649,6 +1665,7 @@ pub struct ColdTailFile {
     gen0_path: PathBuf,
     gen0_bare_header: Vec<u8>,
     retire: AtomicBool,
+    retire_status: Mutex<Option<Arc<AtomicU8>>>,
     on_reclaim: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -1665,6 +1682,7 @@ impl ColdTailFile {
             gen0_path,
             gen0_bare_header,
             retire: AtomicBool::new(false),
+            retire_status: Mutex::new(None),
             on_reclaim: Mutex::new(None),
         }
     }
@@ -1677,12 +1695,16 @@ impl ColdTailFile {
         self.tail_gen
     }
 
-    /// Arm disk reclamation when the final `Arc<ColdTailFile>` drops.
-    pub fn arm_retire(&self, on_reclaim: Option<Arc<dyn Fn() + Send + Sync>>) {
+    /// Arm disk reclamation when the final `Arc<ColdTailFile>` drops and return
+    /// a status handle updated to [`RETIRE_OK`] or [`RETIRE_ERR`] once cleanup runs.
+    pub fn arm_retire(&self, on_reclaim: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<AtomicU8> {
+        let status = Arc::new(AtomicU8::new(RETIRE_PENDING));
+        *self.retire_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&status));
         if let Some(cb) = on_reclaim {
             *self.on_reclaim.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
         }
         self.retire.store(true, Ordering::Release);
+        status
     }
 }
 
@@ -1694,21 +1716,50 @@ impl Drop for ColdTailFile {
         if !self.retire.load(Ordering::Acquire) {
             return;
         }
-        if self.tail_gen == 0 {
-            let _ = write_synced_tmp_rename(&self.gen0_path, &self.gen0_bare_header);
+        let res = if self.tail_gen == 0 {
+            write_synced_tmp_rename(&self.gen0_path, &self.gen0_bare_header)
         } else if let Some(p) = path {
-            let _ = std::fs::remove_file(&p);
-            if let Some(parent) = p.parent() {
-                let _ = fsync_parent_dir(parent);
+            match std::fs::remove_file(&p) {
+                Ok(()) => {
+                    if let Some(parent) = p.parent() {
+                        fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(StoreError::io(&p, e)),
             }
-        }
-        if let Some(cb) = self
-            .on_reclaim
+        } else {
+            Ok(())
+        };
+        let status = self
+            .retire_status
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            cb();
+            .take();
+        match res {
+            Ok(()) => {
+                if let Some(st) = status {
+                    st.store(RETIRE_OK, Ordering::Release);
+                }
+                if let Some(cb) = self
+                    .on_reclaim
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    cb();
+                }
+            }
+            Err(e) => {
+                rbitcoin_log::warn!(
+                    "cold_compact: failed to retire tail gen={}: {e}",
+                    self.tail_gen
+                );
+                if let Some(st) = status {
+                    st.store(RETIRE_ERR, Ordering::Release);
+                }
+            }
         }
     }
 }

@@ -970,6 +970,7 @@ impl Store {
 
     /// Compact buried `txstat.body` and `input.body` prefixes into 64 KiB zstd
     /// cold segments and reclaim superseded raw tails.
+    #[doc(hidden)]
     pub fn compact_cold_stems(
         &self,
         burial_depth: u32,

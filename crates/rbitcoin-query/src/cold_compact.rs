@@ -95,37 +95,28 @@ impl ColdCompactWorker {
                 if did_work {
                     rbitcoin_log::info!(
                         "cold_compact: eligible_fk={} txstat(cold_end={} segs={} raw={}B comp={}B \
-                         reclaimed={}B unstamped={}) input(cold_end={} segs={} raw={}B comp={}B \
-                         reclaimed={}B) elapsed={:.2}s",
+                         reclaimed={}B pending={}B unstamped={}) input(cold_end={} segs={} raw={}B \
+                         comp={}B reclaimed={}B pending={}B) elapsed={:.2}s",
                         rep.eligible_fk,
                         rep.txstat.cold_end,
                         rep.txstat.segments_written,
                         rep.txstat.raw_bytes_compacted,
                         rep.txstat.compressed_bytes_written,
                         rep.txstat.bytes_reclaimed,
+                        rep.txstat.bytes_reclaim_pending,
                         rep.txstat.stopped_at_unstamped,
                         rep.input.cold_end,
                         rep.input.segments_written,
                         rep.input.raw_bytes_compacted,
                         rep.input.compressed_bytes_written,
                         rep.input.bytes_reclaimed,
+                        rep.input.bytes_reclaim_pending,
                         started.elapsed().as_secs_f64(),
                     );
                 }
                 Ok(rep)
             },
         )
-    }
-
-    pub fn step_with(
-        &mut self,
-        tip: Option<u32>,
-        indexes_behind: bool,
-        eligible_fk: u64,
-        stop: &AtomicBool,
-        run: impl FnOnce() -> Result<StoreColdCompactReport, StoreError>,
-    ) -> ColdCompactStep {
-        self.step_lazy(tip, indexes_behind, stop, || Ok(eligible_fk), |_| run())
     }
 
     pub fn step_lazy(

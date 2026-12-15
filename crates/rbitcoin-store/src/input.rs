@@ -716,6 +716,7 @@ impl Input {
         ) {
             return Ok(());
         }
+        let snap_tail_gen = snap.tail.tail_gen();
         let next_gen = snap.cold.manifest.next_tail_gen;
         let tmp_path = cold_dir.join(format!("{}.tmp", tail_file_name(next_gen)));
         let final_path = cold_dir.join(tail_file_name(next_gen));
@@ -737,6 +738,7 @@ impl Input {
         else {
             return Ok(());
         };
+        drop(snap);
 
         let mut tmp_slot = Some(tmp);
         let mut retired: Option<Arc<InputBodyState>> = None;
@@ -751,7 +753,7 @@ impl Input {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Ok(());
             }
-            if cur_state.tail.tail_gen() != snap.tail.tail_gen() {
+            if cur_state.tail.tail_gen() != snap_tail_gen {
                 drop(tmp_file);
                 let _ = std::fs::remove_file(&tmp_path);
                 return Ok(());
@@ -807,10 +809,9 @@ impl Input {
         })?;
 
         if let Some(old) = retired {
-            old.tail.arm_retire(opts.on_reclaim.clone());
+            let outcome = old.tail.arm_retire(opts.on_reclaim.clone());
             drop(old);
-            report.tail_swapped = true;
-            report.bytes_reclaimed = reclaim_bytes;
+            report.record_tail_retire_outcome(outcome.load(Ordering::Acquire), reclaim_bytes);
         }
         Ok(())
     }
@@ -928,101 +929,9 @@ impl Input {
         let snap = self.state.load_full();
         let cold_end = snap.cold.cold_end();
         if new_count < cold_end {
-            // Truncating below `cold_end`: drop affected cold segments and
-            // materialize `(kept_cold_end + 1)..=new_count` into a new tail file.
-            let cold_dir = Self::cold_dir(&self.dir);
-            let mut kept_entries = Vec::new();
-            let mut kept_segs = Vec::new();
-            let mut dropped = Vec::new();
-            for (entry, seg) in snap.cold.manifest.segments.iter().zip(&snap.cold.segments) {
-                if entry.last_fk <= new_count {
-                    kept_entries.push(*entry);
-                    kept_segs.push(Arc::clone(seg));
-                } else {
-                    dropped.push((entry.seg_id, seg.path.clone()));
-                }
+            if self.truncate_below_cold_end(&snap, new_count)? {
+                return Ok(());
             }
-            let kept_cold_end = kept_entries.last().map_or(0, |s| s.last_fk);
-            let new_tail_first_fk = kept_cold_end + 1;
-            let kept_base_off = self.body_end_for_count(kept_cold_end)?;
-            let new_body_global = self.body_end_for_count(new_count)?;
-            let next_gen = snap.cold.manifest.next_tail_gen;
-            let tmp_path = cold_dir.join(format!("{}.tmp", tail_file_name(next_gen)));
-            let final_path = cold_dir.join(tail_file_name(next_gen));
-            let stop = AtomicBool::new(false);
-            let Some(tmp_file) = stage_tail_copy(
-                &tmp_path,
-                TableKind::Input,
-                FILE_HEADER_LEN as u64,
-                snap.tail.file(),
-                FILE_HEADER_LEN as u64,
-                FILE_HEADER_LEN as u64,
-                &stop,
-            )?
-            else {
-                return Err(StoreError::Corrupt("input truncate cancelled"));
-            };
-            let mut raw = Vec::new();
-            if new_count > kept_cold_end {
-                let rows = self.edges_span_with_snap(&snap, new_tail_first_fk, new_count)?;
-                for edges in rows.into_iter().flatten() {
-                    for edge in edges {
-                        raw.extend_from_slice(&edge.pack()?);
-                    }
-                }
-                if !raw.is_empty() {
-                    tmp_file.write_uncommitted(FILE_HEADER_LEN as u64, &raw)?;
-                }
-            }
-            let final_len = FILE_HEADER_LEN as u64 + raw.len() as u64;
-            let new_tail_file = finalize_staged_tail(
-                tmp_file,
-                &tmp_path,
-                &final_path,
-                TableKind::Input,
-                final_len,
-            )?;
-            let mut next_manifest = snap.cold.manifest.clone();
-            next_manifest.tail_gen = next_gen;
-            next_manifest.next_tail_gen = next_gen
-                .checked_add(1)
-                .ok_or(StoreError::Corrupt("input tail_gen overflow"))?;
-            next_manifest.tail_first_fk = new_tail_first_fk;
-            next_manifest.tail_raw_base_off = kept_base_off;
-            next_manifest.segments = kept_entries;
-            next_manifest.write_atomic(&cold_dir)?;
-            let next_cold = snap.cold.with_updated(next_manifest, kept_segs);
-            let next_tail = Arc::new(ColdTailFile::new(
-                new_tail_file,
-                next_gen,
-                self.dir.join("input.body"),
-                input_reclaimed_stub(),
-            ));
-            let old = self.state.swap(Arc::new(InputBodyState {
-                cold: next_cold,
-                tail: next_tail,
-                tail_first_fk: new_tail_first_fk,
-                tail_raw_base_off: kept_base_off,
-            }));
-            let n_win = new_count / LOC_WINDOW;
-            self.off
-                .set_logical_len(FILE_HEADER_LEN as u64 + n_win * OFF_SLOT)?;
-            self.loc
-                .set_logical_len(FILE_HEADER_LEN as u64 + new_count * LOC_SLOT)?;
-            {
-                let mut cps = self.checkpoints.write().unwrap_or_else(|e| e.into_inner());
-                cps.resize(n_win as usize, 0);
-            }
-            self.body_end.store(new_body_global, Ordering::Release);
-            self.count.store(new_count, Ordering::Release);
-            old.tail.arm_retire(None);
-            drop(old);
-            for (seg_id, p) in dropped {
-                snap.cold.evict_fd(seg_id);
-                let _ = std::fs::remove_file(&p);
-            }
-            drop(snap);
-            return Ok(());
         }
 
         // Off and the locator land before the body. A kill before the body
@@ -1041,6 +950,130 @@ impl Input {
         }
         self.count.store(new_count, Ordering::Release);
         Ok(())
+    }
+
+    /// Truncate cold segments above `new_count`.
+    ///
+    /// When the active tail is still gen-0 (`input.body`), all raw rows `1..=count`
+    /// remain intact on disk; update only the manifest's segment list and return
+    /// `Ok(false)` so the caller runs the standard locator-before-body shrink
+    /// (every crash point recovers cleanly on standalone open). When `tail_gen > 0`,
+    /// gen-0 was already reclaimed to the 24-byte `RCLM` stub; materialize the new
+    /// replacement tail, publish manifest, shrink locators, and return `Ok(true)`.
+    fn truncate_below_cold_end(
+        &self,
+        snap: &Arc<InputBodyState>,
+        new_count: u64,
+    ) -> Result<bool, StoreError> {
+        let cold_dir = Self::cold_dir(&self.dir);
+        let mut kept_entries = Vec::new();
+        let mut kept_segs = Vec::new();
+        let mut dropped = Vec::new();
+        for (entry, seg) in snap.cold.manifest.segments.iter().zip(&snap.cold.segments) {
+            if entry.last_fk <= new_count {
+                kept_entries.push(*entry);
+                kept_segs.push(Arc::clone(seg));
+            } else {
+                dropped.push((entry.seg_id, seg.path.clone()));
+            }
+        }
+        if snap.tail.tail_gen() == 0 {
+            let mut next_manifest = snap.cold.manifest.clone();
+            next_manifest.segments = kept_entries;
+            next_manifest.write_atomic(&cold_dir)?;
+            let next_cold = snap.cold.with_updated(next_manifest, kept_segs);
+            self.state.store(Arc::new(InputBodyState {
+                cold: next_cold,
+                tail: Arc::clone(&snap.tail),
+                tail_first_fk: snap.tail_first_fk,
+                tail_raw_base_off: snap.tail_raw_base_off,
+            }));
+            for (seg_id, p) in dropped {
+                snap.cold.evict_fd(seg_id);
+                let _ = std::fs::remove_file(&p);
+            }
+            return Ok(false);
+        }
+        let kept_cold_end = kept_entries.last().map_or(0, |s| s.last_fk);
+        let new_tail_first_fk = kept_cold_end + 1;
+        let kept_base_off = self.body_end_for_count(kept_cold_end)?;
+        let new_body_global = self.body_end_for_count(new_count)?;
+        let next_gen = snap.cold.manifest.next_tail_gen;
+        let tmp_path = cold_dir.join(format!("{}.tmp", tail_file_name(next_gen)));
+        let final_path = cold_dir.join(tail_file_name(next_gen));
+        let stop = AtomicBool::new(false);
+        let Some(tmp_file) = stage_tail_copy(
+            &tmp_path,
+            TableKind::Input,
+            FILE_HEADER_LEN as u64,
+            snap.tail.file(),
+            FILE_HEADER_LEN as u64,
+            FILE_HEADER_LEN as u64,
+            &stop,
+        )?
+        else {
+            return Err(StoreError::Corrupt("input truncate cancelled"));
+        };
+        let mut raw = Vec::new();
+        if new_count > kept_cold_end {
+            let rows = self.edges_span_with_snap(snap, new_tail_first_fk, new_count)?;
+            for edges in rows.into_iter().flatten() {
+                for edge in edges {
+                    raw.extend_from_slice(&edge.pack()?);
+                }
+            }
+            if !raw.is_empty() {
+                tmp_file.write_uncommitted(FILE_HEADER_LEN as u64, &raw)?;
+            }
+        }
+        let final_len = FILE_HEADER_LEN as u64 + raw.len() as u64;
+        let new_tail_file = finalize_staged_tail(
+            tmp_file,
+            &tmp_path,
+            &final_path,
+            TableKind::Input,
+            final_len,
+        )?;
+        let mut next_manifest = snap.cold.manifest.clone();
+        next_manifest.tail_gen = next_gen;
+        next_manifest.next_tail_gen = next_gen
+            .checked_add(1)
+            .ok_or(StoreError::Corrupt("input tail_gen overflow"))?;
+        next_manifest.tail_first_fk = new_tail_first_fk;
+        next_manifest.tail_raw_base_off = kept_base_off;
+        next_manifest.segments = kept_entries;
+        next_manifest.write_atomic(&cold_dir)?;
+        let next_cold = snap.cold.with_updated(next_manifest, kept_segs);
+        let next_tail = Arc::new(ColdTailFile::new(
+            new_tail_file,
+            next_gen,
+            self.dir.join("input.body"),
+            input_reclaimed_stub(),
+        ));
+        let old = self.state.swap(Arc::new(InputBodyState {
+            cold: next_cold,
+            tail: next_tail,
+            tail_first_fk: new_tail_first_fk,
+            tail_raw_base_off: kept_base_off,
+        }));
+        let n_win = new_count / LOC_WINDOW;
+        self.off
+            .set_logical_len(FILE_HEADER_LEN as u64 + n_win * OFF_SLOT)?;
+        self.loc
+            .set_logical_len(FILE_HEADER_LEN as u64 + new_count * LOC_SLOT)?;
+        {
+            let mut cps = self.checkpoints.write().unwrap_or_else(|e| e.into_inner());
+            cps.resize(n_win as usize, 0);
+        }
+        self.body_end.store(new_body_global, Ordering::Release);
+        self.count.store(new_count, Ordering::Release);
+        let _ = old.tail.arm_retire(None);
+        drop(old);
+        for (seg_id, p) in dropped {
+            snap.cold.evict_fd(seg_id);
+            let _ = std::fs::remove_file(&p);
+        }
+        Ok(true)
     }
 
     /// Largest count `<= count` whose inputs this body header still names.
