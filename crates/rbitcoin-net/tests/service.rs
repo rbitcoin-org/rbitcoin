@@ -2280,3 +2280,14 @@ async fn ban_added_during_dial_blocks_session_publication() {
     far_side.abort();
     gate.abort();
 }
+
+/// A recent dial is ten minutes. Adding the factors is seventy seconds.
+#[test]
+fn dial_attempt_recent_is_ten_minutes() {
+    use std::time::Duration;
+
+    assert_eq!(
+        rbitcoin_net::seeds::DIAL_ATTEMPT_RECENT,
+        Duration::from_secs(600)
+    );
+}
