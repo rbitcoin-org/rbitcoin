@@ -227,8 +227,13 @@ pub fn tail_for_index(tails: &[(u16, Vec<u8>)], idx: u16) -> Result<&[u8], Store
     }
 }
 
+/// Marker written in bytes `16..24` of a reclaimed gen-0 `txstat.body` stub so
+/// reopen refuses to treat a missing `txstat.cold` catalog as an empty legacy file.
+const TXSTAT_RECLAIMED_MARKER: &[u8; 8] = b"CLDRCLM1";
+
 fn txstat_bare_header() -> Vec<u8> {
     let mut hdr = encode_leading_header(TableKind::TxStat, TXSTAT_BODY_HEADER).to_vec();
+    hdr.extend_from_slice(TXSTAT_RECLAIMED_MARKER);
     hdr.resize(TXSTAT_BODY_HEADER as usize, 0);
     hdr
 }
@@ -450,7 +455,17 @@ impl TxStat {
                 .try_exists()
                 .map_err(|e| StoreError::io(&body_path, e))?
             {
-                TableFile::open(&body_path, TableKind::TxStat)?
+                let b = TableFile::open(&body_path, TableKind::TxStat)?;
+                if b.logical_len() >= TXSTAT_BODY_HEADER {
+                    let mut marker = [0u8; 8];
+                    b.read_at(FILE_HEADER_LEN as u64, &mut marker)?;
+                    if &marker == TXSTAT_RECLAIMED_MARKER {
+                        return Err(StoreError::Corrupt(
+                            "txstat.body was reclaimed into txstat.cold; catalog missing",
+                        ));
+                    }
+                }
+                b
             } else {
                 let b = TableFile::create(&body_path, TableKind::TxStat)?;
                 let pad = vec![0u8; (TXSTAT_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
@@ -577,57 +592,6 @@ impl TxStat {
         self.state.load().cold.cold_end()
     }
 
-    /// Cheap preflight check whether `compact_through` has work to publish
-    /// (a new cold segment or a tail swap), avoiding unnecessary Class A sync
-    /// barriers on below-threshold blocks or when halted at an unstamped cell.
-    pub fn would_compact(
-        &self,
-        target_fk: u64,
-        min_seg_raw_bytes: usize,
-        min_reclaim_bytes: u64,
-    ) -> Result<bool, StoreError> {
-        let snap = self.state.load();
-        let cur_cold_end = snap.cold.cold_end();
-        let cur_count = self.count();
-        let avail_end = target_fk.min(cur_count);
-        let had_segments = !snap.cold.manifest.segments.is_empty();
-        if avail_end > cur_cold_end {
-            let uncompacted = (avail_end - cur_cold_end).saturating_mul(TXSTAT_ENTRY_LEN);
-            if should_cut_segment(
-                had_segments,
-                false,
-                uncompacted,
-                min_seg_raw_bytes,
-                min_reclaim_bytes,
-            ) {
-                let first_off = snap.tail_offset(cur_cold_end + 1)?;
-                let mut cell = [0u8; 8];
-                snap.tail.file().read_at(first_off, &mut cell)?;
-                if cell != [0u8; 8] {
-                    return Ok(true);
-                }
-            }
-        }
-        if cur_cold_end > 0 {
-            let reclaim_bytes = cur_cold_end
-                .saturating_add(1)
-                .saturating_sub(snap.tail_first_fk)
-                .saturating_mul(TXSTAT_ENTRY_LEN);
-            let remaining = cur_count
-                .saturating_sub(cur_cold_end)
-                .saturating_mul(TXSTAT_ENTRY_LEN);
-            if should_reclaim_tail(
-                snap.tail.tail_gen(),
-                reclaim_bytes,
-                remaining,
-                min_reclaim_bytes,
-            ) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Compact buried `txstat.body` cells through `opts.target_fk` into 64 KiB
     /// zstd cold segments and reclaim the raw tail once enough bytes are buried.
     pub fn compact_through(
@@ -726,6 +690,9 @@ impl TxStat {
                 row_at += take;
             }
 
+            if let Some(f) = opts.before_first_write {
+                f()?;
+            }
             ensure_manifest_initialized(&cold_dir, &snap.cold.manifest)?;
             let seg_id = snap.cold.manifest.next_seg_id;
             let seg = Arc::new(ColdSegment::write_frames(
@@ -878,6 +845,9 @@ impl TxStat {
                     .saturating_add(1)
                     .saturating_sub(snap.tail_first_fk))
                     * TXSTAT_ENTRY_LEN;
+            if let Some(f) = opts.before_first_write {
+                f()?;
+            }
 
             let Some(tmp) = stage_tail_copy(
                 &tmp_path,

@@ -661,6 +661,15 @@ fn cold_dir_has_payload_fails_closed_on_corrupt_missing_manifest_and_tails() {
     let file_path = dir.path().join("not_a_dir");
     std::fs::write(&file_path, b"x").expect("write file");
     assert!(cold_dir_has_payload(&file_path, TableKind::Input));
+
+    // Dangling symlink must fail closed (true) so missing-meta recovery cannot wipe.
+    #[cfg(unix)]
+    {
+        let dangling = dir.path().join("dangling.cold");
+        std::os::unix::fs::symlink(dir.path().join("missing-volume"), &dangling)
+            .expect("create dangling symlink");
+        assert!(cold_dir_has_payload(&dangling, TableKind::Input));
+    }
 }
 
 #[cfg(all(unix, debug_assertions))]

@@ -156,50 +156,6 @@ impl Input {
         self.state.load().cold.cold_end()
     }
 
-    /// Cheap preflight check whether `compact_through` has work to publish
-    /// (a new cold segment or a tail swap), avoiding unnecessary Class A sync
-    /// barriers on below-threshold blocks.
-    pub fn would_compact(
-        &self,
-        target_fk: u64,
-        min_seg_raw_bytes: usize,
-        min_reclaim_bytes: u64,
-    ) -> Result<bool, StoreError> {
-        let snap = self.state.load();
-        let cur_cold_end = snap.cold.cold_end();
-        let avail_end = target_fk.min(self.count());
-        let had_segments = !snap.cold.manifest.segments.is_empty();
-        if avail_end > cur_cold_end {
-            let uncompacted = self
-                .body_end_for_count(avail_end)?
-                .saturating_sub(self.body_end_for_count(cur_cold_end)?);
-            if should_cut_segment(
-                had_segments,
-                false,
-                uncompacted,
-                min_seg_raw_bytes,
-                min_reclaim_bytes,
-            ) {
-                return Ok(true);
-            }
-        }
-        if cur_cold_end > 0 {
-            let new_raw_base_off = self.body_end_for_count(cur_cold_end)?;
-            let reclaim_bytes = new_raw_base_off.saturating_sub(snap.tail_raw_base_off);
-            let snap_global_end = self.body_end.load(Ordering::Acquire);
-            let remaining = snap_global_end.saturating_sub(new_raw_base_off);
-            if should_reclaim_tail(
-                snap.tail.tail_gen(),
-                reclaim_bytes,
-                remaining,
-                min_reclaim_bytes,
-            ) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     #[cfg(debug_assertions)]
     pub fn pending_sync(&self) -> bool {
         if self.loc.pending_sync() {
@@ -288,6 +244,13 @@ impl Input {
         let Some(count) = checkpoint_prefix(kept, off.data_len(), OFF_SLOT) else {
             return Err(StoreError::Corrupt("invariant: input.off size"));
         };
+        if keep_through.is_some() {
+            if count < kept {
+                return Err(StoreError::Corrupt(
+                    "invariant: input.off shorter than durable prefix",
+                ));
+            }
+        }
         let n_win = count / LOC_WINDOW;
         let body_len = body.logical_len();
         // `TableFile::open` already lifts a logical length below the header.
@@ -358,8 +321,11 @@ impl Input {
         }
         if tail_gen > 0 {
             if durable < count {
-                let gen0_populated =
-                    std::fs::metadata(&body_path).is_ok_and(|m| m.len() > FILE_HEADER_LEN as u64);
+                let gen0_populated = match std::fs::metadata(&body_path) {
+                    Ok(m) => m.len() > FILE_HEADER_LEN as u64,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(StoreError::io(&body_path, e)),
+                };
                 if gen0_populated {
                     return Err(StoreError::Corrupt(
                         "invariant: input replacement tail shorter than locator",
@@ -670,6 +636,9 @@ impl Input {
                 frames.push((frame_first_fk, encode_input_frame(frame_first_fk, &refs)?));
             }
 
+            if let Some(f) = opts.before_first_write {
+                f()?;
+            }
             ensure_manifest_initialized(&cold_dir, &snap.cold.manifest)?;
             let seg_id = snap.cold.manifest.next_seg_id;
             let seg = Arc::new(ColdSegment::write_frames(
@@ -773,6 +742,9 @@ impl Input {
         let final_path = cold_dir.join(tail_file_name(next_gen));
         let src_start = snap.tail_file_off(new_raw_base_off)?;
         let src_end = snap.tail_file_off(snap_global_end)?;
+        if let Some(f) = opts.before_first_write {
+            f()?;
+        }
 
         let Some(tmp) = stage_tail_copy(
             &tmp_path,

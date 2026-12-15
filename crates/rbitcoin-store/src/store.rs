@@ -1006,22 +1006,14 @@ impl Store {
         if eligible_fk == 0 {
             return Ok(report);
         }
-        let txstat_work =
-            self.txs
-                .txstat
-                .would_compact(eligible_fk, min_seg_raw_bytes, min_reclaim_bytes)?;
-        let input_work =
-            self.txs
-                .input
-                .would_compact(eligible_fk, min_seg_raw_bytes, min_reclaim_bytes)?;
-        if !txstat_work {
-            if !input_work {
-                report.txstat.cold_end = self.txs.txstat.cold_end();
-                report.input.cold_end = self.txs.input.cold_end();
-                return Ok(report);
+        let synced = std::sync::atomic::AtomicBool::new(false);
+        let ensure_synced = || -> Result<(), StoreError> {
+            if !synced.load(std::sync::atomic::Ordering::Acquire) {
+                self.txs.sync_class_a_named(eligible_fk)?;
+                synced.store(true, std::sync::atomic::Ordering::Release);
             }
-        }
-        self.txs.sync_class_a_named(eligible_fk)?;
+            Ok(())
+        };
         let invalidator = self.datadir_bytes_invalidator();
         let txstat_res = self
             .txs
@@ -1032,6 +1024,7 @@ impl Store {
                 max_seg_raw_bytes: crate::cold_seg::COLD_SEG_TARGET_RAW_BYTES,
                 stop,
                 on_reclaim: Some(std::sync::Arc::clone(&invalidator)),
+                before_first_write: Some(&ensure_synced),
             });
         let txstat_rep = match txstat_res {
             Ok(r) => r,
@@ -1058,6 +1051,7 @@ impl Store {
                 max_seg_raw_bytes: crate::cold_seg::COLD_SEG_TARGET_RAW_BYTES,
                 stop,
                 on_reclaim: Some(invalidator),
+                before_first_write: Some(&ensure_synced),
             });
         let input_rep = match input_res {
             Ok(r) => r,

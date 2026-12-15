@@ -1471,9 +1471,13 @@ fn is_sweepable_cold_entry(name: &str) -> bool {
 /// error, unreadable/corrupt manifest, non-empty catalog, `tail_gen > 0`, or
 /// committed segment/tail file returns `true`.
 pub fn cold_dir_has_payload(cold_dir: &Path, expected_kind: TableKind) -> bool {
+    match std::fs::symlink_metadata(cold_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(_) => {}
+    }
     let rd = match std::fs::read_dir(cold_dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
         Err(_) => return true,
     };
     let mut saw_manifest = false;
@@ -1612,6 +1616,10 @@ pub struct StemCompactOpts<'a> {
     pub max_seg_raw_bytes: usize,
     pub stop: &'a AtomicBool,
     pub on_reclaim: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional hook invoked right before the first cold segment write or tail
+    /// swap in a compaction pass (used by [`crate::Store`] to defer the Class A
+    /// sync barrier until a publishable candidate actually exists).
+    pub before_first_write: Option<&'a (dyn Fn() -> Result<(), StoreError> + Sync)>,
 }
 
 /// Owns an active raw tail [`TableFile`] and retires it safely on drop after
@@ -1707,7 +1715,12 @@ pub fn reclaim_gen0_if_needed(
         }
         Err(e) => return Err(StoreError::io(gen0_path, e)),
     };
-    if meta.len() > bare_header.len() as u64 {
+    let needs_rewrite = if meta.len() != bare_header.len() as u64 {
+        true
+    } else {
+        std::fs::read(gen0_path).map_err(|e| StoreError::io(gen0_path, e))? != bare_header
+    };
+    if needs_rewrite {
         write_synced_tmp_rename(gen0_path, bare_header)?;
     }
     Ok(())

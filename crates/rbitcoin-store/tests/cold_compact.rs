@@ -253,6 +253,7 @@ fn txstat_cold_compaction_reclaims_disk_reopens_and_guards_unstamped() {
                 max_seg_raw_bytes: 128 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -838,6 +839,7 @@ fn txstat_overlapping_lazy_stamp_not_lost_on_tail_swap() {
                     max_seg_raw_bytes: 64 * 1024,
                     stop: &stop,
                     on_reclaim: None,
+                    before_first_write: None,
                 },
                 noop_quiescent,
             )
@@ -856,6 +858,7 @@ fn txstat_overlapping_lazy_stamp_not_lost_on_tail_swap() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1038,11 +1041,28 @@ fn split_cold_datadir_compacts_reopens_and_blocks_missing_meta_wipe() {
         let _ = std::fs::remove_file(cold_dir.path().join(name));
     }
     // open_or_create_layout must see cold_dir/input.cold payload, refuse to wipe, and leave it intact!
-    assert!(Store::open_or_create_layout(layout).is_err());
+    assert!(Store::open_or_create_layout(layout.clone()).is_err());
     assert!(
         cold_dir.path().join("input.cold/manifest").is_file(),
         "split input.cold must never be wiped when meta is missing"
     );
+
+    // Replacing cold_dir/input.cold with a dangling symlink (e.g. unmounted volume)
+    // must ALSO refuse to wipe any remaining split-store children!
+    #[cfg(unix)]
+    {
+        let input_cold = cold_dir.path().join("input.cold");
+        let keep_marker = hot_dir.path().join("sentinel.keep");
+        std::fs::write(&keep_marker, b"keep").expect("sentinel");
+        std::fs::remove_dir_all(&input_cold).expect("rm input.cold");
+        std::os::unix::fs::symlink(cold_dir.path().join("unmounted-vol"), &input_cold)
+            .expect("dangling input.cold symlink");
+        assert!(Store::open_or_create_layout(layout).is_err());
+        assert!(
+            keep_marker.is_file(),
+            "dangling cold catalog symlink must not wipe store"
+        );
+    }
 }
 
 #[test]
@@ -1080,6 +1100,7 @@ fn input_truncate_below_cold_end_and_partial_input_cold_refusal() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1168,6 +1189,7 @@ fn txstat_write_block_rows_overflow_across_cold_and_straddling_blocks() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1315,8 +1337,9 @@ fn reopen_reclaims_leftover_populated_gen0_body_when_tail_gen_gt_0() {
 fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
     let dir = TempDir::new().expect("tempdir");
     let inp = Input::create(dir.path()).expect("create input");
-    let mut rows = Vec::with_capacity(1_000);
-    for i in 1..=1_000u64 {
+    // 1,500 rows (> LOC_WINDOW = 1,024) so input.off carries a populated checkpoint!
+    let mut rows = Vec::with_capacity(1_500);
+    for i in 1..=1_500u64 {
         rows.push(if i == 1 {
             vec![InputEdge::coinbase()]
         } else {
@@ -1332,12 +1355,13 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
     let rep = inp
         .compact_through(
             StemCompactOpts {
-                target_fk: 800,
+                target_fk: 1_200,
                 min_reclaim_bytes: 0,
                 min_seg_raw_bytes: 0,
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1347,11 +1371,15 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
 
     let loc_path = dir.path().join("input.loc");
     let off_path = dir.path().join("input.off");
-    let loc_len_before = std::fs::metadata(&loc_path).expect("loc meta").len();
-    let off_len_before = std::fs::metadata(&off_path).expect("off meta").len();
+    let loc_bytes_before = std::fs::read(&loc_path).expect("read loc");
+    let off_bytes_before = std::fs::read(&off_path).expect("read off");
+    assert!(
+        off_bytes_before.len() > FILE_HEADER_LEN,
+        "expected populated checkpoint in input.off"
+    );
 
     // Case 1 (works on all platforms including root): replace input.cold with a regular file
-    // so `manifest.try_exists()` fails with ENOTDIR instead of silently returning false.
+    // so `read_dir` fails with ENOTDIR instead of silently falling back to empty.
     let cold_dir = dir.path().join("input.cold");
     let cold_bak = dir.path().join("input.cold.bak");
     std::fs::rename(&cold_dir, &cold_bak).expect("stash input.cold");
@@ -1360,21 +1388,12 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
         panic!("ENOTDIR must fail open");
     };
     assert!(matches!(err, StoreError::Io { .. }), "got {err:?}");
-    assert_eq!(
-        std::fs::metadata(&loc_path).expect("loc meta").len(),
-        loc_len_before,
-        "failed cold lookup must never truncate input.loc"
-    );
-    assert_eq!(
-        std::fs::metadata(&off_path).expect("off meta").len(),
-        off_len_before,
-        "failed cold lookup must never truncate input.off"
-    );
+    assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_bytes_before);
+    assert_eq!(std::fs::read(&off_path).expect("off"), off_bytes_before);
     std::fs::remove_file(&cold_dir).expect("rm planted file");
     std::fs::rename(&cold_bak, &cold_dir).expect("restore input.cold");
 
-    // Case 2 (Unix): dangling symlink at input.cold must fail open instead of
-    // silently returning false and truncating input.loc.
+    // Case 2 (Unix): dangling symlink at input.cold must fail open instead of truncating.
     #[cfg(unix)]
     {
         std::fs::rename(&cold_dir, &cold_bak).expect("stash input.cold for symlink");
@@ -1383,40 +1402,20 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
         let sym_res = Input::open_through(dir.path(), None);
         std::fs::remove_file(&cold_dir).expect("rm dangling symlink");
         std::fs::rename(&cold_bak, &cold_dir).expect("restore input.cold");
-        assert!(
-            matches!(sym_res, Err(StoreError::Io { .. })),
-            "dangling symlink at input.cold must fail open"
-        );
-        assert_eq!(
-            std::fs::metadata(&loc_path).expect("loc meta").len(),
-            loc_len_before
-        );
-        assert_eq!(
-            std::fs::metadata(&off_path).expect("off meta").len(),
-            off_len_before
-        );
+        assert!(matches!(sym_res, Err(StoreError::Io { .. })));
+        assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_bytes_before);
+        assert_eq!(std::fs::read(&off_path).expect("off"), off_bytes_before);
     }
 
     // Case 3 (absent cold dir with durable named prefix): moving input.cold aside
-    // leaves bare gen-0 input.body; open_through(Some(1_000)) must refuse without
-    // truncating input.loc or input.off, and restoring input.cold reopens cleanly.
+    // leaves bare gen-0 input.body; open_through(Some(1_500)) must refuse without
+    // modifying persisted header lengths or bytes in input.loc / input.off.
     std::fs::rename(&cold_dir, &cold_bak).expect("move input.cold aside");
-    let absent_res = Input::open_through(dir.path(), Some(1_000));
+    let absent_res = Input::open_through(dir.path(), Some(1_500));
     std::fs::rename(&cold_bak, &cold_dir).expect("restore moved input.cold");
-    assert!(
-        matches!(absent_res, Err(StoreError::Corrupt(_))),
-        "absent input.cold with durable named prefix must refuse"
-    );
-    assert_eq!(
-        std::fs::metadata(&loc_path).expect("loc meta").len(),
-        loc_len_before,
-        "absent input.cold must not truncate input.loc"
-    );
-    assert_eq!(
-        std::fs::metadata(&off_path).expect("off meta").len(),
-        off_len_before,
-        "absent input.cold must not truncate input.off"
-    );
+    assert!(matches!(absent_res, Err(StoreError::Corrupt(_))));
+    assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_bytes_before);
+    assert_eq!(std::fs::read(&off_path).expect("off"), off_bytes_before);
 
     // Case 4 (Unix non-root): chmod 0o000 on input.cold yields EACCES on lookup.
     #[cfg(unix)]
@@ -1427,27 +1426,18 @@ fn inaccessible_cold_dir_fails_open_and_preserves_input_loc_lengths() {
         let perm_res = Input::open_through(dir.path(), None);
         std::fs::set_permissions(&cold_dir, std::fs::Permissions::from_mode(0o755))
             .expect("restore 755");
-        assert!(
-            matches!(perm_res, Err(StoreError::Io { .. })),
-            "EACCES on input.cold must fail open"
-        );
-        assert_eq!(
-            std::fs::metadata(&loc_path).expect("loc meta").len(),
-            loc_len_before
-        );
-        assert_eq!(
-            std::fs::metadata(&off_path).expect("off meta").len(),
-            off_len_before
-        );
+        assert!(matches!(perm_res, Err(StoreError::Io { .. })));
+        assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_bytes_before);
+        assert_eq!(std::fs::read(&off_path).expect("off"), off_bytes_before);
     }
 
-    // Restored store opens cleanly with all 1,000 rows intact.
-    let reopened = Input::open_through(dir.path(), None).expect("reopen restored input");
-    assert_eq!(reopened.count(), 1_000);
+    // Restored store opens cleanly with all 1,500 rows intact.
+    let reopened = Input::open_through(dir.path(), Some(1_500)).expect("reopen restored input");
+    assert_eq!(reopened.count(), 1_500);
     assert_eq!(reopened.edges(Fk(1)).expect("fk 1"), Some(rows[0].clone()));
     assert_eq!(
-        reopened.edges(Fk(1_000)).expect("fk 1000"),
-        Some(rows[999].clone())
+        reopened.edges(Fk(1_500)).expect("fk 1500"),
+        Some(rows[1_499].clone())
     );
 }
 
@@ -1541,6 +1531,7 @@ fn reopen_syncs_manifest_dir_and_validates_tail_before_reclaiming_gen0() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1554,6 +1545,7 @@ fn reopen_syncs_manifest_dir_and_validates_tail_before_reclaiming_gen0() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1667,6 +1659,7 @@ fn txstat_deterministic_concurrent_stamp_during_segment_and_tail_swap() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             |commit| {
                 quiescent_calls += 1;
@@ -1817,6 +1810,7 @@ fn txstat_sparse_unstamped_gap_respects_min_seg_raw_bytes() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1840,6 +1834,7 @@ fn txstat_sparse_unstamped_gap_respects_min_seg_raw_bytes() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1860,6 +1855,7 @@ fn txstat_sparse_unstamped_gap_respects_min_seg_raw_bytes() {
                 max_seg_raw_bytes: 64 * 1024,
                 stop: &stop,
                 on_reclaim: None,
+                before_first_write: None,
             },
             noop_quiescent,
         )
@@ -1870,4 +1866,239 @@ fn txstat_sparse_unstamped_gap_respects_min_seg_raw_bytes() {
     );
     assert!(rep3.stopped_at_unstamped);
     assert_eq!(ts.cold_end(), 2);
+}
+
+#[test]
+fn short_input_off_checkpoint_refuses_without_destroying_cold_segments() {
+    let dir = TempDir::new().expect("tempdir");
+    let inp = Input::create(dir.path()).expect("create input");
+    let mut rows = Vec::with_capacity(2_000);
+    for i in 1..=2_000u64 {
+        rows.push(if i == 1 {
+            vec![InputEdge::coinbase()]
+        } else {
+            vec![InputEdge {
+                parent: Fk(i - 1),
+                vout: 0,
+            }]
+        });
+    }
+    inp.append(&rows).expect("append 2000");
+    inp.flush().expect("flush");
+    let stop = AtomicBool::new(false);
+    let rep = inp
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 1_500,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+                before_first_write: None,
+            },
+            noop_quiescent,
+        )
+        .expect("compact 1500");
+    assert_eq!(rep.cold_end, 1_500);
+    assert!(rep.tail_swapped);
+    drop(inp);
+
+    // Pad gen-0 body to verify open refuses BEFORE reclaiming gen-0 as well.
+    let gen0_path = dir.path().join("input.body");
+    let mut gen0_bytes = std::fs::read(&gen0_path).expect("read gen0");
+    gen0_bytes.resize(4096, 0x77);
+    std::fs::write(&gen0_path, &gen0_bytes).expect("pad gen0");
+
+    let loc_path = dir.path().join("input.loc");
+    let off_path = dir.path().join("input.off");
+    let manifest_path = dir.path().join("input.cold/manifest");
+    let seg_path = dir.path().join("input.cold/seg.000001.zst");
+    let loc_before = std::fs::read(&loc_path).expect("read loc");
+    let off_orig = std::fs::read(&off_path).expect("read off");
+    let manifest_before = std::fs::read(&manifest_path).expect("read manifest");
+    let seg_before = std::fs::read(&seg_path).expect("read seg");
+
+    // Truncate input.off to its 16-byte bare header (zero checkpoints -> checkpoint_prefix = 1,023).
+    std::fs::write(
+        &off_path,
+        rbitcoin_store::file::encode_leading_header(
+            rbitcoin_primitives::TableKind::ArrayLink,
+            FILE_HEADER_LEN as u64,
+        ),
+    )
+    .expect("truncate input.off");
+
+    let res = Input::open_through(dir.path(), Some(2_000));
+    assert!(
+        matches!(res, Err(StoreError::Corrupt(_))),
+        "short input.off below durable prefix must refuse"
+    );
+    // Manifest, committed segments, gen-0 body, and input.loc must all remain bit-for-bit untouched.
+    assert_eq!(
+        std::fs::read(&manifest_path).expect("manifest"),
+        manifest_before
+    );
+    assert_eq!(std::fs::read(&seg_path).expect("seg"), seg_before);
+    assert_eq!(std::fs::read(&gen0_path).expect("gen0"), gen0_bytes);
+    assert_eq!(std::fs::read(&loc_path).expect("loc"), loc_before);
+
+    // Restoring input.off allows clean reopen with all 2,000 rows intact.
+    std::fs::write(&off_path, &off_orig).expect("restore input.off");
+    let reopened = Input::open_through(dir.path(), Some(2_000)).expect("reopen restored");
+    assert_eq!(reopened.count(), 2_000);
+    assert_eq!(reopened.cold_end(), 1_500);
+    assert_eq!(
+        reopened.edges(Fk(1_500)).expect("fk 1500"),
+        Some(rows[1_499].clone())
+    );
+}
+
+#[test]
+fn missing_txstat_cold_refuses_reclaimed_gen0_stub_instead_of_zero_extending() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open_or_create_tiny(dir.path()).expect("create");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    let mut truth = Vec::new();
+    for h in 0..16u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 80, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+        truth.extend(blk.rows);
+    }
+    store.flush_class_c_tip().expect("flush");
+    let stop = AtomicBool::new(false);
+    let rep = store.compact_cold_stems(6, 0, &stop).expect("compact");
+    assert!(rep.txstat.tail_swapped);
+    drop(store);
+
+    // Move txstat.cold aside: reclaimed gen-0 txstat.body carries CLDRCLM1 marker,
+    // so both TxStat::open and Store::open_tiny MUST refuse instead of zero-extending!
+    let ts_cold = dir.path().join("txstat.cold");
+    let ts_cold_bak = dir.path().join("txstat.cold.bak");
+    std::fs::rename(&ts_cold, &ts_cold_bak).expect("move txstat.cold aside");
+    assert!(matches!(
+        TxStat::open(dir.path()),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert!(matches!(
+        Store::open_tiny(dir.path()),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    // Restoring txstat.cold recovers every stamped row cleanly.
+    std::fs::rename(&ts_cold_bak, &ts_cold).expect("restore txstat.cold");
+    let reopened = Store::open_tiny(dir.path()).expect("reopen restored");
+    assert_eq!(reopened.txs.txstat.cold_end(), 800);
+    assert_eq!(
+        reopened.txstat_row(Fk(100)).expect("row 100"),
+        Some(truth[99].2)
+    );
+    drop(reopened);
+
+    // Legitimate empty legacy txstat.body (all-zero header pad 16..32, no txstat.cold)
+    // still opens and zero-extends cleanly.
+    let leg_dir = TempDir::new().expect("legacy tempdir");
+    let leg_store = Store::open_or_create_tiny(leg_dir.path()).expect("create legacy");
+    let mut prev2 = Fk::NULL;
+    let mut hash2 = [0u8; 32];
+    let mut mark2 = 0u64;
+    for h in 0..3u32 {
+        let blk = append_test_block(&leg_store, h, prev2, hash2, 20, &mut mark2);
+        prev2 = blk.hfk;
+        hash2 = blk.hash;
+    }
+    leg_store.flush_class_c_tip().expect("flush legacy");
+    drop(leg_store);
+    let mut bare_legacy = rbitcoin_store::file::encode_leading_header(
+        rbitcoin_primitives::TableKind::TxStat,
+        TXSTAT_BODY_HEADER,
+    )
+    .to_vec();
+    bare_legacy.resize(TXSTAT_BODY_HEADER as usize, 0);
+    std::fs::write(leg_dir.path().join("txstat.body"), &bare_legacy).expect("write legacy bare");
+    let leg_reopened = Store::open_tiny(leg_dir.path()).expect("legacy empty txstat extends");
+    assert_eq!(leg_reopened.txs.txstat.count(), 60);
+}
+
+#[test]
+fn store_sparse_txstat_gap_issues_zero_class_a_sync_barriers() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Store::open_or_create_tiny(dir.path()).expect("create");
+    let mut prev = Fk::NULL;
+    let mut prev_hash = [0u8; 32];
+    let mut mark = 0u64;
+    // Append 10 blocks (100 txs/block = 1,000 creates), then pre-compact input
+    // completely while resetting txstat to 1 stamped row + 999 unstamped rows.
+    for h in 0..10u32 {
+        let blk = append_test_block(&store, h, prev, prev_hash, 100, &mut mark);
+        prev = blk.hfk;
+        prev_hash = blk.hash;
+    }
+    store.flush_class_c_tip().expect("flush");
+    let stop = AtomicBool::new(false);
+    // Compact input all the way through 1,000 so input has zero remaining work.
+    store
+        .compact_cold_stems_through(1_000, 0, 0, &stop)
+        .expect("initial compact");
+    drop(store);
+
+    // Replace txstat with 1 compacted segment (row 1) + 1 newly stamped row (row 2)
+    // followed by 998 unstamped rows (999 * 8 = 7,992 B > 4 KiB min_seg_raw_bytes,
+    // while contiguous stamped prefix is only 8 B!).
+    std::fs::remove_dir_all(dir.path().join("txstat.cold")).expect("rm txstat.cold");
+    for name in ["txstat.body", "txstat.ovf", "txstat.blk"] {
+        std::fs::remove_file(dir.path().join(name)).expect("rm txstat file");
+    }
+    let fresh_ts = TxStat::create(dir.path()).expect("recreate txstat");
+    let row = TxStatRow {
+        fee_sat: 500,
+        base: 180,
+        wit_extra: 40,
+    };
+    fresh_ts.append_batch(0, &[row]).expect("append row 1");
+    fresh_ts.extend_or_truncate_to(1_000).expect("extend 1000");
+    fresh_ts.flush().expect("flush");
+    fresh_ts
+        .compact_through(
+            StemCompactOpts {
+                target_fk: 1,
+                min_reclaim_bytes: 0,
+                min_seg_raw_bytes: 0,
+                max_seg_raw_bytes: 64 * 1024,
+                stop: &stop,
+                on_reclaim: None,
+                before_first_write: None,
+            },
+            noop_quiescent,
+        )
+        .expect("seed txstat seg 1");
+    fresh_ts.write_row(Fk(2), &row).expect("stamp row 2");
+    drop(fresh_ts);
+
+    let store = Store::open_tiny(dir.path()).expect("reopen store");
+    // Input is already compacted through 1,000; txstat has had_segments_at_start == true,
+    // 7,992 B eligible (> 4 KiB), and only 8 B contiguous stamped ahead of the gap.
+    let watched = vec![
+        dir.path().join("txout.body"),
+        dir.path().join("txstat.body"),
+        dir.path().join("input.body"),
+    ];
+    #[cfg(debug_assertions)]
+    rbitcoin_store::file::arm_sync_barrier_trace(&watched);
+    let rep = store
+        .compact_cold_stems_through(1_000, DEFAULT_MIN_TAIL_RECLAIM_BYTES, 4 * 1024, &stop)
+        .expect("sparse store pass");
+    #[cfg(debug_assertions)]
+    assert!(
+        rbitcoin_store::file::take_sync_barrier_trace().is_empty(),
+        "sparse txstat gap with no input work must not trigger a Class A sync barrier"
+    );
+    assert_eq!(rep.txstat.segments_written, 0);
+    assert!(rep.txstat.stopped_at_unstamped);
+    assert_eq!(rep.txstat.cold_end, 1);
+    assert_eq!(rep.input.segments_written, 0);
+    let _ = watched;
 }
