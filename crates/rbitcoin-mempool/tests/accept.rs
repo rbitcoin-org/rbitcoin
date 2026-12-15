@@ -4619,7 +4619,7 @@ fn admit_takes_the_lowest_free_slot_without_rescanning() {
     let mined = spends[30].compute_txid();
     let (n, _) = mp.remove_block_txids(&[mined], &[]).unwrap();
     assert_eq!(n, 1);
-    let evicted = mp.evict_worst_chunk_once(None);
+    let evicted = mp.evict_worst_chunk_once();
     assert_eq!(evicted, vec![spends[12].compute_txid()]);
 
     let mut taken = Vec::new();

@@ -8254,12 +8254,12 @@ impl MempoolHub {
         SubmitPackage { rows, reason }
     }
 
-    /// Core `LimitMempoolSize` after a package: no member is protected.
+    /// Core `LimitMempoolSize` after a package.
     #[doc(hidden)]
     pub fn trim_over_budget(&self) {
         let gone = {
             let mut g = self.lock_write();
-            g.evict_to_budget(None).unwrap_or_default()
+            g.evict_to_budget().unwrap_or_default()
         };
         self.unindex_evicted(&gone);
     }
