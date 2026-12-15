@@ -100,3 +100,16 @@ fn display_and_source_surface() {
         "a mutated rule is mutated even when the message is not"
     );
 }
+
+/// Benchmarking is `198.18.0.0/15`. `198.0.0.1` matches only the first octet.
+#[test]
+fn benchmarking_is_198_18_slash_15() {
+    use std::net::Ipv4Addr;
+
+    use rbitcoin_net::netaddr::ipv4_benchmarking;
+
+    assert!(ipv4_benchmarking(Ipv4Addr::new(198, 18, 0, 1)));
+    assert!(ipv4_benchmarking(Ipv4Addr::new(198, 19, 255, 255)));
+    assert!(!ipv4_benchmarking(Ipv4Addr::new(198, 0, 0, 1)));
+    assert!(!ipv4_benchmarking(Ipv4Addr::new(198, 20, 0, 1)));
+}
