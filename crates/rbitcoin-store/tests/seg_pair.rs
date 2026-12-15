@@ -26,3 +26,22 @@ fn seg_dirs_open_accumulates_first_slot() {
     assert_eq!(segs[0].n_slots, 2);
     assert_eq!(segs[1].first_slot, 2);
 }
+
+/// Witness bytes are present only when `wit_extra` is not zero.
+#[test]
+fn txstat_row_has_witness_only_when_wit_extra_is_set() {
+    use rbitcoin_store::txstat::TxStatRow;
+
+    let bare = TxStatRow {
+        fee_sat: 1,
+        base: 100,
+        wit_extra: 0,
+    };
+    let wit = TxStatRow {
+        fee_sat: 1,
+        base: 100,
+        wit_extra: 1,
+    };
+    assert!(!bare.has_witness());
+    assert!(wit.has_witness());
+}
