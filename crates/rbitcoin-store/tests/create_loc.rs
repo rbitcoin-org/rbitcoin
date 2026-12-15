@@ -742,3 +742,19 @@ fn create_loc_stage_rejects_a_txout_gap() {
         .unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
 }
+
+/// A short undo buffer is refused. A longer comparison writes past it.
+#[test]
+fn encode_undo_refuses_a_short_buffer() {
+    use rbitcoin_store::scripthash::unlink::{encode_undo, UndoRec};
+    let rec = UndoRec {
+        target: 0,
+        image: 0,
+        word: None,
+    };
+    let mut short = [0u8; 4];
+    match encode_undo(&mut short, &rec) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("undo record short"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
