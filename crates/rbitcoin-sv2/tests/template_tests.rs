@@ -1426,3 +1426,9 @@ async fn template_target_follows_a_regtest_retarget() {
 
     tp.shutdown().await;
 }
+
+/// The stale-grace cap is one day. Adding either factor is not that day.
+#[test]
+fn max_stale_grace_is_one_day() {
+    assert_eq!(rbitcoin_sv2::MAX_STALE_GRACE, Duration::from_secs(86_400));
+}
