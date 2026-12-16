@@ -4513,3 +4513,202 @@ fn maybe_compact_counts_slots_when_dead_bytes_are_under_live_bytes() {
         "dead slots caught up with live slots"
     );
 }
+
+#[test]
+fn rbf_uses_prioritised_conflict_modified_fees() {
+    let (ops, utxos) = chain_coins(&[
+        500_000, 500_000, 500_000, 500_000, 500_000, 500_000, 500_000, 500_000, 500_000, 500_000,
+    ]);
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let mut deltas: HashMap<Txid, i64> = HashMap::new();
+    let opts = || PrepareOpts {
+        fee_delta: 0,
+        report_orphans: false,
+        min_relay: None,
+        waive: false,
+        sibling_eviction: SiblingEviction::On,
+        tested: None,
+    };
+    let admit_with = |mp: &mut ActiveMempool,
+                      tx: &Transaction,
+                      incoming: IncomingDelta,
+                      deltas: &HashMap<Txid, i64>|
+     -> Result<AcceptResult, AcceptError> {
+        let prep = mp.prepare_admit_with_deltas(tx, &utxos, TIP_OK, opts(), incoming, deltas)?;
+        mp.commit_after_script_with_deltas(Arc::new(tx.clone()), prep, deltas)
+    };
+
+    // 1. Positive fee delta on the live conflict blocks a higher base-fee replacement.
+    let a_pos = spend_tx(ops[0], 499_000);
+    mp.accept_tx(&a_pos, &utxos, TIP_OK).unwrap();
+    deltas.insert(a_pos.compute_txid(), 1_000_000);
+    let b_pos = spend_tx(ops[0], 495_000);
+    let err = admit_with(&mut mp, &b_pos, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "got {err}");
+    assert!(mp.graph.contains(&a_pos.compute_txid()));
+
+    // 2. Negative fee delta lowers the conflict's modified fee and allows replacement.
+    let a_neg = spend_tx(ops[1], 400_000);
+    mp.accept_tx(&a_neg, &utxos, TIP_OK).unwrap();
+    deltas.insert(a_neg.compute_txid(), -99_000);
+    let b_neg = spend_tx(ops[1], 495_000);
+    let r = admit_with(&mut mp, &b_neg, IncomingDelta::FromSnapshot, &deltas).unwrap();
+    assert!(r.replaced.contains(&a_neg.compute_txid()));
+    assert!(!mp.graph.contains(&a_neg.compute_txid()));
+
+    // 3. Descendant positive delta adds to the full conflict set modified fee
+    // (direct conflict alone is not enough to win via pure RBFR).
+    let parent = ver_tx(&[ops[2]], 2, vec![pay(490_000)]);
+    let child = ver_tx(&[out_of(&parent, 0)], 2, vec![pay(489_000)]);
+    mp.accept_tx(&parent, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&child, &utxos, TIP_OK).unwrap();
+    deltas.insert(child.compute_txid(), 5_000);
+    let rep_desc = ver_tx(&[ops[2]], 2, vec![pay(488_000), return_pad(20)]);
+    let err = admit_with(&mut mp, &rep_desc, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "got {err}");
+
+    // 4. Negative modified fee below zero clamps to 0 instead of underflowing.
+    let a_clamp = spend_tx(ops[3], 499_000);
+    mp.accept_tx(&a_clamp, &utxos, TIP_OK).unwrap();
+    deltas.insert(a_clamp.compute_txid(), -50_000);
+    let b_clamp = spend_tx(ops[3], 499_500);
+    let r = admit_with(&mut mp, &b_clamp, IncomingDelta::FromSnapshot, &deltas).unwrap();
+    assert!(r.replaced.contains(&a_clamp.compute_txid()));
+
+    // 5. TRUC sibling eviction pays against the prioritised sibling's modified fee.
+    let truc_parent = ver_tx(&[ops[4]], 3, vec![pay(200_000), pay(200_000)]);
+    let truc_first = ver_tx(&[out_of(&truc_parent, 0)], 3, vec![pay(199_000)]);
+    mp.accept_tx(&truc_parent, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&truc_first, &utxos, TIP_OK).unwrap();
+    deltas.insert(truc_first.compute_txid(), 50_000);
+    let truc_second = ver_tx(&[out_of(&truc_parent, 1)], 3, vec![pay(195_000)]);
+    let err = admit_with(&mut mp, &truc_second, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::RbfInsufficientSibling),
+        "got {err}"
+    );
+
+    // 6. Incoming FromSnapshot reads the same snapshot for the incoming tx.
+    deltas.insert(b_pos.compute_txid(), 1_000_000);
+    let r = admit_with(&mut mp, &b_pos, IncomingDelta::FromSnapshot, &deltas).unwrap();
+    assert!(r.replaced.contains(&a_pos.compute_txid()));
+    assert_eq!(r.modified_fee_sat, 1_005_000);
+
+    // 7. i64::MAX / multi-tx sum above i64::MAX must not clamp conflict fees below incoming u64 modified fee.
+    let hi_a = spend_tx(ops[5], 490_000);
+    mp.accept_tx(&hi_a, &utxos, TIP_OK).unwrap();
+    deltas.insert(hi_a.compute_txid(), i64::MAX);
+    let hi_b = spend_tx(ops[5], 499_000);
+    deltas.insert(hi_b.compute_txid(), i64::MAX);
+    let err = admit_with(&mut mp, &hi_b, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "got {err}");
+
+    let hi_p = ver_tx(&[ops[6]], 2, vec![pay(490_000)]);
+    let hi_c = ver_tx(&[out_of(&hi_p, 0)], 2, vec![pay(480_000)]);
+    mp.accept_tx(&hi_p, &utxos, TIP_OK).unwrap();
+    mp.accept_tx(&hi_c, &utxos, TIP_OK).unwrap();
+    deltas.insert(hi_p.compute_txid(), 6_000_000_000_000_000_000);
+    deltas.insert(hi_c.compute_txid(), 6_000_000_000_000_000_000);
+    let hi_b2 = ver_tx(&[ops[6]], 2, vec![pay(499_000), return_pad(40)]);
+    deltas.insert(hi_b2.compute_txid(), i64::MAX);
+    let err = admit_with(&mut mp, &hi_b2, IncomingDelta::FromSnapshot, &deltas).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "got {err}");
+
+    assert_rbf_snapshot_consistency(&mut mp, &ops[7..10], &utxos);
+}
+
+fn assert_rbf_snapshot_consistency(
+    mp: &mut ActiveMempool,
+    ops: &[OutPoint],
+    utxos: &MapUtxoProvider,
+) {
+    let opts = || PrepareOpts {
+        fee_delta: 0,
+        report_orphans: false,
+        min_relay: None,
+        waive: false,
+        sibling_eviction: SiblingEviction::On,
+        tested: None,
+    };
+
+    // 8. Mixed-snapshot race: incoming boost withdrawn and conflict lowered between
+    // prepare and final check; final check uses the single t1 snapshot for both sides.
+    let race_b = spend_tx(ops[0], 499_000);
+    let mut deltas_t0 = HashMap::new();
+    deltas_t0.insert(race_b.compute_txid(), 20_000);
+    let prep_race = mp
+        .prepare_admit_with_deltas(
+            &race_b,
+            utxos,
+            TIP_OK,
+            opts(),
+            IncomingDelta::FromSnapshot,
+            &deltas_t0,
+        )
+        .unwrap();
+    let race_a = spend_tx(ops[0], 450_000);
+    mp.accept_tx(&race_a, utxos, TIP_OK).unwrap();
+    let mut deltas_t1 = HashMap::new();
+    deltas_t1.insert(race_a.compute_txid(), -40_000);
+    let eval_err = mp
+        .evaluate_after_script_with_deltas(&race_b, prep_race.clone(), &deltas_t1)
+        .unwrap_err();
+    assert!(
+        matches!(eval_err, AcceptError::RbfInsufficient),
+        "got {eval_err}"
+    );
+    let commit_err = mp
+        .commit_after_script_with_deltas(Arc::new(race_b), prep_race, &deltas_t1)
+        .unwrap_err();
+    assert!(
+        matches!(commit_err, AcceptError::RbfInsufficient),
+        "got {commit_err}"
+    );
+    assert!(mp.graph.contains(&race_a.compute_txid()));
+
+    // 9. IncomingDelta::Fixed(0) ignores incoming priority entries in deltas.
+    let fixed_a = spend_tx(ops[1], 490_000);
+    mp.accept_tx(&fixed_a, utxos, TIP_OK).unwrap();
+    let fixed_b = spend_tx(ops[1], 499_000);
+    let mut fixed_deltas = HashMap::new();
+    fixed_deltas.insert(fixed_b.compute_txid(), 1_000_000);
+    let prep_fixed = mp
+        .prepare_admit_with_deltas(
+            &fixed_b,
+            utxos,
+            TIP_OK,
+            opts(),
+            IncomingDelta::Fixed(0),
+            &fixed_deltas,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(prep_fixed, AcceptError::RbfInsufficient),
+        "got {prep_fixed}"
+    );
+    assert!(mp.graph.contains(&fixed_a.compute_txid()));
+
+    // 10. Withdrawing an incoming boost mid-script on a 0-fee non-RBF tx rejects on min relay fee.
+    let zero_fee = spend_tx(ops[2], 500_000);
+    let mut zero_t0 = HashMap::new();
+    zero_t0.insert(zero_fee.compute_txid(), 20_000);
+    let prep_zero = mp
+        .prepare_admit_with_deltas(
+            &zero_fee,
+            utxos,
+            TIP_OK,
+            opts(),
+            IncomingDelta::FromSnapshot,
+            &zero_t0,
+        )
+        .unwrap();
+    let empty_deltas = HashMap::new();
+    let err = mp
+        .commit_after_script_with_deltas(Arc::new(zero_fee), prep_zero, &empty_deltas)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("min relay fee")),
+        "got {err}"
+    );
+}

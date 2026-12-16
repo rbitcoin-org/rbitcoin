@@ -3285,6 +3285,65 @@ fn chain_ops_prioritise(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
         json!([]),
         "a zero delta mines again"
     );
+
+    // RBF conflict evaluation obeys prioritisetransaction, and mining clears the delta.
+    let c2 = cbs.take();
+    let v2 = generated_coinbase_value(ctx, c2);
+    let (hex_a, tx_a) = spend_generated_coinbase(ctx, c2, v2 - 1_000, true_spk());
+    let tid_a = dispatch(ctx, "sendrawtransaction", vec![json!(hex_a)]).unwrap();
+    dispatch(
+        ctx,
+        "prioritisetransaction",
+        vec![tid_a.clone(), json!(0), json!(50_000)],
+    )
+    .unwrap();
+    let mut tx_b = tx_a.clone();
+    tx_b.output[0].value = Amount::from_sat(v2 - 5_000);
+    let hex_b = rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&tx_b));
+    let tma_b = dispatch(ctx, "testmempoolaccept", vec![json!([hex_b])]).unwrap();
+    assert_eq!(tma_b[0]["allowed"], json!(false), "{tma_b}");
+    assert_eq!(
+        tma_b[0]["reject-reason"],
+        json!("insufficient fee"),
+        "{tma_b}"
+    );
+    let err_b = dispatch(ctx, "sendrawtransaction", vec![json!(hex_b)]).unwrap_err();
+    assert!(
+        rpc_message(&err_b).contains("insufficient fee"),
+        "prioritised conflict must block cheaper replacement: {err_b}"
+    );
+    dispatch(
+        ctx,
+        "prioritisetransaction",
+        vec![tid_a.clone(), json!(0), json!(-50_900)],
+    )
+    .unwrap();
+    let mut tx_c = tx_a.clone();
+    tx_c.output[0].value = Amount::from_sat(v2 - 1_000);
+    tx_c.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51, 0x51, 0x75]);
+    let hex_c = rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&tx_c));
+    let tma_c = dispatch(ctx, "testmempoolaccept", vec![json!([hex_c])]).unwrap();
+    assert_eq!(tma_c[0]["allowed"], json!(true), "{tma_c}");
+    let tid_c = dispatch(ctx, "sendrawtransaction", vec![json!(hex_c)]).unwrap();
+    let tid_c_str = tid_c.as_str().unwrap().to_string();
+    dispatch(
+        ctx,
+        "prioritisetransaction",
+        vec![tid_c, json!(0), json!(500)],
+    )
+    .unwrap();
+    dispatch(ctx, "generate", vec![json!(1)]).unwrap();
+    let pri_after = dispatch(ctx, "getprioritisedtransactions", vec![]).unwrap();
+    assert!(
+        pri_after.get(&tid_c_str).is_none(),
+        "mining clears prioritisetransaction delta for mined tx: {pri_after}"
+    );
+    dispatch(
+        ctx,
+        "prioritisetransaction",
+        vec![tid_a, json!(0), json!(900)],
+    )
+    .unwrap();
 }
 
 fn true_spk() -> ScriptBuf {

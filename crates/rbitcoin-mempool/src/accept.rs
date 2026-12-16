@@ -561,6 +561,24 @@ pub fn verify_tx_scripts(tx: &Transaction, prevouts: Vec<TxOut>) -> Result<(), A
 /// replacement may conflict with.
 pub const MAX_REPLACEMENT_CANDIDATES: usize = 100;
 
+/// Source for an incoming transaction's `prioritisetransaction` delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncomingDelta {
+    /// Read from the caller's priority-map snapshot at prepare and again at final check.
+    FromSnapshot,
+    /// Caller-supplied fixed delta (e.g. `0` on reorg re-admit or orphan promotion).
+    Fixed(i64),
+}
+
+impl IncomingDelta {
+    fn resolve(self, txid: Txid, deltas: &std::collections::HashMap<Txid, i64>) -> i64 {
+        match self {
+            Self::FromSnapshot => deltas.get(&txid).copied().unwrap_or(0),
+            Self::Fixed(d) => d,
+        }
+    }
+}
+
 /// Knobs for [`ActiveMempool::prepare_admit`]. One argument so the admit
 /// helper stays within the argument cap.
 #[doc(hidden)]
@@ -588,6 +606,7 @@ pub struct PreparedAdmit {
     pub fee_sat: u64,
     /// `prioritisetransaction` delta applied at prepare (min-relay / RBF).
     pub fee_delta: i64,
+    incoming_delta: IncomingDelta,
     pub weight: u64,
     /// Full BIP16 + BIP141 sigop cost (Core ATMP `GetTransactionSigOpCost`).
     pub sigop_cost: u64,
@@ -608,6 +627,8 @@ pub struct PreparedAdmit {
     pub keep_mark: bool,
     /// Trusted-session flag captured at prepare for [`Self::recheck_structural`].
     waive: bool,
+    /// Caller's relay-floor override from [`PrepareOpts::min_relay`].
+    min_relay: Option<u64>,
     /// Whether a second child of a version-3 parent may evict the first
     /// (BIP 431 sibling eviction). Off unless the admit turns it on.
     pub sibling_eviction: SiblingEviction,
@@ -1466,8 +1487,30 @@ impl ActiveMempool {
         tip: ChainTipCtx,
         opts: PrepareOpts,
     ) -> Result<PreparedAdmit, AcceptError> {
+        let incoming_delta = IncomingDelta::Fixed(opts.fee_delta);
+        self.prepare_admit_with_deltas(
+            tx,
+            utxos,
+            tip,
+            opts,
+            incoming_delta,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    /// [`Self::prepare_admit`] evaluated against a caller-captured priority
+    /// snapshot `deltas` so incoming and conflict fees use the same map.
+    pub fn prepare_admit_with_deltas(
+        &self,
+        tx: &Transaction,
+        utxos: &impl UtxoProvider,
+        tip: ChainTipCtx,
+        opts: PrepareOpts,
+        incoming_delta: IncomingDelta,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<PreparedAdmit, AcceptError> {
         let PrepareOpts {
-            fee_delta,
+            fee_delta: _,
             report_orphans,
             min_relay,
             waive,
@@ -1547,10 +1590,11 @@ impl ActiveMempool {
         let sigop_cost = block_fit_sigop_cost(tx, &prevouts, self.graph.block_reserved_sigops())?;
 
         let fee_sat = checked_fee_sat(tx, input_value)?;
+        let fee_delta = incoming_delta.resolve(txid, deltas);
         let admit_fee = policy::modified_fee_sat(fee_sat, fee_delta);
 
         let floor = self.mempool_min_fee_sat_kvb();
-        let min_relay = min_relay.unwrap_or(floor);
+        let min_relay_floor = min_relay.unwrap_or(floor);
         // The fee rules on raw weight; the fee floor on sigop-adjusted vsize.
         if let PolicyResult::NonStandard(s) =
             policy::check_libre_fees_at(tx, fee_sat, fee_delta, weight, 0)
@@ -1558,7 +1602,7 @@ impl ActiveMempool {
             return Err(AcceptError::Policy(s));
         }
         let adj = sigops_adjusted_weight(weight, sigop_cost, self.graph.bytes_per_sigop());
-        if !policy::meets_min_relay_fee_at(admit_fee, adj, min_relay) {
+        if !policy::meets_min_relay_fee_at(admit_fee, adj, min_relay_floor) {
             return Err(AcceptError::Policy(if floor > self.min_relay_sat_kvb {
                 "mempool min fee"
             } else {
@@ -1574,6 +1618,7 @@ impl ActiveMempool {
             wtxid,
             fee_sat,
             fee_delta,
+            incoming_delta,
             weight,
             sigop_cost,
             prevouts,
@@ -1584,6 +1629,7 @@ impl ActiveMempool {
             trust_structural,
             keep_mark: false,
             waive,
+            min_relay,
             sibling_eviction,
             tested,
             entry_height: tip.height,
@@ -1593,7 +1639,7 @@ impl ActiveMempool {
         // replacement that underpays, or a tx that would overfill its
         // cluster, costs no script verification. The commit runs the same
         // plan again under the write lock.
-        self.plan_after_script(tx, &prep)?;
+        self.plan_after_script(tx, &prep, deltas)?;
         Ok(prep)
     }
 
@@ -1759,7 +1805,18 @@ impl ActiveMempool {
         tx: Arc<Transaction>,
         prep: PreparedAdmit,
     ) -> Result<AcceptResult, AcceptError> {
-        self.finish_commit(tx, prep, true)
+        self.commit_after_script_with_deltas(tx, prep, &std::collections::HashMap::new())
+    }
+
+    /// [`Self::commit_after_script`] evaluated against a caller-captured
+    /// priority snapshot `deltas`.
+    pub fn commit_after_script_with_deltas(
+        &mut self,
+        tx: Arc<Transaction>,
+        prep: PreparedAdmit,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<AcceptResult, AcceptError> {
+        self.finish_commit(tx, prep, true, deltas)
     }
 
     /// Insert without trimming. `submitpackage` trims once after every member
@@ -1768,8 +1825,9 @@ impl ActiveMempool {
         &mut self,
         tx: Arc<Transaction>,
         prep: PreparedAdmit,
+        deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<AcceptResult, AcceptError> {
-        self.finish_commit(tx, prep, false)
+        self.finish_commit(tx, prep, false, deltas)
     }
 
     #[doc(hidden)]
@@ -1778,6 +1836,7 @@ impl ActiveMempool {
         body: Arc<Transaction>,
         prep: PreparedAdmit,
         trim: bool,
+        deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<AcceptResult, AcceptError> {
         let tx: &Transaction = &body;
         // A full pool reuses the slot its eviction freed but still appends the
@@ -1786,7 +1845,7 @@ impl ActiveMempool {
         if self.store.body_compaction_due()? {
             let _ = self.maybe_compact()?;
         }
-        let committed = self.insert_after_script(&body, prep, trim);
+        let committed = self.insert_after_script(&body, prep, trim, deltas);
         if let Ok(r) = &committed {
             self.inherit_tentative(r.txid, tx);
         }
@@ -1798,6 +1857,7 @@ impl ActiveMempool {
         body: &Arc<Transaction>,
         prep: PreparedAdmit,
         trim: bool,
+        deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<AcceptResult, AcceptError> {
         let tx: &Transaction = body;
         let began = self.sequence.next();
@@ -1805,7 +1865,8 @@ impl ActiveMempool {
         let mut admitted = None;
         self.undone_replacements.clear();
         self.undone_accept_secs.clear();
-        let (conflict_set, fee_sat, adj_weight) = self.plan_after_script(tx, &prep)?;
+        let (conflict_set, fee_sat, modified_fee_sat, adj_weight) =
+            self.plan_after_script(tx, &prep, deltas)?;
         let txid = prep.txid;
         let weight = prep.weight;
 
@@ -1949,7 +2010,7 @@ impl ActiveMempool {
         Ok(AcceptResult {
             txid,
             fee_sat,
-            modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
+            modified_fee_sat,
             weight: adj_weight,
             slot,
             began,
@@ -2004,11 +2065,23 @@ impl ActiveMempool {
         tx: &Transaction,
         prep: PreparedAdmit,
     ) -> Result<AcceptResult, AcceptError> {
-        let (conflict_set, fee_sat, weight) = self.plan_after_script(tx, &prep)?;
+        self.evaluate_after_script_with_deltas(tx, prep, &std::collections::HashMap::new())
+    }
+
+    /// [`Self::evaluate_after_script`] evaluated against a caller-captured
+    /// priority snapshot `deltas`.
+    pub fn evaluate_after_script_with_deltas(
+        &self,
+        tx: &Transaction,
+        prep: PreparedAdmit,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<AcceptResult, AcceptError> {
+        let (conflict_set, fee_sat, modified_fee_sat, weight) =
+            self.plan_after_script(tx, &prep, deltas)?;
         Ok(AcceptResult {
             txid: prep.txid,
             fee_sat,
-            modified_fee_sat: policy::modified_fee_sat(fee_sat, prep.fee_delta),
+            modified_fee_sat,
             weight,
             slot: 0,
             // Nothing was admitted, so no row belongs to this result.
@@ -2176,7 +2249,8 @@ impl ActiveMempool {
         &self,
         tx: &Transaction,
         prep: &PreparedAdmit,
-    ) -> Result<(BTreeSet<Txid>, u64, u64), AcceptError> {
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<(BTreeSet<Txid>, u64, u64, u64), AcceptError> {
         let txid = prep.txid;
         if let Some(live) = self.graph.get(&txid) {
             if live.wtxid == prep.wtxid {
@@ -2196,7 +2270,24 @@ impl ActiveMempool {
         let fee_sat = prep.fee_sat;
         let weight =
             sigops_adjusted_weight(prep.weight, prep.sigop_cost, self.graph.bytes_per_sigop());
-        let admit_fee = policy::modified_fee_sat(fee_sat, prep.fee_delta);
+        let fee_delta = prep.incoming_delta.resolve(txid, deltas);
+        let admit_fee = policy::modified_fee_sat(fee_sat, fee_delta);
+        if fee_delta != prep.fee_delta {
+            if let PolicyResult::NonStandard(s) =
+                policy::check_libre_fees_at(tx, fee_sat, fee_delta, prep.weight, 0)
+            {
+                return Err(AcceptError::Policy(s));
+            }
+            let floor = self.mempool_min_fee_sat_kvb();
+            let min_relay = prep.min_relay.unwrap_or(floor);
+            if !policy::meets_min_relay_fee_at(admit_fee, weight, min_relay) {
+                return Err(AcceptError::Policy(if floor > self.min_relay_sat_kvb {
+                    "mempool min fee"
+                } else {
+                    "min relay fee"
+                }));
+            }
+        }
         let sibling = match self.check_truc(tx, weight.div_ceil(4), &scan, tested)? {
             Some(s)
                 if match prep.sibling_eviction {
@@ -2235,10 +2326,12 @@ impl ActiveMempool {
                 }));
             }
             let set = self.graph.conflict_set(&direct);
-            let (old_fee, old_weight) = self.graph.set_fee_weight(&set);
-            let (direct_fee, direct_weight) = self
-                .graph
-                .set_fee_weight(&direct.iter().copied().collect::<BTreeSet<_>>());
+            let (_, old_weight) = self.graph.set_fee_weight(&set);
+            let direct_set: BTreeSet<_> = direct.iter().copied().collect();
+            let (_, direct_weight) = self.graph.set_fee_weight(&direct_set);
+            let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
+            let old_fee = self.graph.set_modified_fee_sat(&set, &delta);
+            let direct_fee = self.graph.set_modified_fee_sat(&direct_set, &delta);
             // Sibling eviction is Core's rule, so it pays Core's absolute fee
             // (`PaysForRBF`); Libre's replace-by-feerate could lower it.
             let pays = if sibling.is_some() {
@@ -2295,7 +2388,7 @@ impl ActiveMempool {
             return Err(AcceptError::Policy("bad-txns-spends-conflicting-tx"));
         }
 
-        Ok((conflict_set, fee_sat, weight))
+        Ok((conflict_set, fee_sat, admit_fee, weight))
     }
 
     /// Re-try orphans that listed `parent` as missing.

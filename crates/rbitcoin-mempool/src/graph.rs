@@ -550,8 +550,7 @@ impl TxGraph {
         ))
     }
 
-    #[doc(hidden)]
-    pub fn set_modified_fee(&self, set: &BTreeSet<Txid>, delta: &impl Fn(Txid) -> i64) -> i64 {
+    fn set_modified_fee_i128(&self, set: &BTreeSet<Txid>, delta: &impl Fn(Txid) -> i64) -> i128 {
         let mut fee = 0i128;
         for t in set {
             if let Some(e) = self.entries.get(t) {
@@ -559,7 +558,19 @@ impl TxGraph {
                     fee.saturating_add(i128::from(e.fee_sat).saturating_add(i128::from(delta(*t))));
             }
         }
-        fee.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        fee
+    }
+
+    #[doc(hidden)]
+    pub fn set_modified_fee(&self, set: &BTreeSet<Txid>, delta: &impl Fn(Txid) -> i64) -> i64 {
+        self.set_modified_fee_i128(set, delta)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+
+    #[doc(hidden)]
+    pub fn set_modified_fee_sat(&self, set: &BTreeSet<Txid>, delta: &impl Fn(Txid) -> i64) -> u64 {
+        self.set_modified_fee_i128(set, delta)
+            .clamp(0, i128::from(u64::MAX)) as u64
     }
 
     /// Chunk containing `txid` after linearising on `base + delta`.
