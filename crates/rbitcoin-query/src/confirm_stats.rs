@@ -122,6 +122,9 @@ confirm_window! {
     // IBD write thread parked handing a written batch to `ibd-confirm-drop`,
     // or freeing it when that thread did not start.
     write_free_wait_ns,
+    // IBD batch write: API reads held from the tip move to the end of the
+    // pool strip. Overlaps the write.
+    write_settle_window_ns,
     write_plan_take_ns,
     write_create_map_ns,
     write_head_sub_ns,
