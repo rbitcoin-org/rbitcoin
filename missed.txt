@@ -5907,3 +5907,21 @@ MISSED   crates/rbitcoin-query/src/chain_view.rs:63:5: replace reset_index_io_un
 MISSED   crates/rbitcoin-query/src/chain_view.rs:68:5: replace index_io_under_lock -> u64 with 0 in 2s build + 10s test
 MISSED   crates/rbitcoin-query/src/chain_view.rs:101:5: replace note_header_io_under_index_lock with () in 2s build + 10s test
 MISSED   crates/rbitcoin-query/src/chain_view.rs:244:26: replace > with == in Query::pin_sh_chain_view_at in 2s build + 10s test
+# 49790887250 1 ef4c5fc2450c6b8c60b02f525fd31c79e2fc2298
+MISSED   crates/rbitcoin-query/src/sp_read.rs:82:36: replace <= with > in tweaks_from_pruned_keep in 12s build + 99s test
+MISSED   crates/rbitcoin-query/src/sp_read.rs:83:12: delete ! in tweaks_from_pruned_keep in 14s build + 99s test
+MISSED   crates/rbitcoin-query/src/versionbits.rs:65:58: replace | with ^ in compute_block_version in 13s build + 99s test
+MISSED   crates/rbitcoin-query/src/versionbits.rs:145:17: delete field possible from struct SignalStats expression in Query::deployment_info in 12s build + 99s test
+MISSED   crates/rbitcoin-query/src/versionbits.rs:254:55: replace - with + in Query::state_since in 2s build + 18s test
+MISSED   crates/rbitcoin-query/src/versionbits.rs:285:34: replace - with / in Query::signal_stats in 12s build + 99s test
+MISSED   crates/rbitcoin-query/src/chain_view.rs:372:49: replace <= with > in Query::forget_bip34_ancestor_if_reorged in 15s build + 99s test
+MISSED   crates/rbitcoin-query/src/chain_view.rs:558:26: replace < with <= in Query::ensure_height_by_hash_index_once in 13s build + 98s test
+MISSED   crates/rbitcoin-query/src/chain_view.rs:729:27: replace match guard live.0 < missing with true in Query::stale_or_missing in 13s build + 99s test
+MISSED   crates/rbitcoin-query/src/chain_view.rs:729:34: replace < with <= in Query::stale_or_missing in 13s build + 98s test
+MISSED   crates/rbitcoin-query/src/combined_stage.rs:103:39: replace == with != in load_creates_once in 136s build + 99s test
+MISSED   crates/rbitcoin-query/src/confirm_stats.rs:290:9: replace ConfirmWindow::write_phases_sum_ns -> u64 with 0 in 137s build + 99s test
+MISSED   crates/rbitcoin-query/src/confirm_stats.rs:290:9: replace ConfirmWindow::write_phases_sum_ns -> u64 with 1 in 12s build + 99s test
+MISSED   crates/rbitcoin-query/src/confirm_stats.rs:296:9: replace ConfirmWindow::resolve_ns -> u64 with 0 in 12s build + 99s test
+MISSED   crates/rbitcoin-query/src/confirm_stats.rs:296:9: replace ConfirmWindow::resolve_ns -> u64 with 1 in 12s build + 99s test
+MISSED   crates/rbitcoin-query/src/confirm_stats.rs:313:15: replace == with != in ConfirmStats::add_sh_part in 13s build + 99s test
+MISSED   crates/rbitcoin-query/src/connect.rs:301:19: replace < with <= in Query::publish_confirmed_rows in 3s build + 18s test
