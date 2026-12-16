@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
   "new_skip": 12376,
-  "old_index": 13495,
-  "old_name": "crates/rbitcoin-query/src/connect.rs:378:9: replace Query::try_lock_tip_commit -> Option<std::sync::MutexGuard<'_, ()>> with None",
+  "old_index": 14286,
+  "old_name": "crates/rbitcoin-query/src/write_create_loc.rs:32:5: replace keep_until_at_note -> u32 with 0",
   "new_cap_used": true,
   "run_id": "49790887250",
   "new_len": 20185,
   "new_remaining": 7809,
   "old_len": 24510,
-  "old_remaining": 24350,
-  "completed_new": 90,
-  "completed_old": 160
+  "old_remaining": 23719,
+  "completed_new": 0,
+  "completed_old": 791
 }
