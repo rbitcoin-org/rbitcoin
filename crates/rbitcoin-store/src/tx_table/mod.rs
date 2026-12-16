@@ -276,6 +276,26 @@ pub fn edges_from_seqsigwit_payload(
     Ok(edges)
 }
 
+fn seqsigwit_input_count_from_payload(raw: &[u8]) -> Result<u16, StoreError> {
+    let mut off = 0usize;
+    let mut count = 0u32;
+    while off < raw.len() && raw[off..].iter().any(|&b| b != 0) {
+        let flags = raw[off];
+        off += 1;
+        packed::check_seqsigwit_flags(flags)?;
+        if let Some((create_fk, prev_index)) = packed::read_inline_prevout(raw, flags, &mut off)? {
+            if create_fk.is_null() && prev_index != u32::MAX {
+                return Err(StoreError::Corrupt("invariant: input parent sentinel"));
+            }
+        }
+        packed::skip_seq_script_witness(raw, flags, &mut off)?;
+        count = count
+            .checked_add(1)
+            .ok_or(StoreError::Corrupt("seqsigwit input count overflow"))?;
+    }
+    u16::try_from(count).map_err(|_| StoreError::Corrupt("seqsigwit input count u16 overflow"))
+}
+
 /// How many creates to locate per input-backfill step.
 #[doc(hidden)]
 pub const INPUT_BACKFILL_FKS: u64 = 16_384;
@@ -738,6 +758,9 @@ pub struct TxTable {
     /// returns 0 because another took the writeback error cannot commit
     /// after that failure.
     class_a_sync: std::sync::Mutex<()>,
+    /// Serialises cold-segment roll/seal transitions (lock order:
+    /// `cold_roll_lock -> class_a_sync -> txstat.journal`).
+    cold_roll_lock: std::sync::Mutex<()>,
     /// Appends inside a pwrite. A sync on another thread waits for zero
     /// before it seals, so it sees a failure such an append latched.
     pub(crate) class_a_writes: std::sync::atomic::AtomicUsize,
@@ -1753,6 +1776,7 @@ impl TxTable {
             datadir_hdd: std::sync::atomic::AtomicBool::new(false),
             spend_pages: crate::spend_delta::SpendPageLog::create(dir)?,
             class_a_sync: std::sync::Mutex::new(()),
+            cold_roll_lock: std::sync::Mutex::new(()),
             class_a_writes: std::sync::atomic::AtomicUsize::new(0),
             class_a_failed: std::sync::atomic::AtomicBool::new(false),
             class_a_on_fail: std::sync::OnceLock::new(),
@@ -1898,11 +1922,13 @@ impl TxTable {
         if seqsigwit_dir != dir {
             for name in [
                 "txstat.body",
+                "txstat.cold",
                 "txstat.ovf",
                 "txstat.blk",
                 "input.loc",
                 "input.off",
                 "input.body",
+                "input.cold",
             ] {
                 if dir.join(name).exists() && !seqsigwit_dir.join(name).exists() {
                     return Err(StoreError::Layout(format!(
@@ -1913,12 +1939,28 @@ impl TxTable {
                 }
             }
         }
-        let txstat = crate::txstat::TxStat::open(seqsigwit_dir)?;
+        let reclaim_gen0 = store.is_none();
+        let upgrading_to_cold =
+            store.is_some_and(|s| s.schema < crate::cold_seg::SCHEMA_COLD_SEGMENTS);
+        if upgrading_to_cold {
+            crate::cold_seg::discard_stale_cold_dir_for_upgrade(
+                &crate::txstat::TxStat::cold_dir(seqsigwit_dir),
+                &crate::txstat::TxStat::body_path(seqsigwit_dir),
+                TableKind::TxStat,
+            )?;
+            crate::cold_seg::discard_stale_cold_dir_for_upgrade(
+                &crate::input::Input::cold_dir(seqsigwit_dir),
+                &crate::input::Input::body_path(seqsigwit_dir),
+                TableKind::Input,
+            )?;
+        }
+        let txstat = crate::txstat::TxStat::open_for_store(seqsigwit_dir, reclaim_gen0)?;
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {
-            crate::input::Input::open_through(seqsigwit_dir, named)?
+            crate::input::Input::open_through(seqsigwit_dir, named, reclaim_gen0, true)?
         } else if seqsigwit_dir.join("input.body").exists()
             || seqsigwit_dir.join("input.off").exists()
+            || seqsigwit_dir.join("input.cold").exists()
         {
             return Err(StoreError::Corrupt("invariant: input stems partial"));
         } else {
@@ -2047,6 +2089,7 @@ impl TxTable {
             datadir_hdd: std::sync::atomic::AtomicBool::new(false),
             spend_pages,
             class_a_sync: std::sync::Mutex::new(()),
+            cold_roll_lock: std::sync::Mutex::new(()),
             class_a_writes: std::sync::atomic::AtomicUsize::new(0),
             class_a_failed: std::sync::atomic::AtomicBool::new(false),
             class_a_on_fail: std::sync::OnceLock::new(),
@@ -2054,8 +2097,8 @@ impl TxTable {
             synced_named: std::sync::atomic::AtomicU64::new(synced_named),
             settled: std::sync::atomic::AtomicU64::new(n_bodies),
         };
-        t.sync_open_lengths()?;
-        match input_open_tail(t.input.count(), n_bodies, t.seqsigwit.count()) {
+        let open_tail = input_open_tail(t.input.count(), n_bodies, t.seqsigwit.count());
+        let backfill_from = match open_tail {
             InputOpenTail::Backfill { from } => {
                 // Legacy inline prevouts (and a missing file, which starts at
                 // fk 1) rebuild edges from seqsigwit. A new-layout tail has no
@@ -2065,7 +2108,7 @@ impl TxTable {
                 if !legacy {
                     return Err(StoreError::Corrupt("invariant: input tail missing"));
                 }
-                t.backfill_inputs_from_seqsigwit(from)?;
+                Some(from)
             }
             InputOpenTail::Unstamped { .. } => {
                 return Err(StoreError::Corrupt("invariant: input tail missing"));
@@ -2075,11 +2118,28 @@ impl TxTable {
                     "invariant: input.loc ahead of create.loc",
                 ));
             }
-            InputOpenTail::Ready => {}
+            InputOpenTail::Ready => None,
+        };
+        let has_seqsigwit = !stem_retired && t.seqsigwit_loc.count() >= t.input.count();
+        t.validate_input_loc_on_open(has_seqsigwit)?;
+        // Once open-time locator validation passes, land any deferred
+        // `input.loc` / `input.off` / active-tail trims and sync every open cut
+        // before backfill, migration, or subsequent appends.
+        t.input.finish_deferred_tail_trim()?;
+        t.sync_open_lengths()?;
+        if let Some(from) = backfill_from {
+            t.backfill_inputs_from_seqsigwit(from)?;
         }
         if n_bodies > 0 {
             let _ = t.input.n_in(Fk(1))?;
         }
+        let has_seqsigwit = !stem_retired && t.seqsigwit_loc.count() >= t.input.count();
+        if upgrading_to_cold {
+            t.migrate_legacy_bodies_to_cold(has_seqsigwit)?;
+        }
+        // Must run after `migrate_legacy_bodies_to_cold` so pruned startup
+        // migration still sees an ungated `needs_roll()` for legacy gen-0.
+        t.input.arm_unverified_open_window(has_seqsigwit);
         if need_rebuild {
             let bits = t.head_bits();
             let slots = t.head_slots();
@@ -3639,6 +3699,7 @@ impl TxTable {
                 .collect();
             self.head_insert_many(&heads)?;
         }
+        self.maybe_roll_cold_stems()?;
         Ok(fks)
     }
 
@@ -3775,6 +3836,7 @@ impl TxTable {
                 .collect();
             self.head_insert_many(&heads)?;
         }
+        self.maybe_roll_cold_stems()?;
         Ok((fks, loc))
     }
 
@@ -4312,6 +4374,7 @@ impl TxTable {
     /// latch: `TableFile::flush` retries a failed sync, and a retry can
     /// return 0 over pages the kernel dropped.
     pub fn flush(&self) -> Result<(), StoreError> {
+        self.finish_pending_cold_seals()?;
         self.class_a_latched(|| self.flush_class_a_files())?;
         self.head.flush()?;
         Ok(())
@@ -4366,35 +4429,8 @@ impl TxTable {
     /// finish. Any other thread waits until the count is zero, so a failure
     /// an append latched is seen before the seal.
     fn sync_class_a_quiescent(&self, named: Option<u64>) -> Result<(), StoreError> {
-        use std::sync::atomic::Ordering;
-        loop {
-            self.refuse_if_class_a_failed()?;
-            let mine = class_a_writer_depth(self as *const Self as *const ());
-            if self.class_a_writes.load(Ordering::Acquire) != mine {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-            let mut sealed = false;
-            self.class_a_latched(|| {
-                run_before_seal_hook(self);
-                let mine = class_a_writer_depth(self as *const Self as *const ());
-                if self.class_a_writes.load(Ordering::Acquire) != mine {
-                    return Ok(());
-                }
-                // A failed append latches before it drops its count. It may
-                // have done both since the check at entry, so check again
-                // after the count, before the seal.
-                self.refuse_if_class_a_failed()?;
-                // The sidecar only rises: a lower `named` leaves it.
-                let named = named.unwrap_or(0);
-                self.sync_class_a_stems(named)?;
-                sealed = true;
-                Ok(())
-            })?;
-            if sealed {
-                return Ok(());
-            }
-        }
+        let named = named.unwrap_or(0);
+        self.run_class_a_quiescent(true, &mut || self.sync_class_a_stems(named))
     }
 
     /// Run `sync` on Class A fds under the latch: refuse once one failed,
@@ -4495,9 +4531,354 @@ impl TxTable {
         Ok(())
     }
 
-    /// Every Class A stem file.
-    fn class_a_files(&self) -> [&crate::file::TableFile; 16] {
-        [
+    /// Run `op` once no other Class A append is in a pwrite, under the Class A
+    /// sync latch. Any error latches Class A failure before releasing the lock.
+    fn with_class_a_quiescent_latched(
+        &self,
+        op: &mut dyn FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        self.run_class_a_quiescent(false, op)
+    }
+
+    fn run_class_a_quiescent(
+        &self,
+        before_seal_hook: bool,
+        op: &mut dyn FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        loop {
+            self.refuse_if_class_a_failed()?;
+            let mine = class_a_writer_depth(self as *const Self as *const ());
+            if self.class_a_writes.load(Ordering::Acquire) != mine {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            let mut ran = false;
+            self.class_a_latched(|| {
+                if before_seal_hook {
+                    run_before_seal_hook(self);
+                }
+                let mine = class_a_writer_depth(self as *const Self as *const ());
+                if self.class_a_writes.load(Ordering::Acquire) != mine {
+                    return Ok(());
+                }
+                // A failed append latches before it drops its count. It may
+                // have done both since the check at entry, so check again
+                // after the count, before running `op`.
+                self.refuse_if_class_a_failed()?;
+                op()?;
+                ran = true;
+                Ok(())
+            })?;
+            if ran {
+                return Ok(());
+            }
+        }
+    }
+
+    fn sync_and_roll_cold_stems(
+        &self,
+        roll_txstat: bool,
+        roll_input: bool,
+    ) -> Result<
+        (
+            Option<crate::cold_seg::RolledRawTail>,
+            Option<crate::cold_seg::RolledRawTail>,
+        ),
+        StoreError,
+    > {
+        let mut txstat_job = None;
+        let mut input_job = None;
+        let mut sync_and_roll = || -> Result<(), StoreError> {
+            // Sync Class A + advance class_a.synced atomically with the roll so
+            // no append can sneak in and no crash-reopen can cut below cold_end.
+            // Skip rolling any stem whose count is ahead of `settled_count()`
+            // (a concurrent append finished writing and is about to call settle).
+            let settled = self.settled_count();
+            let do_tx = roll_txstat && self.txstat.count() <= settled;
+            let do_in = roll_input && self.input.count() <= settled;
+            if !do_tx && !do_in {
+                return Ok(());
+            }
+            self.sync_class_a_stems(settled)?;
+            let synced_through = self.synced_named.load(std::sync::atomic::Ordering::Acquire);
+            if do_tx {
+                txstat_job = self.txstat.roll_tail_quiescent(synced_through)?;
+            }
+            if do_in {
+                input_job = self.input.roll_tail_quiescent(synced_through)?;
+            }
+            Ok(())
+        };
+        self.with_class_a_quiescent_latched(&mut sync_and_roll)?;
+        Ok((txstat_job, input_job))
+    }
+
+    /// Fast-path IBD/tip hook: publish completed background cold seals and
+    /// rotate any active `txstat`/`input` tail that reached its 16 MiB target
+    /// (0 body bytes copied), spawning background zstd compression so peak
+    /// setup disk stays bounded alongside steady-state run disk.
+    pub(crate) fn maybe_roll_cold_stems(&self) -> Result<(), StoreError> {
+        const MAX_UNSEALED_RAW_SEGS: usize = 2;
+        if !self.txstat.cold.needs_cold_work_with(true)
+            && !self
+                .input
+                .cold
+                .needs_cold_work_with(self.input.roll_eligible())
+        {
+            return Ok(());
+        }
+        let _roll = self
+            .cold_roll_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            self.txstat
+                .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?,
+            crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
+        ) {
+            let _ = self.txstat.retry_unsealed_raw_seal(false);
+        } else if self.txstat.cold.can_retry_unsealed_raw() {
+            let _ = self.txstat.retry_unsealed_raw_seal(true);
+        }
+        if matches!(
+            self.input
+                .try_finish_pending_seal(|f| self.with_class_a_quiescent_latched(f))?,
+            crate::cold_seg::SealOutcome::Published | crate::cold_seg::SealOutcome::Stale
+        ) {
+            let _ = self.input.retry_unsealed_raw_seal(false);
+        } else if self.input.cold.can_retry_unsealed_raw() {
+            let _ = self.input.retry_unsealed_raw_seal(true);
+        }
+        let mut roll_txstat = self.txstat.cold.needs_runtime_roll_with(true);
+        let mut roll_input = self
+            .input
+            .cold
+            .needs_runtime_roll_with(self.input.roll_eligible());
+        if !roll_txstat && !roll_input {
+            return Ok(());
+        }
+        // Wait out any still-running seal on a stem about to roll, and bound
+        // unsealed raw backlog under repeated seal failures (explicit
+        // backpressure with retry backoff instead of accumulating raw tails/FDs).
+        if roll_txstat {
+            let _ = self
+                .txstat
+                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+            if self.txstat.cold.unsealed_raw_count() >= MAX_UNSEALED_RAW_SEGS {
+                let _ = self.txstat.retry_unsealed_raw_seal(true);
+                roll_txstat = false;
+            }
+        }
+        if roll_input {
+            let _ = self
+                .input
+                .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+            if self.input.cold.unsealed_raw_count() >= MAX_UNSEALED_RAW_SEGS {
+                let _ = self.input.retry_unsealed_raw_seal(true);
+                roll_input = false;
+            }
+        }
+        if !roll_txstat && !roll_input {
+            return Ok(());
+        }
+        let (txstat_job, input_job) = self.sync_and_roll_cold_stems(roll_txstat, roll_input)?;
+        // Prioritize oldest unsealed Raw segment if a prior seal failed; else
+        // spawn sealing for the newly rotated segment immediately.
+        if let Some(job) = txstat_job {
+            if self.txstat.cold.unsealed_raw_count() > 1 {
+                let _ = self.txstat.retry_unsealed_raw_seal(true);
+            } else {
+                let _ = self.txstat.spawn_seal_best_effort(job);
+            }
+        } else if roll_txstat {
+            let _ = self.txstat.retry_unsealed_raw_seal(true);
+        }
+        if let Some(job) = input_job {
+            if self.input.cold.unsealed_raw_count() > 1 {
+                let _ = self.input.retry_unsealed_raw_seal(true);
+            } else {
+                let _ = self.input.spawn_seal_best_effort(job);
+            }
+        } else if roll_input {
+            let _ = self.input.retry_unsealed_raw_seal(true);
+        }
+        Ok(())
+    }
+
+    /// Wait for any in-flight background cold-segment seals and publish them,
+    /// retrying each remaining unsealed `Raw` segment once per stem, and if an
+    /// oversized active tail accumulated under earlier seal backpressure, roll
+    /// and seal it in bounded `<= target` chunks too.
+    pub fn finish_pending_cold_seals(&self) -> Result<(), StoreError> {
+        let _roll = self
+            .cold_roll_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .txstat
+            .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        let _ = self
+            .input
+            .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+        let tx_raw_budget = self.txstat.cold.unsealed_raw_count().saturating_add(2);
+        for _ in 0..tx_raw_budget {
+            if self.txstat.cold.unsealed_raw_count() == 0
+                || !self.txstat.retry_unsealed_raw_seal(false)
+            {
+                break;
+            }
+            if matches!(
+                self.txstat
+                    .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?,
+                crate::cold_seg::SealOutcome::Failed
+            ) {
+                break;
+            }
+        }
+        for _ in 0..self.input.cold.unsealed_raw_count() {
+            if !self.input.retry_unsealed_raw_seal(false)
+                || matches!(
+                    self.input
+                        .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?,
+                    crate::cold_seg::SealOutcome::Failed
+                )
+            {
+                break;
+            }
+        }
+        let roll_tx = self.txstat.cold.unsealed_raw_count() == 0 && self.txstat.cold.needs_roll();
+        let roll_in = self.input.cold.unsealed_raw_count() == 0 && self.input.needs_roll();
+        if roll_tx || roll_in {
+            let (txstat_job, input_job) = self.sync_and_roll_cold_stems(roll_tx, roll_in)?;
+            if let Some(job) = txstat_job {
+                if self.txstat.spawn_seal_best_effort(job)
+                    && matches!(
+                        self.txstat
+                            .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?,
+                        crate::cold_seg::SealOutcome::Stale
+                    )
+                    && self.txstat.retry_unsealed_raw_seal(false)
+                {
+                    let _ = self
+                        .txstat
+                        .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+                }
+            }
+            if let Some(job) = input_job {
+                if self.input.spawn_seal_best_effort(job) {
+                    let _ = self
+                        .input
+                        .wait_and_finish_seal(|f| self.with_class_a_quiescent_latched(f))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether either stem has a legacy gen-0 body ready to be replaced with
+    /// the 24-byte `RCLM` stub once `meta = 32` is durably synced on disk.
+    pub(crate) fn needs_gen0_reclaim(&self) -> Result<bool, StoreError> {
+        Ok(self.txstat.cold.needs_gen0_reclaim()? || self.input.cold.needs_gen0_reclaim()?)
+    }
+
+    /// Wire a cache invalidator fired whenever a retired cold raw tail is
+    /// reclaimed (unlinked or replaced with the 24-byte `RCLM` stub).
+    pub(crate) fn set_cold_on_reclaim(&self, cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.txstat.cold.set_on_reclaim(std::sync::Arc::clone(&cb));
+        self.input.cold.set_on_reclaim(cb);
+    }
+
+    /// Validate `input.loc` on every open before landing deferred tail trims
+    /// or checking the Schema 32 migration threshold:
+    /// 1. Every complete 1,024-row `input.off` checkpoint window inside the
+    ///    active tail (`tail_first_fk..=cp_end`) is checked in bounded 64 KiB scans.
+    /// 2. Whenever `seqsigwit` covers `count`, every row in the active tail's
+    ///    trailing partial window (`<= 1,023` rows past the last checkpoint) is
+    ///    verified directly against `seqsigwit.body` input counts. This protects
+    ///    both Schema 22–31 -> 32 upgrades and Schema 32 reopens against damaged
+    ///    active-tail locators while allowing legitimate body-only crash tails.
+    fn validate_input_loc_on_open(&self, has_seqsigwit: bool) -> Result<(), StoreError> {
+        let count = self.input.count();
+        if count == 0 {
+            return Ok(());
+        }
+        self.input.validate_tail_checkpoints_on_open()?;
+        if !has_seqsigwit {
+            return Ok(());
+        }
+        let cp_end = (count / crate::delta_loc::LOC_WINDOW) * crate::delta_loc::LOC_WINDOW;
+        let tail_start = self.input.tail_first_fk().max(cp_end + 1);
+        if tail_start > count {
+            return Ok(());
+        }
+        let n_ins = self.input.read_n_in_range(tail_start, count)?;
+        let fks: Vec<Fk> = (tail_start..=count).map(Fk).collect();
+        let ranges = self.seqsigwit_loc.range_batch(&fks)?;
+        let mut buf = Vec::new();
+        for (slot, &expected_n_in) in ranges.iter().zip(n_ins.iter()) {
+            let Some((off, len)) = *slot else {
+                return Err(StoreError::Corrupt(
+                    "seqsigwit range missing during input locator validation",
+                ));
+            };
+            self.seqsigwit
+                .with_bytes_at_into(off, len, &mut buf, |_| Ok(()))?;
+            let actual = seqsigwit_input_count_from_payload(&buf)?;
+            if actual != expected_n_in {
+                return Err(StoreError::Corrupt(
+                    "input locator does not match seqsigwit input count",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// One-time Schema 22–31 -> 32 startup migration for legacy gen-0
+    /// `txstat.body` / `input.body` >= 16 MiB. Legacy gen-0 files stay intact
+    /// until [`Self::reclaim_legacy_gen0_bodies`] runs after `meta = 32`.
+    fn migrate_legacy_bodies_to_cold(&self, has_seqsigwit: bool) -> Result<(), StoreError> {
+        let need_txstat = self.txstat.tail_gen() == 0 && self.txstat.cold.needs_roll();
+        let need_input = self.input.tail_gen() == 0 && self.input.needs_roll();
+        if !need_txstat && !need_input {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        self.sync_class_a_named(self.settled_count())?;
+        let txstat_rows = if need_txstat {
+            self.txstat.migrate_legacy_gen0()?
+        } else {
+            0
+        };
+        let input_rows = if need_input {
+            self.input.migrate_legacy_gen0(has_seqsigwit)?
+        } else {
+            0
+        };
+        if txstat_rows > 0 || input_rows > 0 {
+            rbitcoin_log::info!(
+                "store: schema 32 cold migration sealed txstat_rows={txstat_rows} \
+                 input_rows={input_rows} elapsed={:?}",
+                t0.elapsed()
+            );
+        }
+        Ok(())
+    }
+
+    /// Reclaim legacy gen-0 `txstat.body` / `input.body` to the 24-byte `RCLM`
+    /// stub once `meta = 32` is durably on disk.
+    pub(crate) fn reclaim_legacy_gen0_bodies(&self) -> Result<(), StoreError> {
+        self.txstat.cold.reclaim_legacy_gen0()?;
+        self.input.cold.reclaim_legacy_gen0()?;
+        Ok(())
+    }
+
+    /// Run `f` with every active Class A stem file (holding active cold tail
+    /// snapshots alive for the duration of the call).
+    fn with_class_a_files<R>(&self, f: impl FnOnce(&[&crate::file::TableFile; 16]) -> R) -> R {
+        let txstat_tail = self.txstat.active_tail();
+        let input_tail = self.input.active_tail();
+        let files = [
             &self.body.body,
             &self.seqsigwit.body,
             &self.spent.body,
@@ -4508,13 +4889,14 @@ impl TxTable {
             &self.seqsigwit_loc.ovf,
             &self.seqsigwit_loc.off,
             &self.txids.file,
-            &self.txstat.body,
+            txstat_tail.file(),
             &self.txstat.ovf,
             &self.txstat.blk,
             &self.input.loc,
             &self.input.off,
-            &self.input.body,
-        ]
+            input_tail.file(),
+        ];
+        f(&files)
     }
 
     /// Store and sync the lengths open left pending on the stems: the cuts
@@ -4523,17 +4905,19 @@ impl TxTable {
     /// [`crate::file::TableFile::flush`] skips a file with nothing pending,
     /// so an open that writes no length syncs nothing.
     fn sync_open_lengths(&self) -> Result<(), StoreError> {
-        for file in self.class_a_files() {
-            file.flush()?;
-        }
-        Ok(())
+        self.with_class_a_files(|files| {
+            for file in files {
+                file.flush()?;
+            }
+            Ok(())
+        })
     }
 
     fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
-        crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
+        self.with_class_a_files(|files| crate::file::TableFile::sync_data_all_with(files, &[]))?;
         // The sidecar moves even with an append in flight: a spend commit
         // or scripthash mark on this thread names `named`, and open keeps
         // those creates.
@@ -4562,9 +4946,11 @@ impl TxTable {
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
         if tighten_slab {
-            for file in self.class_a_files() {
-                file.tighten_slab();
-            }
+            self.with_class_a_files(|files| {
+                for file in files {
+                    file.tighten_slab();
+                }
+            });
         }
         loop {
             self.refuse_if_class_a_failed()?;
@@ -4579,18 +4965,20 @@ impl TxTable {
                 continue;
             }
             self.refuse_if_class_a_failed()?;
-            let mut first_err: Option<StoreError> = None;
-            for file in self.class_a_files() {
-                match file.trim_prealloc() {
-                    Ok(n) => *released = released.saturating_add(n),
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
+            return self.with_class_a_files(|files| {
+                let mut first_err: Option<StoreError> = None;
+                for file in files {
+                    match file.trim_prealloc() {
+                        Ok(n) => *released = released.saturating_add(n),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
                         }
                     }
                 }
-            }
-            return first_err.map_or(Ok(()), Err);
+                first_err.map_or(Ok(()), Err)
+            });
         }
     }
 }

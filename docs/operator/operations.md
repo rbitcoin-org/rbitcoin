@@ -536,7 +536,9 @@ own indexes.
 # cold: /mnt/hdd/rbtc-cold/store/seqsigwit.body
 #       /mnt/hdd/rbtc-cold/store/seqsigwit.loc
 #       /mnt/hdd/rbtc-cold/store/txstat.body
+#       /mnt/hdd/rbtc-cold/store/txstat.cold/       # once >= 16 MiB
 #       /mnt/hdd/rbtc-cold/store/input.body
+#       /mnt/hdd/rbtc-cold/store/input.cold/        # once >= 16 MiB
 #       /mnt/hdd/rbtc-cold/store/blockfilter.body   # if the index exists
 #       /mnt/hdd/rbtc-cold/store/sp_tweaks.body     # if the index exists
 ```
@@ -566,6 +568,10 @@ mv /mnt/nvme/rbtc/store/seqsigwit.body /mnt/nvme/rbtc/store/seqsigwit.loc \
    /mnt/nvme/rbtc/store/input.loc /mnt/nvme/rbtc/store/input.off \
    /mnt/nvme/rbtc/store/input.body \
    /mnt/hdd/rbtc-cold/store/
+# move each cold catalog that already exists (stems roll independently):
+for d in txstat.cold input.cold; do
+  [ -e "/mnt/nvme/rbtc/store/$d" ] && mv "/mnt/nvme/rbtc/store/$d" /mnt/hdd/rbtc-cold/store/
+done
 # only when those indexes already exist:
 mv /mnt/nvme/rbtc/store/blockfilter.idx /mnt/nvme/rbtc/store/blockfilter.body \
    /mnt/nvme/rbtc/store/sp_tweaks.idx /mnt/nvme/rbtc/store/sp_tweaks.body \

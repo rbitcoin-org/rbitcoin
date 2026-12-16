@@ -993,11 +993,11 @@ fn open_refuses_a_96_byte_header_body_when_meta_is_31() {
         s.flush().unwrap();
     }
     widen_header_body_to_96(&dir);
-    write_store_meta_ver(&dir, 31);
+    write_store_meta_ver(&dir, SCHEMA_VERSION);
     let before = std::fs::read(dir.join("header.body")).unwrap();
     assert_refuses_header_body_size(&dir);
     assert_eq!(std::fs::read(dir.join("header.body")).unwrap(), before);
-    assert_eq!(read_store_meta_ver(&dir), 31);
+    assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
 }
 
 /// A corrupt length that reads as one 96-byte row must not send a modern
@@ -1006,7 +1006,7 @@ fn open_refuses_a_96_byte_header_body_when_meta_is_31() {
 fn open_does_not_convert_a_modern_header_body_by_its_length() {
     use rbitcoin_store::file::FILE_HEADER_LEN;
     use rbitcoin_store::header_table::HEADER_RECORD_LEN_V24;
-    for ver in [30u16, 31] {
+    for ver in [30u16, 31, SCHEMA_VERSION] {
         let dir = tmp();
         {
             let s = Store::create_tiny(&dir).unwrap();
@@ -1166,7 +1166,7 @@ fn plain_open_of_meta_30_rewrites_meta_to_31() {
     assert_eq!(read_store_meta_ver(&dir), 30);
     drop(Store::open_tiny(&dir).unwrap());
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 31);
+    assert_eq!(SCHEMA_VERSION, 32);
 }
 
 /// Open moves a schema-30 `meta` to 31 before anything else it writes, so
@@ -1184,7 +1184,7 @@ fn open_of_meta_30_writes_31_before_a_later_failure() {
     std::fs::remove_dir_all(&delta).unwrap();
     std::fs::write(&delta, b"x").unwrap();
     assert!(Store::open_tiny(&dir).is_err());
-    assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
+    assert_eq!(read_store_meta_ver(&dir), 31);
 }
 
 /// A 26 datadir whose witness locator is already the finished cut must open,
@@ -3388,12 +3388,14 @@ fn shutdown_flush_and_tip_trim_release_slab_prealloc() {
 
     // Pre-grow representative Slab files past their logical end.
     let slab = 4 * 1024 * 1024u64;
+    let input_tail = s.txs.input.active_tail();
+    let txstat_tail = s.txs.txstat.active_tail();
     for tf in [
         &s.txs.body.body,
         &s.txs.seqsigwit.body,
         &s.txs.txids.file,
-        &s.txs.input.body,
-        &s.txs.txstat.body,
+        input_tail.file(),
+        txstat_tail.file(),
         &s.headers.body,
         &s.spenders.body,
         &s.confirmed.arr.file,

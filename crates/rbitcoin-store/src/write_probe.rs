@@ -544,7 +544,9 @@ fn in_place_class(path: &Path, offset: u64, len: u64) -> &'static str {
     }
 }
 
-/// A Class A stem, a file in a cold index directory, or a file in a store.
+const COLD_STEM_DIRS: &[&str] = &["txstat.cold", "input.cold"];
+
+/// A Class A stem, a file in a cold index/segment directory, or a file in a store.
 /// A split store's cold directory has no `meta`, so its tables are named.
 fn store_table(path: &Path) -> bool {
     let name_in = |p: Option<&Path>, names: &[&str]| {
@@ -554,6 +556,7 @@ fn store_table(path: &Path) -> bool {
     };
     name_in(Some(path), &CLASS_A_STEMS)
         || name_in(path.parent(), crate::store::COLD_INDEX_DIRS)
+        || name_in(path.parent(), COLD_STEM_DIRS)
         || in_store(path)
 }
 
