@@ -2743,6 +2743,33 @@ fn maybe_compact_runs_when_dead_catches_live_or_nothing_live_remains() {
     );
 }
 
+/// The slot table is full and the pool is at its weight limit. A new tx
+/// that pays less than every resident would take a resident's slot and then
+/// be dropped by the weight trim. It is refused before the resident leaves.
+#[test]
+fn slot_cap_keeps_the_resident_when_the_trim_would_drop_the_new_tx() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000, 100_000, 100_000, 100_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let residents = [
+        spend_tx(ops[0], 90_000),
+        spend_tx(ops[1], 80_000),
+        spend_tx(ops[2], 70_000),
+    ];
+    for tx in &residents {
+        mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+    }
+    mp.store.testing_pin_full_slot_table();
+    mp.max_weight = mp.graph.total_weight();
+    let cheap = ver_tx(&[ops[3]], 2, vec![pay(49_500), pay(49_500)]);
+    assert!(cheap.weight().to_wu() > residents[0].weight().to_wu());
+    let err = mp.accept_tx(&cheap, &utxos, TIP_OK).unwrap_err();
+    assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
+    for tx in &residents {
+        assert!(mp.graph.contains(&tx.compute_txid()), "resident stays");
+    }
+}
+
 /// A pool pinned at its slot cap reuses the slot each admit evicts, so the
 /// dead payload that slot named stays in the body while the new admit appends.
 /// Dead slot counts stay at zero after every append, so a body that only

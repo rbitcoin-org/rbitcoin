@@ -1853,7 +1853,8 @@ impl ActiveMempool {
         let _ = self.store.sync_deaths();
 
         self.last_evicted.clear();
-        let mut evicted = match self.ensure_free_slot() {
+        let mut evicted = match self.ensure_free_slot(trim.then_some((fee_sat, adj_weight, weight)))
+        {
             Ok(evicted) => evicted,
             Err(e) => {
                 self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
@@ -2349,8 +2350,15 @@ impl ActiveMempool {
     /// Order: if full of LIVE, **grow** the slot table first (weight may still have
     /// headroom — mainnet 4k-slot stall); if at max cap, **evict** worst chunks.
     /// Never surface as store corruption.
+    ///
+    /// `trimmed` is the fee, adjusted weight and weight of the tx the slot is
+    /// for, when its admit trims at once. A tx that trim would drop takes no
+    /// resident's slot.
     #[doc(hidden)]
-    pub fn ensure_free_slot(&mut self) -> Result<Vec<Txid>, AcceptError> {
+    pub fn ensure_free_slot(
+        &mut self,
+        trimmed: Option<(u64, u64, u64)>,
+    ) -> Result<Vec<Txid>, AcceptError> {
         if self.store.has_free_slot() {
             return Ok(Vec::new());
         }
@@ -2363,12 +2371,32 @@ impl ActiveMempool {
             Err(MempoolError::Full) => {}
             Err(e) => return Err(e.into()),
         }
+        if trimmed.is_some_and(|new| self.trim_would_drop(new)) {
+            return Err(AcceptError::Policy("mempool full"));
+        }
         let gone = self.evict_worst_chunks(EvictUntil::FreeSlot)?;
         if self.store.has_free_slot() {
             return Ok(gone);
         }
         self.last_evicted = gone;
         Err(AcceptError::Policy("mempool full"))
+    }
+
+    /// True when a tx seated in the worst chunk's slot pays a lower feerate
+    /// than that chunk and still leaves the pool over its weight limit. The
+    /// weight trim would drop it as the worst chunk.
+    fn trim_would_drop(&self, (fee_sat, adj_weight, weight): (u64, u64, u64)) -> bool {
+        let Some((_, worst)) = self.graph.worst_chunk() else {
+            return false;
+        };
+        let freed: u64 = worst
+            .txids
+            .iter()
+            .filter_map(|t| self.graph.get(t))
+            .map(|e| e.weight)
+            .sum();
+        policy::fee_rate_sat_per_kvb(fee_sat, adj_weight) < worst.fee_rate_sat_per_kvb()
+            && self.graph.total_weight() + weight > self.max_weight + freed
     }
 
     /// Remove lowest-feerate chunks until `total_weight <= max_weight`, as
