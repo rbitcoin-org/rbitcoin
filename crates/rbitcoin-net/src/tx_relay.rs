@@ -7106,11 +7106,12 @@ impl MempoolHub {
         let mut lock_us = 0u64;
         // Parents come first, so a missing input is a parent that did not
         // come back or a coin the new chain spent. Core drops the tx.
+        // Core's `bypass_limits` skips the fee floor: the one trim decides.
         let spec = AdmitSpec {
             report_orphans: false,
             fee_delta: 0,
             time_prepare_lock: false,
-            min_relay: None,
+            min_relay: Some(0),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
         };

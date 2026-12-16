@@ -729,6 +729,39 @@ fn reorg_reaccept_trims_after_the_whole_block() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// An eviction raised the full pool's fee floor above what a disconnected
+/// block's parent pays. Core re-adds it with `bypass_limits`, which skips
+/// the fee floor, so its child pays for it before the one trim.
+#[test]
+fn reorg_reaccept_takes_a_parent_below_the_mempool_min_fee() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), 2 * wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    for (cb, fee) in [
+        (cbs[0], 10 * unit),
+        (cbs[1], 20 * unit),
+        (cbs[3], 30 * unit),
+    ] {
+        assert!(hub.admit(&spend_true(cb, fee, spk.clone())).is_ok());
+    }
+    let floor = hub.lock_read().mempool_min_fee_sat_kvb();
+    assert!(
+        fee_at_least(wu, floor) > unit,
+        "the eviction raised the floor"
+    );
+    let parent = spend_true(cbs[2], unit, spk);
+    let parent_out = OutPoint::new(parent.compute_txid(), 0);
+    let child = spend_vout(parent_out, parent.output[0].value.to_sat() - 100 * unit);
+    assert_eq!(hub.reorg_reaccept(&[parent.clone(), child.clone()]), 2);
+    assert!(hub.contains(&parent.compute_txid()));
+    assert!(hub.contains(&child.compute_txid()));
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
 /// A parked orphan of a returning parent is promoted after the trim. Its
 /// ordinary admit trims at once, which would drop the cheap parent before
 /// the block child that pays for it is back.
