@@ -1,5 +1,6 @@
 //! `bcs-harness` takes the draft deployments' flag names (P2MR, BKCURVES,
-//! CHECKSHRINCS) and gives Core's verdict on every shared vector of the
+//! CHECKSHRINCS, TRIPWIRE, and the tripped tripwires TRIPPED_SIG32/_SIG48/_SIG64/_SHRINCS) and
+//! gives Core's verdict on every shared vector of the
 //! reference branch of Core (`rbitcoin-consensus` fixture
 //! `pq_script_assets.json`), so a differential run can cover the drafts.
 
@@ -64,7 +65,7 @@ fn bcs_harness_verifies_the_draft_vectors_under_their_flag_names() {
             ));
         }
     }
-    for tier in ["p2mr/", "checkshrincs/", "bk/"] {
+    for tier in ["p2mr/", "checkshrincs/", "bk/", "tripwire/"] {
         assert!(
             want.iter().any(|(c, _)| c.starts_with(tier)),
             "{tier} entries ran"

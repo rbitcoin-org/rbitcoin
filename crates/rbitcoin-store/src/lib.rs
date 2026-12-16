@@ -120,6 +120,7 @@ pub mod store_secret;
 #[doc(hidden)]
 pub mod sync;
 pub mod testutil;
+pub mod tripwire_trips;
 #[doc(hidden)]
 pub mod tx_head_mphf;
 #[doc(hidden)]

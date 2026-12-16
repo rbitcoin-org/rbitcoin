@@ -75,7 +75,7 @@ fn tapscript_op_success126_accepts() {
     let leaf = hex_literal(
         "60947600a2697601409f697601407c94b2750200006b760120a2636c04000000007e6b012094687660a2636c0200007e6b6094687658a2636c01007e",
     );
-    assert!(tapscript_scan(Script::from_bytes(&leaf), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_scan(Script::from_bytes(&leaf), false, false) == TapscriptScan::OpSuccess);
     let need_clean = eval(&leaf, SigVersion::TapScript).expect("tapscript success");
     assert!(!need_clean, "OP_SUCCESS skips cleanstack");
 }
@@ -120,7 +120,7 @@ fn unexecuted_verif_still_rejects() {
 #[test]
 fn bare_op_success_byte_not_success_on_legacy() {
     // On legacy, 0x7e is disabled CAT, not SUCCESS.
-    assert!(tapscript_scan(Script::from_bytes(&[0x51]), false) != TapscriptScan::OpSuccess); // no success
+    assert!(tapscript_scan(Script::from_bytes(&[0x51]), false, false) != TapscriptScan::OpSuccess); // no success
     let script = vec![0x7e];
     assert!(eval(&script, SigVersion::Base).is_err());
 }
@@ -657,38 +657,44 @@ fn strip_codeseparator_keeps_pushdata() {
 fn tapscript_scan_pushdata_scan() {
     // OP_SUCCESS via direct byte after PUSHDATA1 skip
     let leaf = vec![0x4c, 0x02, 0x00, 0x00, 0x7e]; // push 2 then OP_SUCCESS126
-    assert!(tapscript_scan(Script::from_bytes(&leaf), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_scan(Script::from_bytes(&leaf), false, false) == TapscriptScan::OpSuccess);
     let leaf2 = vec![0x4d, 0x01, 0x00, 0xff, 0x7e];
-    assert!(tapscript_scan(Script::from_bytes(&leaf2), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_scan(Script::from_bytes(&leaf2), false, false) == TapscriptScan::OpSuccess);
     let leaf3 = vec![0x4e, 0x01, 0x00, 0x00, 0x00, 0xaa, 0x7e];
-    assert!(tapscript_scan(Script::from_bytes(&leaf3), false) == TapscriptScan::OpSuccess);
+    assert!(tapscript_scan(Script::from_bytes(&leaf3), false, false) == TapscriptScan::OpSuccess);
     // Truncated pushdata — no success past end
-    assert!(tapscript_scan(Script::from_bytes(&[0x4c]), false) != TapscriptScan::OpSuccess);
-    assert!(tapscript_scan(Script::from_bytes(&[0x4d, 0x01]), false) != TapscriptScan::OpSuccess);
+    assert!(tapscript_scan(Script::from_bytes(&[0x4c]), false, false) != TapscriptScan::OpSuccess);
     assert!(
-        tapscript_scan(Script::from_bytes(&[0x4e, 0x01, 0x00]), false) != TapscriptScan::OpSuccess
+        tapscript_scan(Script::from_bytes(&[0x4d, 0x01]), false, false) != TapscriptScan::OpSuccess
+    );
+    assert!(
+        tapscript_scan(Script::from_bytes(&[0x4e, 0x01, 0x00]), false, false)
+            != TapscriptScan::OpSuccess
     );
     // OP_SUCCESS inside a push is data. The same byte after the push is success.
     assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x01, 0x7e]), false) != TapscriptScan::OpSuccess
+        tapscript_scan(Script::from_bytes(&[0x4c, 0x01, 0x7e]), false, false)
+            != TapscriptScan::OpSuccess
     );
     assert!(
-        tapscript_scan(Script::from_bytes(&[0x4d, 0x01, 0x00, 0x7e]), false)
+        tapscript_scan(Script::from_bytes(&[0x4d, 0x01, 0x00, 0x7e]), false, false)
             != TapscriptScan::OpSuccess
     );
     assert!(
         tapscript_scan(
             Script::from_bytes(&[0x4e, 0x01, 0x00, 0x00, 0x00, 0x7e]),
+            false,
             false
         ) != TapscriptScan::OpSuccess
     );
     assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x01, 0x00, 0x7e]), false)
+        tapscript_scan(Script::from_bytes(&[0x4c, 0x01, 0x00, 0x7e]), false, false)
             == TapscriptScan::OpSuccess
     );
     // OP_SUCCESS as the PUSHDATA1 length is a length, not an opcode.
     assert!(
-        tapscript_scan(Script::from_bytes(&[0x4c, 0x7e, 0x00]), false) != TapscriptScan::OpSuccess
+        tapscript_scan(Script::from_bytes(&[0x4c, 0x7e, 0x00]), false, false)
+            != TapscriptScan::OpSuccess
     );
     let _ = (leaf, leaf2, leaf3);
 }
@@ -1061,22 +1067,72 @@ fn tapscript_scan_checkshrincs_opcodes() {
     for op in 0xd2..=0xd4u8 {
         let leaf = [op];
         let script = Script::from_bytes(&leaf);
-        assert_eq!(tapscript_scan(script, false), TapscriptScan::OpSuccess);
         assert_eq!(
-            tapscript_scan(script, true),
+            tapscript_scan(script, false, false),
+            TapscriptScan::OpSuccess
+        );
+        assert_eq!(
+            tapscript_scan(script, true, false),
             TapscriptScan::Run {
-                max_element: MAX_SHRINCS_SCRIPT_ELEMENT_SIZE
+                max_element: MAX_SHRINCS_SCRIPT_ELEMENT_SIZE,
+                tripwire_script: false,
             }
         );
     }
     assert_eq!(
-        tapscript_scan(Script::from_bytes(&[0x51]), true),
+        tapscript_scan(Script::from_bytes(&[0x51]), true, false),
         TapscriptScan::Run {
-            max_element: MAX_SCRIPT_ELEMENT_SIZE
+            max_element: MAX_SCRIPT_ELEMENT_SIZE,
+            tripwire_script: false,
         }
     );
     assert_eq!(
-        tapscript_scan(Script::from_bytes(&[0xd2, 0xd5]), true),
+        tapscript_scan(Script::from_bytes(&[0xd2, 0xd5]), true, false),
         TapscriptScan::OpSuccess
+    );
+}
+
+/// bip-tripwire: with the deployment, OP_TRIPSIG (0xd5) and OP_TRIPSHRINCS
+/// (0xd6) are opcodes, and the scan reports a script that has one; before
+/// it, they are OP_SUCCESS213 and OP_SUCCESS214.
+#[test]
+fn tapscript_scan_tripwire_opcodes() {
+    for op in [[0xd5], [0xd6]] {
+        let script = Script::from_bytes(&op);
+        assert_eq!(
+            tapscript_scan(script, true, false),
+            TapscriptScan::OpSuccess,
+            "{:#x}",
+            op[0]
+        );
+        assert_eq!(
+            tapscript_scan(script, true, true),
+            TapscriptScan::Run {
+                max_element: MAX_SCRIPT_ELEMENT_SIZE,
+                tripwire_script: true,
+            },
+            "{:#x}",
+            op[0]
+        );
+    }
+    assert_eq!(
+        tapscript_scan(Script::from_bytes(&[0xd7]), true, true),
+        TapscriptScan::OpSuccess,
+        "0xd7 stays OP_SUCCESS215"
+    );
+    assert_eq!(
+        tapscript_scan(Script::from_bytes(&[0xd2, 0xd5]), true, true),
+        TapscriptScan::Run {
+            max_element: MAX_SHRINCS_SCRIPT_ELEMENT_SIZE,
+            tripwire_script: true,
+        }
+    );
+    // A pushed 0xd5 byte is data, not the opcode.
+    assert_eq!(
+        tapscript_scan(Script::from_bytes(&[0x01, 0xd5]), true, true),
+        TapscriptScan::Run {
+            max_element: MAX_SCRIPT_ELEMENT_SIZE,
+            tripwire_script: false,
+        }
     );
 }

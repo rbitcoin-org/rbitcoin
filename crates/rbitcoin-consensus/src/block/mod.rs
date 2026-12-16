@@ -29,6 +29,10 @@ pub struct ValidationContext<'a> {
     /// commitment, and weight still run here either way. Commitment is
     /// checked before weight so witness padding is not the block hash's fault.
     pub enforce_height_gates: bool,
+    /// bip-tripwire (draft): the tripwires tripped for this block by its
+    /// ancestors, as `TRIPPED_*` bits. Chain state the caller reads; 0 when
+    /// nothing is tripped.
+    pub tripwire_tripped: u8,
 }
 
 impl<'a> ValidationContext<'a> {
@@ -39,6 +43,7 @@ impl<'a> ValidationContext<'a> {
             height,
             milestone,
             enforce_height_gates: true,
+            tripwire_tripped: 0,
         }
     }
 
@@ -49,6 +54,7 @@ impl<'a> ValidationContext<'a> {
             height: Height::GENESIS,
             milestone: Milestone::NONE,
             enforce_height_gates: false,
+            tripwire_tripped: 0,
         }
     }
 }
@@ -936,6 +942,11 @@ pub struct ScriptVerifyFlags {
     /// bip-bk-tapscript (draft): 48- and 64-byte tapscript keys are bk383
     /// and bk511 Schnorr keys.
     pub bkcurves_active: bool,
+    /// bip-tripwire (draft): OP_TRIPSIG and OP_TRIPSHRINCS in tapscript, and dead keys.
+    pub tripwire_active: bool,
+    /// bip-tripwire (draft): the tripwires tripped for this block, as
+    /// `TRIPPED_*` bits. Chain state, not a rule.
+    pub tripwire_tripped: u8,
     pub minimal_if: bool,
     pub nullfail: bool,
     pub low_s: bool,
@@ -969,6 +980,8 @@ impl ScriptVerifyFlags {
             p2mr_active: false,
             checkshrincs_active: false,
             bkcurves_active: false,
+            tripwire_active: false,
+            tripwire_tripped: 0,
             minimal_if: false,
             nullfail: false,
             low_s: false,
@@ -992,12 +1005,16 @@ impl ScriptVerifyFlags {
     /// Unknown witness versions, OP_SUCCESSx and unknown key types are
     /// admitted anyway, so this only tightens what the mempool takes; where
     /// blocks enforce the drafts (regtest, or a `name@H` overlay), it must.
-    pub const fn unconfirmed() -> Self {
+    /// `tripwire_tripped` is the tip's tripped tripwires (bip-tripwire), which
+    /// a child of the tip has.
+    pub const fn unconfirmed(tripwire_tripped: u8) -> Self {
         let mut flags = Self::buried(true, true, true, true, true);
         flags.const_scriptcode = true;
         flags.p2mr_active = true;
         flags.checkshrincs_active = true;
         flags.bkcurves_active = true;
+        flags.tripwire_active = true;
+        flags.tripwire_tripped = tripwire_tripped;
         flags
     }
 
@@ -1024,6 +1041,8 @@ impl ScriptVerifyFlags {
             // bip-checkshrincs activates with P2MR (BIP 360).
             checkshrincs_active: ctx.params.p2mr_active_at(h),
             bkcurves_active: ctx.params.bkcurves_active_at(h),
+            tripwire_active: ctx.params.tripwire_active_at(h),
+            tripwire_tripped: ctx.tripwire_tripped,
             minimal_if: false,
             nullfail: false,
             low_s: false,
@@ -1039,7 +1058,9 @@ impl ScriptVerifyFlags {
     }
 
     /// Flags a confirm of this block would use: BIP16 from the exception hash,
-    /// then [`Self::consensus_at`]. Policy flags stay off.
+    /// then [`Self::consensus_at`]. Policy flags stay off. Nothing is tripped
+    /// (bip-tripwire): that is chain state, so a caller that checks scripts
+    /// sets `tripwire_tripped` from the block's ancestors.
     #[inline]
     pub fn for_block(
         params: &ChainParams,

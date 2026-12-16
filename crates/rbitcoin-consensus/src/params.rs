@@ -53,6 +53,8 @@ pub struct ChainParams {
     pub p2mr_height_overlay: Option<u32>,
     /// `-testactivationheight=bkcurves@H` overlay (`None` = network default).
     pub bkcurves_height_overlay: Option<u32>,
+    /// `-testactivationheight=tripwire@H` overlay (`None` = network default).
+    pub tripwire_height_overlay: Option<u32>,
     /// Subsidy halving interval overlay (`None` = network default).
     pub subsidy_halving_overlay: Option<u32>,
     /// Regtest fixed difficulty for every block at height >= 1 (`None` = the
@@ -117,6 +119,7 @@ impl ChainParams {
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
             bkcurves_height_overlay: None,
+            tripwire_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -148,6 +151,7 @@ impl ChainParams {
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
             bkcurves_height_overlay: None,
+            tripwire_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -175,6 +179,7 @@ impl ChainParams {
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
             bkcurves_height_overlay: None,
+            tripwire_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -203,6 +208,7 @@ impl ChainParams {
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
             bkcurves_height_overlay: None,
+            tripwire_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -261,6 +267,7 @@ impl ChainParams {
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
             bkcurves_height_overlay: None,
+            tripwire_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -470,8 +477,8 @@ impl ChainParams {
     /// A custom signet uses it to set its own heights (SHRINCSnet: `p2mr@1850`).
     ///
     /// Names match Core v31.1 `GetBuriedDeployment`: `segwit`, `bip34`,
-    /// `dersig`, `cltv`, `csv`, plus `p2mr` of the BIP 360 draft and
-    /// `bkcurves` of bip-bk-tapscript. Confirm / script jobs read these
+    /// `dersig`, `cltv`, `csv`, plus `p2mr` of the BIP 360 draft,
+    /// `bkcurves` of bip-bk-tapscript and `tripwire` of bip-tripwire. Confirm / script jobs read these
     /// getters.
     pub fn apply_test_activation_height(
         &mut self,
@@ -489,6 +496,7 @@ impl ChainParams {
             "segwit" => self.segwit_height_overlay = Some(height),
             "p2mr" => self.p2mr_height_overlay = Some(height),
             "bkcurves" => self.bkcurves_height_overlay = Some(height),
+            "tripwire" => self.tripwire_height_overlay = Some(height),
             _ => return Err("invalid testactivationheight name"),
         }
         Ok(())
@@ -660,6 +668,25 @@ impl ChainParams {
     /// `-testactivationheight=bkcurves@H` overlay.
     pub fn bkcurves_height(&self) -> u32 {
         if let Some(h) = self.bkcurves_height_overlay {
+            return h;
+        }
+        match self.network {
+            Network::Regtest => 0,
+            _ => u32::MAX,
+        }
+    }
+
+    /// bip-tripwire (draft) active?
+    #[inline]
+    pub fn tripwire_active_at(&self, height: u32) -> bool {
+        height >= self.tripwire_height()
+    }
+
+    /// Deployed like bip-bk-tapscript in the reference branch of Core: always
+    /// active on regtest (height 0 here), never elsewhere. Another network
+    /// activates it only at a `-testactivationheight=tripwire@H` overlay.
+    pub fn tripwire_height(&self) -> u32 {
+        if let Some(h) = self.tripwire_height_overlay {
             return h;
         }
         match self.network {

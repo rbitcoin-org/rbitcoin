@@ -21,11 +21,14 @@ use rbitcoin_consensus::block::{
 };
 use rbitcoin_consensus::error::ConsensusError;
 use rbitcoin_consensus::script::crypto::TapSpentHashes;
+use rbitcoin_consensus::script::interpreter::{
+    TRIPPED_SHRINCS, TRIPPED_SIG32, TRIPPED_SIG48, TRIPPED_SIG64,
+};
 use rbitcoin_consensus::script::verify_input;
 use serde_json::Value;
 
 /// The deployments this tree and its reference branch implement.
-const IMPLEMENTED: &[&str] = &["P2MR", "BKCURVES", "CHECKSHRINCS"];
+const IMPLEMENTED: &[&str] = &["P2MR", "BKCURVES", "CHECKSHRINCS", "TRIPWIRE"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
 /// this tree runs can expect. A Core error may map to more than one of ours:
@@ -77,6 +80,14 @@ const ERRORS: &[(&str, &str)] = &[
     ("Invalid SHRINCS signature size", "SHRINCS_SIG_SIZE"),
     ("Invalid SHRINCS signature", "SHRINCS_SIG"),
     (
+        "Non-empty signature for a 2-byte public key",
+        "DEAD_KEY_SIG",
+    ),
+    (
+        "OP_TRIPSIG or OP_TRIPSHRINCS not followed by a signature opcode of its family",
+        "TRIP_NOT_CHECKED",
+    ),
+    (
         "Script failed an OP_CHECKSHRINCSVERIFY operation",
         "CHECKSHRINCSVERIFY",
     ),
@@ -110,6 +121,11 @@ fn flags(names: &str) -> ScriptVerifyFlags {
             "P2MR" => f.p2mr_active = true,
             "CHECKSHRINCS" => f.checkshrincs_active = true,
             "BKCURVES" => f.bkcurves_active = true,
+            "TRIPWIRE" => f.tripwire_active = true,
+            "TRIPPED_SIG32" => f.tripwire_tripped |= TRIPPED_SIG32,
+            "TRIPPED_SIG48" => f.tripwire_tripped |= TRIPPED_SIG48,
+            "TRIPPED_SHRINCS" => f.tripwire_tripped |= TRIPPED_SHRINCS,
+            "TRIPPED_SIG64" => f.tripwire_tripped |= TRIPPED_SIG64,
             n => panic!("unknown flag {n}"),
         }
     }
@@ -243,10 +259,12 @@ fn pq_script_assets_match_core() {
 fn pq_script_assets_unconfirmed_flags_enforce_the_drafts() {
     let outcome = run_entries(|names, requires| {
         let active: Vec<&str> = names.split(',').collect();
-        requires
-            .iter()
-            .all(|r| active.contains(r))
-            .then(ScriptVerifyFlags::unconfirmed)
+        requires.iter().all(|r| active.contains(r)).then(|| {
+            // The tripped tripwires are chain state: the mempool takes the tip's.
+            let mut f = ScriptVerifyFlags::unconfirmed(0);
+            f.tripwire_tripped = flags(names).tripwire_tripped;
+            f
+        })
     });
     assert!(outcome.rejected > 0, "no invalid entry ran");
 }
