@@ -51,6 +51,8 @@ pub struct ChainParams {
     pub segwit_height_overlay: Option<u32>,
     /// `-testactivationheight=p2mr@H` overlay (`None` = network default).
     pub p2mr_height_overlay: Option<u32>,
+    /// `-testactivationheight=bkcurves@H` overlay (`None` = network default).
+    pub bkcurves_height_overlay: Option<u32>,
     /// Subsidy halving interval overlay (`None` = network default).
     pub subsidy_halving_overlay: Option<u32>,
     /// Regtest fixed difficulty for every block at height >= 1 (`None` = the
@@ -114,6 +116,7 @@ impl ChainParams {
             csv_height_overlay: None,
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
+            bkcurves_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -144,6 +147,7 @@ impl ChainParams {
             csv_height_overlay: None,
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
+            bkcurves_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -170,6 +174,7 @@ impl ChainParams {
             csv_height_overlay: None,
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
+            bkcurves_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -197,6 +202,7 @@ impl ChainParams {
             csv_height_overlay: None,
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
+            bkcurves_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -254,6 +260,7 @@ impl ChainParams {
             csv_height_overlay: None,
             segwit_height_overlay: None,
             p2mr_height_overlay: None,
+            bkcurves_height_overlay: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -463,8 +470,9 @@ impl ChainParams {
     /// A custom signet uses it to set its own heights (SHRINCSnet: `p2mr@1850`).
     ///
     /// Names match Core v31.1 `GetBuriedDeployment`: `segwit`, `bip34`,
-    /// `dersig`, `cltv`, `csv`, plus `p2mr` of the BIP 360 draft. Confirm /
-    /// script jobs read these getters.
+    /// `dersig`, `cltv`, `csv`, plus `p2mr` of the BIP 360 draft and
+    /// `bkcurves` of bip-bk-tapscript. Confirm / script jobs read these
+    /// getters.
     pub fn apply_test_activation_height(
         &mut self,
         name: &str,
@@ -480,6 +488,7 @@ impl ChainParams {
             "csv" => self.csv_height_overlay = Some(height),
             "segwit" => self.segwit_height_overlay = Some(height),
             "p2mr" => self.p2mr_height_overlay = Some(height),
+            "bkcurves" => self.bkcurves_height_overlay = Some(height),
             _ => return Err("invalid testactivationheight name"),
         }
         Ok(())
@@ -636,6 +645,26 @@ impl ChainParams {
             Network::Testnet => 2_011_968,
             Network::Signet | Network::Testnet4 => 1,
             Network::Regtest => 0,
+        }
+    }
+
+    /// bip-bk-tapscript (draft) active?
+    #[inline]
+    pub fn bkcurves_active_at(&self, height: u32) -> bool {
+        height >= self.bkcurves_height()
+    }
+
+    /// The reference branch of Core deploys the draft with version bits,
+    /// always active on regtest and never elsewhere. Here that is height 0 on
+    /// regtest; elsewhere it activates only at a
+    /// `-testactivationheight=bkcurves@H` overlay.
+    pub fn bkcurves_height(&self) -> u32 {
+        if let Some(h) = self.bkcurves_height_overlay {
+            return h;
+        }
+        match self.network {
+            Network::Regtest => 0,
+            _ => u32::MAX,
         }
     }
 

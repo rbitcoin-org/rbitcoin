@@ -307,6 +307,7 @@ fn script_row_job(
             taproot_active: flags.taproot,
             p2mr_active: false,
             checkshrincs_active: false,
+            bkcurves_active: false,
             minimal_if: flags.minimal_if,
             nullfail: flags.nullfail,
             low_s: flags.low_s,

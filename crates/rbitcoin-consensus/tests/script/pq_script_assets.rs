@@ -1,4 +1,5 @@
-//! Shared vectors for P2MR (BIP 360) and OP_CHECKSHRINCS, from the reference branch of Bitcoin Core
+//! Shared vectors for P2MR (BIP 360), bk keys in tapscript, and
+//! OP_CHECKSHRINCS, from the reference branch of Bitcoin Core
 //! (`tests/fixtures/README.md` has the commit).
 //!
 //! Each entry is one input spend, in Core's `script_assets_test.json` shape,
@@ -24,13 +25,16 @@ use rbitcoin_consensus::script::verify_input;
 use serde_json::Value;
 
 /// The deployments this tree and its reference branch implement.
-const IMPLEMENTED: &[&str] = &["P2MR", "CHECKSHRINCS"];
+const IMPLEMENTED: &[&str] = &["P2MR", "BKCURVES", "CHECKSHRINCS"];
 
 /// Core `ScriptErrorString` → our script error, for every error an entry
 /// this tree runs can expect. A Core error may map to more than one of ours:
 /// Core's PUSH_SIZE covers both an oversized witness item and an oversized push.
 const ERRORS: &[(&str, &str)] = &[
     ("Invalid Schnorr signature", "tapscript CHECKSIG failed"),
+    ("Invalid bk signature hash type", "BK_SIG_HASHTYPE"),
+    ("Invalid bk signature size", "BK_SIG_SIZE"),
+    ("Invalid bk signature", "BK_SIG"),
     (
         "Invalid Taproot control block size",
         "TAPROOT_WRONG_CONTROL_SIZE",
@@ -80,6 +84,10 @@ const ERRORS: &[(&str, &str)] = &[
         "Too much signature validation relative to witness weight",
         "tapscript validation weight",
     ),
+    (
+        "Script failed an OP_CHECKSIGVERIFY operation",
+        "CHECKSIGVERIFY empty",
+    ),
 ];
 
 fn hex(s: &str) -> Vec<u8> {
@@ -101,6 +109,7 @@ fn flags(names: &str) -> ScriptVerifyFlags {
             "TAPROOT" => f.taproot_active = true,
             "P2MR" => f.p2mr_active = true,
             "CHECKSHRINCS" => f.checkshrincs_active = true,
+            "BKCURVES" => f.bkcurves_active = true,
             n => panic!("unknown flag {n}"),
         }
     }
@@ -257,13 +266,14 @@ impl PinParts for PinOnce {
 }
 
 /// A sighash that fails on a broken prevout pin is an internal error under a
-/// SHRINCS signature, as under a Schnorr one, not a hash-type reject.
+/// SHRINCS or bk signature, as under a Schnorr one, not a hash-type reject.
 #[test]
 fn shrincs_sighash_keeps_internal_errors() {
     let entries = entries();
     for comment in [
         "p2mr/secp: secp256k1 key, valid signature",
         "p2mr/shrincs: SHRINCS key, stateful signature",
+        "p2mr/bk383: bk383 key, valid signature",
     ] {
         let entry = entries
             .iter()

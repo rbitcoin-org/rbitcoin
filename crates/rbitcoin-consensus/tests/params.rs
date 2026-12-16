@@ -514,3 +514,46 @@ fn p2mr_regtest_only_and_overlay_moves_it() {
     assert_eq!(flags_at(&p, 199), (false, false));
     assert_eq!(flags_at(&p, 200), (true, true));
 }
+
+/// bip-bk-tapscript (draft) is always active on regtest, as the reference
+/// branch of Core has it, and nowhere else until `bkcurves@H` gives it a
+/// height. Confirm's script flags follow it.
+#[test]
+fn bkcurves_regtest_only_and_overlay_moves_it() {
+    use rbitcoin_consensus::block::ScriptVerifyFlags;
+    use rbitcoin_consensus::{Milestone, ValidationContext};
+    use rbitcoin_primitives::Height;
+
+    let flag_at = |p: &ChainParams, h: u32| {
+        ScriptVerifyFlags::consensus_at(
+            &ValidationContext::at(p, Height(h), Milestone::NONE),
+            &[0; 32],
+            true,
+        )
+        .bkcurves_active
+    };
+    for p in [
+        ChainParams::mainnet(),
+        ChainParams::testnet(),
+        ChainParams::signet(),
+        ChainParams::testnet4(),
+    ] {
+        assert_eq!(p.bkcurves_height(), u32::MAX);
+        assert!(!flag_at(&p, u32::MAX - 1));
+    }
+    let mut p = ChainParams::regtest();
+    assert_eq!(p.bkcurves_height(), 0);
+    assert!(flag_at(&p, 0));
+    p.apply_test_activation_height("bkcurves", 200).unwrap();
+    assert!(!p.bkcurves_active_at(199));
+    assert!(!flag_at(&p, 199));
+    assert!(flag_at(&p, 200));
+
+    let mut s = ChainParams::signet();
+    s.apply_test_activation_height("bkcurves", 1850).unwrap();
+    assert!(!flag_at(&s, 1849));
+    assert!(flag_at(&s, 1850));
+    assert!(ChainParams::mainnet()
+        .apply_test_activation_height("bkcurves", 1850)
+        .is_err());
+}
