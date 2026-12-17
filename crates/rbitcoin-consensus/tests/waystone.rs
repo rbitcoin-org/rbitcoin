@@ -27,7 +27,15 @@ fn waystone_reference_requires_every_component() {
         let msg = bytes(&row, "msg").try_into().unwrap();
         assert!(valid(&key, &sig, &msg), "prefix {}", key[0]);
         let mut offset = 0;
-        for (bit, size) in [(4, 64), (2, 131), (1, 0)] {
+        if key[0] & 4 != 0 {
+            // Changing the first signature would also invalidate every later
+            // component. Swap only its key to isolate the BIP 340 check.
+            let mut other = key.clone();
+            other[1..33].copy_from_slice(&bitcoin::secp256k1::constants::GENERATOR_X);
+            assert!(!valid(&other, &sig, &msg), "wrong secp256k1 key");
+            offset = 64;
+        }
+        for (bit, size) in [(2, 131), (1, 0)] {
             if key[0] & bit == 0 {
                 continue;
             }
@@ -64,6 +72,10 @@ fn waystone_rejects_noncanonical_encodings_and_wrong_message() {
     assert!(!valid(&key, &sig, &[0; 32]));
     assert!(!valid(&key, &sig[1..], &msg));
     assert!(!valid(&key, &[&sig[..], &[0]].concat(), &msg));
+    assert!(!valid(&[&key[..], &[0]].concat(), &sig, &msg));
+    let mut unknown = key.clone();
+    unknown[0] |= 0x80;
+    assert!(!valid(&unknown, &sig, &msg));
     let mut reserved = sig.clone();
     reserved[0] |= 4;
     assert!(!valid(&key, &reserved, &msg));
