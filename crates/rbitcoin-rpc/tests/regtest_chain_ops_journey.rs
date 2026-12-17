@@ -5292,7 +5292,7 @@ fn waystone_next_block_relay_reorg_and_restart() {
         assert!(reason.as_str().unwrap().starts_with("block-script-verify-flag-failed"), "{reason}");
     };
     check_bad(&ctx);
-    let mp = ctx.mempool.as_ref().unwrap();
+    let mp = &ctx.mempool;
     assert!(request_task_runtime().block_on(mp.accept_tx_async(missing_proof.clone())).is_err());
     dispatch(&ctx, "invalidateblock", vec![best_hash(&ctx)]).unwrap();
     assert_eq!(active(&ctx), false);
