@@ -172,6 +172,17 @@ fn block_866342_structure_scripts_and_overweight() {
                 arc.txdata[i].compute_txid()
             )
         });
+        // The confirm path checks a transaction with more than four inputs
+        // in runs of four.
+        let n_in = arc.txdata[i].input.len();
+        if n_in > 4 {
+            let split = rbitcoin_consensus::block::SplitScriptJob::new(job);
+            for start in (0..n_in).step_by(4) {
+                split
+                    .verify_inputs(start..start + 4)
+                    .unwrap_or_else(|e| panic!("866342 tx index {i} run at {start}: {e}"));
+            }
+        }
     }
     assert!(stxos.next().is_none(), "leftover spent_utxos");
 
