@@ -1249,3 +1249,18 @@ fn script_path_rejects_a_witness_shorter_than_script_and_control() {
     .unwrap_err();
     assert!(format!("{err}").contains("script path short"), "{err}");
 }
+
+#[test]
+fn regtest_and_mempool_keep_success210_through_212() {
+    use rbitcoin_consensus::{ChainParams, ScriptVerifyFlags};
+    for opcode in 0xd2..=0xd4 {
+        let (mut job, _) = make_script_path_spend_with(&[opcode], &[&[0; 521]]);
+        for flags in [
+            ScriptVerifyFlags::for_block(&ChainParams::regtest(), 1, &[0; 32], 0),
+            ScriptVerifyFlags::unconfirmed(),
+        ] {
+            job.flags = flags;
+            script::verify_job_all_inputs(&job).expect("OP_SUCCESS precedes stack limits");
+        }
+    }
+}
