@@ -1389,7 +1389,9 @@ fn connect_merged(
 }
 
 /// [`connect_merged`]'s load, scripts, merge, and one write, on a caller's store.
-fn merged_write(
+/// Each slice after the first is loaded before the slices before it are
+/// written, as IBD loads ahead.
+pub(crate) fn merged_write(
     q: &Query,
     params: &ChainParams,
     chain: &[(Height, bitcoin::Block)],

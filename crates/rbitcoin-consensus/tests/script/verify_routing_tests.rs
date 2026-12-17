@@ -295,6 +295,8 @@ fn taproot_inactive_is_anyone_can_spend() {
             p2mr_active: false,
             checkshrincs_active: false,
             bkcurves_active: false,
+            tripwire_active: false,
+            tripwire_tripped: 0,
             ..super::standard_flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -632,6 +634,8 @@ fn bip16_inactive_treats_p2sh_as_bare() {
             p2mr_active: false,
             checkshrincs_active: false,
             bkcurves_active: false,
+            tripwire_active: false,
+            tripwire_tripped: 0,
             ..super::standard_flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)

@@ -5702,12 +5702,19 @@ pub fn check_block_proposal_with(
     if coinbase_out > allowed {
         return Err("bad-cb-amount".into());
     }
-    let flags = rbitcoin_consensus::ScriptVerifyFlags::for_block(
+    let mut flags = rbitcoin_consensus::ScriptVerifyFlags::for_block(
         params,
         height,
         &block.block_hash().to_byte_array(),
         mtp,
     );
+    // bip-tripwire: what the block's ancestors tripped, the tip included, as
+    // confirm reads it.
+    if flags.tripwire_active {
+        flags.tripwire_tripped = query
+            .tripwire_tripped_after(&tip_rec.hash, tip_h.0)
+            .map_err(|e| e.to_string())?;
+    }
     // Structure counts legacy sigops only. Prevouts are already in hand, so
     // P2SH and witness sigops count here (BIP141 limit, 80_000).
     let mut sigops = rbitcoin_consensus::tx_sigop_cost(

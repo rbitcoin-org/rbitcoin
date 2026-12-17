@@ -1500,6 +1500,7 @@ fn chain_ops_at_genesis(
     assert_eq!(buried_deployments(&over, 101)["csv"]["active"], true);
     p2mr_deployment_rows(d);
     bkcurves_deployment_rows(d);
+    tripwire_deployment_rows(d);
     reported
 }
 
@@ -1541,6 +1542,26 @@ fn bkcurves_deployment_rows(d: &Value) {
         rbitcoin_consensus::ChainParams::signet(),
     ] {
         assert!(buried_deployments(&p, 0).get("bkcurves").is_none());
+    }
+}
+
+/// The tripwire draft is always active on regtest, so the row is buried at 0;
+/// `tripwire@H` moves it, and with no height the row is left out.
+fn tripwire_deployment_rows(d: &Value) {
+    assert_eq!(
+        d["tripwire"],
+        json!({"type": "buried", "height": 0, "active": true})
+    );
+    let mut over = rbitcoin_consensus::ChainParams::signet();
+    over.apply_test_activation_height("tripwire", 200).unwrap();
+    assert_eq!(buried_deployments(&over, 198)["tripwire"]["height"], 200);
+    assert_eq!(buried_deployments(&over, 198)["tripwire"]["active"], false);
+    assert_eq!(buried_deployments(&over, 199)["tripwire"]["active"], true);
+    for p in [
+        rbitcoin_consensus::ChainParams::mainnet(),
+        rbitcoin_consensus::ChainParams::signet(),
+    ] {
+        assert!(buried_deployments(&p, 0).get("tripwire").is_none());
     }
 }
 

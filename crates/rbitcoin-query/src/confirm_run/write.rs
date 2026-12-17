@@ -357,6 +357,12 @@ fn write_phase_inner(
         }
         WriteBatchVsTip::AllNew => {}
     }
+    // bip-tripwire: these blocks' scripts passed. Their trips are durable
+    // before the tip that includes them commits.
+    if let Some(last) = batch.prepared.last() {
+        let written: Vec<[u8; 32]> = batch.prepared.iter().map(|p| p.hash).collect();
+        query.commit_tripwire_trips(&written, last.height.0)?;
+    }
     annotate_pending_spends(query)?;
 
     let ArchivePlanNs {

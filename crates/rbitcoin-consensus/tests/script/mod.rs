@@ -10,6 +10,8 @@ pub(super) fn standard_flags() -> rbitcoin_consensus::block::ScriptVerifyFlags {
         p2mr_active: false,
         checkshrincs_active: false,
         bkcurves_active: false,
+        tripwire_active: false,
+        tripwire_tripped: 0,
         minimal_if: false,
         nullfail: false,
         low_s: false,

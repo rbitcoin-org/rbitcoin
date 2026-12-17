@@ -419,6 +419,16 @@ impl Query {
         &self,
         heights: [Height; 2],
     ) -> Result<[Option<HeaderRecord>; 2], QueryError> {
+        #[cfg(debug_assertions)]
+        if heights
+            .iter()
+            .any(|h| crate::header_read_failed_height(h.0))
+        {
+            return Err(StoreError::io(
+                self.store.path().join("header.body"),
+                std::io::Error::other("header read"),
+            ));
+        }
         note_header_lookup();
         let ([a, b], _) = self.store.confirmed.get_pair_with_tip(heights)?;
         Ok([

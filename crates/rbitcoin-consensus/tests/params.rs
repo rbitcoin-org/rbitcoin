@@ -577,3 +577,47 @@ fn bkcurves_regtest_only_and_overlay_moves_it() {
         .apply_test_activation_height("bkcurves", 1850)
         .is_err());
 }
+
+/// bip-tripwire (draft) is always active on regtest, as the reference branch
+/// of Core has it, and nowhere else until `tripwire@H` gives it a height.
+/// Confirm's script flags, and so the tripwires a block can trip, follow it.
+#[test]
+fn tripwire_regtest_only_and_overlay_moves_it() {
+    use rbitcoin_consensus::block::ScriptVerifyFlags;
+    use rbitcoin_consensus::script::interpreter::TRIPPED_SIG32;
+    use rbitcoin_consensus::tripwire::trippable;
+    use rbitcoin_consensus::{Milestone, ValidationContext};
+    use rbitcoin_primitives::Height;
+
+    let flags_at = |p: &ChainParams, h: u32| {
+        ScriptVerifyFlags::consensus_at(
+            &ValidationContext::at(p, Height(h), Milestone::NONE),
+            &[0; 32],
+            true,
+        )
+    };
+    for p in [
+        ChainParams::mainnet(),
+        ChainParams::testnet(),
+        ChainParams::signet(),
+        ChainParams::testnet4(),
+    ] {
+        assert_eq!(p.tripwire_height(), u32::MAX);
+        assert!(!flags_at(&p, u32::MAX - 1).tripwire_active);
+    }
+    let mut p = ChainParams::regtest();
+    assert_eq!(p.tripwire_height(), 0);
+    assert!(flags_at(&p, 0).tripwire_active);
+    p.apply_test_activation_height("tripwire", 200).unwrap();
+    assert!(!p.tripwire_active_at(199));
+    assert!(!flags_at(&p, 199).tripwire_active);
+    assert!(flags_at(&p, 200).tripwire_active);
+
+    let mut s = ChainParams::signet();
+    s.apply_test_activation_height("tripwire", 1850).unwrap();
+    assert_eq!(trippable(&flags_at(&s, 1849)), 0);
+    assert_ne!(trippable(&flags_at(&s, 1850)) & TRIPPED_SIG32, 0);
+    assert!(ChainParams::mainnet()
+        .apply_test_activation_height("tripwire", 1850)
+        .is_err());
+}
