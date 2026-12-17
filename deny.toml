@@ -37,6 +37,9 @@ multiple-versions = "deny"
 wildcards = "allow"
 deny = []
 skip = [
+    # noise_sv2 uses crypto-common 0.1 and rand_core 0.6. p521 uses 0.2 and 0.10.
+    { name = "crypto-common", version = "=0.1.7" },
+    { name = "rand_core", version = "=0.6.4" },
 
     # noise_sv2 2.1.0 still pins secp256k1 0.28. bitcoin and bip324 use 0.29.
     { name = "secp256k1", version = "=0.28.2" },
