@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "label": "coverage",
-  "message": "93.33%",
+  "message": "93.41%",
   "color": "brightgreen",
-  "pct": 93.33,
-  "lh": 145374,
-  "lf": 155762,
+  "pct": 93.41,
+  "lh": 146020,
+  "lf": 156319,
   "gate": 92,
   "scope": "production",
-  "sha": "41445b96ce16",
+  "sha": "05d6c7114968",
   "date": "2026-12-17",
   "crates": [
     {
@@ -19,27 +19,27 @@
     },
     {
       "name": "rbitcoin-consensus",
-      "lh": 7466,
+      "lh": 7468,
       "lf": 7610,
-      "pct": 98.11
+      "pct": 98.13
     },
     {
       "name": "rbitcoin-electrum",
-      "lh": 4133,
+      "lh": 4131,
       "lf": 4422,
-      "pct": 93.46
+      "pct": 93.42
     },
     {
       "name": "rbitcoin-esplora",
-      "lh": 5576,
-      "lf": 6025,
-      "pct": 92.55
+      "lh": 5583,
+      "lf": 6032,
+      "pct": 92.56
     },
     {
       "name": "rbitcoin-ibd",
-      "lh": 15819,
+      "lh": 15820,
       "lf": 16835,
-      "pct": 93.96
+      "pct": 93.97
     },
     {
       "name": "rbitcoin-log",
@@ -49,15 +49,15 @@
     },
     {
       "name": "rbitcoin-mempool",
-      "lh": 6076,
-      "lf": 6319,
-      "pct": 96.15
+      "lh": 6136,
+      "lf": 6381,
+      "pct": 96.16
     },
     {
       "name": "rbitcoin-net",
-      "lh": 32293,
-      "lf": 34120,
-      "pct": 94.65
+      "lh": 32703,
+      "lf": 34538,
+      "pct": 94.69
     },
     {
       "name": "rbitcoin-node",
@@ -73,27 +73,27 @@
     },
     {
       "name": "rbitcoin-query",
-      "lh": 20732,
+      "lh": 20817,
       "lf": 22312,
-      "pct": 92.92
+      "pct": 93.3
     },
     {
       "name": "rbitcoin-rpc",
-      "lh": 9639,
-      "lf": 10215,
-      "pct": 94.36
+      "lh": 9713,
+      "lf": 10285,
+      "pct": 94.44
     },
     {
       "name": "rbitcoin-store",
-      "lh": 34657,
+      "lh": 34667,
       "lf": 37920,
-      "pct": 91.4
+      "pct": 91.42
     },
     {
       "name": "rbitcoin-sv2",
-      "lh": 1032,
+      "lh": 1031,
       "lf": 1119,
-      "pct": 92.23
+      "pct": 92.14
     }
   ]
 }
