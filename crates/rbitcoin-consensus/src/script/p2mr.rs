@@ -16,7 +16,7 @@ use crate::error::ConsensusError;
 /// The leaf version byte. Its low bit is unused and must be set.
 const CONTROL_BASE: usize = 1;
 
-/// Core `VerifyWitnessProgram`, witness v2 with a 32-byte program.
+/// Check the native v2 commitment before dispatching the Waystone leaf.
 pub fn verify(
     job: &ScriptCheckJob,
     input_index: crate::block::InputIndex,
