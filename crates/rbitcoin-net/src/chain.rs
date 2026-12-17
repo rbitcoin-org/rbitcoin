@@ -1831,6 +1831,9 @@ impl ChainHub {
         &self,
         mp: Arc<crate::tx_relay::MempoolHub>,
     ) -> Result<(), Arc<crate::tx_relay::MempoolHub>> {
+        if let Some(height) = self.params.waystone_height() {
+            mp.lock_write().waystone_height = Some(height);
+        }
         self.mempool.set(mp)
     }
 
@@ -3071,6 +3074,13 @@ impl ChainHub {
                     let ids: Vec<_> = block.txdata.iter().map(|t| t.compute_txid()).collect();
                     let spent = spent_outpoints(&block.txdata);
                     let n = mp.remove_for_block_spent(&ids, &spent);
+                    if self
+                        .params
+                        .waystone_height()
+                        .is_some_and(|start| start == height.saturating_add(1))
+                    {
+                        mp.evict_after_reorg();
+                    }
                     rbitcoin_log::debug!(Mempool, "removed {n} confirmed tx(s) @ {hash}");
                     stripped = Some(hash.to_byte_array());
                 }
@@ -5368,6 +5378,14 @@ impl ChainHub {
             let ids = Self::strip_txids_from_pres(&pres);
             let spent = spent_outpoints(&block.txdata);
             let n = mp.remove_for_block_spent(&ids, &spent);
+            if self
+                .params
+                .waystone_height()
+                .is_some_and(|start| start == height.saturating_add(1))
+                && mp.pool_maintained()
+            {
+                mp.evict_after_reorg();
+            }
             rbitcoin_log::debug!(Mempool, "removed {n} confirmed tx(s) @ height {height}");
             // Disconnect committed the fork point. Keep committing the
             // connected block, or the drop publishes that ancestor and a

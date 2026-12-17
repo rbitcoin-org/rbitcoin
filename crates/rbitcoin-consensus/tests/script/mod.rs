@@ -7,6 +7,7 @@ pub(super) fn standard_flags() -> rbitcoin_consensus::block::ScriptVerifyFlags {
         bip66_active: true,
         bip16_active: true,
         taproot_active: true,
+        waystone_active: false,
         minimal_if: false,
         nullfail: false,
         low_s: false,

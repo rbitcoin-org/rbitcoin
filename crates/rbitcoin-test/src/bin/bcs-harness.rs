@@ -139,6 +139,7 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
         bip66_active: false,
         bip16_active: false,
         taproot_active: false,
+        waystone_active: false,
         minimal_if: false,
         nullfail: false,
         low_s: false,
@@ -160,6 +161,7 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
             Some("CHECKSEQUENCEVERIFY") => f.bip112_active = true,
             Some("WITNESS") => f.witness_active = true,
             Some("TAPROOT") => f.taproot_active = true,
+            Some("WAYSTONE") => f.waystone_active = true,
             _ => return Err(bad(format!("unknown flag {name}"))),
         }
     }

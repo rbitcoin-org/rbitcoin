@@ -50,28 +50,15 @@ pub fn verify_tx_scripts_detached(
     verify_tx_scripts_detached_forks(prevouts, tx, true, true, true, true, true)
 }
 
-/// Mempool admit. Constant scriptCode and the legacy sighash byte cap.
-/// Block connect keeps [`ScriptVerifyFlags::consensus_at`].
-pub fn verify_tx_scripts_unconfirmed(
-    prevouts: Vec<bitcoin::TxOut>,
-    tx: bitcoin::Transaction,
-) -> Result<(), ConsensusError> {
-    script_pool::run_detached_join(move || {
-        verify_scripts_with_flags(prevouts, tx, crate::block::ScriptVerifyFlags::unconfirmed())
-    })
-    .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))
-}
-
-/// Await [`verify_tx_scripts_unconfirmed`] on the script pool.
+/// Await unconfirmed transaction verification on the script pool.
 pub async fn verify_tx_scripts_unconfirmed_cpu(
     prevouts: Vec<bitcoin::TxOut>,
     tx: bitcoin::Transaction,
+    flags: ScriptVerifyFlags,
 ) -> Result<(), ConsensusError> {
-    script_pool::run_cpu(move || {
-        verify_scripts_with_flags(prevouts, tx, crate::block::ScriptVerifyFlags::unconfirmed())
-    })
-    .await
-    .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))
+    script_pool::run_cpu(move || verify_scripts_with_flags(prevouts, tx, flags))
+        .await
+        .unwrap_or(Err(ConsensusError::BadBlock("script worker disconnected")))
 }
 
 fn verify_scripts_with_flags(
@@ -111,9 +98,8 @@ pub fn verify_tx_scripts_detached_forks(
 
 /// Same worker as [`verify_tx_scripts_detached`], with the caller's flag word.
 ///
-/// Block confirm and mempool admission keep [`ScriptVerifyFlags::consensus_at`]
-/// and [`ScriptVerifyFlags::buried`]. This entry exists so an in-process oracle
-/// can apply policy bits and pre-activation witness without those paths changing.
+/// Mempool admissions pass next-block policy flags. The in-process oracle
+/// passes the flag word from each test case.
 pub fn verify_tx_scripts_with_flags(
     prevouts: Vec<bitcoin::TxOut>,
     tx: bitcoin::Transaction,

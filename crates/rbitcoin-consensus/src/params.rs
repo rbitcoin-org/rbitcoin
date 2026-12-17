@@ -49,6 +49,8 @@ pub struct ChainParams {
     pub csv_height_overlay: Option<u32>,
     /// `-testactivationheight=segwit@H` overlay (`None` = network default).
     pub segwit_height_overlay: Option<u32>,
+    /// Regtest only. No height means witness v2 remains unassigned.
+    waystone_height: Option<u32>,
     /// Subsidy halving interval overlay (`None` = network default).
     pub subsidy_halving_overlay: Option<u32>,
     /// Regtest fixed difficulty for every block at height >= 1 (`None` = the
@@ -111,6 +113,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            waystone_height: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -140,6 +143,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            waystone_height: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -165,6 +169,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            waystone_height: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -191,6 +196,7 @@ impl ChainParams {
             signet_challenge: None,
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            waystone_height: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -247,6 +253,7 @@ impl ChainParams {
             signet_challenge: Some(challenge),
             csv_height_overlay: None,
             segwit_height_overlay: None,
+            waystone_height: None,
             subsidy_halving_overlay: None,
             regtest_pow_bits_overlay: None,
             regtest_retarget: None,
@@ -452,12 +459,17 @@ impl ChainParams {
         }
     }
 
+    /// First block enforcing the provisional Waystone leaf, if opted in.
+    pub fn waystone_height(&self) -> Option<u32> {
+        self.waystone_height
+            .filter(|_| self.network == Network::Regtest)
+    }
+
     /// Core `-testactivationheight=name@height`, on every network but mainnet.
     /// A custom signet uses it to set its own heights.
     ///
     /// Names match Core v31.1 `GetBuriedDeployment`: `segwit`, `bip34`,
-    /// `dersig`, `cltv`, and `csv`. Confirm /
-    /// script jobs read these getters.
+    /// `dersig`, `cltv`, and `csv`. The extra `waystone` name is regtest-only.
     pub fn apply_test_activation_height(
         &mut self,
         name: &str,
@@ -472,6 +484,8 @@ impl ChainParams {
             "cltv" => self.btc.bip65_height = height,
             "csv" => self.csv_height_overlay = Some(height),
             "segwit" => self.segwit_height_overlay = Some(height),
+            "waystone" if self.network == Network::Regtest => self.waystone_height = Some(height),
+            "waystone" => return Err("waystone requires regtest"),
             _ => return Err("invalid testactivationheight name"),
         }
         Ok(())

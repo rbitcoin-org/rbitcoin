@@ -12,7 +12,16 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, T
 use rbitcoin_consensus::script::interpreter::{
     LegacyPreimageSizes, MAX_UNCONFIRMED_LEGACY_SIGHASH_BYTES,
 };
-use rbitcoin_consensus::{verify_tx_scripts_detached, verify_tx_scripts_unconfirmed};
+use rbitcoin_consensus::{
+    verify_tx_scripts_detached, verify_tx_scripts_with_flags, ScriptVerifyFlags,
+};
+
+fn verify_tx_scripts_unconfirmed(
+    prevouts: Vec<TxOut>,
+    tx: Transaction,
+) -> Result<(), rbitcoin_consensus::ConsensusError> {
+    verify_tx_scripts_with_flags(prevouts, tx, ScriptVerifyFlags::unconfirmed())
+}
 
 use bitcoin::hashes::Hash;
 

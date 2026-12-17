@@ -90,3 +90,77 @@ fn waystone_rejects_noncanonical_encodings_and_wrong_message() {
     key[1] = 1; // x = p
     assert!(!valid(&key, &sig, &msg));
 }
+
+use bitcoin::{consensus::deserialize, Transaction, Witness};
+use rbitcoin_consensus::{
+    script::verify_job_all_inputs, ChainParams, ScriptCheckJob, ScriptVerifyFlags,
+};
+
+fn active() -> ScriptVerifyFlags {
+    let mut params = ChainParams::regtest();
+    params
+        .apply_test_activation_height("waystone", 123)
+        .unwrap();
+    ScriptVerifyFlags::for_block(&params, 123, &[0; 32], 0)
+}
+
+fn script_check(
+    row: &Value,
+    witness: &[Vec<u8>],
+) -> Result<(), rbitcoin_consensus::ConsensusError> {
+    let mut tx: Transaction = deserialize(&bytes(row, "tx")).unwrap();
+    tx.input[0].witness = Witness::from_slice(witness);
+    let prevout = deserialize(&bytes(row, "prevout")).unwrap();
+    verify_job_all_inputs(&ScriptCheckJob::new(vec![prevout], tx, active()))
+}
+
+#[test]
+fn waystone_spends_match_python_for_all_three_opcodes() {
+    for row in vectors() {
+        let mut sig = bytes(&row, "sig");
+        sig.extend(bytes(&row, "hash_type"));
+        let mut witness = vec![sig, bytes(&row, "script"), bytes(&row, "control")];
+        let annex = bytes(&row, "annex");
+        if !annex.is_empty() {
+            witness.push(annex);
+        }
+        script_check(&row, &witness).unwrap();
+        witness[0][12] ^= 1;
+        assert!(
+            script_check(&row, &witness).is_err(),
+            "invalid nonempty signature"
+        );
+        witness[0][12] ^= 1;
+        if witness.len() == 4 {
+            witness[3][1] ^= 1;
+            assert!(script_check(&row, &witness).is_err(), "annex is signed");
+        } else {
+            witness[2][0] ^= 1;
+            assert!(script_check(&row, &witness).is_err(), "control bit");
+        }
+    }
+}
+
+#[test]
+fn waystone_repeated_check_budget_and_mixed_threshold() {
+    let rows: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/waystone/script.json")).unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let witness = row["witness"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| Vec::from_hex(v.as_str().unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        let result = script_check(&row, &witness);
+        if row["valid"] == true {
+            result.unwrap();
+        } else {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("validation weight"));
+        }
+    }
+}

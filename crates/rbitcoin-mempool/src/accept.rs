@@ -549,12 +549,17 @@ pub fn first_missing_outpoint(
 /// confirm) so the caller stack — peer session or tokio — never runs the
 /// interpreter.
 #[doc(hidden)]
-pub fn verify_tx_scripts(tx: &Transaction, prevouts: Vec<TxOut>) -> Result<(), AcceptError> {
+pub fn verify_tx_scripts(tx: &Transaction, prep: &PreparedAdmit) -> Result<(), AcceptError> {
+    let prevouts = &prep.prevouts;
     if prevouts.len() != tx.input.len() {
         return Err(AcceptError::Script("prevout count mismatch".into()));
     }
-    rbitcoin_consensus::verify_tx_scripts_unconfirmed(prevouts, tx.clone())
-        .map_err(|e| AcceptError::Script(e.to_string()))
+    rbitcoin_consensus::verify_tx_scripts_with_flags(
+        prevouts.clone(),
+        tx.clone(),
+        prep.script_flags(),
+    )
+    .map_err(|e| AcceptError::Script(e.to_string()))
 }
 
 /// Core `MAX_REPLACEMENT_CANDIDATES`: the most distinct clusters one
@@ -616,9 +621,26 @@ pub struct PreparedAdmit {
     /// Tip height of the latest structural check. The commit stores it on
     /// the graph entry, so the entry reports the tip its admit checked.
     entry_height: u32,
+    waystone_height: Option<u32>,
+}
+
+/// A native witness v2 program is the only spend that changes at activation.
+pub fn spends_waystone(prevouts: &[TxOut]) -> bool {
+    prevouts.iter().any(
+        |out| matches!(out.script_pubkey.as_bytes(), [0x52, 32, root @ ..] if root.len() == 32),
+    )
 }
 
 impl PreparedAdmit {
+    /// Keep the preparation tip with the prevouts until the commit recheck.
+    pub fn script_flags(&self) -> rbitcoin_consensus::ScriptVerifyFlags {
+        let mut flags = rbitcoin_consensus::ScriptVerifyFlags::unconfirmed();
+        flags.waystone_active = self
+            .waystone_height
+            .is_some_and(|h| self.entry_height.saturating_add(1) >= h);
+        flags
+    }
+
     /// Re-run finality, BIP68, and coinbase maturity checks against `tip`
     /// after `chain_coins` have been refreshed.
     pub fn recheck_structural(
@@ -626,6 +648,16 @@ impl PreparedAdmit {
         tx: &Transaction,
         tip: ChainTipCtx,
     ) -> Result<(), AcceptError> {
+        if let Some(start) = self.waystone_height {
+            if self.entry_height.saturating_add(1) < start
+                && tip.height.saturating_add(1) >= start
+                && spends_waystone(&self.prevouts)
+            {
+                return Err(AcceptError::Script(
+                    "waystone activated during admission".into(),
+                ));
+            }
+        }
         self.entry_height = tip.height;
         match check_mempool_structural(tx, &self.chain_coins, tip) {
             Ok(()) => {
@@ -842,6 +874,8 @@ pub struct ActiveMempool {
     pub trust_kept: HashSet<Txid>,
     /// The chain enforces BIP 54 ([`Self::set_enforce_bip54`]).
     pub enforce_bip54: bool,
+    /// From the attached chain. Only set for opted-in regtest.
+    pub waystone_height: Option<u32>,
     /// Live members an admit committed and may still take back, with the
     /// admits that hold each one. See [`Self::is_tentative`].
     tentative: std::collections::HashMap<Txid, Vec<u64>>,
@@ -1069,6 +1103,7 @@ impl ActiveMempool {
             loaded_accept: ingested.accept_secs,
             trust_kept: ingested.trust_kept,
             enforce_bip54: false,
+            waystone_height: None,
             tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
         })
@@ -1369,7 +1404,7 @@ impl ActiveMempool {
         )?;
         self.last_accept_stages.utxo_us = prep.utxo_us;
         let t_script = Instant::now();
-        let script_res = verify_tx_scripts(tx, prep.prevouts.clone());
+        let script_res = verify_tx_scripts(tx, &prep);
         self.last_accept_stages.script_us = self
             .last_accept_stages
             .script_us
@@ -1587,6 +1622,7 @@ impl ActiveMempool {
             sibling_eviction,
             tested,
             entry_height: tip.height,
+            waystone_height: self.waystone_height,
         };
         // Core checks the cluster limits in PreChecks and runs
         // `ReplacementChecks` right after it, both before scripts. A
@@ -2775,7 +2811,7 @@ impl ActiveMempool {
         )?;
         prep.keep_mark = waive;
         prep.keep_accept_secs = accept_secs;
-        if let Err(e) = verify_tx_scripts(tx, prep.prevouts.clone()) {
+        if let Err(e) = verify_tx_scripts(tx, &prep) {
             match trust_script_reason(waive, &e) {
                 Some(reason) => push_trust_warn(&mut prep.trust_warn, reason),
                 None => return Err(e),

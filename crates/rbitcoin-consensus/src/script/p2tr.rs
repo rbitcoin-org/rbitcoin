@@ -261,7 +261,15 @@ pub fn verify_script_path(
         stack,
         tapleaf_hash,
         annex,
+        LeafRules::Taproot,
     )
+}
+
+/// The commitment selects the signature and witness rules per input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LeafRules {
+    Taproot,
+    Waystone,
 }
 
 /// BIP342: run the tapscript `script` of a leaf on `stack`, the witness
@@ -279,6 +287,7 @@ pub fn run_tapscript(
     mut stack: Vec<Vec<u8>>,
     tapleaf_hash: TapLeafHash,
     annex: Option<&[u8]>,
+    rules: LeafRules,
 ) -> Result<(), ConsensusError> {
     let exec = crypto::TapscriptExecData::new(
         job,
@@ -289,8 +298,10 @@ pub fn run_tapscript(
         spent_script,
         annex,
     );
-    let ctx = EvalContext::from_job(job, tx, input_index, amount, script, SigVersion::TapScript)?
-        .with_tapscript(exec);
+    let mut ctx =
+        EvalContext::from_job(job, tx, input_index, amount, script, SigVersion::TapScript)?
+            .with_tapscript(exec);
+    ctx.leaf_rules = rules;
     if interpreter::eval_script(script, &mut stack, &ctx)? {
         interpreter::require_clean_true(&stack)?;
     }

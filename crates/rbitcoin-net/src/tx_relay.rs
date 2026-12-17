@@ -2937,6 +2937,14 @@ impl MempoolHub {
             self.note_template_update();
         }
         if let Some(h) = tip_height {
+            // A restored pool may predate activation or use an older height.
+            if self
+                .lock_read()
+                .waystone_height
+                .is_some_and(|start| h.0.saturating_add(1) >= start)
+            {
+                self.evict_after_reorg();
+            }
             self.note_block_fee_history(h);
         }
         self.pool_maintained.store(true, Ordering::Release);
@@ -3615,7 +3623,12 @@ impl MempoolHub {
         std::sync::Arc<[rbitcoin_query::TxPrecompute]>,
         HashSet<[u8; 32]>,
     ) {
-        if self.lock_read().live_count() == 0 {
+        // A wtxid alone cannot attest to which side of activation verified it.
+        let can_reuse = {
+            let pool = self.lock_read();
+            pool.live_count() != 0 && pool.waystone_height.is_none()
+        };
+        if !can_reuse {
             return rbitcoin_query::pres_for_tip(txs, true, |_| false);
         }
         let connects: Vec<_> = txs
@@ -4159,7 +4172,7 @@ impl MempoolHub {
 
     /// Prepare under read lock; scripts off-lock. Parking is the caller's job.
     ///
-    /// Sync callers block in [`rbitcoin_consensus::verify_tx_scripts_unconfirmed`].
+    /// Sync callers block in [`rbitcoin_consensus::verify_tx_scripts_with_flags`].
     /// The async admit awaits [`rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu`].
     #[doc(hidden)]
     pub fn admit_staged(
@@ -4174,8 +4187,11 @@ impl MempoolHub {
         let prep = self.prepare_admit_only(tx, utxo, spec, tested, stages, lock_us)?;
         self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
-        let verified =
-            rbitcoin_consensus::verify_tx_scripts_unconfirmed(prep.prevouts.clone(), tx.clone());
+        let verified = rbitcoin_consensus::verify_tx_scripts_with_flags(
+            prep.prevouts.clone(),
+            tx.clone(),
+            prep.script_flags(),
+        );
         let script_us = t_script.elapsed().as_micros() as u64;
         Self::apply_script_admit(prep, verified, script_us, &spec, stages)
     }
@@ -5774,6 +5790,7 @@ impl MempoolHub {
         let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu(
             prep.prevouts.clone(),
             tx.clone(),
+            prep.script_flags(),
         )
         .await;
         let script_us = t_script.elapsed().as_micros() as u64;
@@ -7632,6 +7649,33 @@ impl MempoolHub {
             .copied()
     }
 
+    // Resolve unconfirmed parents under the read lock, then verify off-lock.
+    fn waystone_still_valid(&self, tx: &Transaction, coins: &[Option<Coin>]) -> bool {
+        let prevouts: Option<Vec<_>> = {
+            let pool = self.lock_read();
+            tx.input
+                .iter()
+                .zip(coins)
+                .map(|(input, coin)| {
+                    if let Some(coin) = coin {
+                        return Some(coin.txout.clone());
+                    }
+                    let op = input.previous_output;
+                    pool.get_tx(&op.txid)?.output.get(op.vout as usize).cloned()
+                })
+                .collect()
+        };
+        let Some(prevouts) = prevouts else {
+            return false;
+        };
+        if !rbitcoin_mempool::accept::spends_waystone(&prevouts) {
+            return true;
+        }
+        let mut flags = rbitcoin_consensus::ScriptVerifyFlags::unconfirmed();
+        flags.waystone_active = true;
+        rbitcoin_consensus::verify_tx_scripts_with_flags(prevouts, tx.clone(), flags).is_ok()
+    }
+
     /// Drop live txs that are non-final / immature at the new tip (invalidate
     /// of empty blocks still has to evict mempool coinbase spends).
     pub fn evict_after_reorg(&self) {
@@ -7650,6 +7694,10 @@ impl MempoolHub {
     pub fn reorg_evict(&self, mut between: impl FnMut(&Self)) {
         let utxo = self.utxo_provider();
         let tip = self.chain_tip_ctx();
+        let waystone = self
+            .lock_read()
+            .waystone_height
+            .is_some_and(|start| tip.height.saturating_add(1) >= start);
         loop {
             let snaps: Vec<(Txid, Transaction, Vec<bool>, bool)> = {
                 let g = self.lock_read();
@@ -7682,6 +7730,10 @@ impl MempoolHub {
                     }
                 }
                 if missing {
+                    to_drop.push(id);
+                    continue;
+                }
+                if waystone && !self.waystone_still_valid(&tx, &chain_coins) {
                     to_drop.push(id);
                     continue;
                 }

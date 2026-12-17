@@ -431,6 +431,7 @@ pub struct EvalContext<'a> {
     pub pre: Cow<'a, crate::TxScriptPrecompute>,
     /// BIP342 remaining validation weight (`50 + witness serialized size`).
     pub validation_weight_left: Cell<i64>,
+    pub(super) leaf_rules: super::p2tr::LeafRules,
     /// Tapscript only: per-input sighash facts from the script-path spend.
     pub tapscript: Option<crypto::TapscriptExecData<'a>>,
 }
@@ -552,6 +553,7 @@ impl<'a> EvalContext<'a> {
                 input_index.get(),
                 sig_version,
             )),
+            leaf_rules: super::p2tr::LeafRules::Taproot,
             tapscript: None,
         }
     }
@@ -723,6 +725,12 @@ impl ConditionStack {
     }
 }
 
+// Script pushes are capped separately. Only a Waystone witness can contain
+// larger items. They can be moved or consumed but never duplicated.
+fn copy_item(item: &[u8]) -> Result<Vec<u8>, ConsensusError> {
+    Ok(ScriptElem::new(item)?.as_bytes().to_vec())
+}
+
 /// Evaluate `script`. On success returns `true` if cleanstack must still be
 /// checked; `false` if the script already fully succeeded (e.g. OP_SUCCESS).
 pub fn eval_script(
@@ -740,8 +748,12 @@ pub fn eval_script(
         if stack.len() > MAX_STACK_SIZE {
             return Err(ConsensusError::Script("stack size".into()));
         }
+        let limit = match ctx.leaf_rules {
+            super::p2tr::LeafRules::Taproot => MAX_SCRIPT_ELEMENT_SIZE,
+            super::p2tr::LeafRules::Waystone => 5973, // maximum hybrid plus hash type
+        };
         for item in stack.iter() {
-            if item.len() > MAX_SCRIPT_ELEMENT_SIZE {
+            if item.len() > limit {
                 return Err(ConsensusError::Script("PUSH_SIZE".into()));
             }
         }
@@ -898,37 +910,31 @@ pub fn eval_script(
                     }
                     0x6e => {
                         require_n(stack, 2)?;
-                        let a = stack[stack.len() - 2].clone();
-                        let b = stack[stack.len() - 1].clone();
+                        let a = copy_item(&stack[stack.len() - 2])?;
+                        let b = copy_item(&stack[stack.len() - 1])?;
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                     }
                     0x6f => {
                         require_n(stack, 3)?;
-                        let a = stack[stack.len() - 3].clone();
-                        let b = stack[stack.len() - 2].clone();
-                        let c = stack[stack.len() - 1].clone();
+                        let a = copy_item(&stack[stack.len() - 3])?;
+                        let b = copy_item(&stack[stack.len() - 2])?;
+                        let c = copy_item(&stack[stack.len() - 1])?;
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                         push(stack, altstack.len(), c)?;
                     }
                     0x70 => {
                         require_n(stack, 4)?;
-                        let a = stack[stack.len() - 4].clone();
-                        let b = stack[stack.len() - 3].clone();
+                        let a = copy_item(&stack[stack.len() - 4])?;
+                        let b = copy_item(&stack[stack.len() - 3])?;
                         push(stack, altstack.len(), a)?;
                         push(stack, altstack.len(), b)?;
                     }
                     0x71 => {
                         require_n(stack, 6)?;
                         let n = stack.len();
-                        let x1 = stack[n - 6].clone();
-                        let x2 = stack[n - 5].clone();
-                        for i in 0..4 {
-                            stack[n - 6 + i] = stack[n - 4 + i].clone();
-                        }
-                        stack[n - 2] = x1;
-                        stack[n - 1] = x2;
+                        stack[n - 6..].rotate_left(2);
                     }
                     0x72 => {
                         require_n(stack, 4)?;
@@ -939,7 +945,7 @@ pub fn eval_script(
                     0x73 => {
                         let top = stack_top(stack)?;
                         if bitcoin::script::read_scriptbool(top) {
-                            let v = top.clone();
+                            let v = copy_item(top)?;
                             push(stack, altstack.len(), v)?;
                         }
                     }
@@ -951,7 +957,7 @@ pub fn eval_script(
                         pop(stack)?;
                     }
                     0x76 => {
-                        let v = stack_top(stack)?.clone();
+                        let v = copy_item(stack_top(stack)?)?;
                         push(stack, altstack.len(), v)?;
                     }
                     0x77 => {
@@ -962,7 +968,7 @@ pub fn eval_script(
                     }
                     0x78 => {
                         require_n(stack, 2)?;
-                        let v = stack[stack.len() - 2].clone();
+                        let v = copy_item(&stack[stack.len() - 2])?;
                         push(stack, altstack.len(), v)?;
                     }
                     0x79 => {
@@ -970,7 +976,7 @@ pub fn eval_script(
                         if n < 0 || n as usize >= stack.len() {
                             return Err(ConsensusError::Script("OP_PICK".into()));
                         }
-                        let v = stack[stack.len() - 1 - n as usize].clone();
+                        let v = copy_item(&stack[stack.len() - 1 - n as usize])?;
                         push(stack, altstack.len(), v)?;
                     }
                     0x7a => {
@@ -995,7 +1001,7 @@ pub fn eval_script(
                     }
                     0x7d => {
                         require_n(stack, 2)?;
-                        let v = stack[stack.len() - 1].clone();
+                        let v = copy_item(&stack[stack.len() - 1])?;
                         push(stack, altstack.len(), v)?;
                         let n = stack.len();
                         stack.swap(n - 3, n - 2);
@@ -1318,6 +1324,42 @@ pub fn tapscript_init_weight(tx: &Transaction, input_index: usize, sig_version: 
     TAPSCRIPT_VALIDATION_WEIGHT_OFFSET + size
 }
 
+fn charge_validation(ctx: &EvalContext<'_>, cost: i64) -> Result<(), ConsensusError> {
+    let left = ctx.validation_weight_left.get() - cost;
+    ctx.validation_weight_left.set(left);
+    if left < 0 {
+        return Err(ConsensusError::Script("tapscript validation weight".into()));
+    }
+    Ok(())
+}
+
+fn waystone_sig_result(
+    sig: &[u8],
+    pubkey: &[u8],
+    ctx: &EvalContext<'_>,
+) -> Result<TapSigResult, ConsensusError> {
+    let key = crate::waystone::Key::parse(pubkey)
+        .ok_or_else(|| ConsensusError::Script("waystone key".into()))?;
+    let Some((&mode, body)) = sig.split_last() else {
+        return Ok(TapSigResult::EmptySig);
+    };
+    let ty = bitcoin::sighash::TapSighashType::from_consensus_u8(mode)
+        .map_err(|_| ConsensusError::Script("waystone sighash".into()))?;
+    let signature = key
+        .signature(body)
+        .ok_or_else(|| ConsensusError::Script("waystone signature size".into()))?;
+    charge_validation(ctx, signature.cost())?;
+    let exec = ctx
+        .tapscript
+        .as_ref()
+        .ok_or_else(|| ConsensusError::Script("waystone missing tapleaf".into()))?;
+    let digest = exec.signature_hash(ty, ctx.codeseparator_pos.get(), key.version())?;
+    if !signature.verify(&digest) {
+        return Err(ConsensusError::Script("waystone CHECKSIG failed".into()));
+    }
+    Ok(TapSigResult::Valid)
+}
+
 /// Shared BIP342 CHECKSIG / CHECKSIGVERIFY / CHECKSIGADD validation core.
 #[doc(hidden)]
 pub fn tapscript_sig_result(
@@ -1325,12 +1367,11 @@ pub fn tapscript_sig_result(
     pubkey: &[u8],
     ctx: &EvalContext<'_>,
 ) -> Result<TapSigResult, ConsensusError> {
+    if ctx.leaf_rules == super::p2tr::LeafRules::Waystone {
+        return waystone_sig_result(sig, pubkey, ctx);
+    }
     if !sig.is_empty() {
-        let left = ctx.validation_weight_left.get() - TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP;
-        ctx.validation_weight_left.set(left);
-        if left < 0 {
-            return Err(ConsensusError::Script("tapscript validation weight".into()));
-        }
+        charge_validation(ctx, TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP)?;
     }
     if pubkey.is_empty() {
         return Err(ConsensusError::Script("tapscript empty pubkey".into()));
