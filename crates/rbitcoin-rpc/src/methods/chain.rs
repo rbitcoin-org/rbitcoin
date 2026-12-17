@@ -1929,8 +1929,9 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 }
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
-/// P2MR (draft) has a row only where it has a height (regtest, or a `p2mr@H`
-/// overlay): Core leaves out a deployment that is not enabled.
+/// The P2MR and bk key drafts (`p2mr`, `bkcurves`) have a row only where they
+/// have a height (regtest, or a `name@H` overlay): Core leaves out a
+/// deployment that is not enabled.
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
     let mut rows = json!({
         "bip34": buried_row(params.btc.bip34_height, at),
@@ -1942,6 +1943,9 @@ pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> 
     });
     if params.p2mr_height() != u32::MAX {
         rows["p2mr"] = buried_row(params.p2mr_height(), at);
+    }
+    if params.bkcurves_height() != u32::MAX {
+        rows["bkcurves"] = buried_row(params.bkcurves_height(), at);
     }
     rows
 }
