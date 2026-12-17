@@ -5969,3 +5969,27 @@ MISSED   crates/rbitcoin-query/src/stamp.rs:173:64: replace / with % in external
 MISSED   crates/rbitcoin-query/src/stamp.rs:173:64: replace / with * in external_parent_stamp in 13s build + 84s test
 MISSED   crates/rbitcoin-query/src/stamp.rs:258:32: replace == with != in stamp_external_parents in 12s build + 85s test
 MISSED   crates/rbitcoin-query/src/stamp.rs:261:32: replace <= with > in stamp_external_parents in 13s build + 84s test
+# 49994124032 1 41445b96ce160a20880a172a0905142785591a0a
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:483:20: replace < with == in pread_exact in 144s build + 102s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:483:20: replace < with > in pread_exact in 15s build + 101s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:483:20: replace < with <= in pread_exact in 15s build + 101s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:484:61: replace + with - in pread_exact in 16s build + 101s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:484:61: replace + with * in pread_exact in 14s build + 101s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:485:18: replace == with != in pread_exact in 13s build + 101s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:491:18: replace += with -= in pread_exact in 12s build + 101s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:491:18: replace += with *= in pread_exact in 14s build + 102s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:502:40: replace < with == in parse_legacy_bin in 15s build + 100s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:502:40: replace < with <= in parse_legacy_bin in 15s build + 102s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:573:18: replace < with == in decode_pins in 15s build + 102s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:573:18: replace < with <= in decode_pins in 16s build + 102s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:598:40: replace <= with > in decode_pins in 14s build + 101s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:714:5: replace take_retained_loc_alloc_bytes -> u64 with 0 in 16s build + 102s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:729:28: replace == with != in remove_file_ok in 15s build + 102s test
+MISSED   crates/rbitcoin-query/src/seqsigwit_keep.rs:737:28: replace == with != in remove_dir_ok in 13s build + 102s test
+MISSED   crates/rbitcoin-query/src/sp_read.rs:82:36: replace <= with > in tweaks_from_pruned_keep in 14s build + 101s test
+MISSED   crates/rbitcoin-query/src/sp_read.rs:83:12: delete ! in tweaks_from_pruned_keep in 14s build + 102s test
+MISSED   crates/rbitcoin-query/src/versionbits.rs:65:58: replace | with ^ in compute_block_version in 13s build + 101s test
+MISSED   crates/rbitcoin-query/src/versionbits.rs:145:17: delete field possible from struct SignalStats expression in Query::deployment_info in 13s build + 101s test
+MISSED   crates/rbitcoin-query/src/versionbits.rs:254:55: replace - with + in Query::state_since in 3s build + 18s test
+MISSED   crates/rbitcoin-query/src/versionbits.rs:285:34: replace - with / in Query::signal_stats in 14s build + 99s test
+MISSED   crates/rbitcoin-query/src/write_create_loc.rs:185:29: replace > with >= in WriteCreateLocRam::drop_from_height in 139s build + 100s test
