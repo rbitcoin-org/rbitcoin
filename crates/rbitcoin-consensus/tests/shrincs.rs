@@ -190,9 +190,28 @@ fn shrincs_binds_each_path_to_the_other_root() {
     assert_eq!(flip(&stateless(), SF_ROOT), Err(Reject::Root));
 }
 
-/// Lengths from the reference (shrincs-bip `5a6878a`), on both sides of each
-/// change in the width of the leaf index: 255 is stateless, and any other
-/// indicator is the height of the stateful leaf.
+/// Row 5 of `signatures_valid.csv` signs at leaf depth 65. BIP 363 caps the
+/// leaf index at 32 bits (bitcoin/bips#2407, `c2072dd`), so a leaf deeper
+/// than 32 carries a four-byte index, and the eight-byte index of earlier
+/// drafts makes the same signature the wrong length.
+#[test]
+fn shrincs_reads_four_index_bytes_below_depth_32() {
+    let deep = upstream().swap_remove(4);
+    assert_eq!(deep.signature[0], 190);
+    assert_eq!(deep.signature[17..21], [0, 0, 0, 1]);
+    assert_eq!(deep.verify(), Ok(()));
+    assert_eq!(
+        deep.with_signature(|s| {
+            s.splice(17..17, [0; 4]);
+        }),
+        Err(Reject::SignatureLength)
+    );
+}
+
+/// Lengths from the BIP 363 reference (shrincs-bip `c0cccc6`), on both sides
+/// of each change in the width of the leaf index: 255 is stateless, and any
+/// other indicator is the height of the stateful leaf. The index takes one
+/// byte per eight levels of depth and stops at four bytes from depth 32.
 #[test]
 fn shrincs_signature_size_follows_the_indicator() {
     let table = [
@@ -202,10 +221,12 @@ fn shrincs_signature_size_follows_the_indicator() {
         (246, 677),
         (239, 789),
         (238, 806),
-        (191, 1563),
-        (190, 1579),
-        (1, 4603),
-        (0, 4619),
+        (223, 1047),
+        (222, 1063),
+        (191, 1559),
+        (190, 1575),
+        (1, 4599),
+        (0, 4615),
     ];
     for (indicator, size) in table {
         assert_eq!(signature_size(indicator), size, "indicator {indicator}");
@@ -217,25 +238,28 @@ fn shrincs_signature_size_follows_the_indicator() {
 
 /// The vectors that Bitcoin Core's reference branch checks its verifier
 /// with (`src/test/data/shrincs_vectors.json`): valid and invalid
-/// signatures at the pin the draft BIPs name.
+/// signatures at shrincs-bip `f6ec72b`. That pin predates the four-byte
+/// leaf index of BIP 363, so its five valid signatures from leaves deeper
+/// than 32 carry eight index bytes and are refused on length.
 #[test]
 fn shrincs_matches_the_core_reference_vectors() {
     let vectors: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("fixtures/shrincs/core_vectors.json")).expect("json");
     assert_eq!(vectors.len(), 41);
+    let mut eight_byte_index = 0;
     for v in &vectors {
         let field = |name: &str| hex(v[name].as_str().expect("hex field"));
-        let got = verify(
-            &field("pubkey"),
-            &field("msg"),
-            &field("ctx"),
-            &field("sig"),
-        );
+        let signature = field("sig");
+        let got = verify(&field("pubkey"), &field("msg"), &field("ctx"), &signature);
         let comment = v["comment"].as_str().expect("comment");
-        assert_eq!(
-            got.is_ok(),
-            v["valid"].as_bool().expect("valid"),
-            "{comment}: {got:?}"
-        );
+        let valid = v["valid"].as_bool().expect("valid");
+        let deep = signature.first().is_some_and(|&h| h != 255 && h < 223);
+        if valid && deep {
+            assert_eq!(got, Err(Reject::SignatureLength), "{comment}");
+            eight_byte_index += 1;
+            continue;
+        }
+        assert_eq!(got.is_ok(), valid, "{comment}: {got:?}");
     }
+    assert_eq!(eight_byte_index, 5);
 }

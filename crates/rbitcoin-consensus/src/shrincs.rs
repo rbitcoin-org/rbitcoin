@@ -1,10 +1,9 @@
-//! SHRINCS signature verification, as specified by the draft BIP in
-//! `SHRINCS/shrincs-bip` at `820831a` (`SHRINCS.md`, `impl/shrincs.py`).
-//! Later commits up to `5a6878a` change only how signers grind; the
-//! vectors of Core's reference branch check the verifier against it. The
-//! SHRINCS BIP as submitted (bitcoin/bips#2407, version 0.2.0, commit
-//! `7bfbd44`), the pin of the OP_CHECKSHRINCS draft, keeps the same
-//! `shrincs_verify` and adds only signer checks.
+//! SHRINCS signature verification, as specified by BIP 363
+//! (bitcoin/bips#2407 at `0e04c85`, built from `SHRINCS/shrincs-bip` at
+//! `c0cccc6`). Commit `c2072dd` of that pull request caps the stateful
+//! leaf index at 32 bits, so a leaf deeper than 32 carries a four-byte
+//! index where the submitted draft (`7bfbd44`, the pin of the
+//! OP_CHECKSHRINCS draft) carried up to eight. Hash inputs are unchanged.
 //!
 //! A 48-byte public key `pk_seed ‖ sl_root ‖ sf_root` commits to two signers.
 //! `sf_root` is a stateful FXMSS tree of WOTS+C leaves. `sl_root` is a
@@ -31,7 +30,7 @@ const CONTEXT_MAX: usize = 255;
 /// The indicator byte of a stateless signature; any other is stateful.
 pub(crate) const STATELESS_INDICATOR: u8 = 255;
 const FXMSS_HEIGHT: usize = 255;
-const FXMSS_INDEX_BITS: usize = 64;
+const FXMSS_INDEX_BITS: usize = 32;
 const WOTS_C_CHAIN_COUNT: usize = 32;
 const WOTS_C_CONSTANT_SUM: u32 = 240;
 const WOTS_C_SIGNATURE_SIZE: usize = 2 + WOTS_C_CHAIN_COUNT * N;
