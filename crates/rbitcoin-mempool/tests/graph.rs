@@ -869,6 +869,34 @@ fn worst_chunk_index_picks_lowest_rate_then_repairs() {
     assert_eq!(rep4, dear_id);
 }
 
+/// Chunks of (80 sat, 261 WU), (80, 261), (120, 392) stay split: the exact
+/// feerates do not rise (80/261 > 120/392). Rounded up to whole vbytes they
+/// floor to 1212, 1212 and 1224 sat/kvB, so a min over that rate would pick
+/// the middle chunk, whose eviction takes the tail too. The worst chunk is
+/// the last one, so eviction removes only the tail.
+#[test]
+fn worst_chunk_is_the_tail_when_the_floored_rate_rises() {
+    let mut g = TxGraph::new();
+    let a = make_tx(None, 1, 1);
+    let aid = a.compute_txid();
+    let b = make_tx(Some((aid, 0)), 1, 2);
+    let bid = b.compute_txid();
+    let c = make_tx(Some((bid, 0)), 1, 3);
+    let cid = c.compute_txid();
+    for (tx, fee, weight, slot) in [(&a, 80, 261, 0), (&b, 80, 261, 1), (&c, 120, 392, 2)] {
+        let mut e = entry_for(tx, fee, slot);
+        e.weight = weight;
+        g.insert(e, tx);
+    }
+    let chunks = g.cluster_of(&aid).unwrap().chunks;
+    let ids: Vec<Vec<Txid>> = chunks.iter().map(|ch| ch.txids.clone()).collect();
+    assert_eq!(ids, vec![vec![aid], vec![bid], vec![cid]], "three chunks");
+    let rates: Vec<u64> = chunks.iter().map(|ch| ch.fee_rate_sat_per_kvb()).collect();
+    assert_eq!(rates, vec![1212, 1212, 1224], "the floored rate rises");
+    let (_, worst) = g.worst_chunk().expect("non-empty");
+    assert_eq!(worst.txids, vec![cid], "only the tail is evicted");
+}
+
 #[test]
 fn rebuild_from_inserts_a_mutual_cycle() {
     let mut g = TxGraph::new();
