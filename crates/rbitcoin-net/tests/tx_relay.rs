@@ -520,7 +520,7 @@ fn tip_script_pres_skips_only_matching_wtxid() {
     let mdir = tmp();
     let q = Query::open_or_create_tiny(&dir).unwrap();
     let hub = MempoolHub::open(&mdir, Arc::new(q)).unwrap();
-    let mut good = Transaction {
+    let good = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
         input: vec![TxIn {
@@ -556,13 +556,17 @@ fn tip_script_pres_skips_only_matching_wtxid() {
     let id = txid.to_byte_array();
     let (_, skip_good) = hub.tip_script_pres(std::slice::from_ref(&good));
     assert!(skip_good.contains(&id), "same witness is preverified");
-    good.input[0].witness = Witness::from_slice(&[vec![0x02]]);
-    assert_eq!(good.compute_txid(), txid);
-    let (_, skip_bad) = hub.tip_script_pres(std::slice::from_ref(&good));
+    let mut changed = good.clone();
+    changed.input[0].witness = Witness::from_slice(&[vec![0x02]]);
+    assert_eq!(changed.compute_txid(), txid);
+    let (_, skip_bad) = hub.tip_script_pres(&[changed]);
     assert!(
         !skip_bad.contains(&id),
         "different witness must not skip scripts"
     );
+    hub.lock_write().waystone_height = Some(1);
+    let (_, skip) = hub.tip_script_pres(&[good]);
+    assert!(skip.is_empty(), "a matching wtxid can predate Waystone");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&mdir);
 }
@@ -9478,6 +9482,37 @@ fn connect_regtest_block(q: &Query, extra_txs: Vec<Transaction>, ts_bump: u32) {
         extra_txs,
     );
     accept_and_connect_block(q, &params, Height(next), &block, Milestone::NONE).unwrap();
+}
+
+#[test]
+fn waystone_activation_during_admission_requires_a_fresh_script_check() {
+    use rbitcoin_consensus::script::p2tr::tapleaf_hash;
+    let (store, q, cbs) = copy_maturity_pad(3);
+    let hub = MempoolHub::open(store.join("mp"), Arc::clone(&q)).unwrap();
+    let root = tapleaf_hash(0xc2, bitcoin::Script::from_bytes(&[0x51]));
+    let script = ScriptBuf::from_bytes([&[0x52, 32][..], &root[..]].concat());
+    let funding = spend_true(cbs[0], 1_000, script);
+    let prev = OutPoint::new(funding.compute_txid(), 0);
+    let mut spend = spend_vout(prev, funding.output[0].value.to_sat() - 1_000);
+    spend.input[0].witness = Witness::from_slice(&[[0x51], [0xc3]]);
+    connect_regtest_block(&q, vec![funding], 600);
+    hub.lock_write().waystone_height = Some(q.tip_height().unwrap().0 + 2);
+    hub.set_relay_enabled(true);
+    let utxo = ReorgBeforeCommit::new(&q, ReorgAt::BeforeSample, || {
+        connect_regtest_block(&q, vec![], 600);
+    });
+    let err = hub
+        .accept_with_utxo(&spend, &utxo, TxOrigin::Relay(None), AcceptPath::Relay, 0)
+        .unwrap_err();
+    assert!(utxo.did_fire());
+    assert_eq!(
+        err,
+        AcceptError::Script("waystone activated during admission".into())
+    );
+    assert!(!hub.contains(&spend.compute_txid()));
+    hub.admit(&spend).expect("valid proof under the new rules");
+    drop((hub, q));
+    let _ = std::fs::remove_dir_all(store);
 }
 
 /// A reorg that finishes between prepare and commit must reject transactions
