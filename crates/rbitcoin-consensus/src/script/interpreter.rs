@@ -943,9 +943,10 @@ pub fn eval_script(
                         stack.swap(n - 3, n - 1);
                     }
                     0x73 => {
-                        let top = stack_top(stack)?;
+                        // A false item stays on the stack and can be scanned repeatedly.
+                        let top = ScriptElem::new(stack_top(stack)?)?.as_bytes();
                         if bitcoin::script::read_scriptbool(top) {
-                            let v = copy_item(top)?;
+                            let v = top.to_vec();
                             push(stack, altstack.len(), v)?;
                         }
                     }

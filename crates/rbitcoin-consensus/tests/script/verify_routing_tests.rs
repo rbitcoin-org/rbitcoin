@@ -888,11 +888,15 @@ fn waystone_checks_the_commitment_before_dispatch_and_limits_copies() {
         assert!(check(0xc0, &[0], vec![], height, true).is_err());
     }
     let run = |script: &[u8], n| check(0xc2, script, vec![vec![1; n]], 11, false);
-    // DUP EQUAL, then PICK EQUAL. Moving or hashing a large item is fine.
-    for script in [&[0x76, 0x87][..], &[0, 0x79, 0x87]] {
+    // DUP, PICK and a true IFDUP each leave two equal items.
+    for script in [&[0x76, 0x87][..], &[0, 0x79, 0x87], &[0x73, 0x87]] {
         run(script, 520).unwrap();
         assert!(run(script, 521).is_err());
     }
+    // A false IFDUP leaves the original item available for another read.
+    let false_ifdup = |n| check(0xc2, &[0x73, 0x75, 0x51], vec![vec![0; n]], 11, false);
+    false_ifdup(520).unwrap();
+    assert!(false_ifdup(521).is_err());
     let moved = &[0x6b, 0x6c, 0xa8]; // TOALTSTACK FROMALTSTACK SHA256
     run(moved, 5973).unwrap();
     assert!(run(moved, 5974).is_err());

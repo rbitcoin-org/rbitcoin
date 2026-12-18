@@ -97,7 +97,9 @@ Leaf 0xc2 follows BIP 342 with these changes.
 - Initial witness arguments may hold up to 5,973 bytes. Script pushes
   still stop at 520, even in skipped code. Larger arguments may be
   moved, dropped, hashed or consumed. An executed operation that would
-  copy one fails. The BIP 342 OP_SUCCESS scan still precedes stack checks.
+  copy one fails. OP_IFDUP checks the 520-byte limit before reading the
+  value, even when it is false. The BIP 342 OP_SUCCESS scan still precedes
+  stack checks.
 - Start with 50 plus serialized witness size. Before verification subtract
   50 for secp256k1, 200 for P-521, 75 for stateful SHRINCS and 750 for
   stateless SHRINCS, adding the selected costs. A negative balance fails.
