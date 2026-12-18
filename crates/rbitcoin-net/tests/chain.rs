@@ -4107,7 +4107,9 @@ fn confirm_wire_script_split() {
 #[test]
 fn waystone_batch_keeps_the_valid_child_of_a_confirmed_parent() {
     let mut params = ChainParams::regtest();
-    params.apply_test_activation_height("waystone", 103).unwrap();
+    params
+        .apply_test_activation_height("waystone", 103)
+        .unwrap();
     let (dir, hub) = open_generate_commit_hub_with("waystone-batch", params);
     let mp = attach_mp(dir.path(), &hub);
     let mut parent = mature_spend_tx(&hub, 1);
@@ -6510,6 +6512,34 @@ fn review_trust_reorg_mtp_on_second_block() {
         "session mtp reorg rejected: {session_r:?}"
     );
     assert_ne!(session.tip_hash(), Some(session_tip));
+}
+
+/// The existing waiver is local to the marked transaction. A reorg must
+/// neither forget it nor make the transaction eligible for local mining.
+#[test]
+fn waystone_reorg_keeps_a_trusted_script_failure_out_of_templates() {
+    let mut params = ChainParams::regtest();
+    params
+        .apply_test_activation_height("waystone", 102)
+        .unwrap();
+    let (dir, hub) = open_generate_commit_hub_with("waystone-trust", params);
+    hub.query.set_trust_peer(true);
+    let mp = attach_mp(dir.path(), &hub);
+    let mut parent = mature_spend_tx(&hub, 1);
+    parent.output[0].script_pubkey = ScriptBuf::from_bytes([&[0x52, 32][..], &[1; 32]].concat());
+    mp.admit(&parent).unwrap();
+    let child = spend_out0(parent.compute_txid(), 49_9998_0000, LockTime::ZERO);
+    mp.set_trusted_session(Some(7));
+    assert!(mp.admit(&child).is_err());
+    mp.admit_from(&child, rbitcoin_net::TxOrigin::Relay(Some(7)))
+        .unwrap();
+    let clean = mature_spend_tx(&hub, 2);
+    mp.admit(&clean).unwrap();
+    mp.evict_after_reorg();
+    assert!(mp.contains(&child.compute_txid()));
+    let selected = mp.select_generate_txs(0);
+    assert!(selected.contains(&clean));
+    assert!(!selected.contains(&child));
 }
 
 /// A local block that spends with a marked mempool tx is rejected. The same

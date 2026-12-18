@@ -2081,6 +2081,24 @@ fn unconfirmed_script_policy(e: &rbitcoin_consensus::ConsensusError) -> Option<&
         .find(|policy| s.contains(policy))
 }
 
+/// Admission and reorg checks must agree on which failures the trusted
+/// session can keep. Policy and missing inputs never qualify.
+fn script_waiver(
+    e: rbitcoin_consensus::ConsensusError,
+    waive: bool,
+) -> Result<String, AcceptError> {
+    if let Some(policy) = unconfirmed_script_policy(&e) {
+        return Err(AcceptError::Policy(policy));
+    }
+    let err = AcceptError::Script(e.to_string());
+    let reason = err.mempool_reject_reason();
+    if waive && rbitcoin_consensus::reason_is_warn_and_apply(&reason) {
+        Ok(reason)
+    } else {
+        Err(err)
+    }
+}
+
 /// The admit failed in script verification, so every earlier check passed
 /// (Core `PolicyScriptChecks`, after `PreChecks`).
 pub(crate) fn failed_in_scripts(e: &AcceptError) -> bool {
@@ -4155,16 +4173,8 @@ impl MempoolHub {
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         if let Err(e) = verified {
             stages.script_us = stages.script_us.saturating_add(script_us);
-            if let Some(policy) = unconfirmed_script_policy(&e) {
-                return Err(AcceptError::Policy(policy));
-            }
-            let err = AcceptError::Script(e.to_string());
-            let reason = err.mempool_reject_reason();
-            if spec.waive && rbitcoin_consensus::reason_is_warn_and_apply(&reason) {
-                prep.trust_warn.get_or_insert_with(Vec::new).push(reason);
-            } else {
-                return Err(err);
-            }
+            let reason = script_waiver(e, spec.waive)?;
+            prep.trust_warn.get_or_insert_with(Vec::new).push(reason);
         }
         stages.script_us = stages.script_us.saturating_add(script_us);
         Ok(prep)
@@ -7650,7 +7660,7 @@ impl MempoolHub {
     }
 
     // Resolve unconfirmed parents under the read lock, then verify off-lock.
-    fn waystone_still_valid(&self, tx: &Transaction, coins: &[Option<Coin>]) -> bool {
+    fn keep_waystone_spend(&self, tx: &Transaction, coins: &[Option<Coin>], trust: bool) -> bool {
         let prevouts: Option<Vec<_>> = {
             let pool = self.lock_read();
             tx.input
@@ -7673,7 +7683,10 @@ impl MempoolHub {
         }
         let mut flags = rbitcoin_consensus::ScriptVerifyFlags::unconfirmed();
         flags.waystone_active = true;
-        rbitcoin_consensus::verify_tx_scripts_with_flags(prevouts, tx.clone(), flags).is_ok()
+        match rbitcoin_consensus::verify_tx_scripts_with_flags(prevouts, tx.clone(), flags) {
+            Ok(()) => true,
+            Err(e) => script_waiver(e, trust).is_ok(),
+        }
     }
 
     /// Drop live txs that are non-final / immature at the new tip (invalidate
@@ -7733,7 +7746,7 @@ impl MempoolHub {
                     to_drop.push(id);
                     continue;
                 }
-                if waystone && !self.waystone_still_valid(&tx, &chain_coins) {
+                if waystone && !self.keep_waystone_spend(&tx, &chain_coins, trust) {
                     to_drop.push(id);
                     continue;
                 }
