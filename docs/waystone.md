@@ -62,7 +62,9 @@ They do not establish agreement with any future Waystone specification.
 
 Start a fresh regtest node with `--test-activation-height waystone@104`
 or put `test_activation_height=waystone@104` in its configuration. Replace
-104 with the first height to enforce. Use identical settings on every node.
+104 with the first height to enforce. If overriding SegWit too, set it
+to activate at or before Waystone. The node rejects the opposite order.
+Use identical settings on every node.
 Other networks refuse this setting. There is no default deployment and
 the old `p2mr@H` setting fails at startup. Do not reuse a SHRINCSnet chain
 or change activation for already connected blocks.

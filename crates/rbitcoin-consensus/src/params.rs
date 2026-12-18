@@ -483,9 +483,17 @@ impl ChainParams {
             "dersig" => self.btc.bip66_height = height,
             "cltv" => self.btc.bip65_height = height,
             "csv" => self.csv_height_overlay = Some(height),
+            "segwit" if self.waystone_height().is_some_and(|start| height > start) => {
+                return Err("waystone cannot activate before segwit");
+            }
             "segwit" => self.segwit_height_overlay = Some(height),
-            "waystone" if self.network == Network::Regtest => self.waystone_height = Some(height),
-            "waystone" => return Err("waystone requires regtest"),
+            "waystone" if self.network != Network::Regtest => {
+                return Err("waystone requires regtest")
+            }
+            "waystone" if !self.segwit_active_at(height) => {
+                return Err("waystone cannot activate before segwit");
+            }
+            "waystone" => self.waystone_height = Some(height),
             _ => return Err("invalid testactivationheight name"),
         }
         Ok(())
