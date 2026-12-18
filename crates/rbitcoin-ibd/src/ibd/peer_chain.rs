@@ -63,8 +63,8 @@ pub struct PeerChain {
     /// for headers after it. It holds every path block at or below it while
     /// the path still holds that block there.
     reaches: Option<(u32, BlockHash)>,
-    /// The last probe asked after the path top and the reply did not show
-    /// it, so the next probe asks from the confirmed tip.
+    /// The last probe asked after the path block below the top and the
+    /// reply did not show it, so the next probe asks from the confirmed tip.
     probe_from_tip: bool,
     /// The peer announced headers, or was asked for them.
     probed: bool,
@@ -123,6 +123,16 @@ impl PeerChain {
         }
     }
 
+    /// The peer announced the path block at `height`, or with none a block
+    /// this node has not seen. A chain end below it is stale: the record no
+    /// longer decides the heights above that end, so the peer is probed
+    /// again.
+    pub fn note_announced_at(&mut self, height: Option<u32>) {
+        if height.is_none_or(|h| self.ends.is_some_and(|top| h > top)) {
+            self.ends = None;
+        }
+    }
+
     /// Answers held in the record, skipped ones included.
     #[doc(hidden)]
     pub fn lacks_answers(&self) -> usize {
@@ -144,7 +154,8 @@ impl PeerChain {
         self.probe_from_tip
     }
 
-    /// A probe was sent `at`, from the tip or after the path top.
+    /// A probe was sent `at`, from the tip or after the path block below the
+    /// top.
     pub fn note_probe_sent(&mut self, at: Instant, from_tip: bool) {
         self.probed = true;
         self.probed_at = Some(at);
@@ -158,8 +169,8 @@ impl PeerChain {
         self.reaches = Some((height, hash));
     }
 
-    /// The reply to a probe after the path top did not show it: ask from
-    /// the confirmed tip next.
+    /// The reply to a probe after the path block below the top did not
+    /// show it: ask from the confirmed tip next.
     pub fn note_lacks_top(&mut self) {
         self.probe_from_tip = true;
         self.probed = false;

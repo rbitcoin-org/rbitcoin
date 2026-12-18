@@ -189,15 +189,16 @@ pub struct HeaderWalk {
     /// Challenge ask already sent. Judged when that peer replies or times out.
     pub challenge_open: Option<usize>,
     /// Block peer owed one chain probe: a headers ask that shows what it holds
-    /// above the confirmed chain, from the path top or the confirmed tip.
+    /// above the confirmed chain, from below the path top or the confirmed
+    /// tip.
     /// Not a walk ask. Not written to `header.adopt`.
     pub probe: Option<usize>,
     /// Probe ask already sent. Its reply is read into that peer's chain
     /// record, not by the walk.
     pub probe_open: Option<usize>,
-    /// The path top the open probe asked headers after; none when it asked
-    /// from the confirmed tip.
-    pub probe_top: Option<(u32, BlockHash)>,
+    /// The path block the open probe asked headers after, the one below the
+    /// path top; none when it asked from the confirmed tip.
+    pub probe_after: Option<(u32, BlockHash)>,
     /// One checkpoint replay so confirm can extend this unproven lead.
     /// Not written to `header.adopt`.
     pub witness_lead: WitnessLead,
@@ -909,7 +910,7 @@ pub fn forget_walk_peer(st: &mut IbdWorkState, peer: usize) {
     }
     if st.header_walk.probe_open == Some(peer) {
         st.header_walk.probe_open = None;
-        st.header_walk.probe_top = None;
+        st.header_walk.probe_after = None;
     }
     let lead = &mut st.header_walk.witness_lead;
     if lead.owed == Some(peer) || lead.open == Some(peer) {
@@ -3279,7 +3280,7 @@ pub fn expire_header_ask(st: &mut IbdWorkState) -> Option<usize> {
     };
     if st.header_walk.probe_open == Some(peer) {
         st.header_walk.probe_open = None;
-        st.header_walk.probe_top = None;
+        st.header_walk.probe_after = None;
         if n >= HEADER_MISS_DISCONNECT {
             finish_header_timeout(st, peer);
         }
@@ -3505,17 +3506,24 @@ pub fn arm_header_ask(
         st.header_walk.witness_lead.tried.insert(peer);
     }
     if let Some(peer) = take_probe(st) {
-        // After the path top alone: a reply that builds on it shows the
-        // whole path. A peer that did not show it is asked with the
-        // confirmed chain only, whose first hash it has is at or below the
-        // tip, so the reply is what it has above it.
+        // After the path block below the top alone: a reply that builds
+        // on it starts with the top, so it shows the whole path, also from a
+        // peer whose chain ends at the top. A peer that did not show it is
+        // asked with the confirmed chain only, whose first hash it has is at
+        // or below the tip, so the reply is what it has above it. So is
+        // every peer while the block below the top is the tip itself.
         let tip_h = hub.tip_height().unwrap_or(0);
         let from_tip = st
             .slots
             .iter()
             .any(|s| s.id == peer && s.chain.probe_from_tip());
-        let top = path_top(st, hub).filter(|&(_, h)| h > tip_h && !from_tip);
-        let sent = match top {
+        let after = path_top(st, hub)
+            .filter(|&(_, h)| h > tip_h.saturating_add(1) && !from_tip)
+            .and_then(|(_, h)| {
+                let below = h.checked_sub(1)?;
+                Some((*st.height_to_hash.get(&below)?, below))
+            });
+        let sent = match after {
             Some((hash, height)) => {
                 let sent = super::dial::request_headers_from(
                     &st.slots,
@@ -3526,11 +3534,11 @@ pub fn arm_header_ask(
                 if sent {
                     note_lane(st, peer);
                 }
-                st.header_walk.probe_top = sent.then_some((height, hash));
+                st.header_walk.probe_after = sent.then_some((height, hash));
                 sent
             }
             None => {
-                st.header_walk.probe_top = None;
+                st.header_walk.probe_after = None;
                 ask_header_peer(st, hub, peer, &AskTips::default())?
             }
         };
@@ -3539,7 +3547,7 @@ pub fn arm_header_ask(
             st.header_walk.probe_open = Some(peer);
             let now = Instant::now();
             if let Some(slot) = st.slots.iter_mut().find(|s| s.id == peer) {
-                slot.chain.note_probe_sent(now, top.is_none());
+                slot.chain.note_probe_sent(now, after.is_none());
             }
             return Ok(true);
         }
@@ -4613,7 +4621,7 @@ pub fn parse_adopt(bytes: &[u8]) -> Option<HeaderWalk> {
         challenge_open: None,
         probe: None,
         probe_open: None,
-        probe_top: None,
+        probe_after: None,
         witness_lead: WitnessLead::default(),
         walk: Lane::default(),
         header_misses: HashMap::new(),

@@ -449,7 +449,6 @@ pub fn apply_peer_event(
         PeerEvent::NotFound { peer, hashes } => apply_notfound(st, peer, hashes),
         PeerEvent::BlocksInv { peer, hashes } => {
             if !hashes.is_empty() {
-                note_announcement(st, peer, hashes.iter().copied());
                 // Only a block this node has not seen can put the peer back
                 // on the walk: its connect-time height never moves, so a
                 // re-armed peer holds IBD open until it is asked again.
@@ -457,6 +456,27 @@ pub fn apply_peer_event(
                     !st.hash_height.contains_key(h)
                         && !matches!(hub.query.height_of_hash(&h.to_byte_array()), Ok(Some(_)))
                 });
+                note_announcement(st, peer, hashes.iter().copied());
+                // The peer's chain no longer ends below a path block it
+                // announces, or below a block this node has not seen. Only
+                // one inv with an unseen block becomes the walk's challenge,
+                // so each such inv reopens the end.
+                let on_path = (!unseen)
+                    .then(|| {
+                        hashes
+                            .iter()
+                            .filter_map(|h| {
+                                let height = *st.hash_height.get(h)?;
+                                (st.height_to_hash.get(&height) == Some(h)).then_some(height)
+                            })
+                            .max()
+                    })
+                    .flatten();
+                if unseen || on_path.is_some() {
+                    if let Some(s) = st.slots.iter_mut().find(|s| s.id == peer) {
+                        s.chain.note_announced_at(on_path);
+                    }
+                }
                 if unseen {
                     super::header_walk::note_block_inv(st, peer);
                 }
@@ -1123,11 +1143,11 @@ fn note_peer_headers(
 }
 
 /// The reply to this peer's open probe, read into its chain record and kept
-/// from the walk. A probe after the path top is answered empty, on that top,
-/// or from genesis when the peer does not have it. A probe from the
-/// confirmed chain is answered empty or on a confirmed block. A batch of
-/// another shape is an announcement that crossed the probe. True when the
-/// reply was consumed.
+/// from the walk. A probe after the path block below the top is answered
+/// empty, on that block, or from genesis when the peer does not have it. A
+/// probe from the confirmed chain is answered empty or on a confirmed block.
+/// A batch of another shape is an announcement that crossed the probe. True
+/// when the reply was consumed.
 fn answer_probe(
     st: &mut IbdWorkState,
     hub: &ChainHub,
@@ -1147,7 +1167,7 @@ fn answer_probe(
         return false;
     }
     let tip = hub.tip_height().unwrap_or(0);
-    let top = st.header_walk.probe_top;
+    let after = st.header_walk.probe_after;
     if let Some(first) = headers.first() {
         let prev = first.prev_blockhash;
         let confirmed_h = hub
@@ -1157,7 +1177,7 @@ fn answer_probe(
             .flatten()
             .map(|h| h.0)
             .filter(|&h| h <= tip && super::peer_chain::confirmed_at(hub, h) == Some(prev));
-        let shaped = match top {
+        let shaped = match after {
             Some((_, hash)) => {
                 prev == hash || prev.to_byte_array() == [0u8; 32] || confirmed_h == Some(0)
             }
@@ -1168,7 +1188,7 @@ fn answer_probe(
         }
     }
     st.header_walk.probe_open = None;
-    st.header_walk.probe_top = None;
+    st.header_walk.probe_after = None;
     // This reply does not reach `plan_header_reply`, which takes the entry
     // for every other headers message.
     let _ = super::header_walk::take_asked_tip(st, peer);
@@ -1220,7 +1240,7 @@ fn answer_probe(
         }
     }
     if let Some(s) = st.slots.iter_mut().find(|s| s.id == peer) {
-        match top {
+        match after {
             Some((height, hash)) if headers.first().map(|h| h.prev_blockhash) == Some(hash) => {
                 s.chain.note_reaches(height, hash);
             }
