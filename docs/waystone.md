@@ -73,6 +73,11 @@ or change activation for already connected blocks.
 flag refers to the next block, as does mempool admission. At activation,
 on reorg and when restoring an active pool, the node checks affected live
 spends again and removes invalid transactions with their descendants.
+Batch confirmation removes confirmed parents before checking their children.
+The local mining pool gets the same checks under `--blocks-only`.
+The existing [trusted-peer exception](../COMPAT.md) still applies to marked
+script failures. Local mining excludes them. Leave `--trust-peer` off to
+test strict validation.
 Opted-in nodes verify scripts at connection even for a matching mempool
 wtxid. Before activation, native v2 follows unknown witness rules.
 
