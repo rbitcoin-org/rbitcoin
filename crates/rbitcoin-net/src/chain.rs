@@ -3074,15 +3074,15 @@ impl ChainHub {
                     let ids: Vec<_> = block.txdata.iter().map(|t| t.compute_txid()).collect();
                     let spent = spent_outpoints(&block.txdata);
                     let n = mp.remove_for_block_spent(&ids, &spent);
-                    if self
-                        .params
-                        .waystone_height()
-                        .is_some_and(|start| start == height.saturating_add(1))
-                    {
-                        mp.evict_after_reorg();
-                    }
                     rbitcoin_log::debug!(Mempool, "removed {n} confirmed tx(s) @ {hash}");
                     stripped = Some(hash.to_byte_array());
+                }
+                // The UTXO view already includes the entire batch. Strip
+                // every confirmed parent before checking its children.
+                if self.params.waystone_height().is_some_and(|start| {
+                    need_meta.iter().any(|(h, _)| h.saturating_add(1) == start)
+                }) {
+                    mp.evict_after_reorg();
                 }
             }
             if let Some(hash) = stripped {

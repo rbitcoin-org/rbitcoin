@@ -4102,6 +4102,39 @@ fn confirm_wire_script_split() {
     assert!(mp.try_contains(&cb_txid));
 }
 
+/// The committed view already sees the parent as spent when the first
+/// block triggers activation. Its two children need separate verdicts.
+#[test]
+fn waystone_batch_keeps_the_valid_child_of_a_confirmed_parent() {
+    let mut params = ChainParams::regtest();
+    params.apply_test_activation_height("waystone", 103).unwrap();
+    let (dir, hub) = open_generate_commit_hub_with("waystone-batch", params);
+    let mp = attach_mp(dir.path(), &hub);
+    let mut parent = mature_spend_tx(&hub, 1);
+    parent.output[0].value = Amount::from_sat(1_000_000);
+    parent.output.push(TxOut {
+        value: Amount::from_sat(49_9899_0000),
+        script_pubkey: ScriptBuf::from_bytes([&[0x52, 32][..], &[1; 32]].concat()),
+    });
+    let valid = spend_out0(parent.compute_txid(), 990_000, LockTime::ZERO);
+    let mut missing_proof = spend_out0(parent.compute_txid(), 49_9898_0000, LockTime::ZERO);
+    missing_proof.input[0].previous_output.vout = 1;
+    for tx in [&parent, &valid, &missing_proof] {
+        mp.admit(tx).unwrap();
+    }
+    let time = hub.tip_header().unwrap().time + 1;
+    let first = mine(hub.tip_hash().unwrap(), time, 102);
+    let second = mine_with_extra(first.block_hash(), time + 1, 103, vec![parent]);
+    let batch = hub
+        .confirm_wire_load_phase(&[(Height(102), first), (Height(103), second)])
+        .unwrap()
+        .unwrap();
+    hub.confirm_write(confirm_scripts_phase(batch.batch).unwrap().batch)
+        .unwrap();
+    assert!(mp.contains(&valid.compute_txid()));
+    assert!(!mp.contains(&missing_proof.compute_txid()));
+}
+
 /// Mine a coinbase-only block with optional extra txs (for invalid mid-branch).
 fn mine_with_extra(prev: BlockHash, time: u32, height: u32, extra: Vec<Transaction>) -> Block {
     mine_regtest_paying(prev, time, height, ScriptBuf::from_bytes(vec![0x51]), extra)
