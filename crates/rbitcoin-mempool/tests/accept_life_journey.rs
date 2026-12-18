@@ -436,24 +436,26 @@ fn raised_min_relay_one_parent_one_child(life: &mut Life) {
     assert!(life.mp.orphanage.contains(&spender.compute_txid()));
 }
 
-/// Room for three 61 vB txs. Over budget with the new tx as the worst
-/// chunk, the pass removes nothing and stops. The next arrival evicts the
-/// worst chunks, and the CPFP pair leaves together.
+/// Room for three 61 vB txs. A fourth that is the worst chunk is trimmed,
+/// as Core `LimitMempoolSize` trims it, and is `mempool full`. The next
+/// arrival evicts the worst chunk, and the CPFP pair leaves together.
 fn full_pool_evicts_worst_chunks(life: &mut Life) {
     life.mp.max_weight = 3 * spend_tx(OutPoint::null(), 0).weight().to_wu();
     let p = spend_tx(life.chain.fund(100_000), 100_000 - 3_700);
     let c = spend_tx(out(p.compute_txid(), 0), 100_000 - 3_700 - 12_200);
     let s1 = spend_tx(life.chain.fund(100_000), 100_000 - 18_300);
     let l = spend_tx(life.chain.fund(100_000), 100_000 - 3_400);
-    for tx in [&p, &c, &s1, &l] {
+    for tx in [&p, &c, &s1] {
         life.accept(tx).unwrap();
     }
-    assert_eq!(life.mp.live_count(), 4);
-    assert!(life.mp.graph.total_weight() > life.mp.max_weight);
-    assert_eq!(
-        life.mp.mempool_min_fee_sat_kvb(),
-        50_000 + INCREMENTAL_RELAY_FEE_RATE_SAT_PER_KVB,
-        "a pass that evicts nothing does not raise the floor"
+    let floor = life.mp.mempool_min_fee_sat_kvb();
+    let err = life.accept(&l).unwrap_err();
+    assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
+    assert_eq!(life.mp.live_count(), 3);
+    assert!(life.mp.graph.total_weight() <= life.mp.max_weight);
+    assert!(
+        life.mp.mempool_min_fee_sat_kvb() > floor,
+        "trimming the new tx raises the floor"
     );
 
     let s2 = spend_tx(life.chain.fund(100_000), 100_000 - 19_500);

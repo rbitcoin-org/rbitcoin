@@ -292,7 +292,7 @@ fn a_budget_pass_syncs_its_deaths_once() {
     mp.max_weight = 0;
     #[cfg(all(unix, debug_assertions))]
     rbitcoin_store::file::arm_fsync_dir_trace();
-    assert_eq!(mp.evict_to_budget(None).unwrap().len(), 4, "four chunks");
+    assert_eq!(mp.evict_to_budget().unwrap().len(), 4, "four chunks");
     // One mark publish and one clear each sync guard/. Four evictions that
     // each flushed would sync it eight times.
     #[cfg(all(unix, debug_assertions))]

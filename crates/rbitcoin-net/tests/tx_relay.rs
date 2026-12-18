@@ -715,6 +715,206 @@ fn reorg_reaccept_then_unindex_drops_relay() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// A disconnected block's cheap parent comes back before its paying child.
+/// Core `MaybeUpdateMempoolForReorg` bypasses the size limit and trims once,
+/// so the pair displaces cheaper residents and the parent is not lost first.
+#[test]
+fn reorg_reaccept_trims_after_the_whole_block() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), 2 * wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let residents = [
+        spend_true(cbs[0], 10 * unit, spk.clone()),
+        spend_true(cbs[1], 20 * unit, spk.clone()),
+    ];
+    for tx in &residents {
+        assert!(hub.admit(tx).is_ok(), "resident fits");
+    }
+    let parent = spend_true(cbs[2], unit, spk);
+    let parent_out = OutPoint::new(parent.compute_txid(), 0);
+    let child = spend_vout(parent_out, parent.output[0].value.to_sat() - 100 * unit);
+    assert_eq!(hub.reorg_reaccept(&[parent.clone(), child.clone()]), 2);
+    assert!(hub.contains(&parent.compute_txid()));
+    assert!(hub.contains(&child.compute_txid()));
+    for tx in &residents {
+        assert!(!hub.contains(&tx.compute_txid()), "cheaper resident leaves");
+    }
+    assert!(hub.lock_read().graph.total_weight() <= 2 * wu);
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// An eviction raised the full pool's fee floor above what a disconnected
+/// block's parent pays. Core re-adds it with `bypass_limits`, which skips
+/// the fee floor, so its child pays for it before the one trim.
+#[test]
+fn reorg_reaccept_takes_a_parent_below_the_mempool_min_fee() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), 2 * wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    for (cb, fee) in [
+        (cbs[0], 10 * unit),
+        (cbs[1], 20 * unit),
+        (cbs[3], 30 * unit),
+    ] {
+        assert!(hub.admit(&spend_true(cb, fee, spk.clone())).is_ok());
+    }
+    let floor = hub.lock_read().mempool_min_fee_sat_kvb();
+    assert!(
+        fee_at_least(wu, floor) > unit,
+        "the eviction raised the floor"
+    );
+    let parent = spend_true(cbs[2], unit, spk);
+    let parent_out = OutPoint::new(parent.compute_txid(), 0);
+    let child = spend_vout(parent_out, parent.output[0].value.to_sat() - 100 * unit);
+    assert_eq!(hub.reorg_reaccept(&[parent.clone(), child.clone()]), 2);
+    assert!(hub.contains(&parent.compute_txid()));
+    assert!(hub.contains(&child.compute_txid()));
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// A parked orphan of a returning parent is promoted after the trim. Its
+/// ordinary admit trims at once, which would drop the cheap parent before
+/// the block child that pays for it is back.
+#[test]
+fn reorg_reaccept_promotes_orphans_after_the_trim() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mut parent = spend_true(cbs[2], 0, spk.clone());
+    let half = parent.output[0].value.to_sat() / 2;
+    parent.output = vec![pay_true(half), pay_true(half)];
+    let mp = tmp();
+    let budget = parent.weight().to_wu() + wu;
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), budget).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    parent.output[0].value = Amount::from_sat(half - 2 * unit);
+    let parent_id = parent.compute_txid();
+    let residents = [
+        spend_true(cbs[0], 10 * unit, spk.clone()),
+        spend_true(cbs[1], 20 * unit, spk),
+    ];
+    for tx in &residents {
+        assert!(hub.admit(tx).is_ok(), "resident fits");
+    }
+    let orphan = spend_vout(OutPoint::new(parent_id, 1), half - unit);
+    let err = hub
+        .admit_from(&orphan, TxOrigin::Relay(Some(4)))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
+    let child = spend_vout(OutPoint::new(parent_id, 0), half - 100 * unit);
+    assert_eq!(hub.reorg_reaccept(&[parent, child.clone()]), 2);
+    assert!(hub.contains(&parent_id));
+    assert!(hub.contains(&child.compute_txid()));
+    assert!(hub.lock_read().graph.total_weight() <= budget);
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// A returning tx the trim drops is not counted and leaves no scripthash or
+/// reorg-serve row behind.
+#[test]
+fn reorg_reaccept_forgets_a_tx_the_trim_drops() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let resident = spend_true(cbs[0], 10 * unit, spk.clone());
+    assert!(hub.admit(&resident).is_ok(), "resident fits");
+    let back = spend_true(cbs[1], unit, spk);
+    let id = back.compute_txid();
+    assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&back)), 0);
+    assert!(!hub.contains(&id));
+    assert!(hub.contains(&resident.compute_txid()));
+    assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&id));
+    assert!(!hub.is_reorg_servable(&back.compute_wtxid()));
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// A promoted orphan can evict a returning tx that survived the trim. That
+/// tx was indexed before the promotion, so the eviction clears its rows.
+#[test]
+fn reorg_reaccept_orphan_promotion_unindexes_what_it_evicts() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), 2 * wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let first = spend_true(cbs[0], 5 * unit, spk.clone());
+    let cheap = spend_true(cbs[1], unit, spk);
+    let cheap_id = cheap.compute_txid();
+    let orphan = spend_vout(
+        OutPoint::new(first.compute_txid(), 0),
+        first.output[0].value.to_sat() - 100 * unit,
+    );
+    let err = hub
+        .admit_from(&orphan, TxOrigin::Relay(Some(4)))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err}");
+    assert_eq!(hub.reorg_reaccept(&[first, cheap]), 2);
+    assert!(hub.contains(&orphan.compute_txid()), "orphan promoted");
+    assert!(!hub.contains(&cheap_id), "the orphan's trim drops it");
+    assert!(!hub.sh_index.lock().unwrap().by_tx.contains_key(&cheap_id));
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
+/// Core drops what the rewind made immature before it limits the size. A
+/// returning tx is not trimmed to make room for a resident that leaves anyway.
+#[test]
+fn reorg_reaccept_drops_immature_residents_before_the_trim() {
+    let (store, q, cbs) = copy_maturity_pad(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let resident = spend_true(cbs[11], 10 * unit, spk.clone());
+    assert!(hub.admit(&resident).is_ok(), "resident fits");
+    // Two blocks back, the youngest pad coinbase is immature again.
+    q.disconnect_tip().unwrap();
+    q.disconnect_tip().unwrap();
+    let back = spend_true(cbs[0], unit, spk);
+    assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&back)), 1);
+    assert!(hub.contains(&back.compute_txid()));
+    assert!(!hub.contains(&resident.compute_txid()));
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}
+
+/// The cheapest tx in a full pool is `mempool full`. It never entered the
+/// pool, so the resident stays and the block template does not change.
+#[test]
+fn full_pool_refuses_the_cheapest_tx_without_a_template_update() {
+    let (_store, q, cbs) = pad_cbs(12);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let wu = spend_true(cbs[0], 0, spk.clone()).weight().to_wu();
+    let mp = tmp();
+    let hub = MempoolHub::open_with_weight(&mp, Arc::clone(&q), wu).unwrap();
+    hub.set_relay_enabled(true);
+    let unit = fee_at_least(wu, hub.lock_read().mempool_min_fee_sat_kvb());
+    let resident = spend_true(cbs[0], 10 * unit, spk.clone());
+    assert!(hub.admit(&resident).is_ok(), "resident fits");
+    let updates = hub.template_updates();
+    let err = hub.admit(&spend_true(cbs[1], unit, spk)).unwrap_err();
+    assert!(matches!(err, AcceptError::Policy("mempool full")), "{err}");
+    assert!(hub.contains(&resident.compute_txid()));
+    assert_eq!(hub.template_updates(), updates);
+    let _ = std::fs::remove_dir_all(&mp);
+}
+
 /// A tx put back by `reorg_reaccept` reports the sigop-adjusted weight, not
 /// its raw weight: 100 legacy CHECKSIG ops cost 400 sigops, which is 8,000 WU
 /// at the default 20 bytes per sigop.
@@ -6169,7 +6369,8 @@ fn failed_replacement_keeps_below_floor_victim() {
     let q = &owned_q;
     let cbs = owned_cbs.as_slice();
     let spk = ScriptBuf::from_bytes(vec![0x51]);
-    // Cheap anchor so the package child is not its own protected chunk.
+    // The package child also spends this cheap anchor, so evicting the
+    // anchor drops the child.
     let anchor_spk = cheap_anchor_script();
     let anchor_wu = spend_true(cbs[0], 0, anchor_spk.clone()).weight().to_wu();
     let victim_wu = spend_true(cbs[1], 0, spk.clone()).weight().to_wu();

@@ -1853,7 +1853,8 @@ impl ActiveMempool {
         let _ = self.store.sync_deaths();
 
         self.last_evicted.clear();
-        let mut evicted = match self.ensure_free_slot(Some(txid)) {
+        let mut evicted = match self.ensure_free_slot(trim.then_some((fee_sat, adj_weight, weight)))
+        {
             Ok(evicted) => evicted,
             Err(e) => {
                 self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
@@ -1907,7 +1908,7 @@ impl ActiveMempool {
         self.vin_aux.insert(txid, aux);
 
         if trim {
-            match self.evict_to_budget(Some(txid)) {
+            match self.evict_to_budget() {
                 Ok(more) => evicted.extend(more),
                 Err(e) => {
                     self.last_evicted = evicted;
@@ -1916,9 +1917,9 @@ impl ActiveMempool {
                 }
             }
         }
-        // A descendant of an evicted parent leaves with that tree.
-        // A lone protected tx stays.
         if trim && !self.graph.contains(&txid) {
+            // Only residents are reported: nobody indexed this tx.
+            evicted.retain(|id| *id != txid);
             self.last_evicted = evicted;
             self.abandon_commit(txid, began, admitted, kept_conflicts, replaced_heights);
             return Err(AcceptError::Policy("mempool full"));
@@ -1968,8 +1969,8 @@ impl ActiveMempool {
     /// `by` unlinked its conflicts from `began` on and then did not commit.
     /// The trust marks go back, so the restore admits them again. Their
     /// `replaced` rows are marked and go as each one is put back. The row
-    /// `by` took if it was `admitted` and then left with an evicted parent
-    /// goes now: it was never accepted.
+    /// `by` took if it was `admitted` and then left in the trim goes now: it
+    /// was never accepted.
     fn abandon_commit(
         &mut self,
         by: Txid,
@@ -2349,8 +2350,15 @@ impl ActiveMempool {
     /// Order: if full of LIVE, **grow** the slot table first (weight may still have
     /// headroom — mainnet 4k-slot stall); if at max cap, **evict** worst chunks.
     /// Never surface as store corruption.
+    ///
+    /// `trimmed` is the fee, adjusted weight and weight of the tx the slot is
+    /// for, when its admit trims at once. A tx that trim would drop takes no
+    /// resident's slot.
     #[doc(hidden)]
-    pub fn ensure_free_slot(&mut self, protect: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
+    pub fn ensure_free_slot(
+        &mut self,
+        trimmed: Option<(u64, u64, u64)>,
+    ) -> Result<Vec<Txid>, AcceptError> {
         if self.store.has_free_slot() {
             return Ok(Vec::new());
         }
@@ -2363,7 +2371,10 @@ impl ActiveMempool {
             Err(MempoolError::Full) => {}
             Err(e) => return Err(e.into()),
         }
-        let gone = self.evict_worst_chunks(protect, EvictUntil::FreeSlot)?;
+        if trimmed.is_some_and(|new| self.trim_would_drop(new)) {
+            return Err(AcceptError::Policy("mempool full"));
+        }
+        let gone = self.evict_worst_chunks(EvictUntil::FreeSlot)?;
         if self.store.has_free_slot() {
             return Ok(gone);
         }
@@ -2371,19 +2382,31 @@ impl ActiveMempool {
         Err(AcceptError::Policy("mempool full"))
     }
 
-    /// Remove lowest-feerate chunks until `total_weight <= max_weight`.
-    ///
-    /// Prefer not to evict `protect` (the just-accepted tx). Returns every txid dropped.
-    pub fn evict_to_budget(&mut self, protect: Option<Txid>) -> Result<Vec<Txid>, AcceptError> {
-        self.evict_worst_chunks(protect, EvictUntil::WeightBudget)
+    /// True when a tx seated in the worst chunk's slot pays a lower feerate
+    /// than that chunk and still leaves the pool over its weight limit. The
+    /// weight trim would drop it as the worst chunk.
+    fn trim_would_drop(&self, (fee_sat, adj_weight, weight): (u64, u64, u64)) -> bool {
+        let Some((_, worst)) = self.graph.worst_chunk() else {
+            return false;
+        };
+        let freed: u64 = worst
+            .txids
+            .iter()
+            .filter_map(|t| self.graph.get(t))
+            .map(|e| e.weight)
+            .sum();
+        policy::fee_rate_sat_per_kvb(fee_sat, adj_weight) < worst.fee_rate_sat_per_kvb()
+            && self.graph.total_weight() + weight > self.max_weight + freed
+    }
+
+    /// Remove lowest-feerate chunks until `total_weight <= max_weight`, as
+    /// Core `LimitMempoolSize` does. Returns every txid dropped.
+    pub fn evict_to_budget(&mut self) -> Result<Vec<Txid>, AcceptError> {
+        self.evict_worst_chunks(EvictUntil::WeightBudget)
     }
 
     #[doc(hidden)]
-    pub fn evict_worst_chunks(
-        &mut self,
-        protect: Option<Txid>,
-        until: EvictUntil,
-    ) -> Result<Vec<Txid>, AcceptError> {
+    pub fn evict_worst_chunks(&mut self, until: EvictUntil) -> Result<Vec<Txid>, AcceptError> {
         let mut gone = Vec::new();
         loop {
             match until {
@@ -2398,7 +2421,7 @@ impl ActiveMempool {
                     }
                 }
             }
-            let n = self.evict_worst_chunk_once(protect);
+            let n = self.evict_worst_chunk_once();
             if n.is_empty() {
                 break;
             }
@@ -2411,20 +2434,14 @@ impl ActiveMempool {
 
     /// Drop the worst chunk. Empty means stop. `pwrite`s DEAD without a sync.
     #[doc(hidden)]
-    pub fn evict_worst_chunk_once(&mut self, protect: Option<Txid>) -> Vec<Txid> {
+    pub fn evict_worst_chunk_once(&mut self) -> Vec<Txid> {
         let Some((_rep, chunk)) = self.graph.worst_chunk() else {
             return Vec::new();
         };
-        if chunk.txids.len() == 1 && protect == chunk.txids.first().copied() {
-            return Vec::new();
-        }
         let evicted_rate = chunk.fee_rate_sat_per_kvb();
         self.note_evicted_feerate(evicted_rate);
         let mut gone = Vec::new();
         for t in &chunk.txids {
-            if protect == Some(*t) {
-                continue;
-            }
             if self.graph.contains(t) {
                 gone.extend(self.unlink_tree(t, Removal::Committed(RemovalReason::SizeLimit)));
             }

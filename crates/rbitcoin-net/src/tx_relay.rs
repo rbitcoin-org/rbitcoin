@@ -7539,21 +7539,35 @@ impl MempoolHub {
     }
 
     /// Re-admit txs after reorg disconnect (best-effort), parents first.
+    ///
+    /// As Core `MaybeUpdateMempoolForReorg`: the whole block comes back with
+    /// the size limit bypassed, then what the new tip made non-final or
+    /// immature leaves, then the pool is trimmed once. A cheap parent is not
+    /// dropped before its child. Only what stays is indexed, relayed, and
+    /// given its orphans, and the count is of those.
     pub fn reorg_reaccept(&self, txs: &[Transaction]) -> usize {
         let utxo = self.utxo_provider();
+        let batch = self.begin_tentative();
         let mut admitted: Vec<(&Transaction, Vec<TxOut>)> = Vec::new();
         for tx in txs.iter().filter(|t| !t.is_coinbase()) {
-            if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo) {
-                let w = tx.compute_wtxid();
-                self.reorg_servable.lock().unwrap().insert(w);
-                self.insert_relay_maps(tx.compute_txid(), w, 0, self.relay_now_secs());
-                self.enqueue_inv(w, tx.total_size() as u32);
+            if let Ok(prevouts) = self.staged_reorg_admit(tx, &utxo, batch) {
                 admitted.push((tx, prevouts));
             }
         }
         self.evict_after_reorg();
+        self.trim_over_budget();
+        admitted.retain(|(tx, _)| self.contains(&tx.compute_txid()));
         for (tx, prevouts) in &admitted {
-            self.index_txid(tx.compute_txid(), tx, prevouts);
+            let (txid, w) = (tx.compute_txid(), tx.compute_wtxid());
+            self.reorg_servable.lock().unwrap().insert(w);
+            self.insert_relay_maps(txid, w, 0, self.relay_now_secs());
+            self.enqueue_inv(w, tx.total_size() as u32);
+            self.index_txid(txid, tx, prevouts);
+        }
+        // An orphan's ordinary admit can evict a survivor. Every survivor is
+        // indexed by now, so that eviction clears its rows.
+        for (tx, _) in &admitted {
+            self.promote_orphans_staged(tx.compute_txid(), &utxo);
         }
         admitted.len()
     }
@@ -7563,16 +7577,18 @@ impl MempoolHub {
         &self,
         tx: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
+        batch: Tentative,
     ) -> Result<Vec<TxOut>, AcceptError> {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         // Parents come first, so a missing input is a parent that did not
         // come back or a coin the new chain spent. Core drops the tx.
+        // Core's `bypass_limits` skips the fee floor: the one trim decides.
         let spec = AdmitSpec {
             report_orphans: false,
             fee_delta: 0,
             time_prepare_lock: false,
-            min_relay: None,
+            min_relay: Some(0),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
         };
@@ -7581,7 +7597,7 @@ impl MempoolHub {
         let body = Arc::new(tx.clone());
         let committed = {
             let mut g = self.lock_write();
-            self.commit_rechecked(&mut g, body, prep, utxo, None, &sample)
+            self.commit_rechecked(&mut g, body, prep, utxo, Some(batch), &sample)
         };
         let prevouts = match committed.result {
             Ok(r) => {
@@ -7594,7 +7610,6 @@ impl MempoolHub {
                 return Err(e);
             }
         };
-        self.promote_orphans_staged(tx.compute_txid(), utxo);
         Ok(prevouts)
     }
 
@@ -8752,12 +8767,12 @@ impl MempoolHub {
         SubmitPackage { rows, reason }
     }
 
-    /// Core `LimitMempoolSize` after a package: no member is protected.
+    /// Core `LimitMempoolSize` after a package.
     #[doc(hidden)]
     pub fn trim_over_budget(&self) {
         let gone = {
             let mut g = self.lock_write();
-            g.evict_to_budget(None).unwrap_or_default()
+            g.evict_to_budget().unwrap_or_default()
         };
         self.unindex_evicted(&gone);
     }

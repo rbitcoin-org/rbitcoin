@@ -483,7 +483,7 @@ All networks. `MempoolHub::submit_package_rpc` admits each tx with trim deferred
 
 An in-mempool parent outside the remainder still supplies prevouts. When that remainder's combined fee meets static min relay, those members skip the dynamic floor. `fees.effective-feerate` / `effective-includes` for an individually admitted tx are that tx's modified fee and its own wtxid.
 
-For a package-eval tx they are the remainder's summed modified fees and vsizes, in package order. One unprotected trim runs after the package. A tx that was admitted and then dropped is `mempool full`.
+For a package-eval tx they are the remainder's summed modified fees and vsizes, in package order. One trim runs after the package. A tx that was admitted and then dropped is `mempool full`.
 
 Package-admitted txs use the same relay-age clock as an individual admit. RPC `maxfeerate` / `maxburnamount` / `"version"` pre-checks. A member whose own feerate exceeds `maxfeerate`, including a parent that exists only in the package, is rejected (`max feerate exceeded`) and is not used to rescue the rest.
 
