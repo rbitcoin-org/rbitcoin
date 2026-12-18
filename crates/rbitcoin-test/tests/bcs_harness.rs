@@ -1,4 +1,4 @@
-//! `bcs-harness` takes the draft deployments' flag names (P2MR,
+//! `bcs-harness` takes the draft deployments' flag names (P2MR, BKCURVES,
 //! CHECKSHRINCS) and gives Core's verdict on every shared vector of the
 //! reference branch of Core (`rbitcoin-consensus` fixture
 //! `pq_script_assets.json`), so a differential run can cover the drafts.
@@ -64,10 +64,12 @@ fn bcs_harness_verifies_the_draft_vectors_under_their_flag_names() {
             ));
         }
     }
-    assert!(
-        want.iter().any(|(c, _)| c.starts_with("checkshrincs/")),
-        "checkshrincs entries ran"
-    );
+    for tier in ["p2mr/", "checkshrincs/", "bk/"] {
+        assert!(
+            want.iter().any(|(c, _)| c.starts_with(tier)),
+            "{tier} entries ran"
+        );
+    }
     assert!(want.iter().any(|(_, valid)| !valid), "invalid spends ran");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_bcs-harness"))
