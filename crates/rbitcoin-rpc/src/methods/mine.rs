@@ -1030,7 +1030,8 @@ fn gbt_template_inner(
     warnings: Vec<String>,
 ) -> Result<Value, Value> {
     let sketch = gbt_sketch(query, chain, mempool, blocksonly, warnings)?;
-    // Selection and the transaction JSON do not read the store.
+    // Selection normally uses only the pool. On regtest a pending Waystone
+    // retry can read the store under template_prev after we release the permit.
     rbitcoin_net::release_store_permit();
     #[cfg(debug_assertions)]
     wait_gbt_render_gate();
