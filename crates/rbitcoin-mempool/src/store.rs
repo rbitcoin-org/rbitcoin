@@ -104,6 +104,14 @@ pub struct MempoolMeta {
     pub live_count: u32,
 }
 
+/// One LIVE row of the slot table, without its body.
+pub(crate) struct LiveRow {
+    pub slot: u32,
+    pub txid: Txid,
+    /// The slot's trust byte is set.
+    pub trust_kept: bool,
+}
+
 /// One LIVE payload from [`Mempool::load_live_txs`].
 #[derive(Debug, Clone)]
 pub struct LiveTx {
@@ -568,8 +576,9 @@ impl Mempool {
     /// Rewrite body/slots to contain only LIVE payloads packed from the header.
     ///
     /// Copies existing packed payload ranges (does not re-serialize). Returns
-    /// `(live_after, body_bytes_after)`. Callers must rebuild RAM indexes with
-    /// the new slot numbers from `load_live_txs`.
+    /// `(live_after, body_bytes_after)`. LIVE rows keep their order and pack
+    /// into slots `0..live_after`; callers point RAM indexes at the new slot
+    /// numbers (`live_rows`).
     pub fn compact(&mut self) -> Result<(u32, usize), MempoolError> {
         let logical = body_logical_len(&self.body)?;
         let mut new_body = vec![0u8; BODY_HEADER];
@@ -776,6 +785,40 @@ impl Mempool {
         Some(le_u64!(word, 0))
     }
 
+    /// Slot, txid and trust byte of every LIVE row in slots `0..end`, read
+    /// from the slot table alone. No body is decoded. After a compact the
+    /// live rows sit in `0..live_after`, so that prefix is all it reads.
+    pub(crate) fn live_rows(&self, end: u32) -> Vec<LiveRow> {
+        let mut out = Vec::with_capacity(self.live_count as usize);
+        for slot in 0..end.min(self.slot_cap) {
+            let off = SLOTS_HEADER + (slot as usize) * SLOT_REC;
+            if self.slots[off] != SLOT_LIVE {
+                continue;
+            }
+            let rec = slot_rec(&self.slots, off);
+            out.push(LiveRow {
+                slot,
+                txid: Txid::from_byte_array(bytes!(rec, 16, 32)),
+                trust_kept: self.slots[off + 1] != 0,
+            });
+        }
+        out
+    }
+
+    /// The txid a LIVE slot names. `None` for a FREE, DEAD or out-of-range slot.
+    #[doc(hidden)]
+    pub fn live_txid_at(&self, slot: u32) -> Option<Txid> {
+        if slot >= self.slot_cap {
+            return None;
+        }
+        let off = SLOTS_HEADER + (slot as usize) * SLOT_REC;
+        if self.slots[off] != SLOT_LIVE {
+            return None;
+        }
+        let rec = slot_rec(&self.slots, off);
+        Some(Txid::from_byte_array(bytes!(rec, 16, 32)))
+    }
+
     /// Load LIVE txs whose packed bytes sit inside the logical body.
     ///
     /// A slot past that length is the issue 859 tear (slots reached disk, the
@@ -841,6 +884,43 @@ impl Mempool {
             self.persist_slots_and_meta()?;
         }
         Ok(())
+    }
+
+    /// The extra wall time [`stretch_next_mempool_compact`] armed for this
+    /// pool on this thread, zero when nothing is armed.
+    #[cfg(debug_assertions)]
+    pub(crate) fn testing_compact_stretch(&self) -> std::time::Duration {
+        COMPACT_STRETCH.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            match armed.take() {
+                Some((dir, by)) if dir == self.dir => Some(by),
+                other => {
+                    *armed = other;
+                    None
+                }
+            }
+            .unwrap_or_default()
+        })
+    }
+
+    /// Panic at the middle packed slot of `total` live rows when
+    /// [`interrupt_next_mempool_remap`] armed this pool on this thread.
+    #[cfg(debug_assertions)]
+    pub(crate) fn testing_remap_interrupt(&self, slot: u32, total: usize) {
+        if slot as usize != total / 2 {
+            return;
+        }
+        let armed = REMAP_INTERRUPT.with(|armed| {
+            let mut armed = armed.borrow_mut();
+            if armed.as_ref() == Some(&self.dir) {
+                *armed = None;
+                return true;
+            }
+            false
+        });
+        if armed {
+            panic!("remap interrupted at slot {slot} of {total}");
+        }
     }
 
     /// True if at least one FREE or DEAD slot can be reused.
@@ -1627,6 +1707,36 @@ fn sigop_sync_fails(dir: &Path) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|p| p == dir)
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static COMPACT_STRETCH: std::cell::RefCell<Option<(PathBuf, std::time::Duration)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The next compact of the pool in `dir` on this thread counts `by` more wall
+/// time than it took, so a test sees a slow compaction without waiting for
+/// one.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn stretch_next_mempool_compact(dir: &Path, by: std::time::Duration) {
+    COMPACT_STRETCH.with(|armed| *armed.borrow_mut() = Some((dir.to_path_buf(), by)));
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static REMAP_INTERRUPT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The next compact of the pool in `dir` on this thread panics halfway
+/// through renumbering its graph, after the packed store is on disk. A test
+/// reopens the files to see what a process killed there leaves.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn interrupt_next_mempool_remap(dir: &Path) {
+    REMAP_INTERRUPT.with(|armed| *armed.borrow_mut() = Some(dir.to_path_buf()));
 }
 
 #[cfg(debug_assertions)]
