@@ -1833,8 +1833,30 @@ impl ChainHub {
     ) -> Result<(), Arc<crate::tx_relay::MempoolHub>> {
         if let Some(height) = self.params.waystone_height() {
             mp.lock_write().waystone_height = Some(height);
+            if self.blocks_only.load(Ordering::Acquire)
+                && self
+                    .tip_height()
+                    .is_some_and(|h| h.saturating_add(1) >= height)
+            {
+                self.recheck_waystone_pool(&mp, false);
+            }
         }
         self.mempool.set(mp)
+    }
+
+    /// A blocks-only node mines from its local pool without ever starting
+    /// peer maintenance. Ordinary catch-up waits for begin_pool_maintenance.
+    fn recheck_waystone_pool(&self, mp: &crate::tx_relay::MempoolHub, stripped: bool) {
+        if !stripped {
+            if !mp.pool_maintained() && !self.blocks_only.load(Ordering::Acquire) {
+                return;
+            }
+            if mp.purge_confirmed().is_err() {
+                warn!("Waystone: could not reconcile confirmed transactions before pool recheck");
+                return;
+            }
+        }
+        mp.evict_after_reorg();
     }
 
     pub fn mempool(&self) -> Option<&Arc<crate::tx_relay::MempoolHub>> {
@@ -3077,13 +3099,16 @@ impl ChainHub {
                     rbitcoin_log::debug!(Mempool, "removed {n} confirmed tx(s) @ {hash}");
                     stripped = Some(hash.to_byte_array());
                 }
-                // The UTXO view already includes the entire batch. Strip
-                // every confirmed parent before checking its children.
-                if self.params.waystone_height().is_some_and(|start| {
-                    need_meta.iter().any(|(h, _)| h.saturating_add(1) == start)
-                }) {
-                    mp.evict_after_reorg();
-                }
+            }
+            // The UTXO view already includes the entire batch. Strip
+            // every confirmed parent before checking its children.
+            if self
+                .params
+                .waystone_height()
+                .is_some_and(|start| need_meta.iter().any(|(h, _)| h.saturating_add(1) == start))
+            {
+                let last = need_meta.last().map(|(_, hash)| hash.to_byte_array());
+                self.recheck_waystone_pool(mp, stripped == last);
             }
             if let Some(hash) = stripped {
                 if let Some(hold) = hold.as_mut() {
@@ -5382,9 +5407,8 @@ impl ChainHub {
                 .params
                 .waystone_height()
                 .is_some_and(|start| start == height.saturating_add(1))
-                && mp.pool_maintained()
             {
-                mp.evict_after_reorg();
+                self.recheck_waystone_pool(mp, mp.pool_maintained());
             }
             rbitcoin_log::debug!(Mempool, "removed {n} confirmed tx(s) @ height {height}");
             // Disconnect committed the fork point. Keep committing the

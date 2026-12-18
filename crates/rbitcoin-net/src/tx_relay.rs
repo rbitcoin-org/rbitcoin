@@ -3356,7 +3356,7 @@ impl MempoolHub {
     }
 
     #[allow(clippy::result_unit_err)] // a store fault is (); maintenance stays unpublished
-    fn purge_confirmed(&self) -> Result<usize, ()> {
+    pub(crate) fn purge_confirmed(&self) -> Result<usize, ()> {
         let live: Vec<Txid> = {
             let g = self.lock_read();
             g.graph.iter().map(|(t, _)| *t).collect()

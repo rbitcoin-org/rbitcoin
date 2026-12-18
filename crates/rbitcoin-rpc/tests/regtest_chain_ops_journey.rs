@@ -5254,6 +5254,38 @@ fn rpc_regtest_retarget_journey() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Blocksonly skips peer maintenance, but generate still selects local transactions.
+#[test]
+fn waystone_blocksonly_mines_only_the_authorized_spend_at_activation() {
+    use rbitcoin_consensus::{script::p2tr::tapleaf_hash, ChainParams};
+    let mut params = ChainParams::regtest();
+    params.apply_test_activation_height("waystone", 104).unwrap();
+    let (mut ctx, _dir, hub) = ctx_from_mature_pad_with(params, 300_000_000, false);
+    ctx.blocksonly = true;
+    hub.set_blocks_only(true);
+    let root = tapleaf_hash(0xc2, bitcoin::Script::from_bytes(&[0x51]));
+    let spk = ScriptBuf::from_bytes([&[0x52, 32][..], &root[..]].concat());
+    let (_, mut funding) = spend_generated_coinbase(&ctx, 1, 1_000_000, spk);
+    funding.output.push(funding.output[0].clone());
+    funding.output[1].value = Amount::from_sat(generated_coinbase_value(&ctx, 1) - 1_001_000);
+    dispatch(&ctx, "sendrawtransaction", vec![json!(tx_hex(&funding))]).unwrap();
+    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let (bad, _) = spend_outpoint(&funding, 0, 1000);
+    let (_, mut good) = spend_outpoint(&funding, 1, 1000);
+    good.input[0].witness = bitcoin::Witness::from_slice(&[[0x51], [0xc3]]);
+    for raw in [bad, tx_hex(&good)] {
+        dispatch(&ctx, "sendrawtransaction", vec![json!(raw)]).unwrap();
+    }
+    let mut empty = proposal_on_tip(&ctx, vec![]);
+    regrind(&mut empty);
+    assert!(dispatch(&ctx, "submitblock", vec![json!(block_hex(&empty))]).unwrap().is_null());
+    assert!(!ctx.mempool.pool_maintained());
+    let hashes = dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let block = dispatch(&ctx, "getblock", vec![hashes[0].clone()]).unwrap();
+    assert_eq!(block["tx"][1], good.compute_txid().to_string());
+    assert_eq!(ctx.mempool.live_count(), 0);
+}
+
 /// An invalid Waystone spend is legal before activation. It must not survive
 /// in a template or skip block verification as the next height changes.
 #[test]
