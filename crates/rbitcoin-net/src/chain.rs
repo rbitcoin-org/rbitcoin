@@ -1844,8 +1844,9 @@ impl ChainHub {
         self.mempool.set(mp)
     }
 
-    /// A blocks-only node mines from its local pool without ever starting
-    /// peer maintenance. Ordinary catch-up waits for begin_pool_maintenance.
+    /// A blocks-only node mines from its local pool without peer maintenance.
+    /// During catch-up, ordinary extensions can wait for begin_pool_maintenance.
+    /// A reorg checks the pool separately after readmitting disconnected txs.
     fn recheck_waystone_pool(&self, mp: &crate::tx_relay::MempoolHub, stripped: bool) {
         if stripped {
             mp.evict_after_reorg();
