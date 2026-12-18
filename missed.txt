@@ -6099,3 +6099,19 @@ MISSED   crates/rbitcoin-store/src/array_table.rs:709:9: replace odd_read::seen 
 MISSED   crates/rbitcoin-store/src/array_table.rs:848:12: delete ! in ArrayTable::peek_slot in 14s build + 101s test
 MISSED   crates/rbitcoin-store/src/array_table.rs:940:57: replace + with * in ArrayTable::sample_ram in 15s build + 105s test
 MISSED   crates/rbitcoin-store/src/bdz.rs:818:22: replace < with <= in stream_g_pages in 3s build + 6s test
+# 50236150324 2 3804c01191f9ccace525029fe7b3548f2247c6b9
+MISSED   crates/rbitcoin-store/src/bdz.rs:934:61: replace / with * in extract_g_window in 144s build + 149s test
+MISSED   crates/rbitcoin-store/src/binary_fuse8.rs:152:37: replace < with <= in fuse8_geom in 158s build + 151s test
+MISSED   crates/rbitcoin-store/src/binary_fuse8.rs:316:64: replace < with == in BinaryFuse8::try_from_keys in 16s build + 151s test
+MISSED   crates/rbitcoin-store/src/binary_fuse8.rs:316:64: replace < with <= in BinaryFuse8::try_from_keys in 17s build + 152s test
+MISSED   crates/rbitcoin-store/src/binary_fuse8.rs:316:87: replace < with == in BinaryFuse8::try_from_keys in 17s build + 152s test
+MISSED   crates/rbitcoin-store/src/binary_fuse8.rs:316:87: replace < with <= in BinaryFuse8::try_from_keys in 16s build + 151s test
+MISSED   crates/rbitcoin-store/src/binary_fuse8.rs:415:9: replace BinaryFuse8::is_empty -> bool with false in 139s build + 151s test
+MISSED   crates/rbitcoin-store/src/block_filter.rs:302:17: replace < with == in BlockFilterTable::clamp_torn_tail in 149s build + 149s test
+MISSED   crates/rbitcoin-store/src/block_filter.rs:302:17: replace < with > in BlockFilterTable::clamp_torn_tail in 16s build + 149s test
+MISSED   crates/rbitcoin-store/src/block_filter.rs:302:17: replace < with <= in BlockFilterTable::clamp_torn_tail in 16s build + 149s test
+MISSED   crates/rbitcoin-store/src/block_filter.rs:302:56: replace != with == in BlockFilterTable::clamp_torn_tail in 16s build + 151s test
+MISSED   crates/rbitcoin-store/src/block_wire.rs:20:22: replace < with == in block_wire_input_count in 142s build + 150s test
+MISSED   crates/rbitcoin-store/src/block_wire.rs:20:22: replace < with <= in block_wire_input_count in 3s build + 10s test
+MISSED   crates/rbitcoin-store/src/block_wire.rs:26:46: replace / with * in block_wire_input_count in 3s build + 10s test
+MISSED   crates/rbitcoin-store/src/block_wire.rs:26:39: replace - with + in block_wire_input_count in 3s build + 10s test
