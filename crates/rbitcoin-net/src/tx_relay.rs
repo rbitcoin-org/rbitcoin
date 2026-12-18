@@ -2956,11 +2956,7 @@ impl MempoolHub {
         }
         if let Some(h) = tip_height {
             // A restored pool may predate activation or use an older height.
-            if self
-                .lock_read()
-                .waystone_height
-                .is_some_and(|start| h.0.saturating_add(1) >= start)
-            {
+            if self.waystone_next_block(h.0) {
                 self.evict_after_reorg();
             }
             self.note_block_fee_history(h);
@@ -3374,7 +3370,7 @@ impl MempoolHub {
     }
 
     #[allow(clippy::result_unit_err)] // a store fault is (); maintenance stays unpublished
-    pub(crate) fn purge_confirmed(&self) -> Result<usize, ()> {
+    fn purge_confirmed(&self) -> Result<usize, ()> {
         let live: Vec<Txid> = {
             let g = self.lock_read();
             g.graph.iter().map(|(t, _)| *t).collect()
@@ -7587,7 +7583,18 @@ impl MempoolHub {
                 admitted.push((tx, prevouts));
             }
         }
-        self.evict_after_reorg();
+        // A pool without per-block maintenance still holds newly confirmed
+        // parents. Reconcile only once disconnected parents are back.
+        if !self.pool_maintained()
+            && self
+                .query
+                .tip_height()
+                .is_some_and(|h| self.waystone_next_block(h.0))
+        {
+            self.reconcile_and_evict();
+        } else {
+            self.evict_after_reorg();
+        }
         for (tx, prevouts) in &admitted {
             self.index_txid(tx.compute_txid(), tx, prevouts);
         }
@@ -7659,6 +7666,22 @@ impl MempoolHub {
             .copied()
     }
 
+    fn waystone_next_block(&self, height: u32) -> bool {
+        self.lock_read()
+            .waystone_height
+            .is_some_and(|start| height.saturating_add(1) >= start)
+    }
+
+    pub(crate) fn reconcile_and_evict(&self) {
+        if self.purge_confirmed().is_err() {
+            rbitcoin_log::warn!(
+                "Waystone: could not reconcile confirmed transactions, mining may see stale spends"
+            );
+            return;
+        }
+        self.evict_after_reorg();
+    }
+
     // Resolve unconfirmed parents under the read lock, then verify off-lock.
     fn keep_waystone_spend(&self, tx: &Transaction, coins: &[Option<Coin>], trust: bool) -> bool {
         let prevouts: Option<Vec<_>> = {
@@ -7707,10 +7730,7 @@ impl MempoolHub {
     pub fn reorg_evict(&self, mut between: impl FnMut(&Self)) {
         let utxo = self.utxo_provider();
         let tip = self.chain_tip_ctx();
-        let waystone = self
-            .lock_read()
-            .waystone_height
-            .is_some_and(|start| tip.height.saturating_add(1) >= start);
+        let waystone = self.waystone_next_block(tip.height);
         loop {
             let snaps: Vec<(Txid, Transaction, Vec<bool>, bool)> = {
                 let g = self.lock_read();

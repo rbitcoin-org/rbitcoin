@@ -2533,6 +2533,59 @@ fn branch_reorg_reaccepts_on_the_new_tip() {
     let _ = std::fs::remove_dir_all(pad.dir);
 }
 
+/// At the activation boundary one parent is temporarily disconnected
+/// and another is still in the pool. Both children belong on the new tip.
+#[test]
+fn waystone_reorg_checks_children_only_on_the_settled_tip() {
+    for blocks_only in [false, true] {
+        let mut params = ChainParams::regtest();
+        params
+            .apply_test_activation_height("waystone", 103)
+            .unwrap();
+        let (dir, hub) = open_generate_commit_hub_with("waystone-reorg", params);
+        hub.set_blocks_only(blocks_only);
+        let mp = rbitcoin_net::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
+        assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+        mp.set_relay_enabled(!blocks_only);
+        let fork = hub.tip_hash().unwrap();
+        let time = hub.tip_header().unwrap().time;
+        let parent = mature_spend_tx(&hub, 1);
+        let a = mine_with_extra(fork, time + 1, 102, vec![parent.clone()]);
+        let tip = mine(a.block_hash(), time + 2, 103);
+        hub.accept_block(a).unwrap();
+        let old_tip = tip.block_hash();
+        hub.accept_block(tip).unwrap();
+        let child = spend_out0(parent.compute_txid(), 49_9998_0000, LockTime::ZERO);
+        mp.admit(&child).unwrap();
+
+        // A failed second block restores the original branch.
+        let first = mine(fork, time + 3, 102);
+        let bad = missing_prevout_child(first.block_hash(), time + 4, 103);
+        let last = mine(bad.block_hash(), time + 5, 104);
+        hub.accept_branch(&arcs(&[first.clone(), bad, last]))
+            .unwrap_err();
+        assert_eq!(hub.tip_hash(), Some(old_tip));
+        assert!(mp.contains(&child.compute_txid()), "rollback lost child");
+
+        // The winning branch moves the old parent from 102 to 103 and
+        // confirms a second parent that was only in the local pool.
+        let local = mature_spend_tx(&hub, 2);
+        let other = spend_out0(local.compute_txid(), 49_9998_0000, LockTime::ZERO);
+        mp.admit(&local).unwrap();
+        mp.admit(&other).unwrap();
+        let second = mine_with_extra(first.block_hash(), time + 4, 103, vec![parent, local]);
+        let last = mine(second.block_hash(), time + 5, 104);
+        assert_eq!(
+            hub.accept_branch(&arcs(&[first, second, last])).unwrap(),
+            AcceptOutcome::Accepted { height: 104 }
+        );
+        assert_eq!(mp.pool_maintained(), !blocks_only);
+        assert!(mp.contains(&child.compute_txid()), "switch lost child");
+        assert!(mp.contains(&other.compute_txid()), "lost local child");
+        assert_eq!(mp.live_count(), 2);
+    }
+}
+
 /// Core signals `BlockConnected` after `MaybeUpdateMempoolForReorg`. The
 /// branch's first tip event already finds the child back, so an Electrum
 /// restatus on that event does not go stale.

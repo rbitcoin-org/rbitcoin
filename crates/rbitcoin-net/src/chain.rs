@@ -1847,16 +1847,11 @@ impl ChainHub {
     /// A blocks-only node mines from its local pool without ever starting
     /// peer maintenance. Ordinary catch-up waits for begin_pool_maintenance.
     fn recheck_waystone_pool(&self, mp: &crate::tx_relay::MempoolHub, stripped: bool) {
-        if !stripped {
-            if !mp.pool_maintained() && !self.blocks_only.load(Ordering::Acquire) {
-                return;
-            }
-            if mp.purge_confirmed().is_err() {
-                warn!("Waystone: could not reconcile confirmed transactions before pool recheck");
-                return;
-            }
+        if stripped {
+            mp.evict_after_reorg();
+        } else if mp.pool_maintained() || self.blocks_only.load(Ordering::Acquire) {
+            mp.reconcile_and_evict();
         }
-        mp.evict_after_reorg();
     }
 
     pub fn mempool(&self) -> Option<&Arc<crate::tx_relay::MempoolHub>> {
@@ -5403,10 +5398,13 @@ impl ChainHub {
             let ids = Self::strip_txids_from_pres(&pres);
             let spent = spent_outpoints(&block.txdata);
             let n = mp.remove_for_block_spent(&ids, &spent);
-            if self
-                .params
-                .waystone_height()
-                .is_some_and(|start| start == height.saturating_add(1))
+            // During a switch or rollback a disconnected parent can still
+            // return. finish_branch_reorg checks the pool on the settled tip.
+            if reorg.is_none()
+                && self
+                    .params
+                    .waystone_height()
+                    .is_some_and(|start| start == height.saturating_add(1))
             {
                 self.recheck_waystone_pool(mp, mp.pool_maintained());
             }
@@ -5562,8 +5560,9 @@ impl ChainHub {
         let Some(mp) = self.mempool() else {
             return;
         };
+        // Even an empty disconnect needs the final eviction pass.
+        let n = mp.reorg_reaccept(txs);
         if !txs.is_empty() {
-            let n = mp.reorg_reaccept(txs);
             let tip = self.tip_height().unwrap_or(0);
             rbitcoin_log::debug!(
                 Mempool,
@@ -5571,7 +5570,6 @@ impl ChainHub {
                 txs.len()
             );
         }
-        mp.evict_after_reorg();
     }
 
     #[cfg(debug_assertions)]

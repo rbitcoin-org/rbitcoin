@@ -74,6 +74,8 @@ flag refers to the next block, as does mempool admission. At activation,
 on reorg and when restoring an active pool, the node checks affected live
 spends again and removes invalid transactions with their descendants.
 Batch confirmation removes confirmed parents before checking their children.
+During a branch switch or rollback the check waits until the node has
+tried to readmit disconnected transactions on the final tip.
 The local mining pool gets the same checks under `--blocks-only`.
 The existing [trusted-peer exception](../COMPAT.md) still applies to marked
 script failures. Local mining excludes them. Leave `--trust-peer` off to
