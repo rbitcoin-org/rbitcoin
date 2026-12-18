@@ -77,6 +77,9 @@ Batch confirmation removes confirmed parents before checking their children.
 During a branch switch or rollback the check waits until the node has
 tried to readmit disconnected transactions on the final tip.
 The local mining pool gets the same checks under `--blocks-only`.
+If a store error interrupts reconciliation, the node retries before
+selecting transactions for mining. Until the check succeeds, it leaves
+pool transactions out of the block.
 The existing [trusted-peer exception](../COMPAT.md) still applies to marked
 script failures. Local mining excludes them. Leave `--trust-peer` off to
 test strict validation.

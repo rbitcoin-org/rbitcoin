@@ -5254,9 +5254,9 @@ fn rpc_regtest_retarget_journey() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Blocksonly skips peer maintenance, but generate still selects local transactions.
+/// Blocks-only nodes have no peer maintenance to retry a failed activation check.
 #[test]
-fn waystone_blocksonly_mines_only_the_authorized_spend_at_activation() {
+fn waystone_blocksonly_retries_a_failed_activation_check_before_mining() {
     use rbitcoin_consensus::{script::p2tr::tapleaf_hash, ChainParams};
     let mut params = ChainParams::regtest();
     params.apply_test_activation_height("waystone", 104).unwrap();
@@ -5276,14 +5276,27 @@ fn waystone_blocksonly_mines_only_the_authorized_spend_at_activation() {
     for raw in [bad, tx_hex(&good)] {
         dispatch(&ctx, "sendrawtransaction", vec![json!(raw)]).unwrap();
     }
-    let mut empty = proposal_on_tip(&ctx, vec![]);
-    regrind(&mut empty);
-    assert!(dispatch(&ctx, "submitblock", vec![json!(block_hex(&empty))]).unwrap().is_null());
+    // A confirmed entry with a temporarily missing body makes the pool
+    // purge fail. Selection must retry even though activation has passed.
+    let (raw, local) = spend_generated_coinbase(
+        &ctx, 2, generated_coinbase_value(&ctx, 2) - 1000, ScriptBuf::from_bytes(vec![0x51]),
+    );
+    dispatch(&ctx, "sendrawtransaction", vec![json!(raw)]).unwrap();
+    let id = local.compute_txid();
+    let mut block = proposal_on_tip(&ctx, vec![local]);
+    regrind(&mut block);
+    let body = ctx.mempool.lock_write().bodies.remove(&id).unwrap();
+    assert!(dispatch(&ctx, "submitblock", vec![json!(block_hex(&block))]).unwrap().is_null());
     assert!(!ctx.mempool.pool_maintained());
+    let hashes = dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let empty = dispatch(&ctx, "getblock", vec![hashes[0].clone()]).unwrap();
+    assert_eq!(empty["tx"].as_array().unwrap().len(), 1);
+    ctx.mempool.lock_write().bodies.insert(id, body);
     let hashes = dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
     let block = dispatch(&ctx, "getblock", vec![hashes[0].clone()]).unwrap();
     assert_eq!(block["tx"][1], good.compute_txid().to_string());
     assert_eq!(ctx.mempool.live_count(), 0);
+    assert!(!ctx.mempool.pool_maintained());
 }
 
 /// An invalid Waystone spend is legal before activation. It must not survive

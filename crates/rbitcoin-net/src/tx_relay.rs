@@ -1668,6 +1668,8 @@ pub struct MempoolHub {
     /// Set once the pool has been purged and later blocks strip it. Stays set
     /// when peer relay is paused. `-blocksonly` never sets it.
     pool_maintained: AtomicBool,
+    /// Mining must wait for the Waystone check, even if the purge needs a retry.
+    waystone_recheck_pending: AtomicBool,
     /// Set when relay flips off to on. The node supervisor spawns fee-history
     /// backfill and clears it. That waits for peer relay, not pool maintenance.
     fee_backfill_due: AtomicBool,
@@ -2341,6 +2343,7 @@ impl MempoolHub {
             query,
             relay_enabled: AtomicBool::new(false),
             pool_maintained: AtomicBool::new(false),
+            waystone_recheck_pending: AtomicBool::new(false),
             fee_backfill_due: AtomicBool::new(false),
             trusted_session: AtomicU64::new(u64::MAX),
             announce,
@@ -7067,16 +7070,12 @@ impl MempoolHub {
 
     /// Pool transactions one `generate` may put in the first block.
     ///
-    /// The live set is unchanged. RPC `generate` commits them once that block
+    /// RPC `generate` commits the selected transactions once that block
     /// is accepted, before a later block of the same call is mined. Catch-up
     /// must not call this (that block stays coinbase-only).
     /// [`Self::remove_for_block`] drops nothing until maintenance has begun.
     pub fn select_generate_txs(&self, min_sat_kvb: u64) -> Vec<Transaction> {
-        let deltas = self.fee_deltas.lock().unwrap().clone();
-        let g = self.lock_write();
-        let budget = g.template_budget(min_sat_kvb);
-        let selected = g.select_block_template(budget, |id| deltas.get(&id).copied().unwrap_or(0));
-        selected
+        self.select_block_template(self.template_budget(min_sat_kvb))
             .into_iter()
             .map(|(tx, _sel)| Transaction::clone(tx.as_ref()))
             .collect()
@@ -7673,13 +7672,14 @@ impl MempoolHub {
     }
 
     pub(crate) fn reconcile_and_evict(&self) {
+        self.waystone_recheck_pending.store(true, Ordering::Release);
         if self.purge_confirmed().is_err() {
-            rbitcoin_log::warn!(
-                "Waystone: could not reconcile confirmed transactions, mining may see stale spends"
-            );
+            rbitcoin_log::warn!("Waystone: pool reconciliation failed, will retry before mining");
             return;
         }
         self.evict_after_reorg();
+        self.waystone_recheck_pending
+            .store(false, Ordering::Release);
     }
 
     // Resolve unconfirmed parents under the read lock, then verify off-lock.
@@ -7811,10 +7811,22 @@ impl MempoolHub {
     /// Block template selection: mining-order live txs that fit `budget`
     /// (best chunks first, `prioritisetransaction` deltas applied). Base fee
     /// and sigop cost come from the same read lock as the selection, so a tx
-    /// evicted afterwards still reports what it was selected with.
+    /// evicted afterwards still reports what it was selected with. A pending
+    /// Waystone check must succeed before the template can include pool txs.
     pub fn select_block_template(&self, budget: SelectBudget) -> Vec<(Arc<Transaction>, Selected)> {
+        if self.waystone_recheck_pending.load(Ordering::Acquire) {
+            // Retry on a settled tip. A template builder can already hold a
+            // store permit, so it must never wait for a connecting block.
+            let Ok(_tip) = self.template_prev.try_lock() else {
+                return Vec::new();
+            };
+            self.reconcile_and_evict();
+        }
         let deltas = self.fee_deltas.lock().unwrap().clone();
         let g = self.lock_read();
+        if self.waystone_recheck_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         g.select_block_template(budget, |id| deltas.get(&id).copied().unwrap_or(0))
     }
 
