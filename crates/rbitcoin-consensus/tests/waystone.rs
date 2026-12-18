@@ -76,6 +76,9 @@ fn waystone_rejects_noncanonical_encodings_and_wrong_message() {
     let mut unknown = key.clone();
     unknown[0] |= 0x80;
     assert!(!valid(&unknown, &sig, &msg));
+    let standalone_k1 = [&[4][..], &bitcoin::secp256k1::constants::GENERATOR_X].concat();
+    assert!(Key::parse(&standalone_k1).is_none());
+    assert!(Key::parse(&[0]).is_none());
     let mut reserved = sig.clone();
     reserved[0] |= 4;
     assert!(!valid(&key, &reserved, &msg));

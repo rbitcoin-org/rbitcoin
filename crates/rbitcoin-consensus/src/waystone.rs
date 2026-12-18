@@ -15,7 +15,6 @@ const SHRINCS: u8 = 1;
 /// A structurally valid key. Point decompression waits until after charging.
 #[derive(Clone, Copy)]
 pub struct Key<'a> {
-    version: u8,
     k1: Option<&'a [u8; 32]>,
     p521: Option<&'a [u8; 66]>,
     shrincs: Option<&'a [u8; 48]>,
@@ -55,16 +54,7 @@ impl<'a> Key<'a> {
         } else {
             None
         };
-        bytes.is_empty().then_some(Self {
-            version,
-            k1,
-            p521,
-            shrincs,
-        })
-    }
-
-    pub fn version(self) -> u8 {
-        self.version
+        bytes.is_empty().then_some(Self { k1, p521, shrincs })
     }
 
     pub fn signature(self, mut body: &'a [u8]) -> Option<Signature<'a>> {
