@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Enforce production LCOV ≥ 92% floor. CRAP --fail-above 30 after that.
-# CI splits the run: the test job sets COVERAGE_SKIP_GATES=1 (suite and
-# lcov, no gates); the coverage job sets COVERAGE_SKIP_TESTS=1 (gates on
-# that lcov, no suite). Locally neither is set and both halves run.
+# CI splits the run: each test shard sets COVERAGE_PACKAGES and
+# COVERAGE_SKIP_GATES=1 (suite and lcov, no gates); the coverage job merges
+# those lcov files and sets COVERAGE_SKIP_TESTS=1 (gates, no suite).
+# Locally neither is set and the workspace suite plus both halves run.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -77,8 +78,30 @@ if command -v cargo-llvm-cov >/dev/null 2>&1 || cargo llvm-cov --version >/dev/n
   else
     REPORT_ARGS=(--no-report)
   fi
+  # Keep every workspace crate in the report even when a shard runs only part
+  # of the suite: `-p` would also narrow the report and drop cross-shard hits
+  # on shared production code. `--exclude-from-test` only selects the tests.
+  PACKAGE_ARGS=(--workspace --exclude rbitcoin-bench)
+  if [[ -n "${COVERAGE_PACKAGES:-}" ]]; then
+    read -r -a packages <<<"${COVERAGE_PACKAGES}"
+    all_packages="$(
+      cargo metadata --no-deps --format-version 1 |
+        python3 -c 'import json, sys; d = json.load(sys.stdin); print(" ".join(sorted(p["name"] for p in d["packages"] if p["name"] != "rbitcoin-bench")))'
+    )"
+    for selected in "${packages[@]}"; do
+      if [[ " $all_packages " != *" $selected "* ]]; then
+        echo "FAIL: COVERAGE_PACKAGES names unknown workspace crate: $selected" >&2
+        exit 1
+      fi
+    done
+    for p in $all_packages; do
+      if [[ " ${packages[*]} " != *" $p "* ]]; then
+        PACKAGE_ARGS+=(--exclude-from-test "$p")
+      fi
+    done
+  fi
   LLVM_COV_TEST=(
-    cargo llvm-cov test --workspace --exclude rbitcoin-bench
+    cargo llvm-cov test "${PACKAGE_ARGS[@]}"
     --ignore-filename-regex "$IGNORE"
     "${EXTRA[@]}"
     "${REPORT_ARGS[@]}"
@@ -113,11 +136,11 @@ if command -v cargo-llvm-cov >/dev/null 2>&1 || cargo llvm-cov --version >/dev/n
 
     cargo llvm-cov report \
       --ignore-filename-regex "$IGNORE" \
-      --lcov --output-path "$ROOT/coverage/lcov.info" || true
+      --lcov --output-path "$ROOT/coverage/lcov.info"
   fi
 
   if [[ "${COVERAGE_SKIP_GATES:-0}" == "1" ]]; then
-    echo "coverage: wrote coverage/lcov.info; the floor and CRAP run in the coverage job"
+    echo "coverage: wrote coverage/lcov.info; the coverage job merges shards and runs the floor and CRAP"
     exit 0
   fi
 

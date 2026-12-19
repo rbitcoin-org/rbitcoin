@@ -92,7 +92,9 @@ Coverage and native `windows` / `macos` stay GitHub Actions;
 
 Required jobs: `qc`, `test`, `windows`, `macos`, `coverage`, `pread-release`, and
 `toolchains`. `qc` is fmt, ast-grep, unwrap-ratchet, hex-ratchet, unused-pub, deny, the
-script self-tests, then clippy, on one runner. `nixos-module-eval` waits for `qc` and runs beside `pread-release` and
+script self-tests, then clippy, on one runner. The `test` check aggregates
+`test-query` and `test-net`, which split the workspace suite onto two runners;
+`coverage` waits for both and merges their lcov files. `nixos-module-eval` waits for `qc` and runs beside `pread-release` and
 `toolchains`. It does not gate `coverage`. It is not a Protected status
 check until the ruleset names it. Poll with `--interest nixos-module-eval`.
 `macos-test` (the workspace suite on `macos-26` with `--features skip-flushes`)
@@ -103,8 +105,8 @@ starts with the other jobs and is not a required check either. Poll with
 `cargo check --release` and `cargo doc`, after `qc`. `toolchains` is the same wait: the fuzz-run self-test,
 then `cargo check --workspace --all-targets`, `cargo clippy`, `cargo doc`,
 and `cargo test --workspace --doc` on the channel in `rust-forward.toml`
-(the forward workspace suite is nightly, `forward-suite.yml`). Do not run either in the local gate list. The `test`
-job leaves `RBITCOIN_IO` unset and stays on rustc 1.99. Mutants run nightly
+(the forward workspace suite is nightly, `forward-suite.yml`). Do not run either in the local gate list. The test
+shards leave `RBITCOIN_IO` unset and stay on rustc 1.99. Mutants run nightly
 with workspace tests (`mutants.yml`); they are not a required check.
 Structural scan is `./scripts/ast-grep.sh`. `windows` / `macos` are native
 store plus `--smoke`, not operator zips.

@@ -727,8 +727,8 @@ fn commit_filters_through(q: &Query, end: u32) {
     }
 }
 
-/// The height cap is not the only stop. Five blocks of 10_000 spends fill
-/// [`WINDOW_TXS`], so the next height stays out of the window. `plan_window`
+/// The height cap is not the only stop. Five blocks of 10_000 transactions
+/// fill [`WINDOW_TXS`], so the next height stays out of the window. `plan_window`
 /// reads only `confirmed` and the `header_txs` range, so write those rows
 /// directly instead of materializing 50_000 creates.
 #[test]
