@@ -61,16 +61,33 @@ pub struct TipEvent {
 #[doc(hidden)]
 pub struct BranchReorg<'a> {
     hold: Option<crate::tx_relay::TemplateHold<'a>>,
+    /// The settle window of the connect in progress. A connect that fails
+    /// after its tip move leaves it open here, so reads stay held until the
+    /// branch has restored the old tip and its pool.
+    window: Option<std::rc::Rc<crate::tx_relay::SettleWindow>>,
     gone: Vec<Transaction>,
     tips: Vec<TipEvent>,
 }
 
 impl<'a> BranchReorg<'a> {
+    /// Keep `window` as the branch's window of the connect in progress, or
+    /// let it go with `None` once the connect has stripped the pool. Outside
+    /// a branch there is nothing to keep.
+    fn keep_window(
+        reorg: Option<&mut Self>,
+        window: Option<std::rc::Rc<crate::tx_relay::SettleWindow>>,
+    ) {
+        if let Some(r) = reorg {
+            r.window = window;
+        }
+    }
+
     /// No template hold, so pool maintenance is not deferred.
     #[doc(hidden)]
     pub fn without_hold() -> Self {
         Self {
             hold: None,
+            window: None,
             gone: Vec::new(),
             tips: Vec::new(),
         }
@@ -938,6 +955,159 @@ impl Drop for IbdTipReaders {
 #[cfg(debug_assertions)]
 pub(crate) type TestHook = Box<dyn FnOnce() + Send>;
 
+/// A step a block connect or disconnect can park at ([`ParkLatch`]).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkAt {
+    /// `connect_at` after its hold is taken, before script checks and the
+    /// store write.
+    ConnectBeforeWrite,
+    /// `connect_at` right after the confirm commit that moved the tip,
+    /// before the connect itself opens its settle window for the strip. A
+    /// connect whose commit did not move the tip (a rejected block, or a
+    /// retry of an already confirmed one) does not stop here.
+    ConnectAfterTipMove,
+    /// `connect_at` after the store write moved the tip, before the pool
+    /// strip.
+    ConnectBeforeStrip,
+    /// `connect_at` after the pool strip, before it records the block's fee
+    /// history.
+    ConnectBeforeFeeHistory,
+    /// A batch confirm's tip note (`note_confirmed_tip_while`) after the
+    /// pool strip, before it records the batch's fee history.
+    ConfirmBeforeFeeHistory,
+    /// `disconnect_to` after the store dropped the blocks, before their
+    /// transactions are offered back to the pool.
+    DisconnectBeforeReaccept,
+    /// `accept_branch_restore` before it disconnects what a failed branch
+    /// connected.
+    BranchBeforeRestore,
+}
+
+/// Test latch on [`ChainHub::test_park`]. Armed for one [`ParkAt`], the
+/// next connect or disconnect that reaches that step parks there until
+/// [`Self::release`]. Production never arms it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ParkLatch {
+    state: std::sync::Mutex<ParkState>,
+    moved: std::sync::Condvar,
+    /// The next connect whose commit moved the tip fails right after it,
+    /// as a store fault there would.
+    fault_after_tip_move: std::sync::atomic::AtomicBool,
+    /// The next batch strip cannot read back its first block, as a store
+    /// fault there would.
+    fault_strip_read: std::sync::atomic::AtomicBool,
+    strip_read_faults: std::sync::atomic::AtomicU64,
+}
+
+/// Each arm has its own number. A parked thread waits only while its own
+/// arm is out, so arming the same step again right after a release parks
+/// the next thread, never the one just released.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct ParkState {
+    armed: Option<(ParkAt, u64)>,
+    /// The arm a thread is parked on.
+    parked: Option<u64>,
+    arms: u64,
+}
+
+#[cfg(debug_assertions)]
+impl ParkState {
+    fn parked_on_armed(&self) -> bool {
+        self.parked.is_some() && self.parked == self.armed.map(|(_, arm)| arm)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl ParkLatch {
+    /// Park the next thread that reaches `at`.
+    pub fn arm(&self, at: ParkAt) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.arms += 1;
+        state.armed = Some((at, state.arms));
+        state.parked = None;
+    }
+
+    /// Wait until a thread is parked on the current arm, up to `max`.
+    /// False on timeout.
+    pub fn wait_parked(&self, max: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self
+            .moved
+            .wait_timeout_while(state, max, |s| !s.parked_on_armed())
+            .unwrap_or_else(|e| e.into_inner());
+        state.parked_on_armed()
+    }
+
+    /// Fail the next connect right after its commit moves the tip.
+    pub fn fail_next_after_tip_move(&self) {
+        self.fault_after_tip_move.store(true, Ordering::SeqCst);
+    }
+
+    fn take_fault_after_tip_move(&self) -> bool {
+        self.fault_after_tip_move.swap(false, Ordering::SeqCst)
+    }
+
+    /// Fail the next batch strip's read of a confirmed block.
+    pub fn fail_next_strip_read(&self) {
+        self.fault_strip_read.store(true, Ordering::SeqCst);
+    }
+
+    fn take_fault_strip_read(&self) -> bool {
+        let fail = self.fault_strip_read.swap(false, Ordering::SeqCst);
+        if fail {
+            self.strip_read_faults.fetch_add(1, Ordering::SeqCst);
+        }
+        fail
+    }
+
+    /// How many strip reads [`Self::fail_next_strip_read`] has failed.
+    pub fn strip_read_faults(&self) -> u64 {
+        self.strip_read_faults.load(Ordering::SeqCst)
+    }
+
+    /// Let the parked thread go on and arm `at` again in one step, so the
+    /// released thread finds the new arm already out when it wakes.
+    pub fn rearm(&self, at: ParkAt) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.arms += 1;
+        state.armed = Some((at, state.arms));
+        state.parked = None;
+        drop(state);
+        self.moved.notify_all();
+    }
+
+    /// Let the parked thread go on and disarm.
+    pub fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.armed = None;
+        state.parked = None;
+        drop(state);
+        self.moved.notify_all();
+    }
+
+    /// Park here if `at` is armed and no thread holds that arm yet, until
+    /// the arm is released. A second thread at the same step goes on.
+    #[doc(hidden)]
+    pub fn at(&self, at: ParkAt) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let arm = match state.armed {
+            Some((armed, arm)) if armed == at && state.parked != Some(arm) => arm,
+            _ => return,
+        };
+        state.parked = Some(arm);
+        self.moved.notify_all();
+        let _state = self
+            .moved
+            .wait_while(state, |s| s.armed.map(|(_, a)| a) == Some(arm))
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Catch-up holds the chain while this lives ([`ChainHub::begin_catch_up`]).
 /// Dropping it hands block connects to tip-follow.
 #[must_use = "catch-up owns the chain only while the lease lives"]
@@ -993,6 +1163,11 @@ pub struct ChainHub {
     /// ([`Self::set_after_inv_gate`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     after_inv_gate: std::sync::Mutex<Option<TestHook>>,
+    /// Test latch for a connect or disconnect step. Production leaves it
+    /// disarmed.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub test_park: ParkLatch,
     /// Optional cluster mempool (tip-mode tx relay + confirm remove).
     ///
     /// Attached once via [`Self::attach_mempool`] after the hub is in an `Arc`.
@@ -1236,6 +1411,8 @@ impl ChainHub {
             generate_commit_parked: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             after_inv_gate: std::sync::Mutex::new(None),
+            #[cfg(debug_assertions)]
+            test_park: ParkLatch::default(),
             mempool: std::sync::OnceLock::new(),
             self_weak: std::sync::OnceLock::new(),
             clock: rbitcoin_consensus::NodeClock::new(),
@@ -3018,12 +3195,19 @@ impl ChainHub {
             .map(|(h, raw)| (h, BlockHash::from_byte_array(raw)))
             .collect();
         // Held across the write so the chain tip cannot move while the
-        // relay-on purge is deciding which tip it stripped.
+        // relay-on purge is deciding which tip it stripped. API reads are
+        // held only from the tip move to the end of the strip.
         let mp_hold = self.mempool().cloned();
-        let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
-        confirm_write_phase(&self.query, &self.params, self.milestone, batch)
-            .map_err(NetError::from_confirm)?;
-        self.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut())?;
+        let mut template_hold = mp_hold.as_ref().map(|mp| mp.connect_hold());
+        let settle_window = mp_hold.as_ref().map(|mp| mp.settle_window());
+        crate::tx_relay::open_at_tip_move(settle_window.as_ref(), || {
+            confirm_write_phase(&self.query, &self.params, self.milestone, batch)
+        })
+        .map_err(NetError::from_confirm)?;
+        if let Some(window) = &settle_window {
+            window.open();
+        }
+        self.note_confirmed_tip_while(&meta, &headers, template_hold.as_mut(), settle_window)?;
         Ok(meta
             .iter()
             .map(|&(height, _)| AcceptOutcome::Accepted { height })
@@ -3036,15 +3220,19 @@ impl ChainHub {
         need_meta: &[(u32, BlockHash)],
         headers: &[Header],
     ) -> Result<(), NetError> {
-        self.note_confirmed_tip_while(need_meta, headers, None)
+        self.note_confirmed_tip_while(need_meta, headers, None, None)
     }
 
+    /// Strip the confirmed blocks from the pool, record their fee history
+    /// and send their tip events. `window`, the caller's open settle window,
+    /// closes once the strip is done, before the fee history.
     #[doc(hidden)]
     pub fn note_confirmed_tip_while(
         &self,
         need_meta: &[(u32, BlockHash)],
         headers: &[Header],
         mut hold: Option<&mut crate::tx_relay::TemplateHold<'_>>,
+        window: Option<std::rc::Rc<crate::tx_relay::SettleWindow>>,
     ) -> Result<(), NetError> {
         if headers.len() != need_meta.len() {
             return Err(NetError::store(rbitcoin_store::StoreError::Corrupt(
@@ -3054,15 +3242,23 @@ impl ChainHub {
         if let Some(mp) = self.mempool() {
             mp.clear_recent_rejects();
             let mut stripped: Option<[u8; 32]> = None;
+            let mut fee_heights = Vec::new();
+            let mut stopped_short = false;
             // Catch-up can still write blocks after maintenance starts.
             // Strip those too. Reconstructing before the latch would pace
             // IBD on the pool. Recently-confirmed filtering stays with relay.
             if mp.pool_maintained() {
                 for &(height, hash) in need_meta {
-                    mp.note_block_fee_history(Height(height));
-                    let Ok(Some(block)) =
-                        self.query.reconstruct_block_by_hash(&hash.to_byte_array())
-                    else {
+                    fee_heights.push(height);
+                    let read = self.query.reconstruct_block_by_hash(&hash.to_byte_array());
+                    #[cfg(debug_assertions)]
+                    let read = if self.test_park.take_fault_strip_read() {
+                        Ok(None)
+                    } else {
+                        read
+                    };
+                    let Ok(Some(block)) = read else {
+                        stopped_short = true;
                         break;
                     };
                     if mp.relay_enabled() {
@@ -3075,12 +3271,35 @@ impl ChainHub {
                     stripped = Some(hash.to_byte_array());
                 }
             }
+            // A block that cannot be read back cannot be stripped by its
+            // txids. Check the whole pool against the chain instead, so no
+            // read after the window joins the new tip with a confirmed or
+            // conflicting pool transaction.
+            // Once that check is done the pool matches the batch's tip, so
+            // templates move there as after a full strip.
+            if stopped_short {
+                match mp.purge_confirmed() {
+                    Ok(_) => stripped = need_meta.last().map(|&(_, hash)| hash.to_byte_array()),
+                    Err(()) => rbitcoin_log::warn!(
+                        "mempool: a confirmed block could not be read back for the pool strip, \
+                         and the pool could not be checked against the chain"
+                    ),
+                }
+            }
             if let Some(hash) = stripped {
                 if let Some(hold) = hold.as_mut() {
                     hold.commit(hash);
                 } else {
                     mp.note_template_prev(hash);
                 }
+            }
+            // The strip is done: API reads go on. The fee history below can
+            // sync a file, and no read needs to wait for that.
+            drop(window);
+            #[cfg(debug_assertions)]
+            self.test_park.at(ParkAt::ConfirmBeforeFeeHistory);
+            for height in fee_heights {
+                mp.note_block_fee_history(Height(height));
             }
         }
         for (&(height, hash), header) in need_meta.iter().zip(headers.iter()) {
@@ -4109,8 +4328,19 @@ impl ChainHub {
         self.accept_branch_check_headers(blocks, fork_height)?;
         let old_path = self.accept_branch_collect_old(fork_height)?;
         let mp_hold = self.mempool().cloned();
+        // A branch that disconnects nothing only extends the tip: each
+        // `connect_at` holds reads in its own settle window, as a single
+        // connect does. A disconnect holds them for the whole branch, and so
+        // does a restore (`accept_branch_restore`) from its first disconnect.
         let mut reorg = BranchReorg {
-            hold: mp_hold.as_ref().map(|mp| mp.template_hold()),
+            hold: mp_hold.as_ref().map(|mp| {
+                if old_path.is_empty() {
+                    mp.connect_hold()
+                } else {
+                    mp.template_hold()
+                }
+            }),
+            window: None,
             gone: Vec::new(),
             tips: Vec::new(),
         };
@@ -4368,8 +4598,14 @@ impl ChainHub {
     /// its tip events, as Core signals after `MaybeUpdateMempoolForReorg`.
     #[doc(hidden)]
     pub fn finish_branch_reorg(&self, reorg: BranchReorg<'_>, was_ibd: bool) {
-        let BranchReorg { hold, gone, tips } = reorg;
+        let BranchReorg {
+            hold,
+            window,
+            gone,
+            tips,
+        } = reorg;
         self.reaccept_disconnected(&gone);
+        drop(window);
         // An outer invalidate hold still has `template_prev`. Maintenance
         // takes that lock, so it runs after the outer drop instead.
         let defer_maint = hold.as_ref().is_some_and(|h| h.nested);
@@ -4461,6 +4697,11 @@ impl ChainHub {
         let Some(fh) = fork_height else {
             return Ok(());
         };
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::BranchBeforeRestore);
+        if let Some(hold) = reorg.hold.as_mut() {
+            hold.hold_reads();
+        }
         if let Err(disc) = self.accept_branch_disconnect(fork_height, reorg) {
             return Err(NetError::Store(format!(
                 "reorg connect failed ({e}); disconnect for restore failed: {disc}"
@@ -5217,6 +5458,24 @@ impl ChainHub {
             .map(|_| ())
     }
 
+    /// The `ConnectAfterTipMove` step and the fault a test can arm there. Up
+    /// to that point only the tip-move hook opens the window, so a connect
+    /// whose commit did not move the tip neither stops nor fails there.
+    #[cfg(debug_assertions)]
+    fn after_tip_move_test_steps(
+        &self,
+        window: Option<&std::rc::Rc<crate::tx_relay::SettleWindow>>,
+    ) -> Result<(), NetError> {
+        if !window.is_some_and(|w| w.is_open()) {
+            return Ok(());
+        }
+        self.test_park.at(ParkAt::ConnectAfterTipMove);
+        if self.test_park.take_fault_after_tip_move() {
+            return Err(NetError::store("injected fault after the tip move"));
+        }
+        Ok(())
+    }
+
     /// [`Self::connect_at`] with an optional equal-work sibling to race.
     /// Returns whether the preferred `block` is the one that connected.
     #[doc(hidden)]
@@ -5237,8 +5496,15 @@ impl ChainHub {
         let mp_hold = self.mempool().cloned();
         let mut own_hold = match reorg {
             Some(_) => None,
-            None => mp_hold.as_ref().map(|mp| mp.template_hold()),
+            None => mp_hold.as_ref().map(|mp| mp.connect_hold()),
         };
+        // API reads are held only from the tip move to the end of the strip.
+        // Inside a reorg the reorg's own hold already covers them. A branch
+        // keeps the window too, for a connect that fails after its tip move.
+        let settle_window = mp_hold.as_ref().map(|mp| mp.settle_window());
+        BranchReorg::keep_window(reorg.as_deref_mut(), settle_window.clone());
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::ConnectBeforeWrite);
         // Sampled before the new tip. A later connect uses this only to
         // skip starting maintenance.
         let was_ibd = self.in_ibd();
@@ -5268,54 +5534,60 @@ impl ChainHub {
             self.script_phase.store(true, Ordering::Release);
             ScriptPhaseGuard(&self.script_phase)
         });
-        let run = self.clock.with_frozen(|| loop {
-            match rbitcoin_query::confirm_run::waive_batch(waive, || {
-                match (&pair, &pair_pres, &pair_pre) {
-                    (Some(p), Some(pp), Some(pre)) => accept_and_connect_block_pair_preverified(
-                        &self.query,
-                        &self.params,
-                        self.milestone,
-                        Height(height),
-                        Arc::clone(&block),
-                        &preverified,
-                        std::sync::Arc::clone(&pres),
-                        Arc::clone(p),
-                        pre,
-                        std::sync::Arc::clone(pp),
-                        Some(&self.script_phase),
-                    ),
-                    _ => accept_and_connect_block_preverified(
-                        &self.query,
-                        &self.params,
-                        Height(height),
-                        Arc::clone(&block),
-                        self.milestone,
-                        &preverified,
-                        Some(std::sync::Arc::clone(&pres)),
-                    )
-                    .map(|fk| rbitcoin_query::confirm_run::PairRun {
-                        winner: 0,
-                        fks: vec![fk],
-                        loser: [0; 32],
-                        loser_error: None,
-                    })
-                    .map_err(|e| {
-                        Box::new(rbitcoin_query::confirm_run::PairFailure {
-                            error: e,
-                            hash: block.block_hash().to_byte_array(),
-                            other: None,
+        let run = crate::tx_relay::open_at_tip_move(settle_window.as_ref(), || {
+            self.clock.with_frozen(|| loop {
+                match rbitcoin_query::confirm_run::waive_batch(waive, || {
+                    match (&pair, &pair_pres, &pair_pre) {
+                        (Some(p), Some(pp), Some(pre)) => {
+                            accept_and_connect_block_pair_preverified(
+                                &self.query,
+                                &self.params,
+                                self.milestone,
+                                Height(height),
+                                Arc::clone(&block),
+                                &preverified,
+                                std::sync::Arc::clone(&pres),
+                                Arc::clone(p),
+                                pre,
+                                std::sync::Arc::clone(pp),
+                                Some(&self.script_phase),
+                            )
+                        }
+                        _ => accept_and_connect_block_preverified(
+                            &self.query,
+                            &self.params,
+                            Height(height),
+                            Arc::clone(&block),
+                            self.milestone,
+                            &preverified,
+                            Some(std::sync::Arc::clone(&pres)),
+                        )
+                        .map(|fk| rbitcoin_query::confirm_run::PairRun {
+                            winner: 0,
+                            fks: vec![fk],
+                            loser: [0; 32],
+                            loser_error: None,
                         })
-                    }),
+                        .map_err(|e| {
+                            Box::new(rbitcoin_query::confirm_run::PairFailure {
+                                error: e,
+                                hash: block.block_hash().to_byte_array(),
+                                other: None,
+                            })
+                        }),
+                    }
+                }) {
+                    Ok(v) => return Ok(v),
+                    Err(f) if f.error.is_uring_session_fault() => {
+                        self.query.uring_recover_or_abort("tip-connect");
+                        continue;
+                    }
+                    Err(f) => return Err(f),
                 }
-            }) {
-                Ok(v) => return Ok(v),
-                Err(f) if f.error.is_uring_session_fault() => {
-                    self.query.uring_recover_or_abort("tip-connect");
-                    continue;
-                }
-                Err(f) => return Err(f),
-            }
+            })
         });
+        #[cfg(debug_assertions)]
+        self.after_tip_move_test_steps(settle_window.as_ref())?;
         let run = match run {
             Ok(run) => run,
             Err(f) => {
@@ -5359,6 +5631,13 @@ impl ChainHub {
             return Err(NetError::store("pair write returned no fk"));
         }
         self.forget_reported_header_tip(&hash);
+        // The strip is always inside the window, also for a retry whose
+        // tip move ran in an earlier attempt.
+        if let Some(window) = &settle_window {
+            window.open();
+        }
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::ConnectBeforeStrip);
         let t_mp = std::time::Instant::now();
         if let Some(mp) = self.mempool() {
             mp.clear_recent_rejects();
@@ -5379,6 +5658,14 @@ impl ChainHub {
                     hold.commit(hash.to_byte_array());
                 }
             }
+        }
+        // The pool matches the new tip: API reads go on. The fee history
+        // below can sync a file, and no read needs to wait for that.
+        BranchReorg::keep_window(reorg.as_deref_mut(), None);
+        drop(settle_window);
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::ConnectBeforeFeeHistory);
+        if let Some(mp) = self.mempool() {
             if mp.pool_maintained() {
                 mp.note_block_fee_history(Height(height));
             }
@@ -5441,6 +5728,8 @@ impl ChainHub {
     #[doc(hidden)]
     pub fn disconnect_to_in_commit(&self, keep_height: u32) -> Result<(), NetError> {
         let gone = self.disconnect_harvest_in_commit(keep_height)?;
+        #[cfg(debug_assertions)]
+        self.test_park.at(ParkAt::DisconnectBeforeReaccept);
         // Back in the pool before the RAM SH head drops them.
         self.reaccept_disconnected(&gone);
         self.drop_above(keep_height);

@@ -82,7 +82,7 @@ pub struct TemplateBuildSample {
 /// The first read runs on `rbtc-off-pool` with no store permit, and it waits
 /// if connect holds the tip mutex. After one permit, the same thread reads
 /// again with `try_lock`. The build keeps that permit only when both reads
-/// match and the settle generation is even and unchanged. A miss drops the
+/// match and the template mark generation is even and unchanged. A miss drops the
 /// permit and reads again. No mempool only takes the permit.
 #[doc(hidden)]
 pub async fn sample_template_prev_for_build(mp: Option<Arc<MempoolHub>>) -> TemplateBuildSample {
@@ -96,7 +96,7 @@ pub async fn sample_template_prev_for_build(mp: Option<Arc<MempoolHub>>) -> Temp
         let hub = Arc::clone(&mp);
         let (sample, settle) = crate::reactor::off_pool(move || {
             let sample = hub.template_prev();
-            let settle = hub.pool_settle_gen();
+            let settle = hub.template_mark_gen();
             (sample, settle)
         })
         .await;
@@ -110,7 +110,7 @@ pub async fn sample_template_prev_for_build(mp: Option<Arc<MempoolHub>>) -> Temp
         let hub = Arc::clone(&mp);
         let (peek, settle_now) = crate::reactor::off_pool(move || {
             let peek = hub.try_template_prev();
-            let settle_now = hub.pool_settle_gen();
+            let settle_now = hub.template_mark_gen();
             (peek, settle_now)
         })
         .await;
@@ -1847,7 +1847,16 @@ pub struct MempoolHub {
     /// Hash the active [`TemplateHold`] will publish on drop. Nested holds
     /// write this; only the outer hold sends it.
     template_commit: Mutex<Option<[u8; 32]>>,
-    /// Odd while a [`TemplateHold`] is out, so the pool may not match the tip.
+    /// Odd while a [`TemplateHold`] is out: templates must not read the tip
+    /// before its pool strip is recorded.
+    template_mark: AtomicU64,
+    /// Debug builds: [`Self::connect_hold`]s out, for the query's check that
+    /// a connect moves the tip only with API reads held.
+    #[cfg(debug_assertions)]
+    connect_holds: AtomicU32,
+    /// The API reads' settle generation. Odd while the pool may not match the
+    /// tip: for a whole disconnect or reorg, and for a connect from its tip
+    /// move to the end of its pool strip ([`SettleWindow`]).
     pool_settle: SettleGate,
     /// INV immediately instead of waiting on mocktime.
     pub immediate_relay: AtomicBool,
@@ -1989,26 +1998,47 @@ fn template_hold_leave() {
     TEMPLATE_HOLD_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
 }
 
-/// Lock held for the whole of a block connect. `commit` records the hash
-/// whose pool strip has finished. The outer drop writes that hash, and
-/// publishes when the generation moved while the hold was out.
+/// Lock held for the whole of a block connect, disconnect or reorg. `commit`
+/// records the hash whose pool strip has finished. The outer drop writes
+/// that hash, and publishes when the generation moved while the hold was out.
+///
+/// [`MempoolHub::template_hold`] also holds the API settle generation odd
+/// for its whole life (disconnect, reorg). [`MempoolHub::connect_hold`] does
+/// not: a connect opens a [`SettleWindow`] at its tip move instead.
 #[doc(hidden)]
 pub struct TemplateHold<'a> {
     updates: &'a AtomicU64,
     watch: &'a tokio::sync::watch::Sender<u64>,
-    settle: &'a SettleGate,
+    mark: &'a AtomicU64,
+    /// The API settle gate this hold keeps odd, if it is a full hold.
+    reads: Option<&'a SettleGate>,
+    gate: &'a SettleGate,
     slot: Option<std::sync::MutexGuard<'a, Option<[u8; 32]>>>,
     commit: &'a std::sync::Mutex<Option<[u8; 32]>>,
-    /// `template_updates` at enter, before `pool_settle` goes odd. A note
-    /// that races in before that increment still sends itself.
+    /// `template_updates` at enter, before the template mark goes odd. A
+    /// note that races in before that increment still sends itself.
     updates_at_enter: u64,
     /// This thread already holds the mark. Drop does not publish.
     pub(crate) nested: bool,
+    /// Debug builds: the hub's connect-hold count, for a connect hold.
+    #[cfg(debug_assertions)]
+    connect: Option<&'a AtomicU32>,
 }
 
 impl TemplateHold<'_> {
     pub(crate) fn commit(&mut self, hash: [u8; 32]) {
         *self.commit.lock().unwrap() = Some(hash);
+    }
+
+    /// Hold API reads too, from here to the drop, as a full hold does. A
+    /// branch that only extends the tip takes a connect hold; when a failed
+    /// block makes it disconnect what it connected, reads wait until the
+    /// pool has those transactions back.
+    pub(crate) fn hold_reads(&mut self) {
+        if self.reads.is_none() {
+            self.gate.enter();
+            self.reads = Some(self.gate);
+        }
     }
 }
 
@@ -2023,17 +2053,24 @@ impl Drop for TemplateHold<'_> {
                 // the committed tip, not the stump.
                 self.updates.fetch_add(1, Ordering::SeqCst);
             }
-            // Settle stays odd across the first send. A concurrent note
+            // The mark stays odd across the first send. A concurrent note
             // skips its own send, and this drop covers that generation.
             let now = self.updates.load(Ordering::SeqCst);
             if now != self.updates_at_enter {
                 self.watch.send_replace(now);
             }
-            self.settle.leave();
+            self.mark.fetch_add(1, Ordering::SeqCst);
             let after = self.updates.load(Ordering::SeqCst);
             if after != now {
                 self.watch.send_replace(after);
             }
+        }
+        if let Some(reads) = self.reads {
+            reads.leave();
+        }
+        #[cfg(debug_assertions)]
+        if let Some(connect) = self.connect {
+            connect.fetch_sub(1, Ordering::SeqCst);
         }
         // After the publish, so a re-entrant hold sees this one and does not
         // lock `template_prev` again.
@@ -2095,14 +2132,16 @@ pub(crate) fn failed_in_scripts(e: &AcceptError) -> bool {
 /// to settle before it answers "chain view moved".
 pub const SETTLE_WAIT_MAX: Duration = Duration::from_secs(5);
 
-/// The settle generation and the wake for reads waiting on it. A
-/// [`TemplateHold`] makes it odd on enter and even on leave.
+/// The API settle generation and the wake for reads waiting on it. It is
+/// odd while at least one holder is in: a full [`TemplateHold`] or an open
+/// [`SettleWindow`]. Holders nest, so a window inside a reorg's hold leaves
+/// the generation odd and unchanged.
 #[derive(Debug)]
 pub struct SettleGate {
     gen: AtomicU64,
-    /// Held to check the generation before a wait and to notify after a
-    /// leave, so a wake cannot fall between the two.
-    wake: Mutex<()>,
+    /// Holders in. Held to move the generation, to check it before a wait
+    /// and to notify after a leave, so a wake cannot fall between the two.
+    wake: Mutex<u32>,
     settled: std::sync::Condvar,
     wait_max: Mutex<Duration>,
     /// The held generation a read last gave up on. Later reads during that
@@ -2117,7 +2156,7 @@ impl SettleGate {
     fn new() -> Self {
         Self {
             gen: AtomicU64::new(0),
-            wake: Mutex::new(()),
+            wake: Mutex::new(0),
             settled: std::sync::Condvar::new(),
             wait_max: Mutex::new(SETTLE_WAIT_MAX),
             gave_up_on: AtomicU64::new(0),
@@ -2130,13 +2169,29 @@ impl SettleGate {
     }
 
     fn enter(&self) {
-        self.gen.fetch_add(1, Ordering::SeqCst);
+        let mut holders = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        if *holders == 0 {
+            self.gen.fetch_add(1, Ordering::SeqCst);
+        }
+        *holders += 1;
     }
 
     fn leave(&self) {
-        self.gen.fetch_add(1, Ordering::SeqCst);
-        let _wake = self.wake.lock().unwrap_or_else(|e| e.into_inner());
-        self.settled.notify_all();
+        let mut holders = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        *holders = holders.saturating_sub(1);
+        if *holders == 0 {
+            self.gen.fetch_add(1, Ordering::SeqCst);
+            self.settled.notify_all();
+        }
+    }
+
+    /// End the hold that is out and start the next one under the same lock,
+    /// so no waiting read sees the even generation between them.
+    #[cfg(debug_assertions)]
+    fn next_hold_unseen(&self) {
+        let _holders = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!self.gen().is_multiple_of(2), "no hold is out");
+        self.gen.fetch_add(2, Ordering::SeqCst);
     }
 
     /// An even generation, waiting for a hold to end. Returns the odd one
@@ -2147,6 +2202,7 @@ impl SettleGate {
         if gen.is_multiple_of(2) {
             return gen;
         }
+        let start = gen;
         if self.gave_up_on.load(Ordering::SeqCst) == gen {
             return gen;
         }
@@ -2176,20 +2232,113 @@ impl SettleGate {
                 .0;
         };
         self.waiting.fetch_sub(1, Ordering::SeqCst);
+        // Only the hold this read started in is given up on. A read that
+        // slept into the next hold refuses, but reads that start in that one
+        // still wait their bound. The marker is written under `wake`, which
+        // every generation change takes, so `gen` is still the current hold
+        // and a late read cannot overwrite a newer hold's marker.
+        let gave_up = gen == start && self.gave_up_on.swap(gen, Ordering::SeqCst) != gen;
+        if gave_up {
+            // Reads parked before this give-up stop waiting now too.
+            self.settled.notify_all();
+        }
         drop(wake);
         let waited = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         SETTLE_WAITS.waits.note(waited);
-        if !gen.is_multiple_of(2) && self.gave_up_on.swap(gen, Ordering::SeqCst) != gen {
+        if gave_up {
             SETTLE_WAITS.gave_up.add(1);
-            // Reads parked before this give-up stop waiting now too.
-            drop(self.wake.lock().unwrap_or_else(|e| e.into_inner()));
-            self.settled.notify_all();
             rbitcoin_log::warn!(
                 "api: a read waited {max:?} for a block connect to settle and gave up; reads \
                  during this hold no longer wait"
             );
         }
         gen
+    }
+}
+
+/// What a [`SettleWindow`] calls with its open duration when it closes.
+type OnWindowClose = Box<dyn FnOnce(Duration)>;
+
+/// A connect's span of the API settle generation: odd from the tip move to
+/// the end of the pool strip. Before it the store serves the old tip and the
+/// pool still holds the block's transactions; after it both are at the new
+/// tip. Only in between can a read join one with the other, so only there
+/// does a guarded read wait or refuse. [`Self::open`] is idempotent; the
+/// window closes when the last `Rc` drops.
+///
+/// A window belongs to the thread that runs its connect. The tip-move hook
+/// that opens it is thread-local, so every `open` runs on that thread, and
+/// the window is neither `Send` nor `Sync`: an `open` that returns has
+/// always made the generation odd.
+///
+/// ```compile_fail
+/// fn send<T: Send>() {}
+/// send::<rbitcoin_net::tx_relay::SettleWindow>();
+/// ```
+///
+/// ```compile_fail
+/// fn sync<T: Sync>() {}
+/// sync::<rbitcoin_net::tx_relay::SettleWindow>();
+/// ```
+#[doc(hidden)]
+pub struct SettleWindow {
+    hub: Arc<MempoolHub>,
+    open: Cell<bool>,
+    opened_at: Cell<Option<Instant>>,
+    /// Told how long API reads were held when the window closes.
+    on_close: std::cell::RefCell<Option<OnWindowClose>>,
+    /// Neither `Send` nor `Sync`, whatever holds it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl SettleWindow {
+    /// Make the settle generation odd, unless this window already did.
+    pub fn open(&self) {
+        if !self.open.replace(true) {
+            self.hub.pool_settle.enter();
+            self.opened_at.set(Some(Instant::now()));
+        }
+    }
+
+    /// Call `f` with how long the window was open when it closes. A window
+    /// that never opened does not call it.
+    pub fn on_close(&self, f: impl FnOnce(Duration) + 'static) {
+        *self.on_close.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Whether this window was opened: by the tip-move hook when its
+    /// connect's commit moved the tip, or by the connect before its strip.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn is_open(&self) -> bool {
+        self.open.get()
+    }
+}
+
+impl Drop for SettleWindow {
+    fn drop(&mut self) {
+        if self.open.get() {
+            self.hub.pool_settle.leave();
+        }
+        if let (Some(t0), Some(f)) = (self.opened_at.get(), self.on_close.get_mut().take()) {
+            f(t0.elapsed());
+        }
+    }
+}
+
+/// Run `body`, a store write that may move the tip, with `window` opening at
+/// that move ([`rbitcoin_query::connect::with_tip_move_hook`]).
+#[doc(hidden)]
+pub fn open_at_tip_move<R>(
+    window: Option<&std::rc::Rc<SettleWindow>>,
+    body: impl FnOnce() -> R,
+) -> R {
+    match window {
+        Some(window) => {
+            let window = std::rc::Rc::clone(window);
+            rbitcoin_query::connect::with_tip_move_hook(Box::new(move || window.open()), body)
+        }
+        None => body(),
     }
 }
 
@@ -2232,9 +2381,10 @@ pub fn pool_settle(mempool: Option<&MempoolHub>) -> u64 {
 /// Refuse to call a tx gone, or a coin unspent, while the chain tip may be
 /// moving.
 ///
-/// A connect, disconnect or reorg holds the settle generation odd from before
-/// the tip moves until the mempool has re-accepted what the disconnected
-/// blocks held (`accept_branch_prefix`). In that window a transaction of a
+/// A disconnect or reorg holds the settle generation odd from before the tip
+/// moves until the mempool has re-accepted what the disconnected blocks held
+/// (`accept_branch_prefix`). A connect holds it odd from its tip move to the
+/// end of its pool strip ([`SettleWindow`]). In that window a transaction of a
 /// disconnected block is neither confirmed nor in the mempool yet, and a 404
 /// would tell a client it was dropped. A coin that transaction spent reads
 /// unspent, and a client could spend it again. A generation that is odd, or has moved
@@ -2431,6 +2581,9 @@ impl MempoolHub {
             #[cfg(debug_assertions)]
             template_prev_waiters: AtomicUsize::new(0),
             template_commit: Mutex::new(None),
+            template_mark: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            connect_holds: AtomicU32::new(0),
             pool_settle: SettleGate::new(),
             min_live_accept_at: AtomicU64::new(u64::MAX),
             tip_ctx: Mutex::new(None),
@@ -2462,7 +2615,18 @@ impl MempoolHub {
         hub.reindex_live_scripthashes()
             .map_err(|e| format!("mempool open: scripthash index: {e}"))?;
         hub.publish_fee_floor();
-        Ok(Arc::new(hub))
+        let hub = Arc::new(hub);
+        #[cfg(debug_assertions)]
+        {
+            let weak = Arc::downgrade(&hub);
+            hub.query.set_tip_move_reads_held(Some(Arc::new(move || {
+                weak.upgrade().is_none_or(|hub| {
+                    hub.connect_holds.load(Ordering::SeqCst) == 0
+                        || !hub.pool_settle_gen().is_multiple_of(2)
+                })
+            })));
+        }
+        Ok(hub)
     }
 
     /// Output + spent-input Electrum scripthashes for a live (or just-accepted) tx.
@@ -3346,7 +3510,7 @@ impl MempoolHub {
     }
 
     #[allow(clippy::result_unit_err)] // a store fault is (); maintenance stays unpublished
-    fn purge_confirmed(&self) -> Result<usize, ()> {
+    pub(crate) fn purge_confirmed(&self) -> Result<usize, ()> {
         let live: Vec<Txid> = {
             let g = self.lock_read();
             g.graph.iter().map(|(t, _)| *t).collect()
@@ -7744,7 +7908,7 @@ impl MempoolHub {
         // A hold publishes once, on drop, for the tip it commits. Sending
         // here would wake a one-shot wait on the stump, or on an
         // intermediate block of a fork that is still connecting.
-        if self.pool_settle.gen() & 1 == 0 {
+        if self.template_mark.load(Ordering::SeqCst) & 1 == 0 {
             self.template_watch.send_replace(next);
         }
     }
@@ -7761,11 +7925,40 @@ impl MempoolHub {
         self.note_template_update();
     }
 
-    /// Held across a block connect: from before the query tip moves until the
-    /// strip has been recorded. [`Self::note_template_prev`] takes the same
-    /// mutex, so callers must record the hash through [`TemplateHold::commit`].
+    /// Held across a disconnect or reorg: from before the query tip moves
+    /// until the pool has the disconnected transactions back and the strip
+    /// has been recorded. The API settle generation stays odd for the whole
+    /// hold. [`Self::note_template_prev`] takes the same mutex, so callers
+    /// must record the hash through [`TemplateHold::commit`].
     #[doc(hidden)]
     pub fn template_hold(&self) -> TemplateHold<'_> {
+        self.hold(true)
+    }
+
+    /// [`Self::template_hold`] for a block connect. Templates are held for
+    /// the whole connect, but API reads are not: while the block is still
+    /// being checked, the store serves the old tip and the pool is not
+    /// stripped, so a read joins one consistent state. The connect opens a
+    /// [`SettleWindow`] from its tip move to the end of its strip.
+    #[doc(hidden)]
+    pub fn connect_hold(&self) -> TemplateHold<'_> {
+        self.hold(false)
+    }
+
+    fn hold(&self, reads: bool) -> TemplateHold<'_> {
+        let enter_reads = || {
+            reads.then(|| {
+                self.pool_settle.enter();
+                &self.pool_settle
+            })
+        };
+        #[cfg(debug_assertions)]
+        let enter_connect = || {
+            (!reads).then(|| {
+                self.connect_holds.fetch_add(1, Ordering::SeqCst);
+                &self.connect_holds
+            })
+        };
         // Same thread already holds `template_prev`. Locking again deadlocks,
         // and a second publish would wake a one-shot wait on an intermediate tip.
         if TEMPLATE_HOLD_DEPTH.with(|depth| depth.get()) > 0 {
@@ -7773,33 +7966,88 @@ impl MempoolHub {
             return TemplateHold {
                 updates: &self.template_updates,
                 watch: &self.template_watch,
-                settle: &self.pool_settle,
+                mark: &self.template_mark,
+                reads: enter_reads(),
+                gate: &self.pool_settle,
                 slot: None,
                 commit: &self.template_commit,
                 updates_at_enter: 0,
                 nested: true,
+                #[cfg(debug_assertions)]
+                connect: enter_connect(),
             };
         }
         let slot = self.template_prev.lock().unwrap();
         let updates_at_enter = self.template_updates.load(Ordering::SeqCst);
-        self.pool_settle.enter();
+        self.template_mark.fetch_add(1, Ordering::SeqCst);
+        let reads = enter_reads();
         template_hold_enter();
         TemplateHold {
             updates: &self.template_updates,
             watch: &self.template_watch,
-            settle: &self.pool_settle,
+            mark: &self.template_mark,
+            reads,
+            gate: &self.pool_settle,
             slot: Some(slot),
             commit: &self.template_commit,
             updates_at_enter,
             nested: false,
+            #[cfg(debug_assertions)]
+            connect: enter_connect(),
         }
     }
 
-    /// Odd while a connect, disconnect, or reorg holds the template mark. A
+    /// A connect's API settle window ([`SettleWindow`]), not yet open.
+    #[doc(hidden)]
+    pub fn settle_window(self: &Arc<Self>) -> std::rc::Rc<SettleWindow> {
+        std::rc::Rc::new(SettleWindow {
+            hub: Arc::clone(self),
+            open: Cell::new(false),
+            opened_at: Cell::new(None),
+            on_close: std::cell::RefCell::new(None),
+            _thread: std::marker::PhantomData,
+        })
+    }
+
+    /// Odd while a [`TemplateHold`] of any kind is out. Template builds wait
+    /// for it to be even.
+    #[doc(hidden)]
+    pub fn template_mark_gen(&self) -> u64 {
+        self.template_mark.load(Ordering::SeqCst)
+    }
+
+    /// The API settle generation: odd for a whole disconnect or reorg, and
+    /// for a connect from its tip move to the end of its pool strip. A
     /// reader that sees one even value before and after its reads saw a
     /// pool that matches the tip.
+    ///
+    /// Why that holds for a connect: every reader-visible change of the
+    /// connect (strong marks, `confirmed[]`, the published tip, the
+    /// scripthash records and the pool strip) happens inside the window.
+    /// The spill seal runs before it opens: no read reaches the spill until
+    /// the tip moves. Before it, store and pool are both at the old tip; after it,
+    /// both are at the new one. Readers, each sampling before its pin and
+    /// checking after its pool read:
+    ///
+    /// - Esplora tx, status, outspend(s), `/utxo`, script stats and the
+    ///   `/internal` batches ([`pool_settle`], [`require_settled`]).
+    /// - Electrum `get_balance`, `listunspent` and `outpoint_status`
+    ///   (`ReadSettle`), `pool_status_changed` and `settled_restatus_notes`
+    ///   (drop the tick and read again on the next one).
+    /// - RPC `gettxout` and REST `getutxos` (`lookup_utxos_pinned`).
+    ///
+    /// Template builds read [`Self::template_mark_gen`] instead, which stays
+    /// odd for the whole connect.
     pub fn pool_settle_gen(&self) -> u64 {
         self.pool_settle.gen()
+    }
+
+    /// The hold that is out ends and the next one starts before any waiting
+    /// read wakes, as when a read sleeps through a short even generation.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn settle_next_hold_unseen(&self) {
+        self.pool_settle.next_hold_unseen();
     }
 
     /// Reads parked waiting for a hold to end on this hub.

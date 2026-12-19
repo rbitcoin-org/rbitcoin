@@ -266,7 +266,81 @@ fn linux_task_id() -> Option<u64> {
     path.file_name()?.to_str()?.parse().ok()
 }
 
+thread_local! {
+    static TIP_MOVE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `body` with `hook` armed on this thread. A confirm commit on this
+/// thread that is about to move the tip calls `hook` first, before any write
+/// a reader can see at the new tip (strong marks, `confirmed[]`, the
+/// published tip, scripthash records). A commit that finds its blocks
+/// already confirmed does not call it. The hook that was armed before is
+/// back when `body` returns or unwinds.
+///
+/// The tip-follow connect uses it to start the API settle window at the tip
+/// move rather than at the start of block validation.
+pub fn with_tip_move_hook<R>(hook: Box<dyn FnMut()>, body: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Box<dyn FnMut()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            TIP_MOVE_HOOK.with(|h| *h.borrow_mut() = prev);
+        }
+    }
+    let prev = TIP_MOVE_HOOK.with(|h| h.borrow_mut().replace(hook));
+    let _restore = Restore(prev);
+    body()
+}
+
+/// See [`Query::set_tip_move_reads_held`].
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub type TipMoveReadsHeld = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+fn note_tip_move() {
+    TIP_MOVE_HOOK.with(|h| {
+        if let Some(hook) = h.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 impl Query {
+    /// Debug builds: register the check `assert_tip_move_reads_held`
+    /// runs. The mempool registers one that is true when no block connect
+    /// hold is out or the API settle generation is odd.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_tip_move_reads_held(&self, check: Option<TipMoveReadsHeld>) {
+        *self
+            .tip_move_reads_held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = check;
+    }
+
+    /// Debug builds: a write a reader sees at the new tip (strong marks,
+    /// `confirmed[]`, the published tip) made while a block connect's hold
+    /// is out must find API reads held. Checked on whatever thread makes the
+    /// write, so a tip move outside the connect's settle window fails here
+    /// even if the tip-move hook never ran for it.
+    #[inline]
+    fn assert_tip_move_reads_held(&self, at: &str) {
+        #[cfg(debug_assertions)]
+        {
+            let check = self
+                .tip_move_reads_held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(check) = check {
+                assert!(check(), "{at} under a connect hold with API reads not held");
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = at;
+    }
+
     /// Tip hash from the last confirm or disconnect, if it still matches `height`.
     pub fn published_tip(&self) -> Option<PublishedTip> {
         self.published_tip.load_full().as_deref().copied()
@@ -285,6 +359,7 @@ impl Query {
         let Some(&(hash, height)) = rows.last() else {
             return;
         };
+        self.assert_tip_move_reads_held("tip publish");
         self.published_tip
             .store(Some(std::sync::Arc::new(PublishedTip { height, hash })));
         let expected = self.read_height_index(|index| index.tip);
@@ -916,13 +991,20 @@ impl Query {
 
         // The spill is the witness. Write it before any tip publish, so a
         // failed write leaves the old tip in place and the append cache intact.
+        // No read reaches it before the tip moves, so it runs before the hook
+        // and its sync does not hold API reads.
         self.seal_confirmed_seqsigwit_spills(items)?;
+
+        // Strong marks, `confirmed[]` and the tip publish below all run in this
+        // body on this thread, after the hook.
+        note_tip_move();
 
         let write = rbitcoin_store::ClassCWrite::new();
         if !header_ranges.is_empty() {
             self.store.put_header_ranges(&write, header_ranges)?;
         }
 
+        self.assert_tip_move_reads_held("strong marks");
         let t_strong = std::time::Instant::now();
         let mut confirmed_pairs = Vec::with_capacity(items.len());
         let mut out = Vec::with_capacity(items.len());
@@ -959,6 +1041,7 @@ impl Query {
             self.store
                 .height_fence_extend(item.height, item.header_fk)?;
         }
+        self.assert_tip_move_reads_held("confirmed[] write");
         self.store.confirmed.set_many(&write, &confirmed_pairs)?;
         // Same commit as `confirmed[]`, before the flush. `tip_height` is
         // already the new tip; the orchestration loop reads this snapshot.
