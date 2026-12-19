@@ -32,6 +32,8 @@ pub mod trust;
 #[doc(hidden)]
 pub mod tx_precompute;
 pub mod versionbits;
+#[doc(hidden)]
+pub mod waystone;
 pub mod wire;
 
 pub use block::ScriptCheckJob;

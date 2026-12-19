@@ -15,4 +15,5 @@ mod signet;
 mod silent_payments;
 mod tx_precompute;
 mod versionbits;
+mod waystone;
 mod wire;
