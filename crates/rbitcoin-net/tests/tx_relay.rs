@@ -12156,6 +12156,97 @@ fn pair_whose_child_fails_publishes_a_kept_parent_and_promotes_its_orphans() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// The sync 1p1c path, when its child fails after the parent committed and
+/// another spender keeps that parent, publishes the parent and promotes the
+/// orphan a walk parked under it while the pair held it. Both failure arms:
+/// the child's scripts fail (round 0), and the child's commit fails because
+/// the spender took the same output first (round 1).
+#[test]
+fn sync_pair_whose_child_fails_publishes_a_kept_parent_and_promotes_its_orphans() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for round in 0..2usize {
+        let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(5_000);
+        // Round 0: the pair child's output fails its scripts (OP_0).
+        let child_spk = if round == 0 {
+            ScriptBuf::from_bytes(vec![0x00])
+        } else {
+            ScriptBuf::from_bytes(vec![0x51])
+        };
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[2 * round + 1], 0)],
+            vec![
+                TxOut {
+                    value: Amount::from_sat(COINBASE_SAT - 100 - 2_000_000),
+                    script_pubkey: child_spk,
+                },
+                pay_true(1_000_000),
+                pay_true(1_000_000),
+            ],
+        );
+        let pid = parent.compute_txid();
+        let pair_child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 100 - 2_000_000 - 50_000)],
+        );
+        let pair_child_id = pair_child.compute_txid();
+        // Round 1 spends the pair child's output with a higher fee, so the
+        // child cannot replace it at its commit.
+        let spender = if round == 0 {
+            v2_spend(&[OutPoint::new(pid, 2)], vec![pay_true(1_000_000 - 50_000)])
+        } else {
+            v2_spend(
+                &[OutPoint::new(pid, 0)],
+                vec![pay_true(COINBASE_SAT - 100 - 2_000_000 - 500_000)],
+            )
+        };
+        let err = from_peer(&hub, &parent, 7, false).expect_err("below the floor");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "{err:?}"
+        );
+        let (child, root) = orphan_of_root_and(&hub, cbs[2 * round], &parent, 1);
+        let child_id = child.compute_txid();
+
+        // Between the parent's commit and the child's scripts: the root
+        // enters and its walk parks the orphan under the held parent, then
+        // the spender enters and keeps the parent.
+        let hub_h = Arc::clone(&hub);
+        hub.set_before_scripts(pair_child_id, move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(hub_h.accept_tx_from_work(root, TxOrigin::Relay(None), None))
+                .expect("the root enters");
+            assert!(
+                !hub_h.contains(&child_id),
+                "the orphan waits for its parent"
+            );
+            from_peer(&hub_h, &spender, 9, false).expect("the spender enters");
+        });
+        let res = from_peer(&hub, &pair_child, 8, false);
+        assert!(res.is_err(), "round {round}: {res:?}");
+        assert!(!hub.contains(&pair_child_id), "round {round}");
+        assert!(
+            hub.contains(&pid),
+            "round {round}: the spender keeps the parent"
+        );
+        assert!(
+            hub.relay_indexed(&pid),
+            "round {round}: the kept parent was not published"
+        );
+        wait_until("the orphan parked under the kept parent is lost", || {
+            hub.contains(&child_id)
+        });
+        assert!(
+            !hub.lock_read().orphanage.contains(&child_id),
+            "round {round}: the promoted orphan left the orphanage"
+        );
+    }
+}
+
 /// An async promotion walk run on a Tokio worker takes its backlog's lock
 /// only on `rbtc-off-pool`, including when a nested admit notes its parent
 /// into the walk.

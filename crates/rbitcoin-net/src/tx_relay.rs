@@ -5340,7 +5340,7 @@ impl MempoolHub {
             Err(e) => {
                 self.note_if_accept_failure(child, &e);
                 self.meter_accept_stages(lock_us, stages);
-                self.rollback_1p1c_parent(&parent_res);
+                self.take_back_pair_parent(parent, &parent_res, &prevouts_p, utxo);
                 return None;
             }
         };
@@ -5385,7 +5385,7 @@ impl MempoolHub {
                 self.note_if_accept_failure(child, &e);
                 self.unindex_evicted(&child_commit.failed_evict);
                 self.restore_replaced(&child_commit.undone);
-                self.rollback_1p1c_parent(&parent_res);
+                self.take_back_pair_parent(parent, &parent_res, &prevouts_p, utxo);
                 self.publish_fee_floor();
                 None
             }
@@ -5395,16 +5395,39 @@ impl MempoolHub {
     /// Take back a 1p1c parent whose child did not commit. A spender of the
     /// parent that another admit committed meanwhile keeps the parent in.
     ///
-    /// The conflicts that parent unlinked are admitted again. When the
-    /// parent leaves, the trust marks it took are put back first, and the
-    /// replacement rows it wrote are marked so they go as each conflict
-    /// returns. A parent that stays replaced what it replaced. A victim
-    /// that cannot re-enter loses its relay and scripthash rows. One that
-    /// re-enters keeps the rows it already had, including a local-origin mark.
+    /// When the parent leaves, the conflicts it unlinked are admitted again.
+    /// The trust marks it took are put back first, and the replacement rows
+    /// it wrote are marked so they go as each conflict returns. A parent
+    /// that stays still replaces what it replaced, so its conflicts stay
+    /// out. A victim that cannot re-enter loses its relay and scripthash
+    /// rows. One that re-enters keeps the rows it already had, including a
+    /// local-origin mark. Returns whether the parent was removed.
     #[doc(hidden)]
-    pub fn rollback_1p1c_parent(&self, parent: &AcceptResult) {
-        self.unlink_1p1c_parent(parent);
-        self.restore_replaced(&parent.replaced_txs);
+    pub fn rollback_1p1c_parent(&self, parent: &AcceptResult) -> bool {
+        let removed = self.unlink_1p1c_parent(parent);
+        if removed {
+            self.restore_replaced(&parent.replaced_txs);
+        }
+        removed
+    }
+
+    /// [`Self::rollback_1p1c_parent`] for the sync pair path, as
+    /// [`Self::after_parent_unlink`] does on the async one. A parent that a
+    /// concurrent spender keeps is published if it is still in the pool,
+    /// and its orphans are promoted: a walk may have parked one under it
+    /// while the pair held it without relay rows.
+    fn take_back_pair_parent(
+        &self,
+        parent: &Transaction,
+        parent_res: &AcceptResult,
+        prevouts_p: &[TxOut],
+        utxo: &impl rbitcoin_mempool::UtxoProvider,
+    ) {
+        if !self.rollback_1p1c_parent(parent_res)
+            && self.publish_kept_parent(parent, parent_res, prevouts_p)
+        {
+            self.promote_orphans_staged(parent_res.txid, utxo);
+        }
     }
 
     /// Drop the 1p1c parent. Does not put its conflicts back. Callers that
