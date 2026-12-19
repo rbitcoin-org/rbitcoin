@@ -161,21 +161,11 @@ pub enum CompareOne {
     Harness(&'static str),
 }
 
-/// Turn the P2MR and OP_CHECKSHRINCS drafts off on regtest. The oracle is a
-/// released bitcoind, where a witness v2 program and 0xd2..=0xd4 in a
-/// tapscript are still unencumbered; our regtest enforces both from height 1.
-pub(crate) fn p2mr_off(params: &mut ChainParams) {
-    params
-        .apply_test_activation_height("p2mr", u32::MAX)
-        .expect("regtest overlay");
-}
-
 pub fn diff_regtest_params() -> ChainParams {
     let mut params = ChainParams::regtest();
     params
         .apply_test_activation_height("bip34", 1)
         .expect("regtest overlay");
-    p2mr_off(&mut params);
     params
 }
 

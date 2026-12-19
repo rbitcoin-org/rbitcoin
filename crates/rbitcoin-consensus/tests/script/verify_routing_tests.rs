@@ -292,8 +292,6 @@ fn taproot_inactive_is_anyone_can_spend() {
         };
         let flags = rbitcoin_consensus::block::ScriptVerifyFlags {
             taproot_active: false,
-            p2mr_active: false,
-            checkshrincs_active: false,
             ..super::standard_flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -628,8 +626,6 @@ fn bip16_inactive_treats_p2sh_as_bare() {
             bip66_active: false,
             bip16_active: false,
             taproot_active: false,
-            p2mr_active: false,
-            checkshrincs_active: false,
             ..super::standard_flags()
         };
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
@@ -856,4 +852,17 @@ fn legacy_check_does_not_build_bip143_midstates() {
     let err = rbitcoin_consensus::block::verify_one_script_job(&job).expect_err("empty scriptSig");
     assert!(matches!(err, ConsensusError::Script(_)), "{err}");
     assert!(job.pre.get().is_none());
+}
+
+#[test]
+fn regtest_and_mempool_leave_v2_unassigned() {
+    use rbitcoin_consensus::{ChainParams, ScriptVerifyFlags};
+    let mut job = witness_job([&[0x52, 32][..], &[1; 32]].concat(), vec![], vec![]);
+    for flags in [
+        ScriptVerifyFlags::for_block(&ChainParams::regtest(), 1, &[0; 32], 0),
+        ScriptVerifyFlags::unconfirmed(),
+    ] {
+        job.flags = flags;
+        verify_job_all_inputs(&job).expect("unknown v2 needs no control block");
+    }
 }

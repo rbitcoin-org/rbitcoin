@@ -139,8 +139,6 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
         bip66_active: false,
         bip16_active: false,
         taproot_active: false,
-        p2mr_active: false,
-        checkshrincs_active: false,
         minimal_if: false,
         nullfail: false,
         low_s: false,
@@ -162,10 +160,6 @@ fn consensus_flags(v: &Value) -> Result<ScriptVerifyFlags, Fail> {
             Some("CHECKSEQUENCEVERIFY") => f.bip112_active = true,
             Some("WITNESS") => f.witness_active = true,
             Some("TAPROOT") => f.taproot_active = true,
-            // The drafts, under the names of the reference branch of Core
-            // (rbitcoin-org/bitcoin `p2mr-checkshrincs`).
-            Some("P2MR") => f.p2mr_active = true,
-            Some("CHECKSHRINCS") => f.checkshrincs_active = true,
             _ => return Err(bad(format!("unknown flag {name}"))),
         }
     }
