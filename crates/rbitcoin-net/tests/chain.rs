@@ -2524,6 +2524,59 @@ fn branch_reorg_reaccepts_on_the_new_tip() {
     let _ = std::fs::remove_dir_all(pad.dir);
 }
 
+/// At the activation boundary one parent is temporarily disconnected
+/// and another is still in the pool. Both children belong on the new tip.
+#[test]
+fn waystone_reorg_checks_children_only_on_the_settled_tip() {
+    for blocks_only in [false, true] {
+        let mut params = ChainParams::regtest();
+        params
+            .apply_test_activation_height("waystone", 103)
+            .unwrap();
+        let (dir, hub) = open_generate_commit_hub_with("waystone-reorg", params);
+        hub.set_blocks_only(blocks_only);
+        let mp = rbitcoin_net::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
+        assert!(hub.attach_mempool(Arc::clone(&mp)).is_ok());
+        mp.set_relay_enabled(!blocks_only);
+        let fork = hub.tip_hash().unwrap();
+        let time = hub.tip_header().unwrap().time;
+        let parent = mature_spend_tx(&hub, 1);
+        let a = mine_with_extra(fork, time + 1, 102, vec![parent.clone()]);
+        let tip = mine(a.block_hash(), time + 2, 103);
+        hub.accept_block(a).unwrap();
+        let old_tip = tip.block_hash();
+        hub.accept_block(tip).unwrap();
+        let child = spend_out0(parent.compute_txid(), 49_9998_0000, LockTime::ZERO);
+        mp.admit(&child).unwrap();
+
+        // A failed second block restores the original branch.
+        let first = mine(fork, time + 3, 102);
+        let bad = missing_prevout_child(first.block_hash(), time + 4, 103);
+        let last = mine(bad.block_hash(), time + 5, 104);
+        hub.accept_branch(&arcs(&[first.clone(), bad, last]))
+            .unwrap_err();
+        assert_eq!(hub.tip_hash(), Some(old_tip));
+        assert!(mp.contains(&child.compute_txid()), "rollback lost child");
+
+        // The winning branch moves the old parent from 102 to 103 and
+        // confirms a second parent that was only in the local pool.
+        let local = mature_spend_tx(&hub, 2);
+        let other = spend_out0(local.compute_txid(), 49_9998_0000, LockTime::ZERO);
+        mp.admit(&local).unwrap();
+        mp.admit(&other).unwrap();
+        let second = mine_with_extra(first.block_hash(), time + 4, 103, vec![parent, local]);
+        let last = mine(second.block_hash(), time + 5, 104);
+        assert_eq!(
+            hub.accept_branch(&arcs(&[first, second, last])).unwrap(),
+            AcceptOutcome::Accepted { height: 104 }
+        );
+        assert_eq!(mp.pool_maintained(), !blocks_only);
+        assert!(mp.contains(&child.compute_txid()), "switch lost child");
+        assert!(mp.contains(&other.compute_txid()), "lost local child");
+        assert_eq!(mp.live_count(), 2);
+    }
+}
+
 /// Core signals `BlockConnected` after `MaybeUpdateMempoolForReorg`. The
 /// branch's first tip event already finds the child back, so an Electrum
 /// restatus on that event does not go stale.
@@ -4091,6 +4144,41 @@ fn confirm_wire_script_split() {
         "IBD confirm_write must fill recent-confirmed wtxid"
     );
     assert!(mp.try_contains(&cb_txid));
+}
+
+/// The committed view already sees the parent as spent when the first
+/// block triggers activation. Its two children need separate verdicts.
+#[test]
+fn waystone_batch_keeps_the_valid_child_of_a_confirmed_parent() {
+    let mut params = ChainParams::regtest();
+    params
+        .apply_test_activation_height("waystone", 103)
+        .unwrap();
+    let (dir, hub) = open_generate_commit_hub_with("waystone-batch", params);
+    let mp = attach_mp(dir.path(), &hub);
+    let mut parent = mature_spend_tx(&hub, 1);
+    parent.output[0].value = Amount::from_sat(1_000_000);
+    parent.output.push(TxOut {
+        value: Amount::from_sat(49_9899_0000),
+        script_pubkey: ScriptBuf::from_bytes([&[0x52, 32][..], &[1; 32]].concat()),
+    });
+    let valid = spend_out0(parent.compute_txid(), 990_000, LockTime::ZERO);
+    let mut missing_proof = spend_out0(parent.compute_txid(), 49_9898_0000, LockTime::ZERO);
+    missing_proof.input[0].previous_output.vout = 1;
+    for tx in [&parent, &valid, &missing_proof] {
+        mp.admit(tx).unwrap();
+    }
+    let time = hub.tip_header().unwrap().time + 1;
+    let first = mine(hub.tip_hash().unwrap(), time, 102);
+    let second = mine_with_extra(first.block_hash(), time + 1, 103, vec![parent]);
+    let batch = hub
+        .confirm_wire_load_phase(&[(Height(102), first), (Height(103), second)])
+        .unwrap()
+        .unwrap();
+    hub.confirm_write(confirm_scripts_phase(batch.batch).unwrap().batch)
+        .unwrap();
+    assert!(mp.contains(&valid.compute_txid()));
+    assert!(!mp.contains(&missing_proof.compute_txid()));
 }
 
 /// Mine a coinbase-only block with optional extra txs (for invalid mid-branch).
@@ -6422,6 +6510,34 @@ fn review_trust_reorg_mtp_on_second_block() {
         "session mtp reorg rejected: {session_r:?}"
     );
     assert_ne!(session.tip_hash(), Some(session_tip));
+}
+
+/// The existing waiver is local to the marked transaction. A reorg must
+/// neither forget it nor make the transaction eligible for local mining.
+#[test]
+fn waystone_reorg_keeps_a_trusted_script_failure_out_of_templates() {
+    let mut params = ChainParams::regtest();
+    params
+        .apply_test_activation_height("waystone", 102)
+        .unwrap();
+    let (dir, hub) = open_generate_commit_hub_with("waystone-trust", params);
+    hub.query.set_trust_peer(true);
+    let mp = attach_mp(dir.path(), &hub);
+    let mut parent = mature_spend_tx(&hub, 1);
+    parent.output[0].script_pubkey = ScriptBuf::from_bytes([&[0x52, 32][..], &[1; 32]].concat());
+    mp.admit(&parent).unwrap();
+    let child = spend_out0(parent.compute_txid(), 49_9998_0000, LockTime::ZERO);
+    mp.set_trusted_session(Some(7));
+    assert!(mp.admit(&child).is_err());
+    mp.admit_from(&child, rbitcoin_net::TxOrigin::Relay(Some(7)))
+        .unwrap();
+    let clean = mature_spend_tx(&hub, 2);
+    mp.admit(&clean).unwrap();
+    mp.evict_after_reorg();
+    assert!(mp.contains(&child.compute_txid()));
+    let selected = mp.select_generate_txs(0);
+    assert!(selected.contains(&clean));
+    assert!(!selected.contains(&child));
 }
 
 /// A local block that spends with a marked mempool tx is rejected. The same

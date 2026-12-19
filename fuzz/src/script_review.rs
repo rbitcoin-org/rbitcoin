@@ -171,6 +171,7 @@ pub fn flags_to_ours(flags: u32) -> ScriptVerifyFlags {
         bip66_active: flags & VERIFY_DERSIG != 0 || low_s || strictenc,
         bip16_active: flags & VERIFY_P2SH != 0,
         taproot_active: flags & VERIFY_TAPROOT != 0,
+        waystone_active: false,
         minimal_if: flags & MINIMALIF != 0,
         nullfail: flags & NULLFAIL != 0,
         low_s,

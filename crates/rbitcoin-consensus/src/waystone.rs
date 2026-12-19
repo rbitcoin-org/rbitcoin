@@ -15,6 +15,7 @@ const SHRINCS: u8 = 1;
 /// A structurally valid key. Point decompression waits until after charging.
 #[derive(Clone, Copy)]
 pub struct Key<'a> {
+    version: u8,
     k1: Option<&'a [u8; 32]>,
     p521: Option<&'a [u8; 66]>,
     shrincs: Option<&'a [u8; 48]>,
@@ -54,7 +55,16 @@ impl<'a> Key<'a> {
         } else {
             None
         };
-        bytes.is_empty().then_some(Self { k1, p521, shrincs })
+        bytes.is_empty().then_some(Self {
+            version,
+            k1,
+            p521,
+            shrincs,
+        })
+    }
+
+    pub(crate) fn version(self) -> u8 {
+        self.version
     }
 
     pub fn signature(self, mut body: &'a [u8]) -> Option<Signature<'a>> {
@@ -76,6 +86,16 @@ impl<'a> Key<'a> {
 }
 
 impl Signature<'_> {
+    /// Provisional validation weight. Sum the charges before curve or hash work.
+    pub(crate) fn cost(&self) -> i64 {
+        let pq = match self.shrincs {
+            Some((_, [shrincs::STATELESS_INDICATOR, ..])) => 750,
+            Some(_) => 75,
+            None => 0,
+        };
+        50 * i64::from(self.k1.is_some()) + 200 * i64::from(self.p521.is_some()) + pq
+    }
+
     pub fn verify(&self, digest: &[u8; 32]) -> bool {
         // Each component signs the digest followed by all preceding signatures.
         let mut transcript = [0; 32 + 64 + 131];

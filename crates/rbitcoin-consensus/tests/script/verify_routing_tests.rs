@@ -866,3 +866,49 @@ fn regtest_and_mempool_leave_v2_unassigned() {
         verify_job_all_inputs(&job).expect("unknown v2 needs no control block");
     }
 }
+
+#[test]
+fn waystone_checks_the_commitment_before_dispatch_and_limits_copies() {
+    use rbitcoin_consensus::{ChainParams, ScriptVerifyFlags};
+    let mut params = ChainParams::regtest();
+    params.apply_test_activation_height("waystone", 11).unwrap();
+    let check = |leaf, script: &[u8], mut args: Vec<Vec<u8>>, height, corrupt| {
+        let mut root =
+            p2tr::tapleaf_hash(leaf, bitcoin::Script::from_bytes(script)).to_byte_array();
+        root[0] ^= u8::from(corrupt);
+        args.extend([script.to_vec(), vec![leaf | 1]]);
+        let mut job = witness_job([&[0x52, 32][..], &root].concat(), vec![], args);
+        job.flags = ScriptVerifyFlags::for_block(&params, height, &[0; 32], 0);
+        verify_job_all_inputs(&job)
+    };
+    assert!(check(0xc2, &[0], vec![], 10, false).is_ok());
+    for height in [11, 12] {
+        assert!(check(0xc2, &[0], vec![], height, false).is_err());
+        assert!(check(0xc0, &[0], vec![], height, false).is_ok());
+        assert!(check(0xc0, &[0], vec![], height, true).is_err());
+    }
+    let run = |script: &[u8], n| check(0xc2, script, vec![vec![1; n]], 11, false);
+    // DUP, PICK and a true IFDUP each leave two equal items.
+    for script in [&[0x76, 0x87][..], &[0, 0x79, 0x87], &[0x73, 0x87]] {
+        run(script, 520).unwrap();
+        assert!(run(script, 521).is_err());
+    }
+    // A false IFDUP leaves the original item available for another read.
+    let false_ifdup = |n| check(0xc2, &[0x73, 0x75, 0x51], vec![vec![0; n]], 11, false);
+    false_ifdup(520).unwrap();
+    assert!(false_ifdup(521).is_err());
+    let moved = &[0x6b, 0x6c, 0xa8]; // TOALTSTACK FROMALTSTACK SHA256
+    run(moved, 5973).unwrap();
+    assert!(run(moved, 5974).is_err());
+    run(&[0, 0x63, 0x76, 0x68, 0x75, 0x51], 521).unwrap();
+    run(&[0xd2], 5974).unwrap();
+    // An empty signature can contribute zero, but no invalid key or nonempty
+    // signature can reach the BIP342 upgradeable-key shortcut.
+    let checksig_not = &[0xac, 0x91];
+    let verify = |sig, key| check(0xc2, checksig_not, vec![sig, key], 11, false);
+    verify(vec![], vec![1; 49]).unwrap();
+    for key in [vec![4; 33], vec![8; 49], vec![1; 48], vec![1; 32]] {
+        assert!(verify(vec![], key).is_err());
+    }
+    assert!(verify(vec![1], vec![1; 49]).is_err());
+}

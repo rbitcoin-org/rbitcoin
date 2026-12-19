@@ -57,3 +57,75 @@ signature hashes. It calls no rbitcoin code. The fixtures exercise both
 SHRINCS paths, every combination, all seven hash types, code separators,
 annexes and a Merkle sibling. They check consistency with these choices.
 They do not establish agreement with any future Waystone specification.
+
+## Opt-in deployment
+
+Start a fresh regtest node with `--test-activation-height waystone@104`
+or put `test_activation_height=waystone@104` in its configuration. Replace
+104 with the first height to enforce. If overriding SegWit too, set it
+to activate at or before Waystone. The node rejects the opposite order.
+Use identical settings on every node.
+Other networks refuse this setting. There is no default deployment and
+the old `p2mr@H` setting fails at startup. Do not reuse a SHRINCSnet chain
+or change activation for already connected blocks.
+
+`getdeploymentinfo` shows `waystone` only when configured. Its active
+flag refers to the next block, as does mempool admission. At activation,
+on reorg and when restoring an active pool, the node checks affected live
+spends again and removes invalid transactions with their descendants.
+Batch confirmation removes confirmed parents before checking their children.
+During a branch switch or rollback the check waits until the node has
+tried to readmit disconnected transactions on the final tip.
+The local mining pool gets the same checks under `--blocks-only`.
+
+If the Waystone check fails to purge confirmed transactions, the node
+retries the purge before selecting transactions for mining. While the
+purge is pending, the miner selects no mempool transactions.
+
+During eviction, the node treats an unreadable confirmed output as a
+missing input. It removes the spend and its descendants without retrying
+the check. Once the output is readable again, resubmit any valid
+transactions, parents first.
+
+The existing [trusted-peer exception](../COMPAT.md) still applies to marked
+script failures. Local mining excludes them. Leave `--trust-peer` off to
+test strict validation.
+Opted-in nodes verify scripts at connection even for a matching mempool
+wtxid. Before activation, native v2 follows unknown witness rules.
+
+## Script rules
+
+The node applies these experimental rules to **native v2, 32-byte
+programs only**. There is no key path. Use the [BIP 360](https://github.com/bitcoin/bips/blob/01b72c1d9261c9c8fef2708387824180c217ee4f/bip-0360.mediawiki)
+commitment. After removing any BIP 341 annex, the last two witness items
+are the script and control block. The control byte is the even leaf version
+OR 1, followed by up to 128 siblings of 32 bytes each. Verify the TapLeaf
+and TapBranch root before dispatch. Only leaf 0xc2 (control byte 0xc3)
+executes. Other versions, including 0xc0, succeed after proof verification.
+Never put funds behind such a leaf expecting the script to run.
+
+Leaf 0xc2 follows BIP 342 with these changes.
+
+- CHECKSIG, CHECKSIGVERIFY and CHECKSIGADD use the prefixed keys above.
+  Reject a malformed prefix or length even for an empty signature. An
+  empty signature contributes false and costs nothing. A nonempty
+  signature ends with one mandatory hash-type byte, including 00 for
+  DEFAULT. The other permitted values are 01, 02, 03, 81, 82 and 83
+  (hex). Compute the BIP 341 script-path digest with BIP 342 extension,
+  using the key prefix as key version. Any invalid nonempty check aborts.
+- Initial witness arguments may hold up to 5,973 bytes. Script pushes
+  still stop at 520, even in skipped code. Larger arguments may be
+  moved, dropped, hashed or consumed. An executed operation that would
+  copy one fails. OP_IFDUP checks the 520-byte limit before reading the
+  value, even when it is false. The BIP 342 OP_SUCCESS scan still precedes
+  stack checks.
+- Start with 50 plus serialized witness size. Before verification subtract
+  50 for secp256k1, 200 for P-521, 75 for stateful SHRINCS and 750 for
+  stateless SHRINCS, adding the selected costs. A negative balance fails.
+  These provisional costs have no production calibration.
+
+Ordinary Taproot retains BIP 342, including its upgradeable key behavior.
+The consensus harness accepts `WAYSTONE` together with `WITNESS` and
+`P2SH` for direct script comparisons. To reproduce the two P-521 budget
+boundaries and mixed 2-of-2 fixture, run the reproduction command with
+`generate.py --script` and compare with `script.json`.

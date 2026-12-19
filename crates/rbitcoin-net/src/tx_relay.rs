@@ -1668,6 +1668,8 @@ pub struct MempoolHub {
     /// Set once the pool has been purged and later blocks strip it. Stays set
     /// when peer relay is paused. `-blocksonly` never sets it.
     pool_maintained: AtomicBool,
+    /// Mining must wait for the Waystone check, even if the purge needs a retry.
+    waystone_recheck_pending: AtomicBool,
     /// Set when relay flips off to on. The node supervisor spawns fee-history
     /// backfill and clears it. That waits for peer relay, not pool maintenance.
     fee_backfill_due: AtomicBool,
@@ -2081,6 +2083,24 @@ fn unconfirmed_script_policy(e: &rbitcoin_consensus::ConsensusError) -> Option<&
         .find(|policy| s.contains(policy))
 }
 
+/// Admission and reorg checks must agree on which failures the trusted
+/// session can keep. Policy and missing inputs never qualify.
+fn script_waiver(
+    e: rbitcoin_consensus::ConsensusError,
+    waive: bool,
+) -> Result<String, AcceptError> {
+    if let Some(policy) = unconfirmed_script_policy(&e) {
+        return Err(AcceptError::Policy(policy));
+    }
+    let err = AcceptError::Script(e.to_string());
+    let reason = err.mempool_reject_reason();
+    if waive && rbitcoin_consensus::reason_is_warn_and_apply(&reason) {
+        Ok(reason)
+    } else {
+        Err(err)
+    }
+}
+
 /// The admit failed in script verification, so every earlier check passed
 /// (Core `PolicyScriptChecks`, after `PreChecks`).
 pub(crate) fn failed_in_scripts(e: &AcceptError) -> bool {
@@ -2321,6 +2341,7 @@ impl MempoolHub {
             query,
             relay_enabled: AtomicBool::new(false),
             pool_maintained: AtomicBool::new(false),
+            waystone_recheck_pending: AtomicBool::new(false),
             fee_backfill_due: AtomicBool::new(false),
             trusted_session: AtomicU64::new(u64::MAX),
             announce,
@@ -2935,6 +2956,10 @@ impl MempoolHub {
             self.note_template_update();
         }
         if let Some(h) = tip_height {
+            // A restored pool may predate activation or use an older height.
+            if self.waystone_next_block(h.0) {
+                self.evict_after_reorg();
+            }
             self.note_block_fee_history(h);
         }
         self.pool_maintained.store(true, Ordering::Release);
@@ -3611,7 +3636,12 @@ impl MempoolHub {
         std::sync::Arc<[rbitcoin_query::TxPrecompute]>,
         HashSet<[u8; 32]>,
     ) {
-        if self.lock_read().live_count() == 0 {
+        // A wtxid alone cannot attest to which side of activation verified it.
+        let can_reuse = {
+            let pool = self.lock_read();
+            pool.live_count() != 0 && pool.waystone_height.is_none()
+        };
+        if !can_reuse {
             return rbitcoin_query::pres_for_tip(txs, true, |_| false);
         }
         let connects: Vec<_> = txs
@@ -4136,16 +4166,8 @@ impl MempoolHub {
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         if let Err(e) = verified {
             stages.script_us = stages.script_us.saturating_add(script_us);
-            if let Some(policy) = unconfirmed_script_policy(&e) {
-                return Err(AcceptError::Policy(policy));
-            }
-            let err = AcceptError::Script(e.to_string());
-            let reason = err.mempool_reject_reason();
-            if spec.waive && rbitcoin_consensus::reason_is_warn_and_apply(&reason) {
-                prep.trust_warn.get_or_insert_with(Vec::new).push(reason);
-            } else {
-                return Err(err);
-            }
+            let reason = script_waiver(e, spec.waive)?;
+            prep.trust_warn.get_or_insert_with(Vec::new).push(reason);
         }
         stages.script_us = stages.script_us.saturating_add(script_us);
         Ok(prep)
@@ -4153,7 +4175,7 @@ impl MempoolHub {
 
     /// Prepare under read lock; scripts off-lock. Parking is the caller's job.
     ///
-    /// Sync callers block in [`rbitcoin_consensus::verify_tx_scripts_unconfirmed`].
+    /// Sync callers block in [`rbitcoin_consensus::verify_tx_scripts_with_flags`].
     /// The async admit awaits [`rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu`].
     #[doc(hidden)]
     pub fn admit_staged(
@@ -4168,8 +4190,11 @@ impl MempoolHub {
         let prep = self.prepare_admit_only(tx, utxo, spec, tested, stages, lock_us)?;
         self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
-        let verified =
-            rbitcoin_consensus::verify_tx_scripts_unconfirmed(prep.prevouts.clone(), tx.clone());
+        let verified = rbitcoin_consensus::verify_tx_scripts_with_flags(
+            prep.prevouts.clone(),
+            tx.clone(),
+            prep.script_flags(),
+        );
         let script_us = t_script.elapsed().as_micros() as u64;
         Self::apply_script_admit(prep, verified, script_us, &spec, stages)
     }
@@ -5767,6 +5792,7 @@ impl MempoolHub {
         let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu(
             prep.prevouts.clone(),
             tx.clone(),
+            prep.script_flags(),
         )
         .await;
         let script_us = t_script.elapsed().as_micros() as u64;
@@ -7037,16 +7063,12 @@ impl MempoolHub {
 
     /// Pool transactions one `generate` may put in the first block.
     ///
-    /// The live set is unchanged. RPC `generate` commits them once that block
+    /// RPC `generate` commits the selected transactions once that block
     /// is accepted, before a later block of the same call is mined. Catch-up
     /// must not call this (that block stays coinbase-only).
     /// [`Self::remove_for_block`] drops nothing until maintenance has begun.
     pub fn select_generate_txs(&self, min_sat_kvb: u64) -> Vec<Transaction> {
-        let deltas = self.fee_deltas.lock().unwrap().clone();
-        let g = self.lock_write();
-        let budget = g.template_budget(min_sat_kvb);
-        let selected = g.select_block_template(budget, |id| deltas.get(&id).copied().unwrap_or(0));
-        selected
+        self.select_block_template(self.template_budget(min_sat_kvb))
             .into_iter()
             .map(|(tx, _sel)| Transaction::clone(tx.as_ref()))
             .collect()
@@ -7551,7 +7573,18 @@ impl MempoolHub {
                 admitted.push((tx, prevouts));
             }
         }
-        self.evict_after_reorg();
+        // A pool without per-block maintenance still holds newly confirmed
+        // parents. Reconcile only once disconnected parents are back.
+        if !self.pool_maintained()
+            && self
+                .query
+                .tip_height()
+                .is_some_and(|h| self.waystone_next_block(h.0))
+        {
+            self.reconcile_and_evict();
+        } else {
+            self.evict_after_reorg();
+        }
         for (tx, prevouts) in &admitted {
             self.index_txid(tx.compute_txid(), tx, prevouts);
         }
@@ -7623,6 +7656,53 @@ impl MempoolHub {
             .copied()
     }
 
+    fn waystone_next_block(&self, height: u32) -> bool {
+        self.lock_read()
+            .waystone_height
+            .is_some_and(|start| height.saturating_add(1) >= start)
+    }
+
+    pub(crate) fn reconcile_and_evict(&self) {
+        self.waystone_recheck_pending.store(true, Ordering::Release);
+        if self.purge_confirmed().is_err() {
+            rbitcoin_log::warn!("Waystone: pool reconciliation failed, will retry before mining");
+            return;
+        }
+        self.evict_after_reorg();
+        self.waystone_recheck_pending
+            .store(false, Ordering::Release);
+    }
+
+    // Resolve unconfirmed parents under the read lock, then verify off-lock.
+    fn keep_waystone_spend(&self, tx: &Transaction, coins: &[Option<Coin>], trust: bool) -> bool {
+        let prevouts: Option<Vec<_>> = {
+            let pool = self.lock_read();
+            tx.input
+                .iter()
+                .zip(coins)
+                .map(|(input, coin)| {
+                    if let Some(coin) = coin {
+                        return Some(coin.txout.clone());
+                    }
+                    let op = input.previous_output;
+                    pool.get_tx(&op.txid)?.output.get(op.vout as usize).cloned()
+                })
+                .collect()
+        };
+        let Some(prevouts) = prevouts else {
+            return false;
+        };
+        if !rbitcoin_mempool::accept::spends_waystone(&prevouts) {
+            return true;
+        }
+        let mut flags = rbitcoin_consensus::ScriptVerifyFlags::unconfirmed();
+        flags.waystone_active = true;
+        match rbitcoin_consensus::verify_tx_scripts_with_flags(prevouts, tx.clone(), flags) {
+            Ok(()) => true,
+            Err(e) => script_waiver(e, trust).is_ok(),
+        }
+    }
+
     /// Drop live txs that are non-final / immature at the new tip (invalidate
     /// of empty blocks still has to evict mempool coinbase spends).
     pub fn evict_after_reorg(&self) {
@@ -7641,6 +7721,7 @@ impl MempoolHub {
     pub fn reorg_evict(&self, mut between: impl FnMut(&Self)) {
         let utxo = self.utxo_provider();
         let tip = self.chain_tip_ctx();
+        let waystone = self.waystone_next_block(tip.height);
         loop {
             let snaps: Vec<(Txid, Transaction, Vec<bool>, bool)> = {
                 let g = self.lock_read();
@@ -7673,6 +7754,10 @@ impl MempoolHub {
                     }
                 }
                 if missing {
+                    to_drop.push(id);
+                    continue;
+                }
+                if waystone && !self.keep_waystone_spend(&tx, &chain_coins, trust) {
                     to_drop.push(id);
                     continue;
                 }
@@ -7717,10 +7802,22 @@ impl MempoolHub {
     /// Block template selection: mining-order live txs that fit `budget`
     /// (best chunks first, `prioritisetransaction` deltas applied). Base fee
     /// and sigop cost come from the same read lock as the selection, so a tx
-    /// evicted afterwards still reports what it was selected with.
+    /// evicted afterwards still reports what it was selected with. A pending
+    /// Waystone check must succeed before the template can include pool txs.
     pub fn select_block_template(&self, budget: SelectBudget) -> Vec<(Arc<Transaction>, Selected)> {
+        if self.waystone_recheck_pending.load(Ordering::Acquire) {
+            // Retry on a settled tip. A template builder can already hold a
+            // store permit, so it must never wait for a connecting block.
+            let Ok(_tip) = self.template_prev.try_lock() else {
+                return Vec::new();
+            };
+            self.reconcile_and_evict();
+        }
         let deltas = self.fee_deltas.lock().unwrap().clone();
         let g = self.lock_read();
+        if self.waystone_recheck_pending.load(Ordering::Acquire) {
+            return Vec::new();
+        }
         g.select_block_template(budget, |id| deltas.get(&id).copied().unwrap_or(0))
     }
 

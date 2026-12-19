@@ -51,6 +51,10 @@ def spend(key, op, mode, annex, branch):
     push = frame(key) if len(key) <= 75 else b"\x4c" + frame(key)
     suffix = (b"\xac", b"\xad\x51", b"\xba")[op]
     script = (b"\x00" if op == 2 else b"") + push + b"\xab" + suffix
+    return transaction(key[0], script, 2 if op == 2 else 1, mode, annex, branch)
+
+
+def transaction(prefix, script, codesep, mode=0, annex=b"", branch=b""):
     leaf = tagged(b"TapLeaf", b"\xc2" + frame(script))
     root = tagged(b"TapBranch", b"".join(sorted([leaf, branch]))) if branch else leaf
     prevout = h(b"test funding tx") + pack("<I", 0)
@@ -72,7 +76,7 @@ def spend(key, op, mode, annex, branch):
         msg += h(frame(annex))
     if mode & 3 == 3:
         msg += h(out)
-    msg += leaf + key[:1] + pack("<I", 2 if op == 2 else 1)
+    msg += leaf + bytes([prefix]) + pack("<I", codesep)
     return tagged(b"TapSighash", msg), tx, amount + spk, script, b"\xc3" + branch
 
 
@@ -113,5 +117,37 @@ def vectors():
                        script=script, control=control, annex=annex, hash_type=bytes([mode]))
 
 
+def script_vectors():
+    curve = ec.SECP521R1()
+    a, y = even_point(curve, b"test p521")
+    key = b"\x02" + y
+    # 2DUP CHECKSIGVERIFY CHECKSIG. Two checks cost 400. Witness
+    # bytes other than the annex payload total 209 (including its length).
+    script = b"\x6e\xad\xac"
+    for size in (140, 141):
+        annex = b"\x50" + bytes(size - 1)
+        msg, tx, prevout, _, control = transaction(2, script, 0xffffffff, annex=annex)
+        sig = schnorr(curve, a, y, msg) + b"\0"
+        witness = [sig, key, script, control, annex]
+        weight = 50 + 1 + sum(len(frame(item)) for item in witness)
+        assert weight == 259 + size, weight
+        yield dict(tx=tx.hex(), prevout=prevout.hex(), witness=[b.hex() for b in witness],
+                   valid=weight >= 400)
+    # Mixed 2-of-2. Each opcode commits to its own prefix.
+    sample = SIGNATURES_VALID_TEST_VEC_INPUTS[4]
+    pk = shrincs.shrincs_pubkey_from_seckey(sample.seckey)
+    script = frame(key) + b"\xac" + frame(b"\x01" + pk) + b"\xba\x52\x9c"
+    pmsg, tx, prevout, _, control = transaction(2, script, 0xffffffff)
+    smsg = transaction(1, script, 0xffffffff)[0]
+    sig = schnorr(curve, a, y, pmsg)
+    pq = shrincs.shrincs_sign(smsg, b"Waystone", sample.seckey, 100, None)
+    witness = [pq + b"\0", sig + b"\0", script, control]
+    yield dict(tx=tx.hex(), prevout=prevout.hex(), witness=[b.hex() for b in witness], valid=True)
+
+
 if __name__ == "__main__":
+    import sys
+    if "--script" in sys.argv:
+        print(json.dumps(list(script_vectors()), indent=2))
+        sys.exit()
     print(json.dumps([{k: v.hex() for k, v in row.items()} for row in vectors()], indent=2))

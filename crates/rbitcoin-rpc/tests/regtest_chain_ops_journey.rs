@@ -5253,3 +5253,140 @@ fn rpc_regtest_retarget_journey() {
     assert_eq!(tip_count(&ctx), 14);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn admit_waystone_siblings(ctx: &RpcContext) -> (Transaction, Transaction) {
+    use rbitcoin_consensus::script::p2tr::tapleaf_hash;
+    let root = tapleaf_hash(0xc2, bitcoin::Script::from_bytes(&[0x51]));
+    let spk = ScriptBuf::from_bytes([&[0x52, 32][..], &root[..]].concat());
+    let (_, mut funding) = spend_generated_coinbase(ctx, 1, 1_000_000, spk);
+    funding.output.push(funding.output[0].clone());
+    funding.output[1].value = Amount::from_sat(generated_coinbase_value(ctx, 1) - 1_001_000);
+    dispatch(ctx, "sendrawtransaction", vec![json!(tx_hex(&funding))]).unwrap();
+    dispatch(ctx, "generate", vec![json!(1)]).unwrap();
+    let (bad_hex, bad) = spend_outpoint(&funding, 0, 1000);
+    let (_, mut good) = spend_outpoint(&funding, 1, 1000);
+    good.input[0].witness = bitcoin::Witness::from_slice(&[[0x51], [0xc3]]);
+    for raw in [bad_hex, tx_hex(&good)] {
+        dispatch(ctx, "sendrawtransaction", vec![json!(raw)]).unwrap();
+    }
+    (bad, good)
+}
+
+#[test]
+fn waystone_restart_drops_only_the_invalid_tree() {
+    for blocks_only in [false, true] {
+        let (ctx, dir, hub) = ctx_from_mature_pad(300_000_000);
+        let (bad, good) = admit_waystone_siblings(&ctx);
+        let (child, _) = spend_outpoint(&bad, 0, 1000);
+        dispatch(&ctx, "sendrawtransaction", vec![json!(child)]).unwrap();
+        assert_eq!(ctx.mempool.live_count(), 3);
+        ctx.mempool.flush().unwrap();
+        ctx.query.flush().unwrap();
+        drop((ctx, hub));
+
+        let mut params = rbitcoin_consensus::ChainParams::regtest();
+        params.apply_test_activation_height("waystone", 103).unwrap();
+        let hub = open_regtest_hub(dir.join("store"), params);
+        hub.set_blocks_only(blocks_only);
+        let (mut ctx, _dir, _hub) = regtest_ctx(dir, hub, 300_000_000, !blocks_only);
+        ctx.blocksonly = blocks_only;
+        assert_eq!(
+            dispatch(&ctx, "getrawmempool", vec![]).unwrap(),
+            json!([good.compute_txid().to_string()]),
+            "blocks_only={blocks_only}"
+        );
+    }
+}
+
+/// Blocks-only nodes have no peer maintenance to retry a failed activation check.
+#[test]
+fn waystone_blocksonly_retries_a_failed_activation_check_before_mining() {
+    let mut params = rbitcoin_consensus::ChainParams::regtest();
+    params.apply_test_activation_height("waystone", 104).unwrap();
+    let (mut ctx, _dir, hub) = ctx_from_mature_pad_with(params, 300_000_000, false);
+    ctx.blocksonly = true;
+    hub.set_blocks_only(true);
+    let (_, good) = admit_waystone_siblings(&ctx);
+    // A confirmed entry with a temporarily missing body makes the pool
+    // purge fail. Selection must retry even though activation has passed.
+    let (raw, local) = spend_generated_coinbase(
+        &ctx, 2, generated_coinbase_value(&ctx, 2) - 1000, ScriptBuf::from_bytes(vec![0x51]),
+    );
+    dispatch(&ctx, "sendrawtransaction", vec![json!(raw)]).unwrap();
+    let id = local.compute_txid();
+    let mut block = proposal_on_tip(&ctx, vec![local]);
+    regrind(&mut block);
+    let body = ctx.mempool.lock_write().bodies.remove(&id).unwrap();
+    assert!(dispatch(&ctx, "submitblock", vec![json!(block_hex(&block))]).unwrap().is_null());
+    assert!(!ctx.mempool.pool_maintained());
+    let hashes = dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let empty = dispatch(&ctx, "getblock", vec![hashes[0].clone()]).unwrap();
+    assert_eq!(empty["tx"].as_array().unwrap().len(), 1);
+    ctx.mempool.lock_write().bodies.insert(id, body);
+    let hashes = dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let block = dispatch(&ctx, "getblock", vec![hashes[0].clone()]).unwrap();
+    assert_eq!(block["tx"][1], good.compute_txid().to_string());
+    assert_eq!(ctx.mempool.live_count(), 0);
+    assert!(!ctx.mempool.pool_maintained());
+}
+
+/// An invalid Waystone spend is legal before activation. It must not survive
+/// in a template or skip block verification as the next height changes.
+#[test]
+fn waystone_next_block_relay_reorg_and_restart() {
+    use rbitcoin_consensus::{script::p2tr::tapleaf_hash, ChainParams};
+    let mut params = ChainParams::regtest();
+    params.apply_test_activation_height("waystone", 104).unwrap();
+    let (ctx, dir, hub) = ctx_regtest_hub_on(params.clone(), 300_000_000);
+    let active = |ctx: &RpcContext| {
+        dispatch(ctx, "getdeploymentinfo", vec![]).unwrap()["deployments"]["waystone"]["active"].clone()
+    };
+    dispatch(&ctx, "generate", vec![json!(101)]).unwrap();
+    let root = tapleaf_hash(0xc2, bitcoin::Script::from_bytes(&[0x51]));
+    let spk = ScriptBuf::from_bytes([&[0x52, 32][..], &root[..]].concat());
+    let (raw, funding) = spend_generated_coinbase(&ctx, 1, generated_coinbase_value(&ctx, 1) - 1000, spk);
+    dispatch(&ctx, "sendrawtransaction", vec![json!(raw)]).unwrap();
+    dispatch(&ctx, "generate", vec![json!(1)]).unwrap();
+    let (bad, mut good) = spend_outpoint(&funding, 0, 1000);
+    let missing_proof = good.clone();
+    good.input[0].witness = bitcoin::Witness::from_slice(&[[0x51], [0xc3]]);
+    assert_eq!(active(&ctx), false);
+    assert!(propose(&ctx, &proposal_on_tip(&ctx, vec![missing_proof.clone()])).is_null());
+    dispatch(&ctx, "sendrawtransaction", vec![json!(bad)]).unwrap();
+    let mut empty = proposal_on_tip(&ctx, vec![]);
+    regrind(&mut empty);
+    assert!(dispatch(&ctx, "submitblock", vec![json!(block_hex(&empty))]).unwrap().is_null());
+    assert_eq!(tip_count(&ctx), 103);
+    assert_eq!(active(&ctx), true);
+    assert_eq!(dispatch(&ctx, "getrawmempool", vec![]).unwrap(), json!([]));
+    let tmpl = dispatch(&ctx, "getblocktemplate", vec![json!({"rules":["segwit"]})]).unwrap();
+    assert_eq!(tmpl["transactions"], json!([]));
+    let check_bad = |ctx: &RpcContext| {
+        let result = dispatch(ctx, "testmempoolaccept", vec![json!([bad])]).unwrap();
+        assert_eq!(result[0]["allowed"], false, "{result}");
+        let reason = propose(ctx, &proposal_on_tip(ctx, vec![missing_proof.clone()]));
+        assert!(reason.as_str().unwrap().starts_with("block-script-verify-flag-failed"), "{reason}");
+    };
+    check_bad(&ctx);
+    let mp = &ctx.mempool;
+    assert!(request_task_runtime().block_on(mp.accept_tx_async(missing_proof.clone())).is_err());
+    dispatch(&ctx, "invalidateblock", vec![best_hash(&ctx)]).unwrap();
+    assert_eq!(active(&ctx), false);
+    dispatch(&ctx, "sendrawtransaction", vec![json!(bad)]).unwrap();
+    dispatch(&ctx, "reconsiderblock", vec![json!(empty.block_hash().to_string())]).unwrap();
+    assert_eq!(tip_count(&ctx), 103);
+    assert_eq!(mp.live_count(), 0);
+    dispatch(&ctx, "sendrawtransaction", vec![json!(tx_hex(&good))]).unwrap();
+    dispatch(&ctx, "generate", vec![json!(2)]).unwrap();
+    assert_eq!(tip_count(&ctx), 105);
+    assert_eq!(mp.live_count(), 0);
+    drop(ctx);
+    drop(hub);
+    let reopened = open_regtest_hub(dir.join("store"), params);
+    let (ctx, _dir, _hub) = regtest_ctx(dir, reopened, 300_000_000, true);
+    assert_eq!(tip_count(&ctx), 105);
+    assert_eq!(active(&ctx), true);
+    let hash = dispatch(&ctx, "getblockhash", vec![json!(104)]).unwrap();
+    let block = dispatch(&ctx, "getblock", vec![hash, json!(1)]).unwrap();
+    assert_eq!(block["tx"][1], good.compute_txid().to_string());
+}

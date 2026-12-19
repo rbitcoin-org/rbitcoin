@@ -1888,14 +1888,18 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
-    json!({
+    let mut deployments = json!({
         "bip34": buried_row(params.btc.bip34_height, at),
         "bip66": buried_row(params.btc.bip66_height, at),
         "bip65": buried_row(params.btc.bip65_height, at),
         "csv": buried_row(params.csv_height(), at),
         "segwit": buried_row(params.segwit_height(), at),
         "taproot": buried_row(params.taproot_height(), at),
-    })
+    });
+    if let Some(height) = params.waystone_height() {
+        deployments["waystone"] = buried_row(height, at);
+    }
+    deployments
 }
 
 pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {

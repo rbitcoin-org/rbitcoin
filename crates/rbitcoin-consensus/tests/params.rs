@@ -479,3 +479,24 @@ fn testnet4_defaults_full_scripts_with_core_min_chain_work() {
         "000000000000000000000000000000000000000000000e346a558455ade8eca9"
     );
 }
+
+#[test]
+fn waystone_activation_requires_regtest_and_segwit() {
+    for mut p in [
+        ChainParams::mainnet(),
+        ChainParams::signet(),
+        ChainParams::testnet(),
+        ChainParams::testnet4(),
+    ] {
+        assert!(p.apply_test_activation_height("waystone", 1).is_err());
+    }
+    // The two overlays may arrive in either order. A rejected override must
+    // leave the previous schedule intact.
+    let mut p = ChainParams::regtest();
+    p.apply_test_activation_height("segwit", 104).unwrap();
+    assert!(p.apply_test_activation_height("waystone", 103).is_err());
+    assert_eq!(p.waystone_height(), None);
+    p.apply_test_activation_height("waystone", 104).unwrap();
+    assert!(p.apply_test_activation_height("segwit", 105).is_err());
+    assert!(p.segwit_active_at(104));
+}
