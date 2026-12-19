@@ -18,4 +18,7 @@ Fixed
   an unfinished admit holds in the pool without relay rows: the orphan
   waits in the orphanage until that parent is published. A 1p1c parent
   that another spender keeps after its child fails is published, so the
-  orphans waiting on it are promoted.
+  orphans waiting on it are promoted, when the admit runs to its end.
+  When the admit is dropped while it takes such a parent back, the
+  parent stays in the pool unpublished until it is announced again or
+  leaves the pool.
