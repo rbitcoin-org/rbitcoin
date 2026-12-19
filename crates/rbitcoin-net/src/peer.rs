@@ -2734,6 +2734,13 @@ pub async fn peer_session_with(
     // a decode permit, so the heartbeat still times out a writer that never
     // drains.
     let mut hold_front = false;
+    // Set where the session ends on a socket the peer closed: a read error,
+    // the writer task exiting on a write error, or a send or a wait for
+    // serve room on the channel of that writer.
+    // Each reads `disconnect_requested` before draining queued frames, which
+    // can request a disconnect themselves: a disconnect we asked for also
+    // ends in a socket error, and only one we did not ask for is the peer's.
+    let mut closed_by_peer = false;
     let result = async {
         // Drop tips already sitting in the receiver so catch-up and the
         // loop do not both announce them. A later block still arrives here.
@@ -2835,6 +2842,7 @@ pub async fn peer_session_with(
                 }
                 writer_done = &mut writer_task.0 => {
                     let _ = writer_done;
+                    closed_by_peer = !session.as_ref().is_some_and(|s| s.disconnect_requested());
                     apply_queued_decodes(
                         &mut decode_q,
                         hub.as_ref(),
@@ -2870,6 +2878,8 @@ pub async fn peer_session_with(
                         // Any socket Io means the peer is gone — exit cleanly so
                         // unregister runs inside the Core disconnect_nodes 5s wait.
                         Err(NetError::Io(_)) => {
+                            closed_by_peer =
+                                !session.as_ref().is_some_and(|s| s.disconnect_requested());
                             apply_queued_decodes(
                                 &mut decode_q,
                                 hub.as_ref(),
@@ -3225,6 +3235,10 @@ pub async fn peer_session_with(
                     }
                 }, if tail_pending => {
                     if !room {
+                        // No room: a disconnect we asked for, or the writer
+                        // closed its channel.
+                        closed_by_peer = out_tx.is_closed()
+                            && !session.as_ref().is_some_and(|s| s.disconnect_requested());
                         apply_queued_decodes(
                             &mut decode_q,
                             hub.as_ref(),
@@ -3264,6 +3278,11 @@ pub async fn peer_session_with(
         }
         other => other,
     };
+    if matches!(&result, Err(e) if out_tx.is_closed_err(e))
+        && !session.as_ref().is_some_and(|s| s.disconnect_requested())
+    {
+        closed_by_peer = true;
+    }
 
     // A `?` in the loop leaves frames that were already read. Apply them
     // before dropping the follow state releases their asks.
@@ -3288,6 +3307,9 @@ pub async fn peer_session_with(
     if !writer_task.0.is_finished() {
         writer_task.0.abort();
         let _ = (&mut writer_task.0).await;
+    }
+    if let Some(s) = session.as_deref().filter(|_| closed_by_peer) {
+        crate::mempool_sync::note_closed_by_peer(hub.as_ref(), s);
     }
     match &result {
         Ok(()) => rbitcoin_log::debug!(P2p, "session {peer_s} closed"),
@@ -6183,6 +6205,9 @@ pub async fn on_inv(
     if items.len() > MAX_INV_SIZE {
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
+    }
+    if let Some(s) = session {
+        crate::mempool_sync::note_tx_announced(hub, s, items);
     }
     let mut collected = collect_inv_items_job(hub, session, items).await?;
     if let Some(s) = session.filter(|_| !collected.deferred.is_empty()) {
