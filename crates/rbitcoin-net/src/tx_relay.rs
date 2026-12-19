@@ -4982,7 +4982,10 @@ impl MempoolHub {
     /// The caller already ran scripts for `tx`. A promoted orphan passes
     /// the generation of its take as `taken_gen` (others pass 0); one with a
     /// parent [`Self::held_parents`] names is parked again under that parent
-    /// instead of committing.
+    /// instead of committing. One whose take is closed is not committed: an
+    /// earlier attempt of that take parked it again, and the parked copy's
+    /// next take owns it. A walk dropped between that park and forgetting
+    /// the take retries the old snapshot.
     #[allow(clippy::too_many_arguments)] // stage inputs stay unbundled
     fn commit_sampled(
         &self,
@@ -5002,12 +5005,19 @@ impl MempoolHub {
             let t_lock = Instant::now();
             let mut g = self.lock_write();
             g.last_accept_stages = stages;
-            let held = if taken_gen == 0 {
+            let owned = taken_gen == 0 || g.orphanage.take_open(taken_gen);
+            let held = if taken_gen == 0 || !owned {
                 BTreeSet::new()
             } else {
                 self.held_parents(&g, tx)
             };
-            let committed = if held.is_empty() {
+            let committed = if !owned {
+                CommitOutcome::err(AcceptError::Orphaned {
+                    txid: tx.compute_txid(),
+                    missing: BTreeSet::new(),
+                    fresh: false,
+                })
+            } else if held.is_empty() {
                 let committed =
                     self.commit_rechecked(&mut g, body, prep, utxo, path.tentative(), &sample);
                 self.note_committed(&mut g, tx, origin, &committed.result);
@@ -6166,6 +6176,23 @@ impl MempoolHub {
         self.broadcast_local_async(tx, Some(DEFAULT_MAX_RAW_TX_FEE_SAT_KVB))
             .await
             .map_err(|e| BroadcastReject::of(&e))
+    }
+
+    /// Admit `tx` as a promotion walk admits the orphan of take `taken_gen`.
+    #[doc(hidden)]
+    pub async fn accept_taken_async(
+        self: &Arc<Self>,
+        tx: Transaction,
+        taken_gen: u64,
+    ) -> Result<AcceptResult, AcceptError> {
+        self.accept_with_utxo_async(
+            tx,
+            TxOrigin::Relay(None),
+            AcceptPath::Relay,
+            taken_gen,
+            None,
+        )
+        .await
     }
 
     /// [`Self::accept_tx_defer_trim`] without a blocking thread across scripts.

@@ -11425,6 +11425,99 @@ fn promotion_parks_an_orphan_whose_pool_parent_is_tentative() {
     assert_eq!(hub.orphan_count(), 0);
 }
 
+/// A take whose attempt parked its orphan again no longer owns it. A
+/// retry of that take's snapshot (a dropped walk resumed before the job
+/// that forgets the take) does not admit the orphan once its parent is
+/// published: the parked copy's next take admits it, and no copy stays
+/// behind in the orphanage. A hold keeps the parent's own promotion off
+/// the copy until the retry has run, as an admit of the same wtxid does.
+#[test]
+fn closed_take_does_not_admit_its_orphan_again() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let hub = Arc::new(MempoolHub::open(tmp(), Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+    hub.lock_write().note_evicted_feerate(5_000);
+    let parent = v2_spend(
+        &[OutPoint::new(cbs[1], 0)],
+        vec![
+            pay_true(COINBASE_SAT - 100 - 1_000_000),
+            pay_true(1_000_000),
+        ],
+    );
+    let pid = parent.compute_txid();
+    let pair_child = v2_spend(
+        &[OutPoint::new(pid, 0)],
+        vec![pay_true(COINBASE_SAT - 100 - 1_000_000 - 50_000)],
+    );
+    let err = from_peer(&hub, &parent, 7, false).expect_err("below the floor");
+    assert!(
+        matches!(err, AcceptError::Policy("mempool min fee")),
+        "{err:?}"
+    );
+    let (orphan, root) = orphan_of_root_and(&hub, cbs[0], &parent, 1);
+    let orphan_id = orphan.compute_txid();
+
+    struct Release<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let release = Release(&hub.pause_after_tentative_commit);
+    hub.pause_after_tentative_commit
+        .store(true, Ordering::Release);
+    let pair = hub.accept_tx_from_work(pair_child, TxOrigin::Relay(Some(8)), None);
+    let mut pair = Box::pin(pair);
+    block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hub.tentative_commit_parked.load(Ordering::Acquire) {
+            let ready = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(pair.as_mut(), cx).is_ready())
+            })
+            .await;
+            assert!(!ready, "the pair finished before its parent was held");
+            assert!(Instant::now() < deadline, "the pair parent did not commit");
+            tokio::task::yield_now().await;
+        }
+    });
+
+    // The root's walk parks the orphan under the held parent.
+    block_on(hub.accept_tx_from_work(root, TxOrigin::Relay(None), None)).expect("the root enters");
+    assert!(!hub.contains(&orphan_id), "the orphan waits for its parent");
+
+    // A walk's take of the orphan, whose attempt parks it again under the
+    // held parent and closes the take.
+    let taken = hub.lock_write().take_orphan_children(pid);
+    assert_eq!(taken.len(), 1);
+    let gen = taken[0].taken_gen;
+    let err = block_on(hub.accept_taken_async(orphan.clone(), gen))
+        .expect_err("parked again under the held parent");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    assert!(hub.lock_read().orphanage.contains(&orphan_id));
+
+    let hold = hub.lock_read().orphanage.hold(orphan.compute_wtxid());
+    drop(release);
+    block_on(pair).expect("the pair enters");
+    assert!(hub.relay_indexed(&pid));
+    assert!(!hub.contains(&orphan_id), "the held copy was promoted");
+
+    // The closed take's snapshot, retried.
+    let retry = block_on(hub.accept_taken_async(orphan.clone(), gen));
+
+    drop(hold);
+    hub.promote_orphans_staged(pid, &hub.utxo_provider());
+    assert!(hub.contains(&orphan_id), "the parked copy was not promoted");
+    assert!(
+        !hub.lock_read().orphanage.contains(&orphan_id),
+        "a parked copy of the admitted orphan stayed behind"
+    );
+    assert_eq!(hub.orphan_count(), 0);
+    assert!(
+        retry.is_err(),
+        "a closed take admitted its orphan: {retry:?}"
+    );
+}
+
 /// A promotion walk admits a taken orphan whose parent is settled in the
 /// pool without relay rows yet, as a reorg re-admit leaves it: that
 /// parent's promotion already ran, so a parked orphan would wait for one
