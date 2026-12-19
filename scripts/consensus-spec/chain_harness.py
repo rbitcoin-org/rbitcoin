@@ -39,17 +39,20 @@ import core_chain_harness as core  # noqa: E402
 core.OPS = [op for op in core.OPS if op != "utxo_hash"]
 
 
-# Our regtest enforces the P2MR and OP_CHECKSHRINCS drafts from height 1
-# (one deployment, p2mr). The spec's bitcoind is a release without them, where
-# a witness v2 program and 0xd2..=0xd4 in a tapscript are unencumbered, so the
-# node runs with p2mr out of reach. A scenario that names p2mr keeps its height.
-P2MR_OFF = 4294967295
+# Our regtest enforces the P2MR and OP_CHECKSHRINCS drafts (one deployment,
+# p2mr) from height 1 and P-521 tapscript keys (p521) from height 0. The spec's
+# bitcoind is a release without them, where a witness v2 program, 0xd2..=0xd4
+# in a tapscript and a 66-byte tapscript key are unencumbered, so the node runs
+# with both at 2147483646, the highest height --test-activation-height takes.
+# A scenario that names one keeps its height.
+DRAFTS_OFF = {"p2mr": 2147483646, "p521": 2147483646}
 
 
 def activation_heights(network, options):
     heights = dict(options.get("testactivationheight", {}))
     if network == "regtest":
-        heights.setdefault("p2mr", P2MR_OFF)
+        for name, height in DRAFTS_OFF.items():
+            heights.setdefault(name, height)
     return heights
 
 

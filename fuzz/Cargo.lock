@@ -535,6 +535,7 @@ dependencies = [
  "bitcoin",
  "bitcoin_hashes 0.14.101",
  "loom",
+ "rbitcoin-p521",
  "rbitcoin-primitives",
  "shuttle",
 ]
@@ -605,6 +606,13 @@ dependencies = [
  "socket2",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rbitcoin-p521"
+version = "0.10.99"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -819,7 +819,8 @@ pub mod crypto {
 
         /// BIP341 signature message hash with BIP342 extension (Core
         /// `SignatureHashSchnorr`, `SigVersion::TAPSCRIPT`): key version 0 for
-        /// BIP340 keys, 3 for SHRINCS keys (bip-checkshrincs).
+        /// BIP340 keys, 3 for SHRINCS keys (bip-checkshrincs), 4 for P-521 keys
+        /// (bip-p521-tapscript).
         pub fn signature_hash(
             &self,
             hash_type: bitcoin::sighash::TapSighashType,

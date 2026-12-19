@@ -71,7 +71,7 @@ fn params_bip34_off() -> ChainParams {
     params
         .apply_test_activation_height("bip34", BIP34_OFF)
         .expect("regtest overlay");
-    crate::block_diff::p2mr_off(&mut params);
+    crate::block_diff::drafts_off(&mut params);
     params
 }
 

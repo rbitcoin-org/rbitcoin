@@ -1499,6 +1499,7 @@ fn chain_ops_at_genesis(
     assert_eq!(buried_deployments(&over, 100)["csv"]["active"], false);
     assert_eq!(buried_deployments(&over, 101)["csv"]["active"], true);
     p2mr_deployment_rows(d);
+    p521_deployment_rows(d);
     reported
 }
 
@@ -1520,6 +1521,26 @@ fn p2mr_deployment_rows(d: &Value) {
         rbitcoin_consensus::ChainParams::signet(),
     ] {
         assert!(buried_deployments(&p, 0).get("p2mr").is_none());
+    }
+}
+
+/// P-521 keys (draft) are always active on regtest, so the row is buried at 0;
+/// `p521@H` moves it, and with no height the row is left out.
+fn p521_deployment_rows(d: &Value) {
+    assert_eq!(
+        d["p521"],
+        json!({"type": "buried", "height": 0, "active": true})
+    );
+    let mut over = rbitcoin_consensus::ChainParams::signet();
+    over.apply_test_activation_height("p521", 200).unwrap();
+    assert_eq!(buried_deployments(&over, 198)["p521"]["height"], 200);
+    assert_eq!(buried_deployments(&over, 198)["p521"]["active"], false);
+    assert_eq!(buried_deployments(&over, 199)["p521"]["active"], true);
+    for p in [
+        rbitcoin_consensus::ChainParams::mainnet(),
+        rbitcoin_consensus::ChainParams::signet(),
+    ] {
+        assert!(buried_deployments(&p, 0).get("p521").is_none());
     }
 }
 

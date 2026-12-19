@@ -182,9 +182,10 @@ pub fn flags_to_ours(flags: u32) -> ScriptVerifyFlags {
         discourage_upgradable_witness: flags & DISCOURAGE_UPGRADABLE_WITNESS != 0,
         const_scriptcode: flags & CONST_SCRIPTCODE != 0,
         cleanstack: flags & CLEANSTACK != 0,
-        // libbitcoinconsensus has no P2MR or OP_CHECKSHRINCS flag.
+        // libbitcoinconsensus has no P2MR, OP_CHECKSHRINCS or P-521 flag.
         p2mr_active: false,
         checkshrincs_active: false,
+        p521_active: false,
     }
 }
 

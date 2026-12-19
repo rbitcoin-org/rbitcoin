@@ -24,6 +24,8 @@ mutants = ["dep:mutants"]
 
 [dependencies]
 rbitcoin-primitives = { workspace = true }
+# P-521 Schnorr (bip-p521-tapscript draft): libsecp521r1, vendored C.
+rbitcoin-p521 = { workspace = true }
 arc-swap = { workspace = true }
 bitcoin = { workspace = true }
 bitcoin_hashes = { workspace = true }

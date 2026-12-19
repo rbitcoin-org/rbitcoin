@@ -22,6 +22,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::script::{Instruction, Script};
 use bitcoin::sighash::SighashCache;
 use bitcoin::{Amount, Sequence, Transaction};
+use rbitcoin_p521::P521_PUBKEY_LEN;
 
 use super::crypto;
 use crate::error::ConsensusError;
@@ -86,6 +87,10 @@ pub const SHRINCS_KEY_VERSION: u8 = 0x03;
 /// bip-checkshrincs: the SHRINCS context string of every tapscript signature.
 #[doc(hidden)]
 pub const SHRINCS_CONTEXT: &[u8] = b"bitcoin/tapscript";
+/// bip-p521-tapscript: validation weight of one non-empty P-521 signature.
+const P521_VALIDATION_WEIGHT: i64 = 201;
+/// bip-p521-tapscript: the BIP342 `key_version` of a P-521 signature message.
+const P521_KEY_VERSION: u8 = 0x04;
 
 /// Legacy / witness-v0 script size cap (BIP16 / BIP141). **Not** applied in tapscript
 /// (BIP342: size only bounded by block weight).
@@ -490,6 +495,8 @@ pub struct EvalContext<'a> {
     pub tapscript: Option<crypto::TapscriptExecData<'a>>,
     /// bip-checkshrincs: OP_CHECKSHRINCS* run in tapscript.
     pub checkshrincs: bool,
+    /// bip-p521-tapscript: 66-byte keys in OP_CHECKSIG* are P-521 keys.
+    pub p521: bool,
 }
 
 /// Placeholder row for a base sighash. Legacy `CHECKSIG` hashes through
@@ -611,6 +618,7 @@ impl<'a> EvalContext<'a> {
             )),
             tapscript: None,
             checkshrincs: false,
+            p521: false,
         }
     }
 
@@ -631,6 +639,7 @@ impl<'a> EvalContext<'a> {
         self.witness_pubkeytype = job.witness_pubkeytype;
         self.const_scriptcode = job.const_scriptcode;
         self.checkshrincs = job.checkshrincs_active;
+        self.p521 = job.p521_active;
         if job.const_scriptcode {
             job.legacy_budget.arm();
             self.shared_legacy_budget = Some(&job.legacy_budget);
@@ -1463,6 +1472,40 @@ pub fn shrincs_sig_result(
     Ok(TapSigResult::Valid)
 }
 
+/// bip-p521-tapscript: a non-empty signature on a P-521 key is 132 bytes,
+/// or 133 with an explicit hash type other than 0x00, over the BIP342
+/// message with `key_version` 0x04. A key that is not a curve point fails
+/// like a bad signature.
+fn p521_sig_check(sig: &[u8], pubkey: &[u8], ctx: &EvalContext<'_>) -> Result<(), ConsensusError> {
+    let len = rbitcoin_p521::P521_SIG_LEN;
+    let (body, hash_type) = match sig.len() {
+        n if n == len => (sig, bitcoin::sighash::TapSighashType::Default),
+        n if n == len + 1 => {
+            let ty = bitcoin::sighash::TapSighashType::from_consensus_u8(sig[len])
+                .ok()
+                .filter(|&ty| ty != bitcoin::sighash::TapSighashType::Default)
+                .ok_or_else(|| ConsensusError::Script("P521_SIG_HASHTYPE".into()))?;
+            (&sig[..len], ty)
+        }
+        _ => return Err(ConsensusError::Script("P521_SIG_SIZE".into())),
+    };
+    let exec = ctx.tapscript.as_ref().ok_or_else(|| {
+        ConsensusError::Script("invariant: tapscript spend without tapleaf hash".into())
+    })?;
+    // SIGHASH_SINGLE without a matching output has no message. An internal
+    // error (missing midstate or prevout) is not the spend's fault.
+    let sighash = exec
+        .signature_hash(hash_type, ctx.codeseparator_pos.get(), P521_KEY_VERSION)
+        .map_err(|e| match e {
+            ConsensusError::Script(_) => ConsensusError::Script("P521_SIG_HASHTYPE".into()),
+            e => e,
+        })?;
+    if !rbitcoin_p521::verify(body, pubkey, &sighash[..]) {
+        return Err(ConsensusError::Script("P521_SIG".into()));
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn tapscript_init_weight(tx: &Transaction, input_index: usize, sig_version: SigVersion) -> i64 {
     if sig_version != SigVersion::TapScript {
@@ -1483,8 +1526,15 @@ pub fn tapscript_sig_result(
     pubkey: &[u8],
     ctx: &EvalContext<'_>,
 ) -> Result<TapSigResult, ConsensusError> {
+    // P-521 (66-byte) keys (bip-p521-tapscript).
+    let p521 = ctx.p521 && pubkey.len() == P521_PUBKEY_LEN;
     if !sig.is_empty() {
-        let left = ctx.validation_weight_left.get() - TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP;
+        let cost = if p521 {
+            P521_VALIDATION_WEIGHT
+        } else {
+            TAPSCRIPT_VALIDATION_WEIGHT_PER_SIGOP
+        };
+        let left = ctx.validation_weight_left.get() - cost;
         ctx.validation_weight_left.set(left);
         if left < 0 {
             return Err(ConsensusError::Script("tapscript validation weight".into()));
@@ -1492,6 +1542,13 @@ pub fn tapscript_sig_result(
     }
     if pubkey.is_empty() {
         return Err(ConsensusError::Script("tapscript empty pubkey".into()));
+    }
+    if p521 {
+        if sig.is_empty() {
+            return Ok(TapSigResult::EmptySig);
+        }
+        p521_sig_check(sig, pubkey, ctx)?;
+        return Ok(TapSigResult::Valid);
     }
     // Unknown public key type (not 32 bytes): treat signature as valid (soft-fork hook).
     if pubkey.len() != 32 {
