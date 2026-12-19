@@ -1,0 +1,40 @@
+[package]
+name = "rbitcoin-sl"
+autotests = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Native Stratum Local (v0.2.0) mining server over TCP and Unix domain sockets"
+
+[lib]
+test = false
+doctest = false
+
+[features]
+mutants = []
+skip-flushes = []
+
+[dependencies]
+rbitcoin-log = { workspace = true }
+rbitcoin-consensus = { workspace = true }
+rbitcoin-query = { workspace = true }
+rbitcoin-net = { workspace = true }
+rbitcoin-primitives = { workspace = true }
+rbitcoin-store = { workspace = true }
+bitcoin = { workspace = true }
+tokio = { workspace = true }
+socket2 = { workspace = true }
+stratum-local = { workspace = true, features = ["server", "tokio"] }
+
+[dev-dependencies]
+rbitcoin-query = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[lints]
+workspace = true
