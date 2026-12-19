@@ -1479,6 +1479,109 @@ fn missing_vin_aux_batches_class_a_on_open() {
     let _ = std::fs::remove_dir_all(&mp);
 }
 
+/// Open reads a confirmed parent's outputs with one body read, however many
+/// pool inputs without a stored prevout hash spend it. Each spend is indexed
+/// under the script of the output it spends, and a vout past the parent's
+/// outputs adds no hash.
+#[cfg(debug_assertions)]
+#[test]
+fn open_reads_each_confirmed_parent_once_for_its_spent_outputs() {
+    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_store::script_hash;
+    let (store, q, cbs) = pad_cbs(2);
+    let params = ChainParams::regtest();
+    let tip_h = q.tip_height().expect("tip").0;
+    let rec = q
+        .get_header(q.tip_header_fk().unwrap().expect("tip header"))
+        .unwrap();
+    // Parent `p` pays `outs[p]` outputs, output `v` to `<p> <v> OP_2DROP OP_TRUE`.
+    let outs = [6u8, 5];
+    let parents: Vec<Transaction> = outs
+        .iter()
+        .zip(&cbs)
+        .enumerate()
+        .map(|(p, (&n, cb))| {
+            let mut tx = spend_true(*cb, 0, ScriptBuf::new());
+            tx.output = (0..n)
+                .map(|v| TxOut {
+                    value: Amount::from_sat(2_000),
+                    script_pubkey: ScriptBuf::from_bytes(vec![0x01, p as u8, 0x01, v, 0x6d, 0x51]),
+                })
+                .collect();
+            tx
+        })
+        .collect();
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        bitcoin::BlockHash::from_byte_array(rec.hash),
+        rec.timestamp + 600,
+        tip_h + 1,
+        ScriptBuf::from_bytes(vec![0x51]),
+        parents.clone(),
+    );
+    rbitcoin_query::accept_and_connect_block(
+        &q,
+        &params,
+        Height(tip_h + 1),
+        &block,
+        Milestone::NONE,
+    )
+    .unwrap();
+    let mut spends: Vec<(Transaction, Option<ScriptBuf>)> = parents
+        .iter()
+        .flat_map(|parent| {
+            let txid = parent.compute_txid();
+            parent.output.iter().enumerate().map(move |(v, o)| {
+                let prev = OutPoint {
+                    txid,
+                    vout: v as u32,
+                };
+                (spend_vout(prev, 1_000), Some(o.script_pubkey.clone()))
+            })
+        })
+        .collect();
+    let past_end = OutPoint {
+        txid: parents[0].compute_txid(),
+        vout: u32::from(outs[0]),
+    };
+    spends.push((spend_vout(past_end, 1_000), None));
+    let mp = tmp();
+    {
+        let mut pool = rbitcoin_mempool::Mempool::open_or_create(&mp).unwrap();
+        for (tx, _) in &spends {
+            let (tid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
+            pool.append_live_tx(tx, &tid, &wtxid, 1_000, 400, 0, 1_700_000_000, &[])
+                .unwrap();
+        }
+        pool.flush().unwrap();
+    }
+    let _ = q.store().txs.sample_reset_body_decodes();
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    assert_eq!(
+        q.store().txs.sample_reset_body_decodes(),
+        parents.len() as u64,
+        "one body read per parent"
+    );
+    for (tx, spent) in &spends {
+        assert!(hub.try_contains(&tx.compute_txid()));
+        let Some(spent) = spent else { continue };
+        let rows: Vec<[u8; 32]> = hub
+            .scripthash_mempool(&script_hash(spent.as_bytes()))
+            .iter()
+            .map(|r| r.txid)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![tx.compute_txid().to_byte_array()],
+            "{} indexed under the script it spends",
+            tx.input[0].previous_output
+        );
+    }
+    drop(hub);
+    drop(q);
+    let _ = std::fs::remove_dir_all(&mp);
+    let _ = std::fs::remove_dir_all(&store);
+}
+
 #[test]
 fn open_recomputes_unknown_sigops_and_drops_unresolvable() {
     let (_store, q, cbs) = pad_cbs(12);

@@ -2558,7 +2558,10 @@ impl MempoolHub {
     /// prevout with no row (unknown txid, or a vout past the outputs) or
     /// whose script no scripthash view lists
     /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none. Any
-    /// other read error is returned.
+    /// other read error is returned. Each parent's spent outputs come from
+    /// one body read of that parent: a read decodes the parent's packed
+    /// outputs, so a read per vout would cost the parent's output count once
+    /// per pool input that spends it.
     ///
     /// After a power loss `tx.head` can miss a connected create that
     /// `txid.body` still holds. A txid the head lookup misses is read from
@@ -2602,12 +2605,12 @@ impl MempoolHub {
             let Some(vouts) = by_txid.get(&tid) else {
                 continue;
             };
-            for &vout in vouts {
-                let rec = match self.query.tx_output_at_fk(fk, vout) {
-                    Ok(rec) => rec,
-                    Err(rbitcoin_store::StoreError::NotFound) => continue,
-                    Err(e) => return Err(e),
-                };
+            let recs = match self.query.tx_outputs_at_fk(fk, vouts) {
+                Ok(recs) => recs,
+                Err(rbitcoin_store::StoreError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            for (vout, rec) in recs {
                 if rbitcoin_query::scripthash::electrs_skips_script(&rec.script) {
                     continue;
                 }
