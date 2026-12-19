@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 13455,
-  "old_index": 16405,
-  "old_name": "crates/rbitcoin-store/src/bulk_io.rs:75:5: replace io_uring_enabled -> bool with true",
+  "new_skip": 13655,
+  "old_index": 16497,
+  "old_name": "crates/rbitcoin-store/src/chain.rs:47:9: replace ConfirmedTable::create -> Result<Self, StoreError> with Ok(Default::default())",
   "new_cap_used": true,
-  "run_id": "50236150324",
-  "new_len": 18752,
-  "new_remaining": 5297,
-  "old_len": 23231,
-  "old_remaining": 22490,
-  "completed_new": 0,
-  "completed_old": 741
+  "run_id": "50450623397",
+  "new_len": 18734,
+  "new_remaining": 5079,
+  "old_len": 23212,
+  "old_remaining": 23101,
+  "completed_new": 200,
+  "completed_old": 111
 }
