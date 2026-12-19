@@ -6,9 +6,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COV="$ROOT/scripts/coverage.sh"
+CI="$ROOT/.github/workflows/ci.yml"
 PASS=0
 FAIL=0
 source "$ROOT/scripts/contract-assert.sh"
+
+job_block() {
+  awk -v key="  $1:" '$0 == key { p = 1; next } p && /^  [a-z]/ { exit } p' "$CI"
+}
 
 
 IGNORE="$(sed -n "s/^IGNORE='\\(.*\\)'/\\1/p" "$COV")"
@@ -72,8 +77,10 @@ assert_ok "dead-peer is not skipped" \
   bash -c '! grep -q "skip ibd_skips_dead_peer" "$1"' _ "$COV"
 assert_ok "llvm-cov test has no --skip" \
   bash -c '! grep -E "llvm-cov test" -A12 "$1" | grep -q -- "--skip"' _ "$COV"
-assert_ok "llvm-cov excludes rbitcoin-bench" \
-  bash -c 'grep -E "llvm-cov test" -A12 "$1" | grep -q -- "--exclude rbitcoin-bench"' _ "$COV"
+assert_ok "llvm-cov excludes rbitcoin-bench in the default workspace run" \
+  grep -q -- '--workspace --exclude rbitcoin-bench' "$COV"
+assert_ok "shards keep the full workspace in the lcov report" \
+  bash -c 'grep -q -- "--exclude-from-test" "$1" && grep -q "cargo metadata --no-deps" "$1"' _ "$COV"
 assert_ok "llvm-cov test is GNU-timeout wrapped" \
   grep -q 'timeout --kill-after=30s' "$COV"
 assert_ok "llvm-cov test does not pass --report-time (stable rustc)" \
@@ -85,39 +92,96 @@ assert_ok "ci coverage step skips the HTML report" \
   bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq "COVERAGE_HTML: \"0\""' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "ci coverage job has a wall timeout" \
   bash -c 'awk "/^  coverage:/{p=1} p&&/timeout-minutes:/{print; exit}" "$1" | grep -q timeout-minutes' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "required test job runs the suite once" \
-  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^ +run: \\./scripts/coverage.sh$"' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "required test job enables the write probe on that run" \
-  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_TEST_FEATURES: rbitcoin-store/write-probe"' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "required test job does not run a second plain workspace suite" \
-  bash -c '! awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "cargo test --workspace"' _ "$ROOT/.github/workflows/ci.yml"
+shard_query="$(job_block test-query)"
+shard_net="$(job_block test-net)"
+agg_test="$(job_block test)"
+coverage_job="$(job_block coverage)"
+for shard in query net; do
+  eval "block=\$shard_$shard"
+  assert_ok "test-$shard shard runs the suite once" \
+    bash -c 'grep -Eq -- "^ +run: \\./scripts/coverage.sh$" <<<"$1"' _ "$block"
+  assert_ok "test-$shard shard enables the write probe on that run" \
+    bash -c 'grep -q -- "COVERAGE_TEST_FEATURES: rbitcoin-store/write-probe" <<<"$1"' _ "$block"
+  assert_ok "test-$shard shard does not run a second plain workspace suite" \
+    bash -c '! grep -Eq -- "cargo test --workspace" <<<"$1"' _ "$block"
+  assert_ok "test-$shard shard writes the lcov without the gates" \
+    bash -c 'grep -q -- "COVERAGE_SKIP_GATES: \"1\"" <<<"$1"' _ "$block"
+  assert_ok "test-$shard shard does not install cargo-crap" \
+    bash -c '! grep -q -- "cargo-crap" <<<"$1"' _ "$block"
+  assert_ok "test-$shard shard classifies the write probe" \
+    bash -c 'grep -q -- "scripts/write-probe-classify.py" <<<"$1"' _ "$block"
+done
+assert_ok "test shards cover every workspace crate except bench exactly once" \
+  python3 - "$CI" "$ROOT/Cargo.toml" <<'PY'
+import pathlib, re, sys
+ci = pathlib.Path(sys.argv[1]).read_text()
+cargo = pathlib.Path(sys.argv[2]).read_text()
+members = re.search(r"members = \[(.*?)\]", cargo, re.S).group(1)
+want = {m for m in re.findall(r'"crates/([^"/]+)"', members) if m != "rbitcoin-bench"}
+seen = []
+for job in ("test-query", "test-net"):
+    block = re.search(rf"^  {job}:\n(.*?)(?=^  [a-z])", ci, re.M | re.S).group(1)
+    lines = block.splitlines()
+    values = []
+    for i, line in enumerate(lines):
+        if line.strip() == "COVERAGE_PACKAGES: >-":
+            indent = len(line) - len(line.lstrip())
+            j = i + 1
+            while j < len(lines) and len(lines[j]) - len(lines[j].lstrip()) > indent:
+                values.extend(lines[j].split())
+                j += 1
+            break
+    seen.append(values)
+got = seen[0] + seen[1]
+assert len(got) == len(set(got)), f"duplicate shard packages: {got}"
+assert set(got) == want, f"shard packages {sorted(set(got))} != {sorted(want)}"
+assert all(seen), "each test shard needs COVERAGE_PACKAGES"
+PY
+assert_ok "coverage.sh accepts COVERAGE_PACKAGES for a shard" \
+  grep -q 'COVERAGE_PACKAGES' "$COV"
+assert_ok "required test check waits for both shards" \
+  bash -c 'grep -Eq -- "^    needs: \\[test-query, test-net\\]$" <<<"$1"' _ "$agg_test"
+assert_ok "required test check runs even after a failing shard" \
+  bash -c 'grep -q "^    if: always()$" <<<"$1"' _ "$agg_test"
+assert_ok "required test check reads both shard results" \
+  bash -c 'grep -q "needs.test-query.result" <<<"$1" && grep -q "needs.test-net.result" <<<"$1"' _ "$agg_test"
 assert_ok "coverage job checks the lcov and does not re-run the suite" \
-  bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_SKIP_TESTS: \"1\""' _ "$ROOT/.github/workflows/ci.yml"
-# The floor and CRAP run once, in the coverage job. The test job writes
-# the lcov and stops, so a red test is a failing test and a red coverage
+  bash -c 'grep -q -- "COVERAGE_SKIP_TESTS: \"1\"" <<<"$1"' _ "$coverage_job"
+# The floor and CRAP run once, in the coverage job. The shards write one
+# lcov each and stop, so a red test is a failing test and a red coverage
 # is a coverage or CRAP miss.
-assert_ok "required test job writes the lcov without the gates" \
-  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_SKIP_GATES: \"1\""' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "required test job does not install cargo-crap" \
-  bash -c '! awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "cargo-crap"' _ "$ROOT/.github/workflows/ci.yml"
 assert_ok "coverage job runs the gates" \
-  bash -c '! awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "COVERAGE_SKIP_GATES"' _ "$ROOT/.github/workflows/ci.yml"
+  bash -c '! grep -q -- "COVERAGE_SKIP_GATES" <<<"$1"' _ "$coverage_job"
 assert_ok "COVERAGE_SKIP_GATES stops after the lcov, before the floor" \
   python3 -c 'import sys; s=open(sys.argv[1]).read(); a=s.index("if [[ \"${COVERAGE_SKIP_GATES:-0}\" == \"1\" ]]; then"); assert s.index("--lcov --output-path") < a < s.index("Line gate:")' "$COV"
 # The refusal is the script's first check, so this never reaches cargo.
 both="$(COVERAGE_SKIP_TESTS=1 COVERAGE_SKIP_GATES=1 bash "$COV" 2>&1 || true)"
 assert_ok "skipping both the suite and the gates is refused, not a pass" \
   grep -q "COVERAGE_SKIP_TESTS and COVERAGE_SKIP_GATES" <<<"$both"
-assert_ok "coverage job still waits for the suite lcov" \
-  bash -c 'awk "/^  coverage:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc, test\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+assert_ok "coverage job waits for qc and both suite shards" \
+  bash -c 'grep -Eq -- "^    needs: \\[qc, test-query, test-net\\]$" <<<"$1"' _ "$coverage_job"
+assert_ok "coverage job downloads both shard lcov artifacts" \
+  bash -c 'grep -q -- "pattern: coverage-lcov-\\*" <<<"$1"' _ "$coverage_job"
+assert_ok "test shards cache separately" \
+  bash -c 'test "$(grep -c "env-vars: LLVM_COV_TOOL COVERAGE_PACKAGES" <<<"$1")" -eq 2' \
+  _ "$(printf '%s\n%s\n' "$shard_query" "$shard_net")"
+assert_ok "coverage job merges shard lcovs before the gate step" \
+  python3 - "$CI" <<'PY'
+import pathlib, sys
+s = pathlib.Path(sys.argv[1]).read_text()
+block = s.split("  coverage:\n", 1)[1].split("\n  coverage-badge:", 1)[0]
+merge = block.index("python3 scripts/merge-lcov.py")
+gate = block.index("./scripts/coverage.sh")
+assert merge < gate, "merge-lcov must run before coverage.sh"
+assert "coverage/shards/coverage-lcov-query/lcov.info" in block
+assert "coverage/shards/coverage-lcov-net/lcov.info" in block
+PY
 assert_ok "pread-release waits for qc only" \
-  bash -c 'awk "/^  pread-release:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+  bash -c 'awk "/^  pread-release:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$CI"
 assert_ok "toolchains waits for qc only" \
-  bash -c 'awk "/^  toolchains:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
+  bash -c 'awk "/^  toolchains:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$CI"
 assert_ok "nixos-module-eval waits for qc only" \
-  bash -c 'awk "/^  nixos-module-eval:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$ROOT/.github/workflows/ci.yml"
-assert_ok "required test job classifies the write probe" \
-  bash -c 'awk "/^  test:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -q -- "scripts/write-probe-classify.py"' _ "$ROOT/.github/workflows/ci.yml"
+  bash -c 'awk "/^  nixos-module-eval:/{p=1;next} p&&/^  [a-z]/{exit} p" "$1" | grep -Eq -- "^    needs: \\[qc\\]$"' _ "$CI"
 assert_ok "ci still pins the bench scripthash" \
   grep -q 'cargo test -p rbitcoin-bench --lib hot_corpus_includes_p2a' "$ROOT/.github/workflows/ci.yml"
 assert_ok "pread-release job runs the skip-flushes switch test" \

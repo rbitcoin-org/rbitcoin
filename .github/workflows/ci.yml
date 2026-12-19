@@ -20,7 +20,7 @@ env:
   # strips incremental artifacts before persist; it also sets this so rustc
   # does not write throwaway dep-graphs.
   CARGO_INCREMENTAL: "0"
-  # The one cargo-llvm-cov pin. The test job's rust-cache key reads it, so a
+  # The one cargo-llvm-cov pin. The test shards' rust-cache key reads it, so a
   # version change rebuilds and saves the dependency cache instead of
   # restoring one built by the old version (scripts/workflow-cache-save.test.sh).
   # Not CARGO_*: rust-cache hashes those into every job's key.
@@ -31,11 +31,12 @@ env:
 # rustup auto-installs that toolchain and its components on first cargo.
 #
 # `qc` is one Ubuntu runner: fmt, ast-grep, unwrap-ratchet, hex-ratchet, page-write ratchet, write-probe classifier, src-test-modules, doc-attach, unused-pub, deny, scripts, clippy.
-# test, windows, macos, and macos-test each have their own runner.
-# coverage waits for qc and test. pread-release, toolchains, and
-# nixos-module-eval wait for qc only. They read no suite artifact.
-# Balance: qc stays shorter than test, so it never holds that wait. The
-# release-profile check and rustdoc run in pread-release, and the fuzz-run
+# test-query, test-net, windows, macos, and macos-test each have their own runner.
+# The required `test` check aggregates test-query and test-net.
+# coverage waits for qc and both test shards, then merges their lcov files.
+# pread-release, toolchains, and nixos-module-eval wait for qc only. They read no suite artifact.
+# Balance: qc stays shorter than a test shard, so it never holds that wait.
+# The release-profile check and rustdoc run in pread-release, and the fuzz-run
 # dry-run contract plus the forward clippy/doc/doctest in toolchains:
 # both finish well before coverage, the longest job after the wait. Move a
 # step out of qc before adding a runner.
@@ -164,6 +165,8 @@ jobs:
         run: ./scripts/tmpfs-test-runner.test.sh
       - name: test-times self-test
         run: ./scripts/test-times.test.sh
+      - name: merge lcov self-test
+        run: ./scripts/merge-lcov.test.sh
       - name: macos ramdisk self-test
         run: ./scripts/macos-test-ramdisk.test.sh
       - name: overlay-functional runner self-test
@@ -184,7 +187,12 @@ jobs:
       - name: bench scripthash pin
         run: cargo test -p rbitcoin-bench --lib hot_corpus_includes_p2a -- --quiet
 
-  test:
+  # Two package shards on separate Ubuntu runners. The package sets split the
+  # measured binary walls in half; scripts/coverage.test.sh checks that their
+  # union is every workspace member except rbitcoin-bench. Each shard writes
+  # its own lcov and test-times artifacts. The required `test` job aggregates
+  # both results, and coverage merges the two lcov files before the gates.
+  test-query:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -197,6 +205,8 @@ jobs:
       RBTC_TEST_TMPFS_REQUIRED: "1"
       # The mount is this job's alone; 1024 free would sit on its edge.
       RBTC_TEST_TMPFS_MIN_MB: "512"
+      COVERAGE_PACKAGES: >-
+        rbitcoin-query rbitcoin-test rbitcoin-ibd rbitcoin-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -207,9 +217,9 @@ jobs:
         with:
           path: third_party/bitcoin
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
-      # The suite runs once, instrumented, so target/cov is the only tree
-      # this job builds. The key is the one the coverage job used when it
-      # re-ran the tests. The cargo-llvm-cov version decides how
+      # The suite runs once per shard, instrumented, so target/cov is the only
+      # tree this job builds. The key is the one the coverage job used when
+      # it re-ran the tests. The cargo-llvm-cov version decides how
       # dependencies build, so it is part of the key. With shared-key set,
       # rust-cache ignores `key`; env-vars hashes the variable instead.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -217,7 +227,7 @@ jobs:
           # Only master saves; other refs restore master's cache.
           save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: ci-coverage
-          env-vars: LLVM_COV_TOOL
+          env-vars: LLVM_COV_TOOL COVERAGE_PACKAGES
           workspaces: ". -> target/cov"
       - name: capped test tmpfs
         run: |
@@ -239,12 +249,12 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: ${{ env.LLVM_COV_TOOL }}
-      # One workspace run. coverage.sh writes lcov and stops before the
-      # gates, and the write probe classifies that same run. The coverage
-      # job runs the 92% floor and CRAP on that lcov; it does not run the
-      # suite. A red test is a failing test, a red coverage is a miss.
-      # The runner also times every test (RBTC_TEST_TIMES_DIR, TESTING.md).
-      - name: workspace suite
+      # One shard run. coverage.sh writes lcov and stops before the gates, and
+      # the write probe classifies that same run. The coverage job merges the
+      # shard lcovs and runs the 92% floor and CRAP; it does not run the suite.
+      # A red test is a failing test, a red coverage is a miss. The runner also
+      # times every test (RBTC_TEST_TIMES_DIR, TESTING.md).
+      - name: shard suite
         timeout-minutes: 15
         env:
           RBTC_TEST_TIMES_DIR: ${{ runner.temp }}/test-times
@@ -266,16 +276,105 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: test-times
+          name: test-times-query
           path: test-times.tsv
           if-no-files-found: ignore
           retention-days: 90
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-lcov
+          name: coverage-lcov-query
           path: coverage/lcov.info
           if-no-files-found: error
           retention-days: 5
+
+  test-net:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: target/cov
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/scripts/tmpfs-test-runner.sh
+      RBTC_TEST_TMPFS: /mnt/rbtc-test-tmpfs
+      RBTC_TEST_TMPFS_REQUIRED: "1"
+      RBTC_TEST_TMPFS_MIN_MB: "512"
+      COVERAGE_PACKAGES: >-
+        rbitcoin-net rbitcoin-rpc rbitcoin-esplora rbitcoin-node
+        rbitcoin-electrum rbitcoin-sv2 rbitcoin-mempool rbitcoin-consensus
+        rbitcoin-cli rbitcoin-primitives rbitcoin-log
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/bitcoin
+          key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+          shared-key: ci-coverage
+          env-vars: LLVM_COV_TOOL COVERAGE_PACKAGES
+          workspaces: ". -> target/cov"
+      - name: capped test tmpfs
+        run: |
+          sudo mkdir -p "$RBTC_TEST_TMPFS"
+          sudo mount -t tmpfs -o size=1G,mode=1777 tmpfs "$RBTC_TEST_TMPFS"
+      - name: runner headroom
+        run: |
+          df -h /dev/shm "$RBTC_TEST_TMPFS" && free -m
+          lscpu | grep -E '^(Model name|CPU\(s\)):' || true
+      - name: rustup llvm-tools-preview
+        run: |
+          rustup toolchain install --no-self-update
+          rustup component add llvm-tools-preview
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: ${{ env.LLVM_COV_TOOL }}
+      - name: shard suite
+        timeout-minutes: 15
+        env:
+          RBTC_TEST_TIMES_DIR: ${{ runner.temp }}/test-times
+          WRITE_PROBE_OUT: ${{ runner.temp }}/write-probe.log
+          COVERAGE_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          COVERAGE_HTML: "0"
+          COVERAGE_SKIP_GATES: "1"
+          COVERAGE_TEST_FEATURES: rbitcoin-store/write-probe
+        run: ./scripts/coverage.sh
+      - name: write probe
+        run: python3 scripts/write-probe-classify.py "${{ runner.temp }}/write-probe.log"
+      - name: test times
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/test-times.py summarize "${{ runner.temp }}/test-times"
+          --tsv test-times.tsv --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-times-net
+          path: test-times.tsv
+          if-no-files-found: ignore
+          retention-days: 90
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-lcov-net
+          path: coverage/lcov.info
+          if-no-files-found: error
+          retention-days: 5
+
+  # Required check name `test`. Both shard results are checked explicitly.
+  test:
+    name: test
+    needs: [test-query, test-net]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: require every test shard
+        env:
+          QUERY: ${{ needs.test-query.result }}
+          NET: ${{ needs.test-net.result }}
+        run: |
+          test "$QUERY" = success
+          test "$NET" = success
 
   # Windows IOCP store + mmap fuse + query confirm + --smoke. Required. Not a CRT-static snapshot.
   windows:
@@ -327,7 +426,7 @@ jobs:
   # drive (F_FULLFSYNC), and with flushes on the suites time out.
   # --features skip-flushes turns flushes off in the suites that support it
   # (TESTING.md). The macos job above still uses real flushes. It starts with
-  # the other jobs rather than after qc and test, so it ends near coverage.
+  # the other jobs rather than after qc and the test shards, so it ends near coverage.
   # This check is not required until the ruleset names macos-test.
   macos-test:
     name: macos-test
@@ -340,7 +439,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Same sparse Core pin as the test job.
+      # Same sparse Core pin as the test shards.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: third_party/bitcoin
@@ -399,9 +498,9 @@ jobs:
       - name: Evaluate NixOS module
         run: timeout 5m nix build .#checks.x86_64-linux.nixos-module-eval --no-link
 
-  # Linux libc pread. Store and query own bulk IO. The `test` job does
+  # Linux libc pread. Store and query own bulk IO. The test shards do
   # not set `RBITCOIN_IO`. This job reads no suite artifact, so a finished
-  # `qc` is the wait. coverage still waits for the lcov from `test`.
+  # `qc` is the wait. coverage still waits for the lcovs from the test shards.
   pread-release:
     name: pread-release
     runs-on: ubuntu-latest
@@ -424,8 +523,8 @@ jobs:
       - name: cargo test store and query
         run: cargo test -p rbitcoin-store -p rbitcoin-query
       # The suites behind --features skip-flushes (TESTING.md): the switch
-      # builds and its before-main hook turns flushes off. The `test` job's
-      # suite still flushes. This job finishes well before coverage, so the
+      # builds and its before-main hook turns flushes off. The test shards'
+      # suites still flush. This job finishes well before coverage, so the
       # extra build stays off the path coverage waits on. RBITCOIN_IO is
       # unset so the flush the switch test counts goes through io_uring.
       - name: skip-flushes switch
@@ -436,8 +535,8 @@ jobs:
           -p rbitcoin-esplora -p rbitcoin-sv2 -p rbitcoin-node
           --features skip-flushes --test suite
           -- --quiet flushes_skipped_matches_the_skip_flushes_feature
-      # Moved from qc, which must stay shorter than test. This job has the same
-      # stable toolchain and ends well before coverage.
+      # Moved from qc, which must stay shorter than a test shard. This job has
+      # the same stable toolchain and ends well before coverage.
       # Both shapes TESTING.md names: workspace, and the product set that
       # nix/rbitcoin.nix and release.yml build (consensus without `corpus`).
       - name: cargo check --release
@@ -495,12 +594,13 @@ jobs:
         run: cargo test --workspace --doc
 
   # Line-coverage 92% floor + CRAP --fail-above 30 (allowlist in .cargo-crap.toml).
-  # The test job already ran the suite and wrote lcov. This job is the one
-  # place the gates run on that file. Required. A red test does not start it.
+  # The test shards already ran the suite and wrote one lcov each. This job
+  # merges them and is the one place the gates run. Required. A red test does
+  # not start it.
   coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [qc, test]
+    needs: [qc, test-query, test-net]
     env:
       # coverage.sh also forces target/cov; set here so rust-cache keys match.
       CARGO_TARGET_DIR: target/cov
@@ -510,18 +610,23 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # Same pin cache as the test job. coverage.sh calls init-submodule.sh.
+      # Same pin cache as the test shards. coverage.sh calls init-submodule.sh.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: third_party/bitcoin
           key: bitcoin-src-${{ runner.os }}-${{ hashFiles('scripts/core-functional/init-submodule.sh') }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: coverage-lcov
-          path: coverage
+          pattern: coverage-lcov-*
+          path: coverage/shards
+      - name: merge shard lcov
+        run: >-
+          python3 scripts/merge-lcov.py --out coverage/lcov.info
+          coverage/shards/coverage-lcov-query/lcov.info
+          coverage/shards/coverage-lcov-net/lcov.info
       # Prebuilt binary — do not `cargo install` (compiles llvm-cov from crates.io).
       # The gate script still checks that cargo-llvm-cov exists. It does not
-      # run the suite: COVERAGE_SKIP_TESTS reads the lcov from the test job.
+      # run the suite: COVERAGE_SKIP_TESTS reads the merged lcov.
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: ${{ env.LLVM_COV_TOOL }},cargo-crap@0.4.3

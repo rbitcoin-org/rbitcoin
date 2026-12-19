@@ -727,67 +727,28 @@ fn commit_filters_through(q: &Query, end: u32) {
     }
 }
 
-fn spend_outputs(
-    create_fk: Fk,
-    coinbase_txid: [u8; 32],
-    vout0: u32,
-    n: u32,
-) -> Vec<rbitcoin_query::TxApply> {
-    (0..n)
-        .map(|i| {
-            let vout = vout0 + i;
-            let mut txid = [0u8; 32];
-            txid[0..4].copy_from_slice(&vout.to_le_bytes());
-            txid[31] = 0x5e;
-            tx_apply(
-                txid,
-                vec![rbitcoin_store::InputRecord {
-                    prev_txid: coinbase_txid,
-                    parent: rbitcoin_store::InputParent::Prevout { create_fk, vout },
-                    sequence: u32::MAX,
-                    script_sig: vec![],
-                    witness: vec![],
-                }],
-                vec![rbitcoin_store::OutputRecord::unspent(1, vec![0x00])],
-            )
-        })
-        .collect()
-}
-
-/// The height cap is not the only stop. Five blocks of 10_000 spends fill
-/// [`WINDOW_TXS`], so the next height stays out of the window.
+/// The height cap is not the only stop. Five blocks of 10_000 transactions
+/// fill [`WINDOW_TXS`], so the next height stays out of the window. `plan_window`
+/// reads only `confirmed` and the `header_txs` range, so write those rows
+/// directly instead of materializing 50_000 creates.
 #[test]
 fn plan_window_stops_when_the_tx_count_fills() {
-    use rbitcoin_query::testutil::FixtureChain;
-    let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-wb-txcap");
-    let mut coinbase_txid = [0u8; 32];
-    coinbase_txid[31] = 0xcb;
-    let outputs = (0..50_001)
-        .map(|_| rbitcoin_store::OutputRecord::unspent(1, vec![0x51]))
-        .collect();
-    let header = header_rec(0, Fk::NULL, None);
-    let fund = tx_apply(
-        coinbase_txid,
-        vec![rbitcoin_store::InputRecord::coinbase(
-            u32::MAX,
-            vec![0x01],
-            vec![],
-        )],
-        outputs,
-    );
-    let prev_fk = q.connect_block(Height(0), &header, &[fund]).unwrap();
-    let mut prev_hash = header.hash;
-    let mut prev_fk = prev_fk;
-    let create_fk = q.block_tx_fks(Height(0)).unwrap()[0];
-    let mut vout = 0u32;
-    for h in 1..=6 {
-        let n = if h < 6 { 10_000 } else { 1 };
-        let txs = spend_outputs(create_fk, coinbase_txid, vout, n);
-        vout += n;
-        let header = header_rec(h, prev_fk, Some(prev_hash));
-        prev_fk = q.connect_block(Height(h), &header, &txs).unwrap();
-        prev_hash = header.hash;
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let mut prev = Fk::NULL;
+    let mut prev_hash = None;
+    for h in 0..=6u32 {
+        let header = header_rec(h, prev, prev_hash);
+        let fk = q.ensure_header(&header).unwrap();
+        let n = if (1..=5).contains(&h) { 10_000 } else { 1 };
+        let first = Fk(1 + u64::from(h) * 10_001);
+        q.store()
+            .header_txs
+            .put_range(&write, fk, first, n)
+            .unwrap();
+        q.store().confirmed.set(&write, Height(h), fk).unwrap();
+        prev = fk;
+        prev_hash = Some(header.hash);
     }
     assert_eq!(plan_window(&q, 0, 6).unwrap(), 5);
 }

@@ -11,8 +11,9 @@ summarize LOGDIR --tsv OUT [--summary MD] [--top N]
 
 diff --base TSV... --head TSV... [--top N]
     Compare two sets of runs by each test's median. Prints crate totals,
-    the largest moves, and tests only one side has. Get a run's TSV with
-    `gh run download <run-id> -n test-times`.
+    the largest moves, and tests only one side has. Get a run's TSVs with
+    `gh run download <run-id> -n test-times-query -n test-times-net`
+    (the two CI test shards; each unpacks into its own subdirectory).
 
 Times are wall per test while the binary runs four tests at a time, so
 they move with the runner and its CPU model. Compare medians of several
