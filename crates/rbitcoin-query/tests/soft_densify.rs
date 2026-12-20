@@ -62,6 +62,13 @@ fn assign_stop_clamps_to_confirm_window_and_fetched() {
         49,
         "fetched below path_lo is an empty band, not the window"
     );
+    // One below the path is also empty. `h >= path_lo` replaced with `true`
+    // returns that fetched height (10), not path_lo - 1.
+    assert_eq!(
+        soft_densify_band_hi(50, 1000, over, Some(5.0), stop, Some(10)),
+        49,
+        "fetched far below path_lo is empty, not that height"
+    );
     assert_eq!(
         soft_densify_band_hi(50, 1000, over, Some(5.0), stop, Some(50)),
         50,

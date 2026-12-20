@@ -27,6 +27,15 @@ pub struct BlockCache {
     pub body_loads: AtomicU64,
 }
 
+/// One staged body. `gen` changes each time the hash is staged anew, so a
+/// release from an earlier staging cannot take an owner from this one.
+#[derive(Debug)]
+struct Staged {
+    block: Block,
+    owners: usize,
+    gen: u64,
+}
+
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct Inner {
@@ -37,7 +46,9 @@ pub struct Inner {
     /// connect, not at genesis.
     base: u32,
     /// Unconnected bodies a compact announce may serve. Not best-chain.
-    servable: HashMap<BlockHash, Block>,
+    servable: HashMap<BlockHash, Staged>,
+    /// Last staging generation handed out.
+    servable_gen: u64,
 }
 
 impl Default for BlockCache {
@@ -135,18 +146,67 @@ impl BlockCache {
     }
 
     /// Park a body so `getblocktxn` can serve it before connect. Best-chain
-    /// lookup does not see this map.
-    pub fn stage_servable(&self, block: Block) {
+    /// lookup does not see this map. Each call adds one owner to the staging
+    /// generation it returns. The cache lock is a std lock, so this does not
+    /// run on a Tokio worker.
+    pub fn stage_servable(&self, block: Block) -> u64 {
+        crate::reactor::assert_not_reactor("stage_servable");
         let hash = block.block_hash();
-        self.inner.write().unwrap().servable.insert(hash, block);
+        let mut g = self.inner.write().unwrap();
+        if let Some(s) = g.servable.get_mut(&hash) {
+            s.block = block;
+            s.owners += 1;
+            return s.gen;
+        }
+        g.servable_gen += 1;
+        let gen = g.servable_gen;
+        g.servable.insert(
+            hash,
+            Staged {
+                block,
+                owners: 1,
+                gen,
+            },
+        );
+        gen
     }
 
     pub fn servable(&self, hash: &BlockHash) -> Option<Block> {
-        self.inner.read().unwrap().servable.get(hash).cloned()
+        self.inner
+            .read()
+            .unwrap()
+            .servable
+            .get(hash)
+            .map(|s| s.block.clone())
     }
 
+    /// Drop the staged body for every owner.
     pub fn drop_servable(&self, hash: &BlockHash) {
         self.inner.write().unwrap().servable.remove(hash);
+    }
+
+    /// Drop staging `gen` for every owner. A later staging of the hash stays.
+    pub fn drop_staging(&self, hash: &BlockHash, gen: u64) {
+        let mut g = self.inner.write().unwrap();
+        if g.servable.get(hash).is_some_and(|s| s.gen == gen) {
+            g.servable.remove(hash);
+        }
+    }
+
+    /// One owner of staging `gen` is done. The body goes with the last
+    /// owner. A release for a staging already dropped does nothing.
+    pub fn release_servable(&self, hash: &BlockHash, gen: u64) {
+        let mut g = self.inner.write().unwrap();
+        let last = match g.servable.get_mut(hash) {
+            Some(s) if s.gen == gen => {
+                s.owners -= 1;
+                s.owners == 0
+            }
+            _ => false,
+        };
+        if last {
+            g.servable.remove(hash);
+        }
     }
 
     /// Record `block` as the best-chain block at `height`.

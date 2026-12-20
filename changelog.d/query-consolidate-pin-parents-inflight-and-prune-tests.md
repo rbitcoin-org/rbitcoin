@@ -1,0 +1,1 @@
+- Consolidate repetitive micro-tests in `rbitcoin-query` (`in_flight`, `batch_parents`, `confirm_run::bq_resolve`, `query_pin_journey`, and `query_prune_journey`) into focused journey and contract tests without dropping coverage or mutant kills.

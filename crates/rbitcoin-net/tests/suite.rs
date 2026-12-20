@@ -24,6 +24,7 @@ static ENABLE_LANE_TEST_GATE: extern "C" fn() = {
 mod asmap;
 mod ban;
 mod cache;
+mod catch_up_lease;
 mod chain;
 mod codec;
 mod compact;
@@ -40,6 +41,7 @@ mod inv_bucket;
 mod listen;
 mod log_burst;
 mod mempool_removed;
+mod mempool_sync;
 mod most_work;
 mod msg_decode;
 mod net_permissions;
@@ -94,7 +96,7 @@ impl Admit for rbitcoin_net::MempoolHub {
             &self.utxo_provider(),
             origin,
             rbitcoin_net::tx_relay::AcceptPath::Relay,
-            &[],
+            0,
         )
     }
 }

@@ -1,7 +1,7 @@
-use rbitcoin_primitives::Fk;
+use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::delta_loc::*;
 use rbitcoin_store::error::StoreError;
-use rbitcoin_store::file::FILE_HEADER_LEN;
+use rbitcoin_store::file::{leading_header_bytes, FILE_HEADER_LEN};
 use rbitcoin_store::testutil::TempDir;
 
 #[test]
@@ -421,4 +421,57 @@ fn delta_loc_stage_rejects_a_start_gap() {
     let a = FILE_HEADER_LEN as u64;
     let err = loc.append(&[a, a + 16], &[8, 8]).unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+}
+
+fn header_at_schema_22(logical: u64) -> Vec<u8> {
+    let mut header = leading_header_bytes(TableKind::DeltaLoc, logical).to_vec();
+    header[4..6].copy_from_slice(&22u16.to_le_bytes());
+    header
+}
+
+fn v22_ovf_row(fk: u64) -> [u8; 12] {
+    let mut row = [0u8; 12];
+    row[..8].copy_from_slice(&fk.to_le_bytes());
+    row[8..10].copy_from_slice(&1u16.to_le_bytes());
+    row[10..12].copy_from_slice(&1u16.to_le_bytes());
+    row
+}
+
+/// A missing overflow row names the table the locator was opened for.
+#[test]
+fn delta_loc_pin_missing_names_the_stem() {
+    let dir = TempDir::labeled("delta-missing-stem").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let fat = 65536 * IDX_STRIDE;
+    loc.append(&[FILE_HEADER_LEN as u64], &[fat]).unwrap();
+    loc.ovf_rows.write().unwrap().clear();
+    let err = loc.range_batch(&[Fk(1)]).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(m) if m.contains("seqsigwit.loc")),
+        "create names the seqsigwit overflow: {err:?}"
+    );
+    drop(loc);
+    std::fs::remove_file(dir.path().join("seqsigwit.loc.ovf")).unwrap();
+    let loc = DeltaLoc::open(dir.path(), "seqsigwit").unwrap();
+    let err = loc.range_batch(&[Fk(1)]).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(m) if m.contains("seqsigwit.loc")),
+        "open names the seqsigwit overflow: {err:?}"
+    );
+}
+
+/// Schema 22 rows must ascend. A later smaller create id is refused.
+#[test]
+fn delta_loc_pin_descending_v22_rows_are_refused() {
+    let dir = TempDir::labeled("delta-mig-order").unwrap();
+    let path = dir.path().join("create.loc.ovf");
+    let mut bytes = header_at_schema_22(FILE_HEADER_LEN as u64 + 24);
+    bytes.extend_from_slice(&v22_ovf_row(2));
+    bytes.extend_from_slice(&v22_ovf_row(1));
+    std::fs::write(&path, &bytes).unwrap();
+    let err = migrate_create_ovf_v22_if_needed(&path).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(m) if m.contains("ovf order")),
+        "{err:?}"
+    );
 }

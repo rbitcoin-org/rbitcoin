@@ -1,0 +1,1 @@
+- Consolidated fast unit and setup-heavy micro-tests across `rbitcoin-ibd`'s `confirm`, `confirm_reject_tests`, and `header_walk` suites (`581 -> 490` tests, `-1,591` net test LOC) while keeping all slower tests standalone and lowering consolidated test time.

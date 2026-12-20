@@ -29,6 +29,8 @@ pub struct LoadAheadState {
     pub disconnect_gen_seen: u64,
     /// Blocks kept below the drain+fence snapshot around a 1 GiB accounted heap.
     pub retain: InflightRetain,
+    /// Shared retain window published by load for subsequent lookup waves.
+    pub retain_extra: Arc<AtomicU32>,
     /// Where load publishes the in-flight pins for the perf line.
     pub pins: &'static rbitcoin_query::process_mem_stats::PinMeter,
 }
@@ -43,6 +45,7 @@ impl LoadAheadState {
             last_loaded: None,
             disconnect_gen_seen: 0,
             retain: InflightRetain::default(),
+            retain_extra: Arc::new(AtomicU32::new(0)),
             pins: &rbitcoin_query::process_mem_stats::PINS,
         }
     }
@@ -64,12 +67,17 @@ impl LoadAheadState {
             .note(est, self.in_flight.map_bytes_past_estimate());
     }
 
-    /// Drop packs below the lookup wave's drain+fence snapshot, after that
-    /// batch's in-flight read. [`InflightRetain`] may keep a band under it.
+    /// Drop packs below `min(floor, hi - extra)` after that batch's in-flight
+    /// read, and publish the stepped [`InflightRetain`] window for subsequent
+    /// lookup waves. `hi` is the wave's raw `drain_and_fence_hi` snapshot;
+    /// `floor` is the wave's monotone `UndrainedCreates` prune floor so a
+    /// retain shrink never drops heights that queued waves still expect in
+    /// `in_flight`.
     #[doc(hidden)]
     pub fn drop_inflight_below(
         &mut self,
         hi: Option<u32>,
+        floor: Option<u32>,
         hub: &ChainHub,
         queues: &ConfirmQueueDepths,
     ) {
@@ -84,8 +92,13 @@ impl LoadAheadState {
             .in_flight
             .has_tagged_below(inflight_prune_height(hi, self.retain.extra()));
         let extra = self.retain.observe(accounted, inflight_bytes, would_drop);
-        self.in_flight
-            .prune_below_height(inflight_prune_height(hi, extra));
+        self.retain_extra.store(extra, Ordering::Release);
+        let desired = inflight_prune_height(hi, extra);
+        let prune_at = match (desired, floor) {
+            (Some(d), Some(f)) => Some(d.min(f)),
+            (d, _) => d,
+        };
+        self.in_flight.prune_below_height(prune_at);
         self.publish_pins();
     }
 
@@ -1567,19 +1580,21 @@ impl InflightRetain {
     }
 }
 
-/// Drain+fence snapshot lowered by `extra` blocks. `None` still keeps every pack.
-pub fn inflight_prune_height(drain_hi: Option<u32>, extra: u32) -> Option<u32> {
-    drain_hi.map(|h| h.saturating_sub(extra))
-}
+pub use rbitcoin_query::inflight_prune_height;
 
 /// One load-sized run produced by lookup (decoded wire + pres, height-ordered).
 pub struct LoadBatch {
     pub items: Vec<(u32, [u8; 32], rbitcoin_query::ResolvedWire)>,
     pub parent_ids: Option<rbitcoin_query::BatchParentIds>,
-    /// Drain+fence height snapshotted before this lookup wave's TipOnly.
-    /// `Some` only on the last sent batch of the wave; load drops in-flight
-    /// layers with `max_height` below this after the in-flight read.
+    /// Raw `drain_and_fence_hi` snapshotted before this lookup wave's TipOnly.
+    /// `Some` only on the last sent batch of the wave; load steps
+    /// [`InflightRetain`] against this height and prunes below
+    /// `min(drop_inflight_floor, drop_inflight_below - extra)`.
     pub drop_inflight_below: Option<u32>,
+    /// Monotone prune floor for this wave (`drain_and_fence_hi` lowered by the
+    /// published retain window). `Some` only on the last sent batch of the
+    /// wave; load never prunes above this height for this wave.
+    pub drop_inflight_floor: Option<u32>,
     /// [`ConfirmFeed::epoch`] when lookup built this batch.
     pub epoch: u64,
     /// [`rbitcoin_query::Query::lookup_taken_gen`] when lookup selected the
@@ -1651,13 +1666,14 @@ pub fn split_wave_into_load_batches_kind(
     out
 }
 
-/// Chunk a lookup wave into loadq batches; mark the last sent with `drop_below`.
+/// Chunk a lookup wave into loadq batches; mark the last sent with `drop_below` and `drop_floor`.
 pub fn load_batches_from_wave(
     items: &[(u32, [u8; 32], rbitcoin_query::ResolvedWire)],
     parts: &[usize],
     remaining: usize,
     wave_ids: &rbitcoin_query::BatchParentIds,
     drop_below: Option<u32>,
+    drop_floor: Option<u32>,
 ) -> Vec<LoadBatch> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1674,6 +1690,7 @@ pub fn load_batches_from_wave(
             items: chunk.to_vec(),
             parent_ids: Some(wave_ids.clone()),
             drop_inflight_below: None,
+            drop_inflight_floor: None,
             epoch: 0,
             gen: 0,
         });
@@ -1681,6 +1698,7 @@ pub fn load_batches_from_wave(
     }
     if let Some(last) = out.last_mut() {
         last.drop_inflight_below = drop_below;
+        last.drop_inflight_floor = drop_floor;
     }
     out
 }
@@ -2962,6 +2980,8 @@ pub fn spawn_confirm_engine(
     let loop_stats_load = Arc::clone(&loop_stats);
     let queues_load = Arc::clone(&queues);
     let load_ahead_reset_load = Arc::clone(&load_ahead_reset);
+    let retain_extra = Arc::new(AtomicU32::new(0));
+    let retain_extra_load = Arc::clone(&retain_extra);
     let load_join = std::thread::Builder::new()
         .name("ibd-confirm-load".into())
         .spawn(
@@ -2971,6 +2991,7 @@ pub fn spawn_confirm_engine(
                 "ibd: confirm load on dedicated OS thread (claim resolve-complete → stamp+pin)"
             );
             let mut lookup_ahead = LoadAheadState::new(&hub_load);
+            lookup_ahead.retain_extra = retain_extra_load;
             let mut stamped_gen: Option<u32> = None;
             let stats = hub_load.query.confirm_stats_arc();
             loop {
@@ -2997,6 +3018,7 @@ pub fn spawn_confirm_engine(
                 };
                 confirm_thr_stats::add_load_pack(&stats, t_recv.elapsed());
                 let drop_below = lb.drop_inflight_below;
+                let drop_floor = lb.drop_inflight_floor;
                 let n = lb.items.len();
                 let wire: usize = lb
                     .items
@@ -3068,7 +3090,12 @@ pub fn spawn_confirm_engine(
                 if batch.is_empty() {
                     if drop_below.is_some() {
                         let t_prune = Instant::now();
-                        lookup_ahead.drop_inflight_below(drop_below, &hub_load, &queues_load);
+                        lookup_ahead.drop_inflight_below(
+                            drop_below,
+                            drop_floor,
+                            &hub_load,
+                            &queues_load,
+                        );
                         confirm_thr_stats::add_load_prune(&stats, t_prune.elapsed());
                     }
                     continue;
@@ -3235,7 +3262,12 @@ pub fn spawn_confirm_engine(
                 }
                 if drop_below.is_some() {
                     let t_prune = Instant::now();
-                    lookup_ahead.drop_inflight_below(drop_below, &hub_load, &queues_load);
+                    lookup_ahead.drop_inflight_below(
+                        drop_below,
+                        drop_floor,
+                        &hub_load,
+                        &queues_load,
+                    );
                     confirm_thr_stats::add_load_prune(&stats, t_prune.elapsed());
                 }
                 let pipe = lookup_ahead.pipeline_for(
@@ -3502,6 +3534,7 @@ pub fn spawn_confirm_engine(
                 let mut did = false;
                 if !wave_h.is_empty() {
                     let t_wave = Instant::now();
+                    undrained.set_retain_extra(retain_extra.load(Ordering::Acquire));
                     let wave = lookup_bulk_wave(
                         &hub.query,
                         &hub.params,
@@ -3569,6 +3602,15 @@ pub fn spawn_confirm_engine(
                                 }
                             };
                             confirm_thr_stats::add_lookup_other(&stats, t_kind.elapsed());
+                            if kinds.iter().any(|&has_body| has_body) {
+                                let archived: Vec<u32> = wave
+                                    .items
+                                    .iter()
+                                    .zip(kinds.iter())
+                                    .filter_map(|(&(h, _, _), &has_body)| has_body.then_some(h))
+                                    .collect();
+                                undrained.forget_heights(&archived);
+                            }
                             let parts = split_wave_into_load_batches_kind(
                                 &counts,
                                 &kinds,
@@ -3581,6 +3623,7 @@ pub fn spawn_confirm_engine(
                                 remaining,
                                 &wave.parent_ids,
                                 wave.drain_fence_hi,
+                                wave.prune_floor,
                             );
                             for batch in &mut batches {
                                 batch.epoch = claim_epoch;

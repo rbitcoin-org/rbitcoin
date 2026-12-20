@@ -195,9 +195,28 @@ pub fn finish_join<T>(joined: Result<T, tokio::task::JoinError>, cancel: &'stati
 pub fn spawn_with_store_budget<T: Send + 'static>(
     fut: impl Future<Output = T> + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let budget = API_STORE_BUDGET.try_with(|(b, s)| (Arc::clone(b), *s)).ok();
-    let turn = API_HEAVY_TURN.try_with(Arc::clone).ok();
-    tokio::spawn(async move {
+    tokio::spawn(ArmedReads::capture().arm(fut))
+}
+
+/// This task's store budget and heavy turn, taken along to a future that
+/// runs elsewhere: a spawned task, or a thread with a runtime of its own.
+/// A task without them captures nothing, so its reads stay unbudgeted.
+pub(crate) struct ArmedReads {
+    budget: Option<(Arc<ApiReadBudget>, ApiSurface)>,
+    turn: Option<Arc<Semaphore>>,
+}
+
+impl ArmedReads {
+    pub(crate) fn capture() -> Self {
+        Self {
+            budget: API_STORE_BUDGET.try_with(|(b, s)| (Arc::clone(b), *s)).ok(),
+            turn: API_HEAVY_TURN.try_with(Arc::clone).ok(),
+        }
+    }
+
+    /// Run `fut` with the captured budget and turn armed.
+    pub(crate) async fn arm<T>(self, fut: impl Future<Output = T>) -> T {
+        let Self { budget, turn } = self;
         let fut = async move {
             match turn {
                 Some(turn) => with_heavy_turn(turn, fut).await,
@@ -208,7 +227,7 @@ pub fn spawn_with_store_budget<T: Send + 'static>(
             Some((budget, surface)) => with_store_budget(budget, surface, fut).await,
             None => fut.await,
         }
-    })
+    }
 }
 
 /// Run `f` on the blocking pool, one store permit from `permit` per run.

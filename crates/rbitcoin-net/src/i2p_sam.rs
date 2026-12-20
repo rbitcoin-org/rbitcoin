@@ -175,6 +175,12 @@ impl I2pSam {
         Self::connect_session(sam_addr, None, retry).await
     }
 
+    pub(crate) async fn connect_transient(sam_addr: SocketAddr) -> Result<Self, NetError> {
+        let (sam, _) =
+            Self::create_session(sam_addr, None, SAM_RETRY, SamMode::P2pTransient).await?;
+        Ok(sam)
+    }
+
     pub async fn connect_persistent(
         sam_addr: SocketAddr,
         dest_path: &Path,

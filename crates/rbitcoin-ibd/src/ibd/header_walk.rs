@@ -47,43 +47,6 @@ pub const UNPROVEN_LEAD_BLOCKS: u32 = 65_536;
 /// [`UNPROVEN_LEAD_BLOCKS`].
 pub const UNPROVEN_LEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
-#[cfg(debug_assertions)]
-thread_local! {
-    static WALK_UNIX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    static ANCHOR_SCAN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Count, from zero, the ordered hashes [`unproved_anchor`] reads on this
-/// thread. A debug node never arms it, so nothing counts until this call.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn anchor_scan_arm() {
-    ANCHOR_SCAN.with(|slot| slot.set(Some(0)));
-}
-
-/// Ordered hashes read since [`anchor_scan_arm`], then disarm. `None` when
-/// unarmed.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn anchor_scan_take() -> Option<u64> {
-    ANCHOR_SCAN.with(std::cell::Cell::take)
-}
-
-/// Fix the walk clock for a test. `None` uses the system clock.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn set_walk_unix_for_test(unix: Option<u64>) {
-    WALK_UNIX.with(|slot| slot.set(unix));
-}
-
-fn walk_now(hub: &ChainHub) -> u64 {
-    #[cfg(debug_assertions)]
-    if let Some(fixed) = WALK_UNIX.with(|slot| slot.get()) {
-        return fixed;
-    }
-    hub.clock.now_secs()
-}
-
 /// Difficulty state after a header, so a fork or rewind can retarget without
 /// the abandoned tip's period.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,10 +131,6 @@ pub struct HeaderWalk {
     pub last_adopt_height: Option<u32>,
     /// Stored header hashes from this peer that are not on the download path.
     pub off_path: std::collections::HashMap<usize, HashSet<BlockHash>>,
-    /// The caught-up line has already been logged. The status thread keeps
-    /// its own latch; this one exists so header-walk tests can see it.
-    #[cfg(debug_assertions)]
-    pub announced_done: bool,
     /// Peers retired from the walk after a reply made no useful progress.
     /// A block inv or a redial clears the bit. Not written to `header.adopt`.
     pub walk_quiet: HashSet<usize>,
@@ -543,7 +502,7 @@ fn refuse_walk_clock(st: &mut IbdWorkState) {
 /// behind the starting median time to start the walk.
 fn arm_walk_bounds(st: &mut IbdWorkState, hub: &ChainHub) -> bool {
     let mtp = starting_mtp(&st.header_walk.tip);
-    let now = walk_now(hub);
+    let now = hub.clock.now_secs();
     if u64::from(mtp) > now.saturating_add(WALK_CLOCK_SKEW) {
         return false;
     }
@@ -614,34 +573,6 @@ pub fn header_status_view(st: &IbdWorkState, hub: &ChainHub) -> HeaderStatusView
         walk,
         quiet,
         horizon: peer_horizon(st),
-    }
-}
-
-/// Debug stand-in for the status thread's header line. The thread keeps
-/// `saw_quiet` and emits the caught-up line itself.
-// Debug status line only. `announced_done` is not a session result.
-#[cfg(debug_assertions)]
-pub fn log_status(st: &mut IbdWorkState, hub: &ChainHub, horizon: u32) {
-    if !st.header_walk.origin {
-        return;
-    }
-    let looking = wants_lookahead(st);
-    if st.header_walk.announced_done && !looking {
-        return;
-    }
-    st.header_walk.announced_done = false;
-    let height = st.header_walk.tip_height();
-    let pct = super::progress::ibd_pct(height, horizon.max(height));
-    let stored = path_top(st, hub).map(|(_, h)| h).unwrap_or(0);
-    let queue = st.ordered.len();
-    let work = if st.header_walk.proven { "ok" } else { "below" };
-    let phase = if looking { "walk" } else { "write" };
-    rbitcoin_log::info!(
-        "ibd: headers height={height} ({pct}%) horizon={horizon} stored={stored} queue={queue} work={work} phase={phase}"
-    );
-    if st.header_walk.proven && !wants_lookahead(st) {
-        st.header_walk.announced_done = true;
-        rbitcoin_log::info!("ibd: headers done height={height} horizon={horizon}");
     }
 }
 
@@ -2587,11 +2518,10 @@ pub fn unproved_anchor(st: &IbdWorkState, hub: &ChainHub) -> Option<(BlockHash, 
 /// Whether some ordered hash sits at or above `height`. Walks from the back,
 /// where the highest headers usually are, and stops at the first one.
 fn ordered_reaches(st: &IbdWorkState, height: u32) -> bool {
-    st.ordered.iter().rev().any(|hash| {
-        #[cfg(debug_assertions)]
-        ANCHOR_SCAN.with(|slot| slot.set(slot.get().map(|n| n.saturating_add(1))));
-        st.hash_height.get(hash).is_some_and(|ht| *ht >= height)
-    })
+    st.ordered
+        .iter()
+        .rev()
+        .any(|hash| st.hash_height.get(hash).is_some_and(|ht| *ht >= height))
 }
 
 /// The confirmed tip when it sits under the queue front and above `anchor`.
@@ -4603,8 +4533,6 @@ pub fn parse_adopt(bytes: &[u8]) -> Option<HeaderWalk> {
         proven: false,
         last_adopt_height: None,
         off_path: std::collections::HashMap::new(),
-        #[cfg(debug_assertions)]
-        announced_done: false,
         walk_quiet: HashSet::new(),
         header_timeout_peers: HashSet::new(),
         reserved: None,

@@ -58,9 +58,9 @@ pub fn parse_btc_to_sat(s: &str) -> Result<u64, &'static str> {
         whole_s.parse().map_err(|_| "invalid")?
     };
     let mut frac = frac_s.to_string();
-    if frac.len() > 8 {
-        frac.truncate(8);
-    }
+    // One digit at a time. An empty pop ends the walk, so a short fraction
+    // cannot spin, and `>=` drops the eighth digit.
+    while frac.len() > 8 && frac.pop().is_some() {}
     while frac.len() < 8 {
         frac.push('0');
     }
@@ -198,8 +198,11 @@ impl ListenOpts {
         rbitcoin_net::Dialer::with_proxies(self.proxy, self.onion, self.proxy_randomize)
     }
 
-    pub fn isolated_dialer(&self) -> rbitcoin_net::Dialer {
-        rbitcoin_net::Dialer::with_proxies(self.proxy, self.onion, true)
+    pub fn isolated_proxies(&self) -> rbitcoin_net::NetProxies {
+        rbitcoin_net::NetProxies {
+            dialer: rbitcoin_net::Dialer::with_proxies(self.proxy, self.onion, true),
+            i2p_sam: None,
+        }
     }
 
     pub fn p2p_bind_addr(&self, network: Network) -> Option<SocketAddr> {
@@ -524,9 +527,20 @@ pub struct NodeConfig {
     pub electrum_max_sp_subs: usize,
     /// Electrum read idle window (`--electrum-idle-timeout`, 1 to 86400 s).
     pub electrum_idle_timeout: Duration,
+    /// Max Electrum connections one source address (IPv4 `/32`, IPv6 `/64`)
+    /// may hold (0 = off). Default
+    /// [`rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE`].
+    pub electrum_max_conn_per_source: usize,
     /// Max Esplora requests in flight across the whole listener (>= 1).
     /// Default [`rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS`].
     pub esplora_max_inflight: usize,
+    /// Max Esplora connections one source address (IPv4 `/32`, IPv6 `/64`)
+    /// may hold (0 = off). Default
+    /// [`rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE`].
+    pub esplora_max_conn_per_source: usize,
+    /// Reverse-proxy addresses exempt from the wallet listeners' per-source
+    /// cap (repeatable `--wallet-trusted-proxy`).
+    pub wallet_trusted_proxies: Vec<IpAddr>,
     /// Esplora response writes must average this many bytes per second after
     /// the request-timeout grace (>= 1). Default
     /// [`rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE`].
@@ -589,7 +603,7 @@ pub struct NodeConfig {
     pub asmap: Option<PathBuf>,
     /// `--ua-comment` fragments (BIP14 parens in subversion).
     pub uacomments: Vec<String>,
-    /// `--test-activation-height=name@height` (regtest).
+    /// `--test-activation-height=name@height` (every network but mainnet).
     pub test_activation_heights: Vec<(String, u32)>,
     /// `--version-bits-params=deployment:start:end[:min_activation_height]`
     /// (Core `-vbparams`).
@@ -632,6 +646,14 @@ pub struct NodeConfig {
     pub block_min_tx_fee_btc: Option<String>,
     /// BIP152 extra compact-block prefill (default **on**; `--prefill-compact=0` disables).
     pub prefill_compact: bool,
+    /// Send BIP35 `mempool` once to each `--connect` or `--trust-peer` peer
+    /// that relays transactions, after tx relay turns on
+    /// (`--peer-mempool-sync`, default off). The peer needs Core's
+    /// `whitelist=mempool@<addr>` for this node.
+    pub peer_mempool_sync: bool,
+    /// The peers' Core `-maxmempool` in MB (`--peer-mempool-max-mb`, default
+    /// 300). Bounds the entries of a `mempool` reply one session keeps.
+    pub peer_mempool_max_mb: u64,
     /// `--check-blocks` window. `None` = store default (6). `<= 0` means the whole chain.
     pub check_blocks: Option<i64>,
     /// How often a down `--connect` / `addnode` target is tried again.
@@ -711,7 +733,10 @@ impl Default for NodeConfig {
             electrum_idle_timeout: Duration::from_secs(
                 rbitcoin_electrum::DEFAULT_ELECTRUM_IDLE_TIMEOUT_SECS,
             ),
+            electrum_max_conn_per_source: rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
             esplora_max_inflight: rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS,
+            esplora_max_conn_per_source: rbitcoin_electrum::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+            wallet_trusted_proxies: Vec::new(),
             esplora_min_drain_rate: rbitcoin_esplora::DEFAULT_MIN_DRAIN_RATE,
             store_read_budget: None,
             esplora_block_template: false,
@@ -758,6 +783,8 @@ impl Default for NodeConfig {
             block_version: None,
             block_min_tx_fee_btc: None,
             prefill_compact: true,
+            peer_mempool_sync: false,
+            peer_mempool_max_mb: rbitcoin_net::mempool_sync::CORE_DEFAULT_MAX_MEMPOOL_MB,
             check_blocks: None,
             connect_redial: rbitcoin_net::REDIAL_INTERVAL,
             stale_tip: Duration::from_secs(600),
@@ -1064,6 +1091,14 @@ impl NodeConfig {
             }
         }
         Ok(())
+    }
+
+    /// `--peer-mempool-sync` asks only `--connect` peers (`--trust-peer` is
+    /// sealed into `--connect`), so without one it asks nobody.
+    pub fn peer_mempool_sync_asks_nobody(&self) -> bool {
+        self.peer_mempool_sync
+            && self.listen.connect.is_empty()
+            && self.listen.connect_dns.is_empty()
     }
 
     /// True when `--trust-peer` named the sole dial target.
@@ -1807,6 +1842,18 @@ impl NodeConfig {
                     })?;
                 self.electrum_idle_timeout = Duration::from_secs(secs);
             }
+            "electrum_max_conn_per_source" => {
+                self.electrum_max_conn_per_source = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf electrum_max_conn_per_source: {e}"))
+                })?;
+            }
+            "wallet_trusted_proxy" | "wallet_trusted_proxies" => {
+                let ip: IpAddr = val
+                    .trim()
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf wallet_trusted_proxy: {e}")))?;
+                self.wallet_trusted_proxies.push(ip);
+            }
             "store_read_budget" => {
                 let n: i64 = val
                     .parse()
@@ -1831,6 +1878,11 @@ impl NodeConfig {
                     )));
                 }
                 self.esplora_max_inflight = n;
+            }
+            "esplora_max_conn_per_source" => {
+                self.esplora_max_conn_per_source = val.parse().map_err(|e| {
+                    NodeError::Config(format!("conf esplora_max_conn_per_source: {e}"))
+                })?;
             }
             "esplora_min_drain_rate" => {
                 let n: u64 = val
@@ -2030,14 +2082,9 @@ impl NodeConfig {
             "net_permission_bind" => {
                 if !val.is_empty() {
                     let g = rbitcoin_net::parse_whitebind(val).map_err(NodeError::Init)?;
-                    let mut listening = false;
-                    if self.listen.p2p == P2pListen::Socket(g.addr) {
-                        listening = true;
-                    } else if self.listen.p2p_extra.contains(&g.addr) {
-                        listening = true;
-                    } else if self.listen.onion_bind == Some(g.addr) {
-                        listening = true;
-                    }
+                    let listening = self.listen.p2p == P2pListen::Socket(g.addr)
+                        || self.listen.p2p_extra.contains(&g.addr)
+                        || self.listen.onion_bind == Some(g.addr);
                     if !listening {
                         if g.flags.has(rbitcoin_net::NetPermissionFlags::V1) {
                             self.listen.p2p_extra.push(g.addr);
@@ -2056,6 +2103,18 @@ impl NodeConfig {
             }
             "blocks_only" => self.mempool.blocksonly = conf_bool("blocks_only", val)?,
             "prefill_compact" => self.prefill_compact = conf_bool("prefill_compact", val)?,
+            "peer_mempool_sync" => self.peer_mempool_sync = conf_bool("peer_mempool_sync", val)?,
+            "peer_mempool_max_mb" => {
+                let mb: u64 = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf peer_mempool_max_mb: {e}")))?;
+                if mb == 0 {
+                    return Err(NodeError::Config(
+                        "conf peer_mempool_max_mb: must be at least 1".into(),
+                    ));
+                }
+                self.peer_mempool_max_mb = mb;
+            }
             "min_relay_tx_fee" => {
                 if val.is_empty() {
                     return Err(NodeError::Config(

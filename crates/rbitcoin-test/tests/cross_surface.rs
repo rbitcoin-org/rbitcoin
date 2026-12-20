@@ -4255,6 +4255,7 @@ async fn ibd_native_i2p_reports_controls_and_recovers_on_the_same_connection() {
             true,
             "/native-i2p-ibd-test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
         .expect("the IBD SAM socket completes BIP324 and VERSION/VERACK");
@@ -5317,6 +5318,7 @@ async fn onion_listener_separates_source_ip_grants() {
             false,
             "/onion-bind-test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::CountersHandle::detached(),
         );
         connections.push(
             tokio::time::timeout(Duration::from_secs(5), handshake)

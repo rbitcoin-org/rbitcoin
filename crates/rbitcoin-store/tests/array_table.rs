@@ -50,10 +50,12 @@ fn get_racing_truncate_does_not_panic() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A disk-only append publishes the named slots, and a zero gap publishes
-/// zeros in the holes, before a reader can see the new length.
+/// Disk-only tables publish appends and zero gaps before raising length, and
+/// return absent slots after truncate without reading disk.
 #[test]
-fn fd_only_append_publishes_values_and_zero_gap() {
+fn fd_only_append_zero_gap_and_truncate_absence() {
+    let write = rbitcoin_store::ClassCWrite::for_test();
+
     let dir = tmp_path();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -64,22 +66,42 @@ fn fd_only_append_publishes_values_and_zero_gap() {
     let t =
         with_class_c_inram_max_bytes(0, || ArrayTable::open(&path, TableKind::ArrayLink).unwrap());
     assert_eq!(t.l2_resident_bytes(), 0, "disk-only table");
-    let write = rbitcoin_store::ClassCWrite::for_test();
     t.set(&write, 0, 7).unwrap();
     assert_eq!(t.get_sample(0).unwrap(), (7, 1));
     t.set_zero_gap(&write, 3, 9).unwrap();
-    assert_eq!(t.get_sample(0).unwrap(), (7, 4));
-    assert_eq!(t.get_sample(1).unwrap(), (0, 4));
-    assert_eq!(t.get_sample(2).unwrap(), (0, 4));
-    assert_eq!(t.get_sample(3).unwrap(), (9, 4));
+    assert_eq!(
+        (
+            t.get_sample(0).unwrap(),
+            t.get_sample(1).unwrap(),
+            t.get_sample(2).unwrap(),
+            t.get_sample(3).unwrap(),
+        ),
+        ((7, 4), (0, 4), (0, 4), (9, 4))
+    );
     drop(t);
     let _ = std::fs::remove_dir_all(&dir);
+
+    let dir2 = tmp_path();
+    let _ = std::fs::remove_dir_all(&dir2);
+    std::fs::create_dir_all(&dir2).unwrap();
+    let path2 = dir2.join("slots.body");
+    let file = rbitcoin_store::file::TableFile::create(&path2, TableKind::ArrayLink).unwrap();
+    file.write_at(ArrayTable::offset(0), &[0u8; 16]).unwrap();
+    drop(file);
+    let t = with_class_c_inram_max_bytes(0, || {
+        ArrayTable::open(&path2, TableKind::ArrayLink).unwrap()
+    });
+    assert_eq!(t.l2_resident_bytes(), 0, "disk-only table");
+    t.set(&write, 1, 22).unwrap();
+    t.truncate(&write, 1).unwrap();
+    assert_eq!(t.get_sample(1).unwrap(), (0, 1));
+    drop(t);
+    let _ = std::fs::remove_dir_all(&dir2);
 }
 
-/// `RBITCOIN_CLASS_C_INRAM_MAX_MB` is not a cap. Nothing else reads it, so
-/// this write is only the pin that the env path stayed gone.
+/// `RBITCOIN_CLASS_C_INRAM_MAX_MB` is ignored and thread-local caps stay isolated.
 #[test]
-fn class_c_cap_env_does_not_change_the_default() {
+fn class_c_inram_cap_env_ignored_and_thread_local() {
     let prev = std::env::var_os("RBITCOIN_CLASS_C_INRAM_MAX_MB");
     std::env::set_var("RBITCOIN_CLASS_C_INRAM_MAX_MB", "0");
     let seen = class_c_inram_max_bytes();
@@ -89,34 +111,9 @@ fn class_c_cap_env_does_not_change_the_default() {
     }
     assert_eq!(seen, DEFAULT_CLASS_C_INRAM_MAX_BYTES);
     assert_eq!(DEFAULT_CLASS_C_INRAM_MAX_BYTES, 268_435_456);
-}
 
-/// Neighborhood of `truncate` equal-length vs grow, and `flush_async` persist.
-#[test]
-fn truncate_equal_len_and_flush_async_reopen() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("array-trunc").unwrap();
-    let path = dir.path.join("table");
-    let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
-    t.set(&write, 0, 9).unwrap();
-    assert_eq!(t.len(), 1);
-    t.truncate(&write, 1).unwrap();
-    assert_eq!(t.get(0).unwrap(), 9);
-    assert!(t.truncate(&write, 2).is_err());
-    t.flush_async().unwrap();
-    drop(t);
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.get(0).unwrap(), 9);
-    drop(t);
-}
-
-/// A cap installed on one thread must not change `class_c_inram_max_bytes`
-/// on another.
-#[test]
-fn class_c_cap_on_one_thread_leaves_the_other_at_default() {
-    use std::sync::mpsc;
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         with_class_c_inram_max_bytes(0, || {
             assert_eq!(class_c_inram_max_bytes(), 0);
@@ -131,26 +128,47 @@ fn class_c_cap_on_one_thread_leaves_the_other_at_default() {
     assert_eq!(seen, DEFAULT_CLASS_C_INRAM_MAX_BYTES);
 }
 
-/// A disk-only table returns an empty slot after truncate, without a read.
+/// Equal-length truncate vs grow, `flush_async` reopen, flushed-slot loading,
+/// and ragged-body rejection.
 #[test]
-fn fd_only_truncate_then_get_is_absent() {
-    let dir = tmp_path();
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("slots.body");
-    let file = rbitcoin_store::file::TableFile::create(&path, TableKind::ArrayLink).unwrap();
-    file.write_at(ArrayTable::offset(0), &[0u8; 16]).unwrap();
-    drop(file);
-    let t =
-        with_class_c_inram_max_bytes(0, || ArrayTable::open(&path, TableKind::ArrayLink).unwrap());
-    assert_eq!(t.l2_resident_bytes(), 0, "disk-only table");
-    t.set(&rbitcoin_store::ClassCWrite::for_test(), 1, 22)
-        .unwrap();
-    t.truncate(&rbitcoin_store::ClassCWrite::for_test(), 1)
-        .unwrap();
-    assert_eq!(t.get_sample(1).unwrap(), (0, 1));
+fn array_truncate_flush_async_reopen_and_ragged_body() {
+    let write = rbitcoin_store::ClassCWrite::for_test();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("array-trunc").unwrap();
+    let path = dir.path.join("table");
+    let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
+    t.set(&write, 0, 9).unwrap();
+    assert_eq!(t.len(), 1);
+    t.truncate(&write, 1).unwrap();
+    assert_eq!(t.get(0).unwrap(), 9);
+    assert!(t.truncate(&write, 2).is_err());
+    t.flush_async().unwrap();
     drop(t);
-    let _ = std::fs::remove_dir_all(&dir);
+    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
+    assert_eq!(t.get(0).unwrap(), 9);
+    drop(t);
+
+    let slots_path = dir.path.join("slots");
+    {
+        let t = ArrayTable::create(&slots_path, TableKind::Confirmed).unwrap();
+        t.set_many(&write, &[(0, 0x1111), (1, 0x2222_3333_4444_5555)])
+            .unwrap();
+        t.flush().unwrap();
+    }
+    let t = ArrayTable::open(&slots_path, TableKind::Confirmed).unwrap();
+    assert_eq!(
+        (t.len(), t.get(0).unwrap(), t.get(1).unwrap()),
+        (2, 0x1111, 0x2222_3333_4444_5555)
+    );
+    drop(t);
+
+    let ragged = dir.path.join("ragged");
+    let f = rbitcoin_store::file::TableFile::create(&ragged, TableKind::Confirmed).unwrap();
+    f.set_logical_len(FILE_HEADER_LEN as u64 + 1).unwrap();
+    drop(f);
+    assert!(matches!(
+        ArrayTable::open(&ragged, TableKind::Confirmed),
+        Err(StoreError::Corrupt("array table size"))
+    ));
 }
 
 /// A multi-slot store publishes one generation. Each `get` is the previous
@@ -452,197 +470,175 @@ fn array_set_get_grow_set_many_truncate_flush() {
 }
 
 #[test]
-fn write_behind_no_flush_reopen_keeps_old_image() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
-    {
-        let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-        t.set_many(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            &[(0, 10), (1, 20)],
-        )
-        .unwrap();
-        t.flush().unwrap();
-        t.set(&rbitcoin_store::ClassCWrite::for_test(), 0, 999)
-            .unwrap();
-        t.set(&rbitcoin_store::ClassCWrite::for_test(), 2, 30)
-            .unwrap();
-        assert_eq!(t.get(0).unwrap(), 999);
-        assert_eq!(t.len(), 3);
-    }
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.len(), 2, "len must stay at last flushed image");
-    assert_eq!(t.get(0).unwrap(), 10);
-    assert_eq!(t.get(1).unwrap(), 20);
-    assert_eq!(t.get(2).unwrap(), 0);
-    let _ = std::fs::remove_file(&path);
-}
+fn write_behind_flush_and_truncate_reopen_semantics() {
+    let write = rbitcoin_store::ClassCWrite::for_test();
 
-#[test]
-fn write_behind_flush_reopen_sees_new_image() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
+    // Unflushed writes stay in RAM only.
+    let p1 = tmp_path();
+    let _ = std::fs::remove_file(&p1);
     {
-        let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-        t.set_many(&rbitcoin_store::ClassCWrite::for_test(), &[(0, 1), (1, 2)])
-            .unwrap();
+        let t = ArrayTable::create(&p1, TableKind::Confirmed).unwrap();
+        t.set_many(&write, &[(0, 10), (1, 20)]).unwrap();
         t.flush().unwrap();
-        t.set_many(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            &[(0, 7), (1, 8), (2, 9)],
-        )
-        .unwrap();
+        t.set(&write, 0, 999).unwrap();
+        t.set(&write, 2, 30).unwrap();
+        assert_eq!((t.get(0).unwrap(), t.len()), (999, 3));
+    }
+    let t = ArrayTable::open(&p1, TableKind::Confirmed).unwrap();
+    assert_eq!(
+        (
+            t.len(),
+            t.get(0).unwrap(),
+            t.get(1).unwrap(),
+            t.get(2).unwrap()
+        ),
+        (2, 10, 20, 0)
+    );
+    drop(t);
+    let _ = std::fs::remove_file(&p1);
+
+    // Flushed updates survive reopen.
+    let p2 = tmp_path();
+    let _ = std::fs::remove_file(&p2);
+    {
+        let t = ArrayTable::create(&p2, TableKind::Confirmed).unwrap();
+        t.set_many(&write, &[(0, 1), (1, 2)]).unwrap();
+        t.flush().unwrap();
+        t.set_many(&write, &[(0, 7), (1, 8), (2, 9)]).unwrap();
         t.flush().unwrap();
     }
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.len(), 3);
-    assert_eq!(t.get(0).unwrap(), 7);
-    assert_eq!(t.get(1).unwrap(), 8);
-    assert_eq!(t.get(2).unwrap(), 9);
-    let _ = std::fs::remove_file(&path);
-}
+    let t = ArrayTable::open(&p2, TableKind::Confirmed).unwrap();
+    assert_eq!(
+        (
+            t.len(),
+            t.get(0).unwrap(),
+            t.get(1).unwrap(),
+            t.get(2).unwrap()
+        ),
+        (3, 7, 8, 9)
+    );
+    drop(t);
+    let _ = std::fs::remove_file(&p2);
 
-#[test]
-fn write_behind_truncate_flush_reopen() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
+    // Truncate persists only after flush.
+    let p3 = tmp_path();
+    let _ = std::fs::remove_file(&p3);
     {
-        let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-        t.set_many(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            &[(0, 1), (1, 2), (2, 3), (3, 4)],
-        )
-        .unwrap();
-        t.flush().unwrap();
-        t.truncate(&rbitcoin_store::ClassCWrite::for_test(), 2)
+        let t = ArrayTable::create(&p3, TableKind::Confirmed).unwrap();
+        t.set_many(&write, &[(0, 1), (1, 2), (2, 3), (3, 4)])
             .unwrap();
+        t.flush().unwrap();
+        t.truncate(&write, 2).unwrap();
         assert_eq!(t.len(), 2);
         drop(t);
-        let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
+        let t = ArrayTable::open(&p3, TableKind::Confirmed).unwrap();
         assert_eq!(t.len(), 4);
-        t.truncate(&rbitcoin_store::ClassCWrite::for_test(), 2)
-            .unwrap();
+        t.truncate(&write, 2).unwrap();
         t.flush().unwrap();
     }
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.len(), 2);
-    assert_eq!(t.get(0).unwrap(), 1);
-    assert_eq!(t.get(1).unwrap(), 2);
-    let _ = std::fs::remove_file(&path);
+    let t = ArrayTable::open(&p3, TableKind::Confirmed).unwrap();
+    assert_eq!((t.len(), t.get(0).unwrap(), t.get(1).unwrap()), (2, 1, 2));
+    drop(t);
+    let _ = std::fs::remove_file(&p3);
 }
 
-/// A store in the kept prefix, then a truncate below the last flushed
-/// length, must still be on disk after the flush. Shortening the file is
-/// not a substitute for that rewrite.
+/// Shrink flush persists a dirty kept slot, while a clean shrink shortens the
+/// file without rewriting kept slots.
 #[test]
-fn shrink_flush_persists_a_dirty_kept_slot() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
+fn shrink_flush_dirty_vs_clean_prefix() {
+    let write = rbitcoin_store::ClassCWrite::for_test();
+
+    let p1 = tmp_path();
+    let _ = std::fs::remove_file(&p1);
     {
-        let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-        t.set_many(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            &[(0, 1), (1, 2), (2, 3), (3, 4)],
-        )
-        .unwrap();
+        let t = ArrayTable::create(&p1, TableKind::Confirmed).unwrap();
+        t.set_many(&write, &[(0, 1), (1, 2), (2, 3), (3, 4)])
+            .unwrap();
         t.flush().unwrap();
-        t.set(&rbitcoin_store::ClassCWrite::for_test(), 1, 20)
-            .unwrap();
-        t.truncate(&rbitcoin_store::ClassCWrite::for_test(), 3)
-            .unwrap();
+        t.set(&write, 1, 20).unwrap();
+        t.truncate(&write, 3).unwrap();
         t.flush().unwrap();
     }
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.len(), 3);
-    assert_eq!(t.get(0).unwrap(), 1);
+    let t = ArrayTable::open(&p1, TableKind::Confirmed).unwrap();
     assert_eq!(
-        t.get(1).unwrap(),
-        20,
-        "dirty kept slot must survive the shrink"
+        (
+            t.len(),
+            t.get(0).unwrap(),
+            t.get(1).unwrap(),
+            t.get(2).unwrap(),
+            t.get(3).unwrap()
+        ),
+        (3, 1, 20, 3, 0)
     );
-    assert_eq!(t.get(2).unwrap(), 3);
-    assert_eq!(t.get(3).unwrap(), 0);
-    let _ = std::fs::remove_file(&path);
-}
+    drop(t);
+    let _ = std::fs::remove_file(&p1);
 
-/// A truncate that did not store into the kept prefix only shortens the file.
-#[test]
-fn clean_shrink_shortens_without_rewriting() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
-    let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-    t.set_many(
-        &rbitcoin_store::ClassCWrite::for_test(),
-        &[(0, 1), (1, 2), (2, 3), (3, 4)],
-    )
-    .unwrap();
+    let p2 = tmp_path();
+    let _ = std::fs::remove_file(&p2);
+    let t = ArrayTable::create(&p2, TableKind::Confirmed).unwrap();
+    t.set_many(&write, &[(0, 1), (1, 2), (2, 3), (3, 4)])
+        .unwrap();
     t.flush().unwrap();
     t.flush_chunk_max.store(0, Ordering::Relaxed);
-    t.truncate(&rbitcoin_store::ClassCWrite::for_test(), 2)
-        .unwrap();
+    t.truncate(&write, 2).unwrap();
     t.flush().unwrap();
-    assert_eq!(
-        t.flush_chunk_max.load(Ordering::Relaxed),
-        0,
-        "a clean prefix is not rewritten"
-    );
+    assert_eq!(t.flush_chunk_max.load(Ordering::Relaxed), 0);
     assert_eq!(t.file.logical_len(), FILE_HEADER_LEN as u64 + 2 * ELEM);
     drop(t);
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.len(), 2);
-    assert_eq!((t.get(0).unwrap(), t.get(1).unwrap()), (1, 2));
-    let _ = std::fs::remove_file(&path);
+    let t = ArrayTable::open(&p2, TableKind::Confirmed).unwrap();
+    assert_eq!((t.len(), t.get(0).unwrap(), t.get(1).unwrap()), (2, 1, 2));
+    drop(t);
+    let _ = std::fs::remove_file(&p2);
 }
 
-/// Tip extension is append-only: after first flush, only suffix is written.
 #[test]
-fn append_only_flush_extends_without_losing_prefix() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
+fn append_only_and_contiguous_flush_reopen() {
+    let write = rbitcoin_store::ClassCWrite::for_test();
+
+    let p1 = tmp_path();
+    let _ = std::fs::remove_file(&p1);
     {
-        let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-        t.set_many(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            &[(0, 100), (1, 101)],
-        )
-        .unwrap();
+        let t = ArrayTable::create(&p1, TableKind::Confirmed).unwrap();
+        t.set_many(&write, &[(0, 100), (1, 101)]).unwrap();
         t.flush().unwrap();
-        // Pure tip extension (unstored index 2, disk length 2).
-        t.set(&rbitcoin_store::ClassCWrite::for_test(), 2, 102)
-            .unwrap();
+        t.set(&write, 2, 102).unwrap();
         t.flush().unwrap();
     }
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.len(), 3);
-    assert_eq!(t.get(0).unwrap(), 100);
-    assert_eq!(t.get(1).unwrap(), 101);
-    assert_eq!(t.get(2).unwrap(), 102);
-    let _ = std::fs::remove_file(&path);
-}
+    let t = ArrayTable::open(&p1, TableKind::Confirmed).unwrap();
+    assert_eq!(
+        (
+            t.len(),
+            t.get(0).unwrap(),
+            t.get(1).unwrap(),
+            t.get(2).unwrap()
+        ),
+        (3, 100, 101, 102)
+    );
+    drop(t);
+    let _ = std::fs::remove_file(&p1);
 
-#[test]
-fn contiguous_image_flush_async() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
-    let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-    t.set_many(
-        &rbitcoin_store::ClassCWrite::for_test(),
-        &[(0, 0), (1, 11), (2, 0), (3, 33), (4, 0), (5, 55)],
-    )
-    .unwrap();
-    assert_eq!(t.len(), 6);
-    assert_eq!(t.get(1).unwrap(), 11);
-    assert_eq!(t.get(3).unwrap(), 33);
-    assert_eq!(t.get(5).unwrap(), 55);
+    let p2 = tmp_path();
+    let _ = std::fs::remove_file(&p2);
+    let t = ArrayTable::create(&p2, TableKind::Confirmed).unwrap();
+    t.set_many(&write, &[(0, 0), (1, 11), (2, 0), (3, 33), (4, 0), (5, 55)])
+        .unwrap();
+    assert_eq!(
+        (
+            t.len(),
+            t.get(1).unwrap(),
+            t.get(3).unwrap(),
+            t.get(5).unwrap()
+        ),
+        (6, 11, 33, 55)
+    );
     t.flush_async().unwrap();
     t.flush_dirty().unwrap();
     t.flush().unwrap();
-    t.truncate(&rbitcoin_store::ClassCWrite::for_test(), 0)
-        .unwrap();
+    t.truncate(&write, 0).unwrap();
     t.flush().unwrap();
     assert_eq!(t.len(), 0);
     drop(t);
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&p2);
 }
 
 /// A store from another thread while flush is in its write step is refused.
@@ -723,42 +719,6 @@ fn sparse_set_after_truncate_is_corrupt() {
     assert_eq!(t.get(5).unwrap(), 0);
     assert_eq!(t.get(6).unwrap(), 60);
     assert_eq!(t.get(0).unwrap(), 1);
-    let _ = std::fs::remove_file(&path);
-}
-
-/// Open copies each flushed 8-byte slot into the in-RAM image.
-#[test]
-fn array_open_reads_flushed_slots() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
-    {
-        let t = ArrayTable::create(&path, TableKind::Confirmed).unwrap();
-        t.set_many(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            &[(0, 0x1111), (1, 0x2222_3333_4444_5555)],
-        )
-        .unwrap();
-        t.flush().unwrap();
-    }
-    let t = ArrayTable::open(&path, TableKind::Confirmed).unwrap();
-    assert_eq!(t.len(), 2);
-    assert_eq!(t.get(0).unwrap(), 0x1111);
-    assert_eq!(t.get(1).unwrap(), 0x2222_3333_4444_5555);
-    let _ = std::fs::remove_file(&path);
-}
-
-/// A body that is not a multiple of 8 stays corrupt.
-#[test]
-fn array_open_rejects_a_ragged_body() {
-    let path = tmp_path();
-    let _ = std::fs::remove_file(&path);
-    let f = rbitcoin_store::file::TableFile::create(&path, TableKind::Confirmed).unwrap();
-    f.set_logical_len(FILE_HEADER_LEN as u64 + 1).unwrap();
-    drop(f);
-    assert!(matches!(
-        ArrayTable::open(&path, TableKind::Confirmed),
-        Err(StoreError::Corrupt("array table size"))
-    ));
     let _ = std::fs::remove_file(&path);
 }
 

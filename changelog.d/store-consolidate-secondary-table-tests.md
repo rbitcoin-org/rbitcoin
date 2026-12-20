@@ -1,0 +1,1 @@
+- Consolidate repetitive micro-tests across nine `rbitcoin-store` secondary table integration test modules (`txstat`, `fuse8_filter`, `input`, `array_table`, `hashhead`, `header_table`, `class_c_ahead`, `idx_body_pipeline`, and `integrity`) into cohesive multi-case journeys while preserving every assertion, conditional compilation gate, and OS smoke filter.

@@ -86,6 +86,15 @@ pub struct NetProxies {
     pub i2p_sam: Option<SocketAddr>,
 }
 
+impl From<Dialer> for NetProxies {
+    fn from(dialer: Dialer) -> Self {
+        Self {
+            dialer,
+            i2p_sam: None,
+        }
+    }
+}
+
 /// Connected stream with its logical source, distinct from a proxy TCP socket.
 #[derive(Debug)]
 pub struct PeerConnection {

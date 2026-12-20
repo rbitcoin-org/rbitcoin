@@ -6,7 +6,7 @@ use rbitcoin_net::ephemeral::*;
 use rbitcoin_net::msg_decode::decode_framed_offload;
 use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
 use rbitcoin_net::seeds::AddrMan;
-use rbitcoin_net::socks::Dialer;
+use rbitcoin_net::socks::{Dialer, NetProxies};
 use rbitcoin_net::tx_relay::MempoolHub;
 use rbitcoin_net::NetAddr;
 use std::net::SocketAddr;
@@ -164,8 +164,8 @@ fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
 
     let am = every_network_addrman(12);
     let socks = SocketAddr::from(([127, 0, 0, 1], 9050));
-    let proxy = Dialer::with_proxies(Some(socks), None, true);
-    let onion_only = Dialer::with_proxies(None, Some(socks), true);
+    let proxy = NetProxies::from(Dialer::with_proxies(Some(socks), None, true));
+    let onion_only = NetProxies::from(Dialer::with_proxies(None, Some(socks), true));
 
     let mut draw = seeded_draw(1275);
     let mut pairs = HashSet::new();
@@ -203,8 +203,13 @@ fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
     assert!(onions.len() >= 8, "onion picks repeat: {onions:?}");
 
     assert!(
-        isolated_broadcast_targets(&am, &Dialer::Direct, ISOLATED_BROADCAST_PEERS, &mut draw)
-            .is_empty(),
+        isolated_broadcast_targets(
+            &am,
+            &Dialer::Direct.into(),
+            ISOLATED_BROADCAST_PEERS,
+            &mut draw
+        )
+        .is_empty(),
         "a direct dialer reaches nothing privately"
     );
 
@@ -222,13 +227,227 @@ fn isolated_broadcast_targets_are_fresh_per_tx_and_private() {
     );
 }
 
+async fn sam_line(s: &mut TcpStream) -> Option<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if s.read(&mut byte).await.ok()? == 0 {
+            return None;
+        }
+        if byte[0] == b'\n' {
+            return Some(String::from_utf8_lossy(&line).into_owned());
+        }
+        line.push(byte[0]);
+    }
+}
+
+/// A SAM router whose every stream is the one peer. It logs each SESSION
+/// CREATE and STREAM CONNECT, logs `closed <line>` when a session's control
+/// socket ends, and reports the tx each stream carries on `got`. Each
+/// SESSION STATUS waits `create_delay`, as a tunnel build does.
+async fn sam_recipient(
+    sam: TcpListener,
+    create_delay: Duration,
+    log: tokio::sync::mpsc::UnboundedSender<String>,
+    got: tokio::sync::mpsc::UnboundedSender<bitcoin::Txid>,
+) {
+    loop {
+        let (mut s, from) = sam.accept().await.unwrap();
+        let log = log.clone();
+        let got = got.clone();
+        tokio::spawn(async move {
+            assert!(sam_line(&mut s).await.unwrap().starts_with("HELLO VERSION"));
+            s.write_all(b"HELLO REPLY RESULT=OK VERSION=3.1\n")
+                .await
+                .unwrap();
+            let line = sam_line(&mut s).await.unwrap();
+            log.send(line.clone()).unwrap();
+            if line.starts_with("SESSION CREATE") {
+                tokio::time::sleep(create_delay).await;
+                s.write_all(b"SESSION STATUS RESULT=OK DESTINATION=AAAA\n")
+                    .await
+                    .unwrap();
+                while sam_line(&mut s).await.is_some() {}
+                log.send(format!("closed {line}")).unwrap();
+                return;
+            }
+            assert!(line.starts_with("STREAM CONNECT"), "{line}");
+            s.write_all(b"STREAM STATUS RESULT=OK\n").await.unwrap();
+            let here = s.local_addr().unwrap();
+            let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake_timed(
+                Duration::from_secs(5),
+                s,
+                Magic::REGTEST,
+                here,
+                from,
+                0,
+                true,
+                "/rbitcoin:test/",
+                HandshakePolicy::plain(),
+                rbitcoin_net::CountersHandle::detached(),
+            )
+            .await
+            .unwrap();
+            let tx = receive_offered_tx(&mut reader, &mut writer).await;
+            got.send(tx.compute_txid()).unwrap();
+        });
+    }
+}
+
+fn sam_kv<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split_whitespace()
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("{key} missing in {line}"))
+}
+
+/// Core forces a new transient session for a private broadcast to an I2P
+/// peer, so the node's own I2P address is never the source. The session
+/// closes once the tx is handed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_i2p_send_opens_its_own_transient_session() {
+    let sam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sam = sam_l.local_addr().unwrap();
+    let (log_tx, mut log) = tokio::sync::mpsc::unbounded_channel();
+    let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    let router = tokio::spawn(sam_recipient(sam_l, Duration::ZERO, log_tx, got_tx));
+
+    let target = NetAddr::I2p {
+        dest: [5; 32],
+        port: 0,
+    };
+    let proxies = NetProxies {
+        dialer: Dialer::Direct,
+        i2p_sam: Some(sam),
+    };
+    let tx = dummy_tx();
+    send_tx_isolated_timed(
+        &proxies,
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
+        target,
+        Magic::REGTEST,
+        tx.clone(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.recv().await, Some(tx.compute_txid()));
+
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let line = tokio::time::timeout(Duration::from_secs(5), log.recv())
+            .await
+            .expect("SAM log")
+            .unwrap();
+        lines.push(line);
+    }
+    let [create, connect, closed] = &lines[..] else {
+        unreachable!()
+    };
+    assert!(create.starts_with("SESSION CREATE"), "{lines:?}");
+    assert_eq!(sam_kv(create, "DESTINATION"), "TRANSIENT");
+    assert_eq!(sam_kv(connect, "ID"), sam_kv(create, "ID"));
+    assert_eq!(sam_kv(connect, "DESTINATION"), target.host_str());
+    assert_eq!(*closed, format!("closed {create}"));
+    router.abort();
+}
+
+/// Tunnel build can hold SESSION STATUS past the handshake limit. Each SAM
+/// reply has its own limit, so a slow but healthy router still gets the tx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_i2p_send_waits_out_a_slow_session_create() {
+    let sam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sam = sam_l.local_addr().unwrap();
+    let (log_tx, _log) = tokio::sync::mpsc::unbounded_channel();
+    let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    let router = tokio::spawn(sam_recipient(
+        sam_l,
+        Duration::from_millis(600),
+        log_tx,
+        got_tx,
+    ));
+    let proxies = NetProxies {
+        dialer: Dialer::Direct,
+        i2p_sam: Some(sam),
+    };
+    let tx = dummy_tx();
+    send_tx_isolated_bounded(
+        &proxies,
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
+        NetAddr::I2p {
+            dest: [7; 32],
+            port: 0,
+        },
+        Magic::REGTEST,
+        tx.clone(),
+        Duration::from_millis(300),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("a session create under the SAM limit is not a timeout");
+    assert_eq!(got.recv().await, Some(tx.compute_txid()));
+    router.abort();
+}
+
+/// A SAM router that accepts and never answers ends the send at the SAM
+/// reply limit, at either step: the session HELLO or the stream connect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_i2p_send_gives_up_on_a_silent_sam() {
+    for answered in [0usize, 1] {
+        let sam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sam = sam_l.local_addr().unwrap();
+        let router = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut s, _) = sam_l.accept().await.unwrap();
+                if held.len() < answered {
+                    sam_line(&mut s).await.unwrap();
+                    s.write_all(b"HELLO REPLY RESULT=OK VERSION=3.1\n")
+                        .await
+                        .unwrap();
+                    sam_line(&mut s).await.unwrap();
+                    s.write_all(b"SESSION STATUS RESULT=OK DESTINATION=AAAA\n")
+                        .await
+                        .unwrap();
+                }
+                held.push(s);
+            }
+        });
+        let proxies = NetProxies {
+            dialer: Dialer::Direct,
+            i2p_sam: Some(sam),
+        };
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_tx_isolated_bounded(
+                &proxies,
+                &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
+                NetAddr::I2p {
+                    dest: [6; 32],
+                    port: 0,
+                },
+                Magic::REGTEST,
+                dummy_tx(),
+                Duration::from_secs(5),
+                Duration::from_millis(300),
+            ),
+        )
+        .await
+        .expect("a silent SAM must not hold the send past its limit");
+        assert!(
+            matches!(sent, Err(rbitcoin_net::NetError::Timeout)),
+            "{answered} answered: {sent:?}"
+        );
+        router.abort();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
     let bitcoin_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = bitcoin_l.local_addr().unwrap();
     let inbound = tokio::spawn(async move {
         let (stream, from) = bitcoin_l.accept().await.unwrap();
-        let (_ver, mut reader, mut writer, _wire, _tcp) = connect_and_handshake_timed(
+        let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake_timed(
             Duration::from_secs(5),
             stream,
             Magic::REGTEST,
@@ -238,6 +457,7 @@ async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
         .unwrap();
@@ -272,7 +492,8 @@ async fn ephemeral_broadcast_one_shot_tx_and_new_socks_creds() {
     let tx = dummy_tx();
     let want = tx.compute_txid();
     send_tx_isolated_timed(
-        &dialer,
+        &dialer.clone().into(),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         tx,
@@ -310,7 +531,7 @@ async fn gated_recipient(
             gate.await.unwrap();
         }
         let here = s.local_addr().unwrap();
-        let (_ver, mut reader, mut writer, _wire, _tcp) = connect_and_handshake_timed(
+        let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake_timed(
             Duration::from_secs(5),
             s,
             Magic::REGTEST,
@@ -320,6 +541,7 @@ async fn gated_recipient(
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
         .unwrap();
@@ -390,7 +612,8 @@ async fn ephemeral_broadcast() {
     let spawn_loop = |am: AddrMan| {
         spawn_isolated_broadcast_loop(
             mp.clone(),
-            Dialer::Direct,
+            Dialer::Direct.into(),
+            Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
             Arc::new(Mutex::new(am)),
             Magic::REGTEST,
             ISOLATED_RESEND_SWEEP,
@@ -452,7 +675,8 @@ async fn ephemeral_broadcast() {
     let recipient = tokio::spawn(gated_recipient(socks, busy_tx, gate_rx, got_tx));
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
-        Dialer::socks(proxy, true),
+        Dialer::socks(proxy, true).into(),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -513,7 +737,8 @@ async fn ephemeral_broadcast() {
     let recipient = tokio::spawn(gated_recipient(socks, busy_tx, gate_rx, got_tx));
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
-        Dialer::socks(proxy, true),
+        Dialer::socks(proxy, true).into(),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -555,7 +780,8 @@ async fn ephemeral_broadcast() {
     let recipient = tokio::spawn(gated_recipient(socks, busy_tx, gate_rx, got_tx));
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
-        Dialer::socks(proxy, true),
+        Dialer::socks(proxy, true).into(),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
@@ -675,7 +901,8 @@ async fn ephemeral_broadcast() {
     let dest = closed.local_addr().unwrap();
     drop(closed);
     let err = send_tx_isolated_timed(
-        &Dialer::Direct,
+        &Dialer::Direct.into(),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         NetAddr::Ip(dest),
         Magic::REGTEST,
         local.clone(),
@@ -720,7 +947,8 @@ async fn ephemeral_broadcast() {
     let recipient = tokio::spawn(gated_recipient(socks, busy_tx, gate_rx, got_tx));
     let sender = spawn_isolated_broadcast_loop(
         mp.clone(),
-        Dialer::socks(proxy, true),
+        Dialer::socks(proxy, true).into(),
+        Arc::new(rbitcoin_net::net_totals::NetTotals::new(Arc::default())),
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         Duration::from_millis(50),
@@ -768,7 +996,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     let peer_addr = bitcoin_l.local_addr().unwrap();
     let inbound = tokio::spawn(async move {
         let (stream, from) = bitcoin_l.accept().await.unwrap();
-        let (_ver, mut reader, mut writer, _wire, _tcp) = connect_and_handshake_timed(
+        let (_ver, mut reader, mut writer, _counters, _tcp) = connect_and_handshake_timed(
             Duration::from_secs(5),
             stream,
             Magic::REGTEST,
@@ -778,6 +1006,7 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
             true,
             "/rbitcoin:test/",
             HandshakePolicy::plain(),
+            rbitcoin_net::CountersHandle::detached(),
         )
         .await
         .unwrap();
@@ -796,7 +1025,8 @@ async fn ephemeral_broadcast_known_tx_one_shot() {
     am.add(peer_addr);
     let tx = dummy_tx();
     isolated_broadcast_known_tx(
-        &Dialer::socks(proxy, true),
+        &Dialer::socks(proxy, true).into(),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         &Mutex::new(am),
         Magic::REGTEST,
         tx.compute_txid(),
@@ -819,7 +1049,8 @@ async fn onion_only_isolated_broadcast_never_reaches_clearnet() {
     am.add(clearnet.local_addr().unwrap());
     let tx = dummy_tx();
     isolated_broadcast_known_tx(
-        &Dialer::with_proxies(None, Some(onion_proxy.local_addr().unwrap()), true),
+        &Dialer::with_proxies(None, Some(onion_proxy.local_addr().unwrap()), true).into(),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         &Mutex::new(am),
         Magic::REGTEST,
         tx.compute_txid(),
@@ -847,15 +1078,21 @@ enum Answer {
     NoPong,
 }
 
-async fn recording_recipient(l: TcpListener, relay: bool, answer: Answer) -> Vec<NetworkMessage> {
+async fn recording_recipient(
+    l: TcpListener,
+    relay: bool,
+    answer: Answer,
+    counters: rbitcoin_net::CountersHandle,
+) -> Vec<NetworkMessage> {
     use bitcoin::p2p::address::Address;
     use bitcoin::p2p::message_network::VersionMessage;
     use bitcoin::p2p::ServiceFlags;
     use rbitcoin_net::v2::{open_v2, write_v2_msg};
 
     let (stream, from) = l.accept().await.unwrap();
-    let (mut reader, mut writer, _wire, _tcp) =
-        open_v2(stream, Magic::REGTEST, true).await.unwrap();
+    let (mut reader, mut writer, _, _tcp) = open_v2(stream, Magic::REGTEST, true, counters)
+        .await
+        .unwrap();
     let mut seen = Vec::new();
     while let Ok(Ok(frame)) = tokio::time::timeout(
         Duration::from_secs(5),
@@ -932,6 +1169,45 @@ fn commands(seen: &[NetworkMessage]) -> Vec<&'static str> {
         .collect()
 }
 
+/// A private broadcast connection has no peer row, but its bytes must still
+/// count in the totals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_broadcast_bytes_count_in_net_totals() {
+    let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_l.local_addr().unwrap();
+    let peer_counters_handle = rbitcoin_net::CountersHandle::detached();
+    let peer_counters = peer_counters_handle.counters();
+    let recipient = tokio::spawn(recording_recipient(
+        peer_l,
+        true,
+        Answer::Core,
+        peer_counters_handle,
+    ));
+    let (dialer, splice) = socks_to(peer_addr).await;
+    let net_totals = rbitcoin_net::net_totals::NetTotals::new(Arc::default());
+    send_tx_isolated_timed(
+        &dialer.clone().into(),
+        &net_totals,
+        NetAddr::Ip(peer_addr),
+        Magic::REGTEST,
+        dummy_tx(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    recipient.await.unwrap();
+    splice.abort();
+
+    assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
+    assert_eq!(
+        net_totals.totals(),
+        rbitcoin_net::net_totals::NetBytes {
+            recv: peer_counters.sent(),
+            sent: peer_counters.recv(),
+        }
+    );
+}
+
 /// Core #29415 `PushNodeVersion` for a private broadcast connection: no
 /// services, time 0, both addresses unset, `/pynode:0.0.1/`, height 0,
 /// relay off. Then VERACK, INV, the tx once the peer asks with GETDATA, and
@@ -944,11 +1220,17 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
 
     let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = peer_l.local_addr().unwrap();
-    let recipient = tokio::spawn(recording_recipient(peer_l, true, Answer::Core));
+    let recipient = tokio::spawn(recording_recipient(
+        peer_l,
+        true,
+        Answer::Core,
+        rbitcoin_net::CountersHandle::detached(),
+    ));
     let (dialer, splice) = socks_to(peer_addr).await;
     let tx = dummy_tx();
     send_tx_isolated_timed(
-        &dialer,
+        &dialer.clone().into(),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         tx.clone(),
@@ -984,10 +1266,15 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
 
     let normal_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let normal_addr = normal_l.local_addr().unwrap();
-    let recipient = tokio::spawn(recording_recipient(normal_l, true, Answer::Core));
+    let recipient = tokio::spawn(recording_recipient(
+        normal_l,
+        true,
+        Answer::Core,
+        rbitcoin_net::CountersHandle::detached(),
+    ));
     let stream = TcpStream::connect(normal_addr).await.unwrap();
     let our = stream.local_addr().unwrap();
-    let (_ver, reader, writer, _wire, tcp) = connect_and_handshake_timed(
+    let (_ver, reader, writer, _counters, tcp) = connect_and_handshake_timed(
         Duration::from_secs(5),
         stream,
         Magic::REGTEST,
@@ -997,6 +1284,7 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
         false,
         "/rbitcoin:test/",
         HandshakePolicy::plain(),
+        rbitcoin_net::CountersHandle::detached(),
     )
     .await
     .unwrap();
@@ -1023,10 +1311,16 @@ async fn isolated_broadcast_sends_core_private_broadcast_version() {
 async fn isolated_broadcast_skips_a_peer_that_does_not_relay() {
     let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_addr = peer_l.local_addr().unwrap();
-    let recipient = tokio::spawn(recording_recipient(peer_l, false, Answer::Core));
+    let recipient = tokio::spawn(recording_recipient(
+        peer_l,
+        false,
+        Answer::Core,
+        rbitcoin_net::CountersHandle::detached(),
+    ));
     let (dialer, splice) = socks_to(peer_addr).await;
     let sent = send_tx_isolated_timed(
-        &dialer,
+        &dialer.clone().into(),
+        &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
         NetAddr::Ip(peer_addr),
         Magic::REGTEST,
         dummy_tx(),
@@ -1052,10 +1346,16 @@ async fn isolated_broadcast_needs_getdata_and_pong() {
     ] {
         let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer_l.local_addr().unwrap();
-        let recipient = tokio::spawn(recording_recipient(peer_l, true, answer));
+        let recipient = tokio::spawn(recording_recipient(
+            peer_l,
+            true,
+            answer,
+            rbitcoin_net::CountersHandle::detached(),
+        ));
         let (dialer, splice) = socks_to(peer_addr).await;
         let sent = send_tx_isolated_timed(
-            &dialer,
+            &dialer.clone().into(),
+            &rbitcoin_net::net_totals::NetTotals::new(Arc::default()),
             NetAddr::Ip(peer_addr),
             Magic::REGTEST,
             dummy_tx(),

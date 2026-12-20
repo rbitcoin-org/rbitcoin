@@ -674,6 +674,37 @@ fn stream_g_pages_directory_pread_is_io() {
     }
 }
 
+/// An empty file completes the g-page read with zero bytes. That is a short
+/// pread. A zero completion treated as an error, or a short count treated as
+/// the whole page, would not.
+#[test]
+fn stream_g_pages_empty_file_is_a_short_read() {
+    if !rbitcoin_store::bulk_io::io_uring_enabled() {
+        return;
+    }
+    let dir = rbitcoin_store::testutil::TempDir::labeled("bdz-g-empty").unwrap();
+    let path = dir.join("g");
+    std::fs::write(&path, b"").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut session = rbitcoin_store::uring_session::UringSession::new(
+        rbitcoin_store::uring_session::DEFAULT_ENTRIES,
+    )
+    .unwrap();
+    let err = stream_g_pages(
+        &mut session,
+        &file,
+        &path,
+        0,
+        16,
+        &[0],
+        &mut |_page, _got: &[u8]| panic!("empty g page must not fill"),
+    );
+    match err {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("short pread"), "{m}"),
+        other => panic!("empty g page must be a short pread, got {other:?}"),
+    }
+}
+
 /// Mix, hash3 collision repair, resident sizes, one-key assigned index,
 /// compact vertex count, occupancy rank, and a directory pread. Construction
 /// already reaches these cells; the goldens distinguish the arithmetic.

@@ -907,3 +907,104 @@ fn poisoned_session_batch_false_does_not_disable_uring() {
     assert_eq!(got, payload);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A live session stores each completion on its own slot, and one pwrite
+/// lands at the offset the op named. Stopping before the harvest, dropping
+/// an empty read, or writing at offset zero would not.
+#[test]
+fn session_batch_keeps_each_op_on_its_slot() {
+    if !io_uring_enabled() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "rbitcoin-bulk-slot-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("blob");
+    {
+        let f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.set_len(64).unwrap();
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let fd = rbitcoin_store::io_handle::IoHandle::from_file(&f);
+    let left = [0x11u8; 16];
+    let right = [0x22u8; 16];
+    let kept = with_bulk_session(|session| {
+        let mut ops = [
+            WriteOp {
+                fd,
+                offset: 0,
+                buf: &left,
+                result: i32::MIN,
+            },
+            WriteOp {
+                fd,
+                offset: 16,
+                buf: &right,
+                result: i32::MIN,
+            },
+        ];
+        let wrote = pwrite_batch_on_session(session, &mut ops, 2);
+        if !wrote || ops[0].result != 16 || ops[1].result != 16 {
+            return false;
+        }
+        let mut empty = [0u8; 0];
+        let mut g0 = [0u8; 16];
+        let mut g1 = [0u8; 16];
+        let mut reads = [
+            ReadOp {
+                fd,
+                offset: 0,
+                buf: &mut empty[..],
+                result: i32::MIN,
+            },
+            ReadOp {
+                fd,
+                offset: 0,
+                buf: &mut g0,
+                result: i32::MIN,
+            },
+            ReadOp {
+                fd,
+                offset: 16,
+                buf: &mut g1,
+                result: i32::MIN,
+            },
+        ];
+        let read = pread_batch_on_session_inner(session, &mut reads, 2);
+        read && reads[0].result == i32::MIN
+            && reads[1].result == 16
+            && reads[2].result == 16
+            && g0 == left
+            && g1 == right
+    });
+    assert_eq!(kept, Some(true), "session batch must keep each op");
+
+    let tail = [0x33u8; 8];
+    let mut one = WriteOp {
+        fd,
+        offset: 48,
+        buf: &tail,
+        result: i32::MIN,
+    };
+    pwrite_one(&mut one);
+    assert_eq!(one.result, 8, "one pwrite reports the bytes it stored");
+    let mut got = [0u8; 8];
+    assert_eq!(fd.pread(48, &mut got), 8);
+    assert_eq!(got, tail, "the pwrite must use the op offset");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

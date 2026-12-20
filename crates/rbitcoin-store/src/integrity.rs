@@ -611,14 +611,7 @@ impl Store {
                 }
             }
             if i == 0 {
-                let mut coinbase = false;
-                if edges.len() == 1 {
-                    if edges[0].parent.is_null() {
-                        if edges[0].vout == 0 {
-                            coinbase = true;
-                        }
-                    }
-                }
+                let coinbase = edges.len() == 1 && edges[0].parent.is_null() && edges[0].vout == 0;
                 if !coinbase {
                     return Err(TipFault::Bad("coinbase input edge"));
                 }

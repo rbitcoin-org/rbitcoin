@@ -2319,16 +2319,14 @@ impl ActiveMempool {
         while let Some(child) = queue.pop_front() {
             match self.accept_tx_with(&child.tx, utxos, tip, 0, true, None, SiblingEviction::On) {
                 Ok(r) => {
-                    self.orphanage
-                        .forget_taken_gen(&child.tx.compute_wtxid(), child.taken_gen);
+                    self.orphanage.forget_taken_gen(child.taken_gen);
                     self.push_orphan_children(r.txid, &mut queue);
                 }
                 Err(e) => {
                     if let AcceptError::Orphaned { missing, .. } = e {
-                        let _ = self.park_announced(&child.tx, missing, &child.announcers);
+                        let _ = self.park_announced(&child.tx, missing, child.taken_gen);
                     } else {
-                        self.orphanage
-                            .forget_taken_gen(&child.tx.compute_wtxid(), child.taken_gen);
+                        self.orphanage.forget_taken_gen(child.taken_gen);
                     }
                     for id in self.restore_conflicts(utxos, tip, RestoreOrphans::Defer) {
                         self.push_orphan_children(id, &mut queue);
@@ -2613,28 +2611,33 @@ impl ActiveMempool {
         Ok(accepted)
     }
 
-    /// One parked orphan that waits only on `parent` and spends its dust
-    /// output, to be admitted with `parent` as 1p1c (Core finds the orphan
-    /// child of a reconsiderable parent the same way). It stays parked: the
-    /// relay admit erases it, and a failed pair leaves it waiting. A child
-    /// that `peer`, the parent's sender, announced goes first, as in Core's
-    /// `Find1P1CPackage`. `tried` skips a child whose pair with `parent`
-    /// already failed.
-    pub fn dust_spender(
+    /// One parked orphan that waits only on `parent`, to be admitted with
+    /// `parent` as 1p1c (Core `Find1P1CPackage` finds the orphan child of a
+    /// reconsiderable parent the same way). It stays parked: the relay admit
+    /// erases it, and a failed pair leaves it waiting. A child that `peer`,
+    /// the parent's sender, announced goes first, as in Core. `tried` skips a
+    /// child whose pair with `parent` already failed. When `parent` carries
+    /// dust, only a child that spends it qualifies: any other child fails the
+    /// pair as `missing-ephemeral-spends`.
+    pub fn pair_child(
         &self,
         parent: &Transaction,
         peer: u64,
         tried: impl Fn(&Transaction) -> bool,
     ) -> Option<Transaction> {
         let pid = parent.compute_txid();
+        let has_dust = policy::dust_vouts(parent).next().is_some();
         let mut untried = self
             .orphanage
             .by_parent
             .get(&pid)?
             .iter()
+            .filter(|id| !self.orphanage.is_held(id))
             .filter_map(|id| self.orphanage.by_wtxid.get(id))
             .filter(|e| {
-                e.missing.len() == 1 && policy::spends_dust_of(parent, &e.tx) && !tried(&e.tx)
+                e.missing.len() == 1
+                    && (!has_dust || policy::spends_dust_of(parent, &e.tx))
+                    && !tried(&e.tx)
             });
         let mut other = None;
         let child = loop {
@@ -2649,29 +2652,26 @@ impl ActiveMempool {
         Some(child.tx.clone())
     }
 
-    /// Park `tx` under `missing` and restore every announcing peer.
+    /// Park the orphan of take `gen` again under the announcers that take's
+    /// in-flight record still holds, and end the take.
     ///
-    /// The first peer is recorded by the insert. The rest are added before
-    /// this write lock returns, so a disconnect sees the full set.
+    /// A disconnect while the orphan was out edited that record. The first
+    /// peer is recorded by the insert. The rest are added before this write
+    /// lock returns, so a disconnect sees the full set. A take whose last
+    /// announcer disconnected parks nothing.
     pub fn park_announced(
         &mut self,
         tx: &Transaction,
         missing: BTreeSet<Txid>,
-        announcers: &[u64],
+        gen: u64,
     ) -> AcceptError {
         let wtxid = tx.compute_wtxid();
-        // A disconnect while this orphan was out of the orphanage edited the
-        // in-flight record. The slice from the take is already stale.
-        let live = match self.orphanage.claim_taken(&wtxid) {
-            Some(crate::orphanage::TakenClaim::Drop) => {
-                return AcceptError::Orphaned {
-                    txid: tx.compute_txid(),
-                    missing,
-                    fresh: false,
-                };
-            }
-            Some(crate::orphanage::TakenClaim::Keep(peers)) => peers,
-            None => announcers.to_vec(),
+        let Some(live) = self.orphanage.claim_taken(gen) else {
+            return AcceptError::Orphaned {
+                txid: tx.compute_txid(),
+                missing,
+                fresh: false,
+            };
         };
         let first = live.first().copied();
         let err = self.park_orphan_from(tx, missing, first);
@@ -3045,12 +3045,11 @@ impl ActiveMempool {
             {
                 Some(AcceptFailureRecord::Invalid(tx.compute_txid()))
             }
-            AcceptError::Policy("min relay fee") => Some(AcceptFailureRecord::Extra),
-            // Under the rolling floor, keep only an anchor parent: a dust
-            // output reaches the fee check only on a 0-fee tx, and its child
-            // pays for both (1p1c). Other sub-floor txs stay out of the
-            // small extra pool.
-            AcceptError::Policy("mempool min fee") if policy::dust_vouts(tx).next().is_some() => {
+            // A fee failure is reconsiderable (Core `TX_RECONSIDERABLE` from
+            // `CheckFeeRate`): a child that pays for both can still bring the
+            // body in as 1p1c, judged on the package's modified fee
+            // ([`Self::package_clears_floor`]).
+            AcceptError::Policy("min relay fee") | AcceptError::Policy("mempool min fee") => {
                 Some(AcceptFailureRecord::Extra)
             }
             _ => None,
@@ -3120,11 +3119,14 @@ impl ActiveMempool {
     }
 
     /// 1p1c parent body from extra-compact. Parent inputs must be confirmed.
+    /// `fee_deltas` are the parent's and the child's `prioritisetransaction`
+    /// deltas (sat), in that order.
     pub fn try_one_parent_package(
         &self,
         child: &Transaction,
         missing: &BTreeSet<Txid>,
         utxos: &impl UtxoProvider,
+        fee_deltas: (i64, i64),
     ) -> Option<Transaction> {
         if missing.len() != 1 {
             return None;
@@ -3134,22 +3136,69 @@ impl ActiveMempool {
             return None;
         }
         let parent = self.extra_by_txid(pid)?.clone();
-        if !self.package_clears_floor(&parent, child, utxos) {
+        if !self.package_clears_floor(&parent, child, utxos, fee_deltas) {
             return None;
         }
         Some(parent)
     }
 
-    /// Combined parent+child fee must meet the mempool fee floor, the rolling
-    /// minimum included, as Core checks a package against `GetMinFee`. Parent
-    /// inputs must be confirmed (no unconfirmed grandparent — same limit as
-    /// Core 1p1c).
+    /// The extra-pool parent of a 1p1c child whose modified fee, with
+    /// `fee_delta` (sat), meets the mempool fee floor on its own. Core's
+    /// `AcceptPackage` admits such a parent on its own before any package
+    /// evaluation (`validation.cpp:1686-1691`), and judges the child alone
+    /// after it (`validation.cpp:1597-1607`). The floor is the one at this
+    /// call, so this covers a fee failure that `prioritisetransaction`
+    /// lifted, a parent kept after a fee failure that clears the floor now
+    /// (the rolling floor decayed, the pool left near-full, or a negative
+    /// delta was taken back), and a compact block's extra transaction that
+    /// never failed. The pair path judges the child alone at the floor too,
+    /// so it gains nothing for such a parent and would roll it back with a
+    /// child that fails. Same preconditions as
+    /// [`Self::try_one_parent_package`]: one missing parent, not recently
+    /// invalid, its inputs confirmed.
+    #[doc(hidden)]
+    pub fn try_lone_parent(
+        &self,
+        missing: &BTreeSet<Txid>,
+        utxos: &impl UtxoProvider,
+        fee_delta: i64,
+    ) -> Option<Transaction> {
+        if missing.len() != 1 {
+            return None;
+        }
+        let pid = *missing.iter().next()?;
+        if self.recent_invalid.contains(&pid) {
+            return None;
+        }
+        let parent = self.extra_by_txid(pid)?;
+        let prev: Option<Vec<TxOut>> = parent
+            .input
+            .iter()
+            .map(|i| utxos.get_coin(&i.previous_output).map(|c| c.txout))
+            .collect();
+        let (fee, weight) = fee_and_adjusted_weight(parent, &prev?, self.graph.bytes_per_sigop())?;
+        let floor = self.mempool_min_fee_sat_kvb();
+        let alone =
+            policy::meets_min_relay_fee_at(policy::modified_fee_sat(fee, fee_delta), weight, floor);
+        alone.then(|| parent.clone())
+    }
+
+    /// Combined parent+child modified fee must meet the mempool fee floor,
+    /// the rolling minimum and the static min relay feerate included. Core
+    /// sums the package's modified fees and runs `CheckFeeRate` on them once
+    /// (`validation.cpp:1495-1508`); a package member skips the individual
+    /// check (`validation.cpp:945`), so a parent below either floor enters
+    /// when the package clears it. `fee_deltas` are the parent's and the
+    /// child's `prioritisetransaction` deltas (sat); the sum is signed, as
+    /// Core's `CAmount`. Parent inputs must be confirmed (no unconfirmed
+    /// grandparent, same limit as Core 1p1c).
     #[doc(hidden)]
     pub fn package_clears_floor(
         &self,
         parent: &Transaction,
         child: &Transaction,
         utxos: &impl UtxoProvider,
+        fee_deltas: (i64, i64),
     ) -> bool {
         let bps = self.graph.bytes_per_sigop();
         let pid = parent.compute_txid();
@@ -3179,9 +3228,18 @@ impl ActiveMempool {
         ) else {
             return false;
         };
+        let modified =
+            i128::from(pf) + i128::from(cf) + i128::from(fee_deltas.0) + i128::from(fee_deltas.1);
+        let Ok(modified) = u64::try_from(modified) else {
+            return false;
+        };
+        // Core's package size is the sum of each member's vsize
+        // (`m_total_vsize`, `validation.cpp:1493-1494`), not the vsize of the
+        // summed weight.
+        let vsize = policy::vbytes_ceil(pw).saturating_add(policy::vbytes_ceil(cw));
         policy::meets_min_relay_fee_at(
-            pf.saturating_add(cf),
-            pw.saturating_add(cw),
+            modified,
+            vsize.saturating_mul(4),
             self.mempool_min_fee_sat_kvb(),
         )
     }

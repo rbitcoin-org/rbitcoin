@@ -6,6 +6,7 @@ use rbitcoin_net::MempoolHub;
 use rbitcoin_primitives::Fk;
 use rbitcoin_query::{ChainView, Query, QueryError, ScriptHashUtxo, ShJoinSlot};
 use rbitcoin_store::script_hash;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Confirmed SH UTXOs plus mempool funding, minus mempool spends (Electrum rules).
@@ -108,8 +109,10 @@ fn pays_coin_to(o: &bitcoin::TxOut, sh: &[u8; 32]) -> bool {
     script_hash(script) == *sh && !rbitcoin_consensus::policy::is_unspendable(script)
 }
 
-/// Esplora `mempool_stats` for a scripthash (the funding/spend loops of
-/// [`overlay_mempool_utxos`]; the settle check is the caller's).
+/// Esplora `mempool_stats` for a scripthash, counted as electrs counts its
+/// mempool history: every coin a pooled tx pays the script is funded, and
+/// every pooled input that spends a coin of the script is spent, whether that
+/// coin is confirmed or itself in the pool. The settle check is the caller's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MempoolShStats {
     pub tx_count: u32,
@@ -142,6 +145,12 @@ pub fn scripthash_mempool_stats_slot(
     } else {
         query.sh_visible_through_height()
     };
+    // Pooled txs of `sh` the view does not cover. A coin one of them pays is
+    // not in the confirmed listunspent above, so its pooled spend counts here.
+    // Each body is dropped once its coins of `sh` and its input outpoints are
+    // taken: the spend pass needs nothing else.
+    let mut coins = HashMap::new();
+    let mut inputs = Vec::new();
     for item in items {
         if query.sh_visible_confirm(&item.txid, visible)?
             == rbitcoin_query::ShVisibleConfirm::Covered
@@ -149,23 +158,26 @@ pub fn scripthash_mempool_stats_slot(
             continue;
         }
         stats.tx_count = stats.tx_count.saturating_add(1);
-        let tid = bitcoin::Txid::from_byte_array(item.txid);
-        let Some(tx) = mp.get_tx(&tid) else {
+        let txid = bitcoin::Txid::from_byte_array(item.txid);
+        let Some(tx) = mp.get_tx(&txid) else {
             continue;
         };
         for (vout, o) in tx.output.iter().enumerate() {
             if !pays_coin_to(o, sh) {
                 continue;
             }
-            let op = OutPoint {
-                txid: tid,
-                vout: vout as u32,
-            };
-            if mp.spends_outpoint(&op) {
-                continue;
-            }
+            let value = o.value.to_sat() as i64;
             stats.funded_txo_count = stats.funded_txo_count.saturating_add(1);
-            stats.funded_txo_sum = stats.funded_txo_sum.saturating_add(o.value.to_sat() as i64);
+            stats.funded_txo_sum = stats.funded_txo_sum.saturating_add(value);
+            let vout = vout as u32;
+            coins.insert(OutPoint { txid, vout }, value);
+        }
+        inputs.extend(tx.input.iter().map(|input| input.previous_output));
+    }
+    for prev in &inputs {
+        if let Some(&value) = coins.get(prev) {
+            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
         }
     }
     Ok(stats)

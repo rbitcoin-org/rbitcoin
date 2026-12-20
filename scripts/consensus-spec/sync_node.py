@@ -37,6 +37,22 @@ NODE = os.environ["RBTC_NODE"]
 # Corpus timestamps are fixed. Keep old tips eligible for relay.
 MAX_TIP_AGE = 2**62
 
+# Our regtest enforces the P2MR and OP_CHECKSHRINCS drafts (one deployment,
+# p2mr) from height 1 and P-521 tapscript keys (p521) from height 0. The spec's
+# bitcoind is a release without them, where a witness v2 program, 0xd2..=0xd4
+# in a tapscript and a 66-byte tapscript key are unencumbered, so the node runs
+# with both at 2147483646, the highest height --test-activation-height takes.
+# A scenario that names one keeps its height.
+DRAFTS_OFF = {"p2mr": 2147483646, "p521": 2147483646}
+
+
+def activation_heights(network, options):
+    heights = dict(options.get("testactivationheight", {}))
+    if network == "regtest":
+        for name, height in DRAFTS_OFF.items():
+            heights.setdefault(name, height)
+    return heights
+
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
@@ -124,7 +140,7 @@ def main():
     args = [NODE, "--network", a.network, "--datadir", a.datadir, "--connect", a.peer,
             "--no-listen", "--no-seeds", "--no-discover", "--rpc-listen", "127.0.0.1:%d" % port,
             "--max-tip-age", str(MAX_TIP_AGE)]
-    for name, h in sorted(options.get("testactivationheight", {}).items()):
+    for name, h in sorted(activation_heights(a.network, options).items()):
         args += ["--test-activation-height", "%s@%d" % (name, h)]
     for t in options.get("test", []):
         args += ["--test", t]

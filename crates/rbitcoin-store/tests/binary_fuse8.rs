@@ -119,3 +119,36 @@ fn repeated_key_stays_a_member_and_empty_fingerprints_are_empty() {
     assert!(Fingerprints::Heap(Vec::<u8>::new().into()).is_empty());
     assert!(!Fingerprints::Heap(vec![0u8].into()).is_empty());
 }
+
+/// A key whose mix is zero is still one member. A neighbor that shares only
+/// some of its slots does not turn the second copy into a second member, and
+/// both distinct keys stay present on the first seed.
+#[test]
+fn zero_mix_key_stays_a_member_beside_a_partial_slot_overlap() {
+    let mut rng = 1u64;
+    let seed = splitmix64(&mut rng);
+    let zero = 0x6ef5_d213_76fd_a33fu64;
+    assert_eq!(mix(zero, seed), 0);
+
+    let one = BinaryFuse8::try_from_keys(&[zero]).unwrap();
+    assert_eq!(one.seed, seed);
+    assert!(one.contains(zero));
+
+    // 0 shares the first two slots of the zero mix. 36 shares the last two.
+    // 2, 4, and 17 share one slot with key 1, whose mix is not zero, so the
+    // repeated key is removed while that slot still holds the neighbor's hash.
+    for keys in [
+        [0u64, zero, zero],
+        [36, zero, zero],
+        [2, 1, 1],
+        [4, 1, 1],
+        [17, 1, 1],
+    ] {
+        let mut rng = 1u64;
+        let seed = splitmix64(&mut rng);
+        let f = BinaryFuse8::try_from_keys(&keys).unwrap();
+        assert_eq!(f.seed, seed, "{keys:?}");
+        assert!(f.contains(keys[0]), "{keys:?}");
+        assert!(f.contains(keys[1]), "{keys:?}");
+    }
+}

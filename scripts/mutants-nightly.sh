@@ -68,9 +68,19 @@ head_sha="$(git rev-parse HEAD)"
 git diff "$new_base"..HEAD --unified=0 -- crates >"$OUT/new.diff" || true
 
 echo "mutants-nightly: listing workspace mutants"
-# rbitcoin-bench is an optional host client, not a mutants gate.
-# CLI --exclude replaces exclude_globs in .cargo/mutants.toml (same glob).
-cargo mutants --features mutants --workspace --exclude 'crates/rbitcoin-bench/**/*.rs' --list >"$OUT/all.txt"
+# Test harnesses, optional bench client, write probe, main trampolines, and
+# logical && <-> || swaps are excluded (kept explicit here alongside
+# .cargo/mutants.toml; both apply).
+EXCLUDE_ARGS=(
+  --exclude 'crates/rbitcoin-bench/**/*.rs'
+  --exclude 'crates/rbitcoin-test/**/*.rs'
+  --exclude '**/testutil.rs'
+  --exclude '**/write_probe.rs'
+  --exclude '**/src/main.rs'
+  --exclude-re 'replace && with \|\|'
+  --exclude-re 'replace \|\| with &&'
+)
+cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" --list >"$OUT/all.txt"
 
 read -r n_new n_old < <(python3 "$ROOT/scripts/mutants_queue.py" split \
   --list "$OUT/all.txt" --diff "$OUT/new.diff" \
@@ -184,7 +194,7 @@ while ((SECONDS < deadline)); do
   # This crate only. cargo-mutants runs the unmutated suite once and times out at 5× that.
   set +e
   timeout --signal=TERM --kill-after=60s "$remain" \
-    cargo mutants --features mutants --workspace --exclude 'crates/rbitcoin-bench/**/*.rs' \
+    cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" \
       --test-package "$pkg" --caught --unviable \
       --output "$cm_parent" \
       -j 1 \
@@ -240,7 +250,7 @@ while ((SECONDS < deadline)); do
         echo "mutants-nightly: dependents for $pkg ($(wc -l <"$OUT/batch-$side-$offset.misses") misses, ${remain}s left)"
         set +e
         timeout --signal=TERM --kill-after=60s "$remain" \
-          cargo mutants --features mutants --workspace --exclude 'crates/rbitcoin-bench/**/*.rs' \
+          cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" \
             --baseline=skip --timeout "$DEP_TIMEOUT" --caught --unviable \
             --output "$cm_parent" --iterate \
             -j 1 "${dep_args[@]}" \

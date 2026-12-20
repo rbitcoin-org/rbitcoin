@@ -10,55 +10,70 @@ fn tmp() -> PathBuf {
 }
 
 #[test]
-fn conf_error_names_the_file_and_line() {
-    let dir = std::env::temp_dir().join(format!("rbitcoin-conf-line-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+fn conf_file_errors_name_file_line_and_unknown_key() {
+    let dir = tmp();
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("bad.conf");
-    std::fs::write(&path, "secret-token-xyz\n").unwrap();
+    let bad = dir.join("bad.conf");
+    std::fs::write(&bad, "secret-token-xyz\n").unwrap();
     let err = NodeConfig::default()
-        .merge_conf_file(&path)
+        .merge_conf_file(&bad)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("bad.conf:1"), "{err}");
-    assert!(err.contains("expected key=value"), "{err}");
-    assert!(!err.contains("secret-token-xyz"), "{err}");
+    assert!(
+        err.contains("bad.conf:1")
+            && err.contains("expected key=value")
+            && !err.contains("secret-token-xyz"),
+        "{err}"
+    );
+
+    let unknown = dir.join("unknown.conf");
+    std::fs::write(&unknown, "not_a_real_key=1\n").unwrap();
+    let err = NodeConfig::default()
+        .merge_conf_file(&unknown)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unknown.conf:1")
+            && err.contains("unknown key")
+            && err.contains("not_a_real_key"),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn check_blocks_apply_kv_zero_is_all() {
+fn apply_kv_check_blocks_max_tip_age_and_prefill_compact() {
     let mut c = NodeConfig::default();
     assert_eq!(c.check_blocks, None);
     assert_eq!(c.check_blocks_window(), rbitcoin_store::VERIFY_TIP_BLOCKS);
-    assert_eq!(c.apply_kv("check_blocks", "6").unwrap(), ConfApply::Applied);
-    assert_eq!(c.check_blocks, Some(6));
-    assert_eq!(c.check_blocks_window(), 6);
-    assert_eq!(c.apply_kv("check-blocks", "0").unwrap(), ConfApply::Applied);
-    assert_eq!(c.check_blocks, Some(0));
-    assert_eq!(c.check_blocks_window(), 0);
-    assert_eq!(
-        c.apply_kv("check_blocks", "-1").unwrap(),
-        ConfApply::Applied
-    );
-    assert_eq!(c.check_blocks, Some(-1));
-    assert_eq!(c.check_blocks_window(), 0);
+    for (k, v, want, win) in [
+        ("check_blocks", "6", Some(6), 6),
+        ("check-blocks", "0", Some(0), 0),
+        ("check_blocks", "-1", Some(-1), 0),
+    ] {
+        assert_eq!(c.apply_kv(k, v).unwrap(), ConfApply::Applied);
+        assert_eq!((c.check_blocks, c.check_blocks_window()), (want, win));
+    }
     let bad = c.apply_kv("check_blocks", "nope").unwrap_err();
     assert!(bad.to_string().contains("check-blocks"), "{bad}");
     assert_eq!(
         c.apply_kv("checkblocks", "6").unwrap(),
         ConfApply::Unknown("checkblocks".into())
     );
-}
 
-#[test]
-fn prefillcompact_cli_conf_default_on() {
+    let mut c = NodeConfig::default();
+    let err = c.apply_kv("max_tip_age", "-1").unwrap_err();
+    assert!(err.to_string().contains("max_tip_age"), "{err}");
+    assert_eq!(c.max_tip_age_secs, None);
+    assert_eq!(c.apply_kv("max_tip_age", "0").unwrap(), ConfApply::Applied);
+    assert_eq!(c.max_tip_age_secs, Some(0));
+
     let mut c = NodeConfig::default();
     assert!(c.prefill_compact);
-    match c.apply_kv("prefillcompact", "0").unwrap() {
-        ConfApply::Unknown(k) => assert_eq!(k, "prefillcompact"),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        c.apply_kv("prefillcompact", "0").unwrap(),
+        ConfApply::Unknown("prefillcompact".into())
+    );
     assert!(c.prefill_compact);
     assert_eq!(
         c.apply_kv("prefill_compact", "0").unwrap(),
@@ -72,20 +87,61 @@ fn prefillcompact_cli_conf_default_on() {
     assert!(c.prefill_compact);
 }
 
+#[cfg(unix)]
 #[test]
-fn tor_control_password_rejects_a_line_break() {
-    let mut c = NodeConfig::default();
-    let err = c
+fn existing_datadir_cold_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp();
+    let cold = root.join("cold");
+    std::fs::create_dir_all(&cold).unwrap();
+    std::fs::set_permissions(&cold, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = root.join("data");
+    let mut c = NodeConfig::default().with_datadir(&data);
+    c.apply_kv("datadir_cold", cold.to_str().unwrap()).unwrap();
+    c.ensure_datadir().unwrap();
+    let mode = std::fs::metadata(&cold).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn apply_kv_tor_password_setter_and_unknown_keys() {
+    let mut tor = NodeConfig::default();
+    let err = tor
         .apply_kv("tor_control_password", "a\nb")
         .unwrap_err()
         .to_string();
     assert!(err.contains("CR"), "{err}");
-    c.apply_kv("tor_control_password", "pw").unwrap();
-    assert_eq!(c.tor.password.as_deref(), Some("pw"));
+    tor.apply_kv("tor_control_password", "pw").unwrap();
+    assert_eq!(tor.tor.password.as_deref(), Some("pw"));
+
+    let mut setter = NodeConfig::default();
+    assert_eq!(
+        setter.apply_kv("network", "regtest").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(setter.network, Network::Regtest);
+    assert_eq!(
+        setter.apply_kv("datadir", "/tmp/rb-apply-kv").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(setter.datadir.path(), Path::new("/tmp/rb-apply-kv"));
+    assert_eq!(
+        setter.apply_kv("not-a-real-key", "1").unwrap(),
+        ConfApply::Unknown("not-a-real-key".into())
+    );
+
+    let mut blocks = NodeConfig::default();
+    for k in ["blocks_dir", "blocks-dir", "blocksdir"] {
+        assert_eq!(
+            blocks.apply_kv(k, "/tmp/x").unwrap(),
+            ConfApply::Unknown(k.into())
+        );
+    }
 }
 
 #[test]
-fn i2p_inbound_is_independent_of_tcp_listeners_and_needs_capacity() {
+fn listen_i2p_inbound_rpc_socket_and_duplicate_bind_rules() {
     let mut cfg = NodeConfig::default();
     cfg.apply_kv("listen", "0").unwrap();
     cfg.apply_kv("i2p_sam", "127.0.0.1:7656").unwrap();
@@ -102,6 +158,35 @@ fn i2p_inbound_is_independent_of_tcp_listeners_and_needs_capacity() {
     );
     cfg.apply_kv("max_inbound", "8").unwrap();
     cfg.validate().unwrap();
+
+    let mut rpc = NodeConfig::default().with_datadir(Path::new("/var/lib/rbitcoin"));
+    assert_eq!(
+        rpc.rpc_socket_path(),
+        Path::new("/var/lib/rbitcoin/rpc.sock")
+    );
+    assert_eq!(
+        rpc.apply_kv("rpc_socket", "/run/rbitcoin/rpc.sock")
+            .unwrap(),
+        ConfApply::Applied
+    );
+    assert!(rpc.rpc.socket, "rpc_socket implies rpc");
+    assert_eq!(rpc.rpc_socket_path(), Path::new("/run/rbitcoin/rpc.sock"));
+    let err = NodeConfig::default()
+        .apply_kv("rpc_socket", "")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rpc_socket requires a path"), "{err}");
+
+    let mut dup = NodeConfig::default();
+    assert_eq!(
+        dup.apply_kv("listen", "127.0.0.1:18444").unwrap(),
+        ConfApply::Applied
+    );
+    let err = dup.apply_kv("listen", "127.0.0.1:18444").unwrap_err();
+    assert!(
+        err.to_string().contains("Duplicate binding configuration"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -143,73 +228,6 @@ fn external_ip_accepts_a_v3_onion_and_rejects_garbage() {
     ] {
         assert!(c.apply_kv("external_ip", endpoint).is_err(), "{endpoint}");
     }
-}
-
-#[test]
-fn apply_kv_is_the_conf_setter_and_unknown_is_not_error() {
-    let mut c = NodeConfig::default();
-    assert_eq!(
-        c.apply_kv("network", "regtest").unwrap(),
-        ConfApply::Applied
-    );
-    assert_eq!(c.network, Network::Regtest);
-    assert_eq!(
-        c.apply_kv("datadir", "/tmp/rb-apply-kv").unwrap(),
-        ConfApply::Applied
-    );
-    assert_eq!(c.datadir.path(), Path::new("/tmp/rb-apply-kv"));
-    match c.apply_kv("not-a-real-key", "1").unwrap() {
-        ConfApply::Unknown(k) => assert_eq!(k, "not-a-real-key"),
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn rpc_socket_moves_the_socket_out_of_the_datadir() {
-    let mut c = NodeConfig::default().with_datadir(Path::new("/var/lib/rbitcoin"));
-    assert_eq!(c.rpc_socket_path(), Path::new("/var/lib/rbitcoin/rpc.sock"));
-    assert_eq!(
-        c.apply_kv("rpc_socket", "/run/rbitcoin/rpc.sock").unwrap(),
-        ConfApply::Applied
-    );
-    assert!(c.rpc.socket, "rpc_socket implies rpc");
-    assert_eq!(c.rpc_socket_path(), Path::new("/run/rbitcoin/rpc.sock"));
-    let err = NodeConfig::default()
-        .apply_kv("rpc_socket", "")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("rpc_socket requires a path"), "{err}");
-}
-
-#[test]
-fn blocks_dir_is_not_an_operator_key() {
-    let mut c = NodeConfig::default();
-    assert_eq!(
-        c.apply_kv("blocks_dir", "/tmp/x").unwrap(),
-        ConfApply::Unknown("blocks_dir".into())
-    );
-    assert_eq!(
-        c.apply_kv("blocks-dir", "/tmp/x").unwrap(),
-        ConfApply::Unknown("blocks-dir".into())
-    );
-    assert_eq!(
-        c.apply_kv("blocksdir", "/tmp/x").unwrap(),
-        ConfApply::Unknown("blocksdir".into())
-    );
-}
-
-#[test]
-fn duplicate_listen_is_init_error() {
-    let mut c = NodeConfig::default();
-    assert_eq!(
-        c.apply_kv("listen", "127.0.0.1:18444").unwrap(),
-        ConfApply::Applied
-    );
-    let err = c.apply_kv("listen", "127.0.0.1:18444").unwrap_err();
-    assert!(
-        err.to_string().contains("Duplicate binding configuration"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -277,19 +295,40 @@ fn sv2_tp_apply_kv_and_listen_requires_authority() {
     }
 }
 
+/// Authority secrets load from hex or key-utils base58check (inline or file)
+/// and never echo in `Debug` output or error messages.
 #[test]
-fn sv2_tp_authority_sec_file_reads_the_key_off_argv() {
+fn sv2_tp_authority_secret_file_base58check_and_redaction() {
     let dir = tmp();
     std::fs::create_dir_all(&dir).unwrap();
+    let hex = "07".repeat(32);
     let mut c = NodeConfig::default().with_datadir(dir.clone());
     let key = dir.join("sv2-authority.key");
-    std::fs::write(&key, format!("{}\n", "07".repeat(32))).unwrap();
-    let path = key.to_str().unwrap();
+    std::fs::write(&key, format!("{hex}\n")).unwrap();
     assert_eq!(
-        c.apply_kv("sv2_tp_authority_sec_file", path).unwrap(),
+        c.apply_kv("sv2_tp_authority_sec_file", key.to_str().unwrap())
+            .unwrap(),
         ConfApply::Applied
     );
     assert_eq!(c.sv2_tp_authority_sec, Some(Sv2AuthoritySecret([7; 32])));
+
+    let mut inline = NodeConfig::default();
+    inline.apply_kv("sv2_tp_authority_sec", &hex).unwrap();
+    let dbg = format!("{inline:?}");
+    assert!(
+        dbg.contains("sv2_tp_authority_sec") && !dbg.contains("[7, 7") && !dbg.contains(&hex),
+        "never print the key: {dbg}"
+    );
+    let e = format!(
+        "{}",
+        inline
+            .apply_kv("sv2_tp_authority_sec_file", &hex)
+            .unwrap_err()
+    );
+    assert!(
+        e.contains("sv2_tp_authority_sec_file") && !e.contains(&hex),
+        "never echo the key: {e}"
+    );
 
     let bad = dir.join("sv2-bad.key");
     std::fs::write(&bad, "00".repeat(32)).unwrap();
@@ -300,49 +339,25 @@ fn sv2_tp_authority_sec_file_reads_the_key_off_argv() {
             c.apply_kv("sv2_tp_authority_sec_file", p.to_str().unwrap())
                 .unwrap_err()
         );
-        assert!(e.contains("sv2_tp_authority_sec_file"), "{e}");
-        assert!(!e.contains(&"00".repeat(32)), "never echo the key: {e}");
+        assert!(
+            e.contains("sv2_tp_authority_sec_file") && !e.contains(&"00".repeat(32)),
+            "never echo the key: {e}"
+        );
     }
-}
 
-/// An operator who passes the key itself to the file knob, or logs the
-/// config, must not see the key printed.
-#[test]
-fn sv2_tp_authority_secret_never_prints() {
-    let hex = "07".repeat(32);
-    let mut c = NodeConfig::default();
-    c.apply_kv("sv2_tp_authority_sec", &hex).unwrap();
-    let dbg = format!("{c:?}");
-    assert!(dbg.contains("sv2_tp_authority_sec"), "{dbg}");
-    assert!(!dbg.contains("[7, 7"), "never print the key: {dbg}");
-    assert!(!dbg.contains(&hex), "never print the key: {dbg}");
-
-    let e = format!(
-        "{}",
-        c.apply_kv("sv2_tp_authority_sec_file", &hex).unwrap_err()
-    );
-    assert!(e.contains("sv2_tp_authority_sec_file"), "{e}");
-    assert!(!e.contains(&hex), "never echo the key: {e}");
-}
-
-/// key-utils 1.2.0 vector: SRI configs carry the authority secret as
-/// `Secp256k1SecretKey` base58check; its pubkey is the one the TP prints.
-#[test]
-fn sv2_tp_authority_sec_takes_key_utils_base58check() {
+    // key-utils 1.2.0 vector: SRI base58check secret -> expected pubkey.
     let secret = "zmBEmPhqo3A92FkiLVvyCz6htc3e53ph3ZbD4ASqGaLjwnFLi";
-    let dir = tmp();
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("sv2-authority.key");
-    std::fs::write(&file, format!("{secret}\n")).unwrap();
+    let b58_file = dir.join("sv2-authority-b58.key");
+    std::fs::write(&b58_file, format!("{secret}\n")).unwrap();
     for (k, v) in [
         ("sv2_tp_authority_sec", secret),
-        ("sv2_tp_authority_sec_file", file.to_str().unwrap()),
+        ("sv2_tp_authority_sec_file", b58_file.to_str().unwrap()),
     ] {
-        let mut c = NodeConfig::default().with_datadir(dir.clone());
-        assert_eq!(c.apply_kv(k, v).unwrap(), ConfApply::Applied);
+        let mut cfg = NodeConfig::default().with_datadir(dir.clone());
+        assert_eq!(cfg.apply_kv(k, v).unwrap(), ConfApply::Applied);
         let kp = bitcoin::secp256k1::Keypair::from_seckey_slice(
             &bitcoin::secp256k1::Secp256k1::new(),
-            &c.sv2_tp_authority_sec.unwrap().0,
+            &cfg.sv2_tp_authority_sec.unwrap().0,
         )
         .unwrap();
         let mut pk = vec![1, 0];
@@ -352,14 +367,18 @@ fn sv2_tp_authority_sec_takes_key_utils_base58check() {
             "9bDuixKmZqAJnrmP746n8zU1wyAQRrus7th9dxnkPg6RzQvCnan"
         );
     }
-    let mut c = NodeConfig::default();
     let bad_check = format!("{}1", &secret[..secret.len() - 1]);
     let e = format!(
         "{}",
-        c.apply_kv("sv2_tp_authority_sec", &bad_check).unwrap_err()
+        NodeConfig::default()
+            .apply_kv("sv2_tp_authority_sec", &bad_check)
+            .unwrap_err()
     );
-    assert!(e.contains("sv2_tp_authority_sec"), "{e}");
-    assert!(!e.contains(&bad_check), "never echo the key: {e}");
+    assert!(
+        e.contains("sv2_tp_authority_sec") && !e.contains(&bad_check),
+        "never echo the key: {e}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -487,7 +506,7 @@ fn whitelist_parse_errors_match_core() {
 }
 
 #[test]
-fn default_datadir_is_native_cwd_relative() {
+fn default_datadir_and_store_layout_scales() {
     let p = NodeConfig::default_datadir();
     assert_eq!(p, PathBuf::from(".").join("datadir"));
     assert_eq!(NodeConfig::default().datadir.path(), p.as_path());
@@ -506,22 +525,28 @@ fn default_datadir_is_native_cwd_relative() {
         assert_eq!(p.to_str(), Some("./datadir"));
         assert_eq!(store.to_str(), Some("./datadir/store"));
     }
-}
 
-#[test]
-fn store_layout_default_is_mainnet_tiny_builder_is_tiny() {
     let mainnet = NodeConfig::default();
-    assert_eq!(mainnet.head_scale, HeadScale::Mainnet);
-    assert_eq!(mainnet.store_layout().head_scale, HeadScale::Mainnet);
-    assert_eq!(mainnet.store_layout().header_slots(), 1 << 22);
-    assert_eq!(mainnet.store_layout().sh_shard_count(), 64);
-    // Do not create those files in the default suite.
+    assert_eq!(
+        (
+            mainnet.head_scale,
+            mainnet.store_layout().head_scale,
+            mainnet.store_layout().header_slots(),
+            mainnet.store_layout().sh_shard_count(),
+        ),
+        (HeadScale::Mainnet, HeadScale::Mainnet, 1 << 22, 64)
+    );
 
     let tiny = NodeConfig::default().with_tiny_heads();
-    assert_eq!(tiny.head_scale, HeadScale::Tiny);
-    assert_eq!(tiny.store_layout().head_scale, HeadScale::Tiny);
-    assert_eq!(tiny.store_layout().header_slots(), 64);
-    assert_eq!(tiny.store_layout().sh_shard_count(), 1);
+    assert_eq!(
+        (
+            tiny.head_scale,
+            tiny.store_layout().head_scale,
+            tiny.store_layout().header_slots(),
+            tiny.store_layout().sh_shard_count(),
+        ),
+        (HeadScale::Tiny, HeadScale::Tiny, 64, 1)
+    );
 
     let dir = tmp();
     let mut split = NodeConfig::default().with_datadir(&dir).with_tiny_heads();
@@ -592,19 +617,13 @@ fn builders_paths_milestone_and_ensure() {
 }
 
 #[test]
-fn operator_knob_defaults_and_fields() {
+fn max_inbound_conf_peer_caps_and_milestone_validation() {
     let mut cfg = NodeConfig::default();
+    assert_eq!(cfg.listen.max_inbound, DEFAULT_MAX_INBOUND);
     cfg.listen.max_inbound = 42;
     cfg.listen.max_inbound_explicit = true;
     assert_eq!(cfg.listen.max_inbound, 42);
-    assert_eq!(
-        NodeConfig::default().listen.max_inbound,
-        DEFAULT_MAX_INBOUND
-    );
-}
 
-#[test]
-fn max_inbound_conf_is_explicit_not_core_total_slots() {
     let dir = tmp();
     std::fs::create_dir_all(&dir).unwrap();
     let conf = dir.join("mi.conf");
@@ -618,10 +637,25 @@ fn max_inbound_conf_is_explicit_not_core_total_slots() {
     std::fs::write(&conf2, "maxconnections=32\n").unwrap();
     let mut cfg2 = NodeConfig::default().with_datadir(dir.join("d2"));
     let err = cfg2.merge_conf_file(&conf2).unwrap_err().to_string();
-    assert!(err.contains("unknown key"), "{err}");
-    assert!(err.contains("maxconnections"), "{err}");
-
+    assert!(
+        err.contains("unknown key") && err.contains("maxconnections"),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
+
+    let mut empty = NodeConfig::default();
+    empty.datadir.path = PathBuf::new();
+    assert!(empty.validate().is_err());
+
+    let mut caps = NodeConfig::default().with_datadir(tmp());
+    caps.listen.max_outbound = 0;
+    assert!(caps.validate().is_err());
+    caps.listen.max_outbound = 1;
+    caps.listen.max_inbound = 0;
+    assert!(caps.validate().is_ok());
+    assert_eq!(caps.milestone(), Milestone::NONE);
+    caps.milestone_height = 10;
+    assert_eq!(caps.milestone().height, 10);
 }
 
 #[test]
@@ -672,26 +706,23 @@ fn native_permission_and_ibd_knobs_apply() {
 }
 
 #[test]
-fn ensure_datadir_rejects_file_path_after_parent_exists() {
+fn ensure_datadir_rejects_file_paths_and_file_subdirs() {
     let dir = tmp();
     std::fs::create_dir_all(&dir).unwrap();
     let file_as_dir = dir.join("notadir");
     std::fs::write(&file_as_dir, b"x").unwrap();
-    let cfg = NodeConfig::default().with_datadir(&file_as_dir);
-    assert!(cfg.ensure_datadir().is_err());
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    assert!(NodeConfig::default()
+        .with_datadir(&file_as_dir)
+        .ensure_datadir()
+        .is_err());
 
-#[test]
-fn ensure_datadir_rejects_file_as_subdir() {
-    let dir = tmp();
-    let cfg = NodeConfig::default().with_datadir(&dir);
+    let sub = dir.join("sub");
+    let cfg = NodeConfig::default().with_datadir(&sub);
     cfg.ensure_datadir().unwrap();
     // Make store a file so recreate fails.
-    let _ = std::fs::remove_dir_all(dir.join("store"));
-    std::fs::write(dir.join("store"), b"x").unwrap();
-    let err = cfg.ensure_datadir().unwrap_err();
-    let msg = format!("{err}");
+    let _ = std::fs::remove_dir_all(sub.join("store"));
+    std::fs::write(sub.join("store"), b"x").unwrap();
+    let msg = cfg.ensure_datadir().unwrap_err().to_string();
     assert!(
         msg.contains("store") || msg.contains("datadir") || msg.contains("File exists"),
         "{msg}"
@@ -750,22 +781,6 @@ fn validate_checks_rpc_cookie_at_startup() {
     let err = cfg.validate().unwrap_err().to_string();
     assert!(err.contains("TCP only"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn validate_rejects_zero_peer_caps_and_empty_datadir() {
-    let mut cfg = NodeConfig::default();
-    cfg.datadir.path = PathBuf::new();
-    assert!(cfg.validate().is_err());
-    let mut cfg = NodeConfig::default().with_datadir(tmp());
-    cfg.listen.max_outbound = 0;
-    assert!(cfg.validate().is_err());
-    cfg.listen.max_outbound = 1;
-    cfg.listen.max_inbound = 0;
-    assert!(cfg.validate().is_ok());
-    assert_eq!(cfg.milestone(), Milestone::NONE);
-    cfg.milestone_height = 10;
-    assert_eq!(cfg.milestone().height, 10);
 }
 
 #[test]
@@ -840,77 +855,85 @@ fn conf_keys_parse_and_error_paths() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The SHRINCSnet settings of `docs/operator/operations.md`, as a node reads
+/// them: PortlandHODL's post-quantum signet. Its challenge and 150-second
+/// blocks give its message start, `p2mr@1850` turns on P2MR and
+/// OP_CHECKSHRINCS* at the height where SHRINCSnet turns on HashCover, and
+/// its seed is a `connect=` host, which catch-up dials. A `seed_node=` alone
+/// would leave a fresh node with no catch-up target.
 #[test]
-fn testactivationheight_csv_overlay_on_chain_params() {
-    let mut cfg = NodeConfig::default();
-    cfg.network = Network::Regtest;
-    cfg.test_activation_heights.push(("csv".into(), 102));
+fn shrincsnet_settings_from_the_operator_docs() {
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operator/operations.md"),
+    )
+    .unwrap();
+    let section = &doc[doc.find("### SHRINCSnet").expect("SHRINCSnet section")..];
+    let block = section
+        .split("```")
+        .nth(1)
+        .expect("SHRINCSnet settings block");
+    let dir = std::env::temp_dir().join(format!("rbitcoin-shrincsnet-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("bitcoin.conf");
+    std::fs::write(&conf, block).unwrap();
+    let mut cfg = NodeConfig::default().with_datadir(dir.join("data"));
+    cfg.merge_conf_file(&conf).unwrap();
+    cfg.validate().unwrap();
     let p = cfg.chain_params().unwrap();
-    assert_eq!(p.csv_height(), 102);
-    assert!(!p.csv_active_at(101));
-    assert!(p.csv_active_at(102));
-    let plain = NodeConfig::default();
-    assert!(plain.mempool.persist);
-    assert!(!plain.mempool.blocksonly);
-    assert!(plain.prefill_compact);
-    assert!(plain.test_activation_heights.is_empty());
+    assert_eq!(p.btc.pow_target_spacing, 150);
+    let challenge = p.signet_challenge.as_ref().unwrap();
     assert_eq!(
-        {
-            let mut cfg = NodeConfig::default();
-            cfg.network = Network::Regtest;
-            cfg
-        }
-        .chain_params()
-        .unwrap()
-        .csv_height(),
-        1
+        rbitcoin_consensus::signet_magic(challenge.as_script()),
+        [0x2d, 0xae, 0x4e, 0x98]
     );
+    assert!(!p.p2mr_active_at(1849));
+    assert!(p.p2mr_active_at(1850));
+    assert_eq!(cfg.listen.connect_dns, ["shrincsnet.com:38333"]);
+    assert!(cfg.listen.has_pinned_connect());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn connect_hostname_is_dns_not_netaddr() {
-    let mut cfg = NodeConfig::default();
-    cfg.apply_kv("head_scale", "tiny").unwrap();
-    assert_eq!(cfg.head_scale, HeadScale::Tiny);
-    cfg.apply_kv("connect", "tank-0001:18444").unwrap();
-    cfg.apply_kv("connect", "bad").unwrap();
-    cfg.apply_kv("connect", "tank-0").unwrap();
-    cfg.apply_kv("connect", "127.0.0.1:18444").unwrap();
-    assert!(cfg
-        .listen
-        .connect_dns
-        .iter()
-        .any(|h| h == "tank-0001:18444"));
-    assert!(cfg.listen.connect_dns.iter().any(|h| h == "bad"));
-    assert!(cfg.listen.connect_dns.iter().any(|h| h == "tank-0"));
-    assert_eq!(cfg.listen.connect.len(), 1);
-    assert!(cfg.apply_kv("connect", "").is_err());
-    assert!(cfg
+fn csv_activation_overlay_and_connect_hostname_dns() {
+    let mut cfg = NodeConfig::default().with_network(Network::Regtest);
+    cfg.test_activation_heights.push(("csv".into(), 102));
+    let p = cfg.chain_params().unwrap();
+    assert_eq!(p.csv_height(), 102);
+    assert!(!p.csv_active_at(101) && p.csv_active_at(102));
+
+    let plain = NodeConfig::default();
+    assert!(
+        plain.mempool.persist
+            && !plain.mempool.blocksonly
+            && plain.prefill_compact
+            && plain.test_activation_heights.is_empty()
+    );
+    assert_eq!(
+        NodeConfig::default()
+            .with_network(Network::Regtest)
+            .chain_params()
+            .unwrap()
+            .csv_height(),
+        1
+    );
+
+    let mut dns = NodeConfig::default();
+    dns.apply_kv("head_scale", "tiny").unwrap();
+    assert_eq!(dns.head_scale, HeadScale::Tiny);
+    for target in ["tank-0001:18444", "bad", "tank-0", "127.0.0.1:18444"] {
+        dns.apply_kv("connect", target).unwrap();
+    }
+    for host in ["tank-0001:18444", "bad", "tank-0"] {
+        assert!(dns.listen.connect_dns.iter().any(|h| h == host), "{host}");
+    }
+    assert_eq!(dns.listen.connect.len(), 1);
+    assert!(dns.apply_kv("connect", "").is_err());
+    assert!(dns
         .apply_kv("connect", "short.onion:8333")
         .unwrap_err()
         .to_string()
         .contains("bad"));
-    assert!(cfg.listen.has_pinned_connect());
-}
-
-#[test]
-fn conf_unknown_key_is_an_error() {
-    let dir = std::env::temp_dir().join(format!("rbitcoin-conf-unknown-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("bad.conf");
-    std::fs::write(&path, "not_a_real_key=1\n").unwrap();
-
-    let err = NodeConfig::default()
-        .merge_conf_file(&path)
-        .unwrap_err()
-        .to_string();
-
-    assert!(err.contains("bad.conf:1"), "{err}");
-    assert!(err.contains("unknown key"), "{err}");
-    assert!(err.contains("not_a_real_key"), "{err}");
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(dns.listen.has_pinned_connect());
 }
 
 #[test]
@@ -1028,7 +1051,7 @@ fn v1_bind_is_its_own_listener_on_its_own_port() {
 }
 
 #[test]
-fn net_permission_bind_keeps_an_already_listening_address() {
+fn net_permission_bind_listener_reuse_and_v1_requirements() {
     let p2p: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
     let extra: std::net::SocketAddr = "127.0.0.1:18445".parse().unwrap();
     let onion: std::net::SocketAddr = "127.0.0.1:18446".parse().unwrap();
@@ -1037,43 +1060,60 @@ fn net_permission_bind_keeps_an_already_listening_address() {
     c.apply_kv("listen", "127.0.0.1:18444").unwrap();
     c.apply_kv("net-permission-bind", "noban@127.0.0.1:18444")
         .unwrap();
-    assert_eq!(c.listen.p2p, P2pListen::Socket(p2p));
-    assert!(c.listen.p2p_extra.is_empty());
-    assert_eq!(c.net_perms.whitebind.len(), 1);
+    assert_eq!(
+        (
+            c.listen.p2p,
+            c.listen.p2p_extra.is_empty(),
+            c.net_perms.whitebind.len()
+        ),
+        (P2pListen::Socket(p2p), true, 1)
+    );
 
     let mut c = NodeConfig::default().with_network(Network::Regtest);
     c.apply_kv("net-permission-bind", "v1,noban@127.0.0.1:18445")
         .unwrap();
-    assert_eq!(c.listen.p2p, P2pListen::Auto);
-    assert_eq!(c.listen.p2p_extra, [extra]);
+    assert_eq!(
+        (c.listen.p2p, c.listen.p2p_extra.as_slice()),
+        (P2pListen::Auto, &[extra][..])
+    );
     c.apply_kv("net-permission-bind", "noban@127.0.0.1:18445")
         .unwrap();
-    assert_eq!(c.listen.p2p, P2pListen::Auto);
-    assert_eq!(c.listen.p2p_extra, [extra]);
-    assert_eq!(c.net_perms.whitebind.len(), 2);
+    assert_eq!(
+        (
+            c.listen.p2p,
+            c.listen.p2p_extra.as_slice(),
+            c.net_perms.whitebind.len()
+        ),
+        (P2pListen::Auto, &[extra][..], 2)
+    );
 
     let mut c = NodeConfig::default().with_network(Network::Regtest);
     c.apply_kv("listen", "127.0.0.1:18446=onion").unwrap();
-    assert_eq!(c.listen.onion_bind, Some(onion));
-    assert_eq!(c.listen.p2p, P2pListen::Auto);
+    assert_eq!(
+        (c.listen.onion_bind, c.listen.p2p),
+        (Some(onion), P2pListen::Auto)
+    );
     c.apply_kv("net-permission-bind", "noban@127.0.0.1:18446")
         .unwrap();
-    assert_eq!(c.listen.p2p, P2pListen::Auto);
-    assert!(c.listen.p2p_extra.is_empty());
-    assert_eq!(c.listen.onion_bind, Some(onion));
-    assert_eq!(c.net_perms.whitebind.len(), 1);
-}
+    assert_eq!(
+        (
+            c.listen.p2p,
+            c.listen.p2p_extra.is_empty(),
+            c.listen.onion_bind,
+            c.net_perms.whitebind.len()
+        ),
+        (P2pListen::Auto, true, Some(onion), 1)
+    );
 
-#[test]
-fn v1_bind_needs_its_listener_and_inbound_slots() {
-    let v1: std::net::SocketAddr = "127.0.0.1:18445".parse().unwrap();
     // `--listen=0` first: the v1 bind is the only listener.
     let mut c = NodeConfig::default().with_network(Network::Regtest);
     c.apply_kv("listen", "0").unwrap();
     c.apply_kv("net-permission-bind", "v1,noban@127.0.0.1:18445")
         .unwrap();
-    assert_eq!(c.listen.p2p, P2pListen::Off);
-    assert_eq!(c.listen.p2p_extra, [v1]);
+    assert_eq!(
+        (c.listen.p2p, c.listen.p2p_extra.as_slice()),
+        (P2pListen::Off, &[extra][..])
+    );
     assert!(c.validate().is_ok(), "{:?}", c.validate());
 
     // `--listen=0` after it drops that listener and keeps the grant.
@@ -1316,6 +1356,37 @@ fn apply_kv_neighborhood_of_operator_knobs() {
     trust.listen.connect.push("192.0.2.1:8333".parse().unwrap());
     let clash = trust.validate().unwrap_err().to_string();
     assert!(clash.contains("trust-peer"), "{clash}");
+}
+
+/// `--peer-mempool-sync` asks only `--connect` and `--trust-peer` peers, and
+/// `seal_trust_peer` turns `--trust-peer` (address or hostname) into the sole
+/// `--connect` target.
+#[test]
+fn peer_mempool_sync_and_seal_trust_peer_targets() {
+    let mut cfg = NodeConfig::default().with_datadir(tmp());
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "flag off");
+    cfg.peer_mempool_sync = true;
+    assert!(cfg.peer_mempool_sync_asks_nobody(), "no connect peer");
+    let addr: rbitcoin_net::NetAddr = "192.0.2.1:8333".parse().unwrap();
+    cfg.listen.connect.push(addr);
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "connect address");
+    cfg.listen.connect.clear();
+    cfg.listen.connect_dns.push("peer.example:8333".into());
+    assert!(!cfg.peer_mempool_sync_asks_nobody(), "connect hostname");
+
+    let mut by_addr = NodeConfig::default().with_datadir(tmp());
+    by_addr.trust_peer = Some(addr);
+    by_addr.seal_trust_peer().unwrap();
+    assert_eq!(by_addr.listen.connect, vec![addr]);
+    assert!(by_addr.listen.connect_dns.is_empty());
+
+    let mut by_name = NodeConfig::default().with_datadir(tmp());
+    by_name.peer_mempool_sync = true;
+    by_name.trust_peer_host = Some("peer.example:8333".into());
+    by_name.seal_trust_peer().unwrap();
+    assert!(by_name.listen.connect.is_empty());
+    assert_eq!(by_name.listen.connect_dns, vec!["peer.example:8333"]);
+    assert!(!by_name.peer_mempool_sync_asks_nobody(), "trust-peer");
 }
 
 /// Core `-vbparams=deployment:start:end[:min_activation_height]`: the last

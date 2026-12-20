@@ -692,13 +692,25 @@ fn a_stop_in_the_finish_finishes_on_restart() {
 #[test]
 fn refuses_a_marker_that_is_not_a_file() {
     let dst = copy_datadir("assumehot-fifo");
+    mkfifo(&dst.join("store/assumehot"));
+    assert_not_a_file(refused_unblocked(plain(&dst)), "assumehot");
+}
+
+/// Make a FIFO at `path`. Opening one for reading blocks until a writer
+/// comes, so a start that reads it without checking its type hangs.
+#[cfg(unix)]
+fn mkfifo(path: &Path) {
     let made = std::process::Command::new("mkfifo")
-        .arg(dst.join("store/assumehot"))
+        .arg(path)
         .status()
         .unwrap();
-    assert!(made.success());
+    assert!(made.success(), "mkfifo {}", path.display());
+}
+
+/// [`refused`], failing the test if the start blocks for 30 s.
+#[cfg(unix)]
+fn refused_unblocked(cfg: NodeConfig) -> String {
     let (tx, rx) = std::sync::mpsc::channel();
-    let cfg = plain(&dst);
     std::thread::spawn(move || {
         let _ = tx.send(
             run_node(cfg)
@@ -707,13 +719,85 @@ fn refuses_a_marker_that_is_not_a_file() {
                 .map(|e| e.to_string()),
         );
     });
-    let why = rx
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .expect("the start blocked on the marker")
-        .expect("the start did not refuse");
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the start blocked on a file it read")
+        .expect("the start did not refuse")
+}
+
+#[cfg(unix)]
+fn assert_not_a_file(why: String, name: &str) {
     assert!(
-        why.contains("assumehot") && why.contains("not a regular file"),
-        "{why}"
+        why.contains(name) && why.contains("not a regular file"),
+        "{name}: {why}"
+    );
+}
+
+/// The torn-page restore reads `guard/class_c` before the type checks the
+/// tables get.
+#[cfg(unix)]
+#[test]
+fn refuses_a_class_c_mark_that_is_not_a_file() {
+    let dst = copy_datadir("assumehot-fifo-class-c");
+    let guard = dst.join("store/guard");
+    std::fs::create_dir_all(&guard).unwrap();
+    let _ = std::fs::remove_file(guard.join("class_c"));
+    mkfifo(&guard.join("class_c"));
+    assert_not_a_file(refused_unblocked(adopting(&dst, hash_at(TIP))), "class_c");
+}
+
+/// The named block is held to the copy's `tip_seal`.
+#[cfg(unix)]
+#[test]
+fn refuses_a_tip_seal_that_is_not_a_file() {
+    let dst = copy_datadir("assumehot-fifo-seal");
+    let seal = dst.join("store/tip_seal");
+    assert!(seal.exists(), "the source left no tip_seal");
+    std::fs::remove_file(&seal).unwrap();
+    mkfifo(&seal);
+    assert_not_a_file(refused_unblocked(adopting(&dst, hash_at(TIP))), "tip_seal");
+}
+
+/// A datadir holding a marker, the nonce in `assumehot.nonce` beside it,
+/// and the copied secret moved aside as the reset moves it.
+#[cfg(unix)]
+fn stopped_in_the_rekey(label: &str) -> (TempDir, [u8; 16]) {
+    let dst = copy_datadir(label);
+    let nonce = [0x6e; 16];
+    std::fs::rename(
+        dst.join("store/store.secret"),
+        dst.join("store/store.secret.old"),
+    )
+    .unwrap();
+    rbitcoin_store::assumehot::Marker {
+        hash: hash_at(TIP),
+        height: None,
+        step: rbitcoin_store::assumehot::Step::Rekey,
+        nonce,
+    }
+    .store(&dst.join("store"))
+    .unwrap();
+    (dst, nonce)
+}
+
+/// Every start that finds a marker reads the nonce beside `store/`.
+#[cfg(unix)]
+#[test]
+fn refuses_a_nonce_that_is_not_a_file() {
+    let (dst, _) = stopped_in_the_rekey("assumehot-fifo-nonce");
+    mkfifo(&dst.join("assumehot.nonce"));
+    assert_not_a_file(refused_unblocked(plain(&dst)), "assumehot.nonce");
+}
+
+/// A resumed re-key reads the new secret it wrote before the stop.
+#[cfg(unix)]
+#[test]
+fn refuses_a_new_secret_that_is_not_a_file() {
+    let (dst, nonce) = stopped_in_the_rekey("assumehot-fifo-secret");
+    std::fs::write(dst.join("assumehot.nonce"), nonce).unwrap();
+    mkfifo(&dst.join("store/store.secret.next"));
+    assert_not_a_file(
+        refused_unblocked(adopting(&dst, hash_at(TIP))),
+        "store.secret.next",
     );
 }
 

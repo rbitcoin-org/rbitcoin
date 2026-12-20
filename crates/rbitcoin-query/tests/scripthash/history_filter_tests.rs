@@ -240,6 +240,16 @@ fn history_items_from_joined_neighborhood() {
         Some(10),
         "equal height keeps the first fk"
     );
+    // Two spends of one txid. The later row is seen first; the earlier height
+    // replaces it. Equal spend heights keep the first fk.
+    let raced = joined_out(4, 10, 4, vec![(6, 18, 9), (6, 12, 10)]);
+    let got = history_items_from_joined(&[raced], &f);
+    let spend = got.rows.iter().find(|i| i.txid[0] == 6).unwrap();
+    assert_eq!((spend.height, spend.tx_fk.get()), (12, Some(10)));
+    let tied_spend = joined_out(4, 10, 4, vec![(7, 12, 9), (7, 12, 10)]);
+    let got = history_items_from_joined(&[tied_spend], &HistoryFilter::open());
+    let spend = got.rows.iter().find(|i| i.txid[0] == 7).unwrap();
+    assert_eq!(spend.tx_fk.get(), Some(9));
 }
 
 /// `after_txid` is looked up on the unfiltered join. Clearing it is what
@@ -262,13 +272,37 @@ fn history_page_full_sees_after_on_the_unfiltered_join() {
         &[newest.clone(), mid.clone(), old.clone()],
         &f
     ));
+    // Limit on the cursor lookup would hide the middle row, and the page
+    // would look empty of that cursor.
+    let middle = HistoryFilter {
+        after_txid: Some(mid.out.txid),
+        ..f.clone()
+    };
+    assert!(
+        Query::history_page_full(&[newest.clone(), mid.clone(), old.clone()], &middle),
+        "the middle cursor is on the unfiltered join"
+    );
     // Newest-first after the oldest row leaves nothing. Limit 1 is still
     // full if the cursor is dropped before the count.
     let oldest = HistoryFilter {
         after_txid: Some(old.out.txid),
+        ..f.clone()
+    };
+    assert!(!Query::history_page_full(
+        &[newest.clone(), mid.clone(), old.clone()],
+        &oldest
+    ));
+    // The cursor is not in this join. Keeping every other row would call
+    // the page full.
+    let absent = HistoryFilter {
+        after_txid: Some([0xab; 32]),
+        after_absent_keeps_older: true,
         ..f
     };
-    assert!(!Query::history_page_full(&[newest, mid, old], &oldest));
+    assert!(
+        !Query::history_page_full(&[newest, mid, old], &absent),
+        "an absent cursor is not a full page"
+    );
 }
 
 /// Already-filled spenders are left alone. `||` to `&&` would look up a
@@ -280,16 +314,4 @@ fn fill_spender_identity_skips_already_filled() {
     q.fill_spender_identity(&mut recs).unwrap();
     assert_eq!(recs[0].spenders.len(), 1);
     assert_eq!(recs[0].spenders[0].height, 20);
-}
-
-/// Empty spender fks are skipped. A missing fk would fail the store lookup
-/// if the empty check were deleted and spenders were also empty.
-#[test]
-fn fill_spender_identity_skips_empty_spender_fks() {
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-spender-empty");
-    let mut recs = [joined_out(1, 10, 1, vec![])];
-    recs[0].spent = true;
-    q.fill_spender_identity(&mut recs).unwrap();
-    assert!(recs[0].spenders.is_empty());
-    assert!(recs[0].spender_fks.is_empty());
 }

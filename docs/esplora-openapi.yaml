@@ -350,9 +350,9 @@ paths:
         partial 200 with `pruned: true`, `vout`, and `status`. `sigops` is omitted.
         `fee`, `size`, and `weight` are present only when a txstat row was stored.
         `vin` is omitted when no input edges were stored. When edges exist, each
-        input is only `txid`, `vout`, `is_coinbase`, and `prevout` if the parent
-        output is still stored: no `scriptsig`, `scriptsig_asm`, `witness`, or
-        `sequence`. Does **not** accept `?asof=` (404).
+        input is only `txid`, `vout`, `is_coinbase`, and `prevout` (`null` when
+        the parent output is not stored): no `scriptsig`, `scriptsig_asm`,
+        `witness`, or `sequence`. Does **not** accept `?asof=` (404).
       parameters: [{ $ref: "#/components/parameters/Txid" }]
       responses:
         "200":
@@ -872,7 +872,7 @@ paths:
                     txid: { $ref: "#/components/schemas/Hash" }
                     fee: { type: integer, description: sats }
                     vsize: { type: integer }
-                    value: { type: integer, description: total output value in sats }
+                    value: { type: integer, description: "sum of the inputs' prevout values in sats (outputs plus fee), as electrs" }
   /mempool/removed:
     get:
       tags: [mempool]
@@ -902,7 +902,7 @@ paths:
     get:
       tags: [mempool]
       summary: Fee estimates by confirmation target
-      description: Keys are confirmation targets in blocks; values are sat/vB. Targets without an estimate are left out.
+      description: Keys are confirmation targets in blocks; values are sat/vB. Targets without an estimate are left out. A 200 carries `Cache-Control public, max-age=10`, as electrs; the 503 carries none.
       responses:
         "200":
           description: Estimates
@@ -1434,7 +1434,7 @@ components:
             status: { $ref: "#/components/schemas/TxStatus" }
     Vin:
       type: object
-      required: [txid, vout, is_coinbase]
+      required: [txid, vout, is_coinbase, prevout]
       properties:
         txid: { $ref: "#/components/schemas/Hash" }
         vout: { type: integer }
@@ -1446,6 +1446,7 @@ components:
         inner_redeemscript_asm: { type: string }
         inner_witnessscript_asm: { type: string }
         prevout:
+          description: The spent output; `null` for a coinbase input or an output the node does not hold.
           oneOf: [{ $ref: "#/components/schemas/Vout" }, { type: "null" }]
     Transaction:
       type: object

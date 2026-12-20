@@ -1,6 +1,5 @@
 use rbitcoin_net::net_permissions::*;
-use std::net::SocketAddrV4;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 fn ip() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -11,28 +10,49 @@ fn bind() -> SocketAddr {
 }
 
 #[test]
-fn implicit_onion_bind_does_not_take_a_bind_grant() {
+fn onion_bind_and_overlay_loopback_isolation() {
     let peers = rbitcoin_net::PeerHub::new();
-    let onion = "127.0.0.1:18445".parse().unwrap();
+    let onion_addr = "127.0.0.1:18445".parse().unwrap();
     let source = "127.0.0.1:40000".parse().unwrap();
     let mut table = NetPermTable {
-        onion_bind: Some(onion),
+        onion_bind: Some(onion_addr),
         onion_bind_is_implicit: true,
         whitebind: vec![parse_whitebind("relay@127.0.0.1:18445").unwrap()],
         ..Default::default()
     };
     peers.set_net_perms(table.clone());
     assert_eq!(
-        peers.permission_flags(source, true, onion),
+        peers.permission_flags(source, true, onion_addr),
         NetPermissionFlags::NONE
     );
-
     table.onion_bind_is_implicit = false;
     peers.set_net_perms(table);
     assert_eq!(
-        peers.permission_flags(source, true, onion),
+        peers.permission_flags(source, true, onion_addr),
         NetPermissionFlags::RELAY
     );
+
+    let mut t = NetPermTable::default();
+    t.whitelist
+        .push(parse_whitelist("noban@127.0.0.1").unwrap());
+    let onion = rbitcoin_net::NetAddr::Onion {
+        pk: [0x11; 32],
+        port: 8333,
+    };
+    let i2p = rbitcoin_net::NetAddr::I2p {
+        dest: [0x22; 32],
+        port: 0,
+    };
+    let local = rbitcoin_net::NetAddr::Ip("127.0.0.1:8333".parse().unwrap());
+    assert!(!t
+        .flags_for_net(onion, true, bind())
+        .has(NetPermissionFlags::NOBAN));
+    assert!(!t
+        .flags_for_net(i2p, true, bind())
+        .has(NetPermissionFlags::NOBAN));
+    assert!(t
+        .flags_for_net(local, true, bind())
+        .has(NetPermissionFlags::NOBAN));
 }
 
 #[test]
@@ -59,10 +79,7 @@ fn loopback_forward_does_not_inherit_loopback_net_permission() {
             .unwrap(),
     ]);
     let flags = peers.permission_flags(loopback, true, p2p);
-    assert!(
-        !flags.has(NetPermissionFlags::NOBAN),
-        "loopback took noban from the loopback subnet"
-    );
+    assert!(!flags.has(NetPermissionFlags::NOBAN));
     assert!(!flags.has(NetPermissionFlags::RELAY));
     assert!(!flags.has(NetPermissionFlags::FORCE_RELAY));
     assert!(peers
@@ -93,10 +110,7 @@ fn loopback_forward_does_not_inherit_loopback_net_permission() {
         true,
         rbitcoin_net::peers::PeerConnType::Inbound,
     );
-    assert!(
-        !live.session_noban(),
-        "a loopback inbound session still took noban"
-    );
+    assert!(!live.session_noban());
     assert!(!live.session_relay_perm());
     assert!(!live.session_forcerelay());
     let bound = peers.register(
@@ -106,10 +120,7 @@ fn loopback_forward_does_not_inherit_loopback_net_permission() {
         true,
         rbitcoin_net::peers::PeerConnType::Inbound,
     );
-    assert!(
-        bound.session_noban(),
-        "permission-bind on another port still grants"
-    );
+    assert!(bound.session_noban());
     assert!(!bound.session_relay_perm());
 
     let mut wide = NetPermTable::default();
@@ -165,79 +176,37 @@ fn loopback_forward_does_not_inherit_loopback_net_permission() {
 }
 
 #[test]
-fn loopback_grant_does_not_cover_onion_or_i2p() {
-    let mut t = NetPermTable::default();
-    t.whitelist
-        .push(parse_whitelist("noban@127.0.0.1").unwrap());
-    let onion = rbitcoin_net::NetAddr::Onion {
-        pk: [0x11; 32],
-        port: 8333,
-    };
-    let i2p = rbitcoin_net::NetAddr::I2p {
-        dest: [0x22; 32],
-        port: 0,
-    };
-    assert!(!t
-        .flags_for_net(onion, true, bind())
-        .has(NetPermissionFlags::NOBAN));
-    assert!(!t
-        .flags_for_net(i2p, true, bind())
-        .has(NetPermissionFlags::NOBAN));
-    let local = rbitcoin_net::NetAddr::Ip("127.0.0.1:8333".parse().unwrap());
-    assert!(t
-        .flags_for_net(local, true, bind())
-        .has(NetPermissionFlags::NOBAN));
-}
-
-#[test]
-fn implicit_whitelist_defaults() {
+fn whitelist_implicit_and_flag_strings() {
     let g = parse_whitelist("127.0.0.1").unwrap();
-    assert!(g.flags.has(NetPermissionFlags::IMPLICIT));
-    assert!(g.inbound);
-    assert!(!g.outbound);
-    let flags = apply_implicit(g.flags, true, false);
+    assert!(g.flags.has(NetPermissionFlags::IMPLICIT) && g.inbound && !g.outbound);
     assert_eq!(
-        flags.to_strings(),
+        apply_implicit(g.flags, true, false).to_strings(),
         ["noban", "relay", "mempool", "download"]
     );
-}
-
-#[test]
-fn empty_explicit_is_none_even_with_forcerelay() {
-    let g = parse_whitelist("@127.0.0.1").unwrap();
-    assert!(!g.flags.has(NetPermissionFlags::IMPLICIT));
-    let flags = apply_implicit(g.flags, true, true);
-    assert!(flags.to_strings().is_empty());
-}
-
-#[test]
-fn whitelistrelay_off_drops_relay() {
-    let g = parse_whitelist("127.0.0.1").unwrap();
-    let flags = apply_implicit(g.flags, false, false);
-    assert_eq!(flags.to_strings(), ["noban", "mempool", "download"]);
-}
-
-#[test]
-fn whitelistforcerelay_adds_forcerelay() {
-    let g = parse_whitelist("127.0.0.1").unwrap();
-    let flags = apply_implicit(g.flags, true, true);
     assert_eq!(
-        flags.to_strings(),
+        apply_implicit(g.flags, false, false).to_strings(),
+        ["noban", "mempool", "download"]
+    );
+    assert_eq!(
+        apply_implicit(g.flags, true, true).to_strings(),
         ["noban", "forcerelay", "relay", "mempool", "download"]
     );
-}
 
-#[test]
-fn explicit_noban_implies_download() {
-    let g = parse_whitelist("noban@127.0.0.1").unwrap();
-    assert_eq!(g.flags.to_strings(), ["noban", "download"]);
-}
+    let empty = parse_whitelist("@127.0.0.1").unwrap();
+    assert!(!empty.flags.has(NetPermissionFlags::IMPLICIT));
+    assert!(apply_implicit(empty.flags, true, true)
+        .to_strings()
+        .is_empty());
 
-#[test]
-fn all_lists_core_names() {
-    let g = parse_whitelist("all@127.0.0.1").unwrap();
     assert_eq!(
-        g.flags.to_strings(),
+        parse_whitelist("noban@127.0.0.1")
+            .unwrap()
+            .flags
+            .to_strings(),
+        ["noban", "download"]
+    );
+    assert_eq!(
+        parse_whitelist("all@127.0.0.1").unwrap().flags.to_strings(),
         [
             "bloomfilter",
             "noban",
@@ -251,240 +220,14 @@ fn all_lists_core_names() {
 }
 
 #[test]
-fn direction_only_is_init_error() {
-    let err = parse_whitelist("in,out@127.0.0.1").unwrap_err();
-    assert!(
-        err.contains("Only direction was set, no permissions"),
-        "{err}"
-    );
-}
-
-#[test]
-fn unknown_perm_is_init_error() {
-    let err = parse_whitelist("oopsie@127.0.0.1").unwrap_err();
-    assert!(err.contains("Invalid P2P permission"), "{err}");
-}
-
-#[test]
-fn whitelist_port_is_invalid_netmask() {
-    let err = parse_whitelist("noban@127.0.0.1:230").unwrap_err();
-    assert!(
-        err.contains("Invalid netmask specified in --net-permission"),
-        "{err}"
-    );
-}
-
-#[test]
-fn whitebind_cidr_cannot_resolve() {
-    let err = parse_whitebind("noban@127.0.0.1/10").unwrap_err();
-    assert!(
-        err.contains("Cannot resolve --net-permission-bind address"),
-        "{err}"
-    );
-}
-
-#[test]
-fn outbound_only_noban() {
-    let g = parse_whitelist("noban,out@127.0.0.1").unwrap();
-    let mut t = NetPermTable::default();
-    t.whitelist.push(WhitelistGrant {
-        subnet: g.subnet,
-        flags: apply_implicit(g.flags, true, false),
-        inbound: g.inbound,
-        outbound: g.outbound,
-    });
-    assert_eq!(t.strings_for(ip(), false, bind()), ["noban", "download"]);
-    assert!(t.strings_for(ip(), true, bind()).is_empty());
-}
-
-#[test]
-fn inbound_default_misses_outbound() {
-    let g = parse_whitelist("noban@127.0.0.1").unwrap();
-    let mut t = NetPermTable::default();
-    t.whitelist.push(WhitelistGrant {
-        subnet: g.subnet,
-        flags: g.flags,
-        inbound: g.inbound,
-        outbound: g.outbound,
-    });
-    assert!(t.strings_for(ip(), false, bind()).is_empty());
-    assert_eq!(t.strings_for(ip(), true, bind()), ["noban", "download"]);
-}
-
-#[test]
-fn whitebind_merges_with_whitelist() {
-    let wb = parse_whitebind("bloomfilter,forcerelay@127.0.0.1:18444").unwrap();
-    let wl = parse_whitelist("noban@127.0.0.1").unwrap();
-    let mut t = NetPermTable::default();
-    t.whitebind.push(wb);
-    t.whitelist.push(WhitelistGrant {
-        subnet: wl.subnet,
-        flags: wl.flags,
-        inbound: wl.inbound,
-        outbound: wl.outbound,
-    });
-    let s = t.strings_for(ip(), true, bind());
-    assert_eq!(
-        s,
-        ["bloomfilter", "noban", "forcerelay", "relay", "download"]
-    );
-}
-
-#[test]
-fn whitebind_out_is_init_error() {
-    let err = parse_whitebind("noban,out@127.0.0.1:18444").unwrap_err();
-    assert!(
-        err.contains("--net-permission-bind may only be used for incoming connections"),
-        "{err}"
-    );
-}
-
-#[test]
-fn whitelist_prefix_and_ipv6() {
-    let g = parse_whitelist("noban@127.0.0.1/0").unwrap();
-    assert!(g.subnet.contains(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
-    assert!(!g.subnet.contains(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
-    let err = parse_whitelist("noban@127.0.0.1/33").unwrap_err();
-    assert!(err.contains("Invalid netmask specified in"), "{err}");
-    let err = parse_whitelist("noban@127.0.0.1/nope").unwrap_err();
-    assert!(err.contains("Invalid netmask specified in"), "{err}");
-}
-
-/// Core's `LookupSubNet` reads `::ffff:a.b.c.d` as IPv4 `a.b.c.d`, then
-/// takes the prefix as an IPv4 prefix: `/8` names `a.0.0.0/8`, and `/96`
-/// is over 32 and is rejected.
-#[test]
-fn mapped_whitelist_is_the_ipv4_grant() {
-    let host = parse_whitelist("noban@::ffff:127.0.0.1").unwrap();
-    let net = parse_whitelist("noban@[::ffff:10.0.0.0]/8").unwrap();
-    assert_eq!(
-        (host.subnet, net.subnet),
-        (
-            Subnet::V4 {
-                addr: Ipv4Addr::LOCALHOST,
-                prefix: 32
-            },
-            Subnet::V4 {
-                addr: Ipv4Addr::new(10, 0, 0, 0),
-                prefix: 8
-            },
-        )
-    );
-    let err = parse_whitelist("noban@::ffff:0:0/96").unwrap_err();
-    assert!(err.contains("Invalid netmask specified in"), "{err}");
-    // An outbound peer keeps the mapped address (`NetAddr::from_socket` does
-    // not unmap), so the V4 subnet must match it.
-    assert!(host
-        .subnet
-        .contains(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())));
-    assert!(net
-        .subnet
-        .contains(IpAddr::V6("::ffff:10.1.2.3".parse().unwrap())));
-}
-
-#[test]
-fn prefix_masks_keep_the_named_bits() {
-    let host = |o: [u8; 4]| IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3]));
-    let v4 = parse_whitelist("noban@10.0.0.0/8").unwrap();
-    assert!(v4.subnet.contains(host([10, 1, 2, 3])));
-    assert!(!v4.subnet.contains(host([11, 0, 0, 1])));
-    let pair = parse_whitelist("noban@10.0.0.0/31").unwrap();
-    assert!(pair.subnet.contains(host([10, 0, 0, 0])));
-    assert!(pair.subnet.contains(host([10, 0, 0, 1])));
-    assert!(!pair.subnet.contains(host([10, 0, 0, 2])));
-    let one = parse_whitelist("noban@10.1.2.3/32").unwrap();
-    assert!(one.subnet.contains(host([10, 1, 2, 3])));
-    assert!(!one.subnet.contains(host([10, 1, 2, 4])));
-    let any = parse_whitelist("noban@0.0.0.0/0").unwrap();
-    assert!(any.subnet.contains(host([8, 8, 8, 8])));
-
-    let v6 = parse_whitelist("noban@2001:db8::/32").unwrap();
-    assert!(v6
-        .subnet
-        .contains(IpAddr::V6("2001:db8:1::".parse().unwrap())));
-    assert!(!v6
-        .subnet
-        .contains(IpAddr::V6("2001:db9::".parse().unwrap())));
-}
-
-#[test]
-fn whitebind_matches_only_that_socket() {
-    let wb = parse_whitebind("noban@127.0.0.1:18444").unwrap();
-    let mut t = NetPermTable::default();
-    t.whitebind.push(wb);
-    let hit = SocketAddr::from(([127, 0, 0, 1], 18444));
-    let other = SocketAddr::from(([127, 0, 0, 1], 18445));
-    assert!(t.flags_for(ip(), true, hit).has(NetPermissionFlags::NOBAN));
-    assert!(
-        !t.flags_for(ip(), true, other)
-            .has(NetPermissionFlags::NOBAN),
-        "a different port is not this bind"
-    );
-    assert_eq!(
-        t.flags_for(ip(), false, hit),
-        NetPermissionFlags::NONE,
-        "whitebind is inbound only"
-    );
-}
-
-#[test]
-fn ipv6_cidr_matches_only_v6() {
-    let g = parse_whitelist("noban@::1").unwrap();
-    assert!(g.subnet.contains(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
-    assert!(!g.subnet.contains(ip()));
-    let g = parse_whitelist("noban@2001:db8::/32").unwrap();
-    assert!(g
-        .subnet
-        .contains(IpAddr::V6("2001:db8::1".parse().unwrap())));
-    assert!(!g
-        .subnet
-        .contains(IpAddr::V6("2001:db9::1".parse().unwrap())));
-    let g = parse_whitelist("noban@[::1]/128").unwrap();
-    assert!(g.subnet.contains(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)));
-    let err = parse_whitelist("noban@::1/129").unwrap_err();
-    assert!(err.contains("Invalid netmask specified in"), "{err}");
-}
-
-#[test]
-fn whitebind_port_zero_and_missing() {
-    let err = parse_whitebind("noban@127.0.0.1").unwrap_err();
-    assert!(
-        err.contains("Need to specify a port with --net-permission-bind"),
-        "{err}"
-    );
-    let err = parse_whitebind("noban@127.0.0.1:0").unwrap_err();
-    assert!(
-        err.contains("Need to specify a port with --net-permission-bind"),
-        "{err}"
-    );
-    let err = parse_whitebind("noban@not-an-addr:18444").unwrap_err();
-    assert!(
-        err.contains("Cannot resolve --net-permission-bind address"),
-        "{err}"
-    );
-}
-
-#[test]
-fn flags_bitor_and_unmatched_subnet() {
+fn permission_flag_masks_and_bitor() {
     let a = NetPermissionFlags::NOBAN | NetPermissionFlags::RELAY;
-    assert!(a.has(NetPermissionFlags::NOBAN));
-    assert!(a.has(NetPermissionFlags::RELAY));
-    let same = NetPermissionFlags::NOBAN | NetPermissionFlags::NOBAN;
-    assert!(
-        same.has(NetPermissionFlags::NOBAN),
-        "or with the same flag must keep that bit"
-    );
+    assert!(a.has(NetPermissionFlags::NOBAN) && a.has(NetPermissionFlags::RELAY));
+    assert!((NetPermissionFlags::NOBAN | NetPermissionFlags::NOBAN).has(NetPermissionFlags::NOBAN));
     let mut b = NetPermissionFlags::BLOOM;
     b |= NetPermissionFlags::ADDR;
     assert_eq!(b.to_strings(), ["bloomfilter", "addr"]);
-    let g = parse_whitelist("noban@10.0.0.1/32").unwrap();
-    let mut t = NetPermTable::default();
-    t.whitelist.push(g);
-    assert!(t.strings_for(ip(), true, bind()).is_empty());
-}
 
-#[test]
-fn permission_masks_keep_their_implied_bits() {
     assert!(NetPermissionFlags::FORCE_RELAY.has(NetPermissionFlags::RELAY));
     assert_ne!(NetPermissionFlags::FORCE_RELAY, NetPermissionFlags::RELAY);
     assert!(NetPermissionFlags::NOBAN.has(NetPermissionFlags::DOWNLOAD));
@@ -505,8 +248,169 @@ fn permission_masks_keep_their_implied_bits() {
     flagged.add(NetPermissionFlags::IMPLICIT);
     assert!(flagged.has(NetPermissionFlags::IMPLICIT));
     flagged.clear_implicit();
-    assert!(!flagged.has(NetPermissionFlags::IMPLICIT));
-    assert!(flagged.has(NetPermissionFlags::MEMPOOL));
+    assert!(!flagged.has(NetPermissionFlags::IMPLICIT) && flagged.has(NetPermissionFlags::MEMPOOL));
+}
+
+#[test]
+fn parse_whitelist_and_whitebind_validation_errors() {
+    for (spec, needle) in [
+        ("in,out@127.0.0.1", "Only direction was set, no permissions"),
+        ("oopsie@127.0.0.1", "Invalid P2P permission"),
+        (
+            "noban@127.0.0.1:230",
+            "Invalid netmask specified in --net-permission",
+        ),
+        ("noban@127.0.0.1/33", "Invalid netmask specified in"),
+        ("noban@127.0.0.1/nope", "Invalid netmask specified in"),
+        ("noban@::ffff:0:0/96", "Invalid netmask specified in"),
+        ("noban@::1/129", "Invalid netmask specified in"),
+    ] {
+        let err = parse_whitelist(spec).unwrap_err();
+        assert!(err.contains(needle), "{spec}: {err}");
+    }
+    for (spec, needle) in [
+        (
+            "noban@127.0.0.1/10",
+            "Cannot resolve --net-permission-bind address",
+        ),
+        (
+            "noban,out@127.0.0.1:18444",
+            "--net-permission-bind may only be used for incoming connections",
+        ),
+        (
+            "noban@127.0.0.1",
+            "Need to specify a port with --net-permission-bind",
+        ),
+        (
+            "noban@127.0.0.1:0",
+            "Need to specify a port with --net-permission-bind",
+        ),
+        (
+            "noban@not-an-addr:18444",
+            "Cannot resolve --net-permission-bind address",
+        ),
+    ] {
+        let err = parse_whitebind(spec).unwrap_err();
+        assert!(err.contains(needle), "{spec}: {err}");
+    }
+}
+
+#[test]
+fn whitelist_and_whitebind_direction_merge_and_socket_matching() {
+    let mut t_out = NetPermTable::default();
+    let g_out = parse_whitelist("noban,out@127.0.0.1").unwrap();
+    t_out.whitelist.push(WhitelistGrant {
+        subnet: g_out.subnet,
+        flags: apply_implicit(g_out.flags, true, false),
+        inbound: g_out.inbound,
+        outbound: g_out.outbound,
+    });
+    assert_eq!(
+        t_out.strings_for(ip(), false, bind()),
+        ["noban", "download"]
+    );
+    assert!(t_out.strings_for(ip(), true, bind()).is_empty());
+
+    let mut t_in = NetPermTable::default();
+    t_in.whitelist
+        .push(parse_whitelist("noban@127.0.0.1").unwrap());
+    assert!(t_in.strings_for(ip(), false, bind()).is_empty());
+    assert_eq!(t_in.strings_for(ip(), true, bind()), ["noban", "download"]);
+
+    let mut t_unmatched = NetPermTable::default();
+    t_unmatched
+        .whitelist
+        .push(parse_whitelist("noban@10.0.0.1/32").unwrap());
+    assert!(t_unmatched.strings_for(ip(), true, bind()).is_empty());
+
+    let mut t_merge = NetPermTable::default();
+    t_merge
+        .whitebind
+        .push(parse_whitebind("bloomfilter,forcerelay@127.0.0.1:18444").unwrap());
+    t_merge
+        .whitelist
+        .push(parse_whitelist("noban@127.0.0.1").unwrap());
+    assert_eq!(
+        t_merge.strings_for(ip(), true, bind()),
+        ["bloomfilter", "noban", "forcerelay", "relay", "download"]
+    );
+
+    let mut t_sock = NetPermTable::default();
+    t_sock
+        .whitebind
+        .push(parse_whitebind("noban@127.0.0.1:18444").unwrap());
+    let hit = SocketAddr::from(([127, 0, 0, 1], 18444));
+    let other = SocketAddr::from(([127, 0, 0, 1], 18445));
+    assert!(t_sock
+        .flags_for(ip(), true, hit)
+        .has(NetPermissionFlags::NOBAN));
+    assert!(!t_sock
+        .flags_for(ip(), true, other)
+        .has(NetPermissionFlags::NOBAN));
+    assert_eq!(t_sock.flags_for(ip(), false, hit), NetPermissionFlags::NONE);
+}
+
+#[test]
+fn whitelist_subnet_prefix_ipv4_mapped_and_ipv6() {
+    let host = |o: [u8; 4]| IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3]));
+    let any = parse_whitelist("noban@127.0.0.1/0").unwrap();
+    assert!(any.subnet.contains(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    assert!(!any.subnet.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert!(parse_whitelist("noban@0.0.0.0/0")
+        .unwrap()
+        .subnet
+        .contains(host([8, 8, 8, 8])));
+
+    let v4 = parse_whitelist("noban@10.0.0.0/8").unwrap();
+    assert!(v4.subnet.contains(host([10, 1, 2, 3])) && !v4.subnet.contains(host([11, 0, 0, 1])));
+    let pair = parse_whitelist("noban@10.0.0.0/31").unwrap();
+    assert!(pair.subnet.contains(host([10, 0, 0, 0])) && pair.subnet.contains(host([10, 0, 0, 1])));
+    assert!(!pair.subnet.contains(host([10, 0, 0, 2])));
+    let one = parse_whitelist("noban@10.1.2.3/32").unwrap();
+    assert!(one.subnet.contains(host([10, 1, 2, 3])) && !one.subnet.contains(host([10, 1, 2, 4])));
+
+    // Core `LookupSubNet` unmaps `::ffff:a.b.c.d` into IPv4 subnets and matches mapped IPs.
+    let mapped_host = parse_whitelist("noban@::ffff:127.0.0.1").unwrap();
+    let mapped_net = parse_whitelist("noban@[::ffff:10.0.0.0]/8").unwrap();
+    assert_eq!(
+        (mapped_host.subnet, mapped_net.subnet),
+        (
+            Subnet::V4 {
+                addr: Ipv4Addr::LOCALHOST,
+                prefix: 32
+            },
+            Subnet::V4 {
+                addr: Ipv4Addr::new(10, 0, 0, 0),
+                prefix: 8
+            },
+        )
+    );
+    assert!(mapped_host
+        .subnet
+        .contains(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())));
+    assert!(mapped_net
+        .subnet
+        .contains(IpAddr::V6("::ffff:10.1.2.3".parse().unwrap())));
+
+    let v6_lo = parse_whitelist("noban@::1").unwrap();
+    assert!(v6_lo.subnet.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)) && !v6_lo.subnet.contains(ip()));
+    assert!(parse_whitelist("noban@[::1]/128")
+        .unwrap()
+        .subnet
+        .contains(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    let v6 = parse_whitelist("noban@2001:db8::/32").unwrap();
+    assert!(v6
+        .subnet
+        .contains(IpAddr::V6("2001:db8:1::".parse().unwrap())));
+    assert!(v6
+        .subnet
+        .contains(IpAddr::V6("2001:db8::1".parse().unwrap())));
+    assert!(!v6
+        .subnet
+        .contains(IpAddr::V6("2001:db9::".parse().unwrap())));
+    assert!(!v6
+        .subnet
+        .contains(IpAddr::V6("2001:db9::1".parse().unwrap())));
 }
 
 #[test]
@@ -547,8 +451,7 @@ fn v1_is_a_bind_permission_on_a_private_address() {
 
 /// A forwarded loopback skips `--net-permission` grants (above). An inbound
 /// grant that covers loopback is then dead on the shared listener, and the
-/// node reports it so startup can warn. An external onion without a marked
-/// bind forwards peers onto the shared listener.
+/// node reports it so startup can warn.
 #[test]
 fn forwarded_loopback_reports_dead_loopback_grants() {
     let onion = || {
@@ -568,22 +471,13 @@ fn forwarded_loopback_reports_dead_loopback_grants() {
         dest: [0x11; 32],
         port: 0,
     });
-    assert!(
-        !peers.forwarded_loopback_drops_grants(),
-        "native I2P does not use a TCP listener"
-    );
+    assert!(!peers.forwarded_loopback_drops_grants());
     peers.set_external_endpoints(vec![onion()]);
-    assert!(
-        peers.forwarded_loopback_drops_grants(),
-        "an external onion with no onion bind"
-    );
+    assert!(peers.forwarded_loopback_drops_grants());
     let mut t = lo_grant();
     t.onion_bind = Some("127.0.0.1:8334".parse().unwrap());
     peers.set_net_perms(t);
-    assert!(
-        !peers.forwarded_loopback_drops_grants(),
-        "the marked onion bind takes the forwarded peers"
-    );
+    assert!(!peers.forwarded_loopback_drops_grants());
 
     for (scope, overlaps) in [
         ("::1", true),
@@ -603,11 +497,7 @@ fn forwarded_loopback_reports_dead_loopback_grants() {
             .push(parse_whitelist(&format!("noban@{scope}")).unwrap());
         peers.set_net_perms(table);
         peers.set_external_endpoints(vec![onion()]);
-        assert_eq!(
-            peers.forwarded_loopback_drops_grants(),
-            overlaps,
-            "grant on {scope}"
-        );
+        assert_eq!(peers.forwarded_loopback_drops_grants(), overlaps, "{scope}");
     }
     let peers = rbitcoin_net::PeerHub::new();
     let mut table = NetPermTable::default();
@@ -616,8 +506,5 @@ fn forwarded_loopback_reports_dead_loopback_grants() {
         .push(parse_whitelist("out,noban@127.0.0.1").unwrap());
     peers.set_net_perms(table);
     peers.set_external_endpoints(vec![onion()]);
-    assert!(
-        !peers.forwarded_loopback_drops_grants(),
-        "an outgoing grant cannot be lost by incoming forwarding"
-    );
+    assert!(!peers.forwarded_loopback_drops_grants());
 }

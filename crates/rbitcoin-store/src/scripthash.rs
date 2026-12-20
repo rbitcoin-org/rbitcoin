@@ -19,8 +19,8 @@ use crate::scripthash_layout::{
 use crate::scripthash_mphf::{mix_key16, MphfHead};
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
-    sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_extent,
-    sh_page_first_off, sh_page_is_last, sh_page_last_fk, sh_page_next,
+    sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_entries_into,
+    sh_page_extent, sh_page_first_off, sh_page_is_last, sh_page_last_fk, sh_page_next,
     sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_set_next, sh_page_try_append,
     SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
 };
@@ -452,18 +452,24 @@ pub fn release_staged_commit() {
     gate.cv.notify_all();
 }
 
-/// Load durable inclusion HWM (`0` if missing/corrupt).
-pub fn load_include_hwm(store_dir: &Path) -> u64 {
+fn try_load_include_hwm(store_dir: &Path) -> Result<u64, StoreError> {
     let p = store_dir.join(INCLUDE_HWM_NAME);
-    let Ok(buf) = std::fs::read(&p) else {
-        return 0;
+    let buf = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(StoreError::io(&p, e)),
     };
     if buf.len() < 8 {
-        return 0;
+        return Ok(0);
     }
     let mut word = [0u8; 8];
     word.copy_from_slice(&buf[..8]);
-    u64::from_le_bytes(word)
+    Ok(u64::from_le_bytes(word))
+}
+
+/// Load durable inclusion HWM (`0` if missing/corrupt).
+pub fn load_include_hwm(store_dir: &Path) -> u64 {
+    try_load_include_hwm(store_dir).unwrap_or(0)
 }
 
 /// Store durable inclusion HWM (monotonic: never decreases).
@@ -473,6 +479,15 @@ pub fn store_include_hwm(store_dir: &Path, max_create_fk: u64) -> Result<(), Sto
     }
     let cur = load_include_hwm(store_dir);
     if max_create_fk <= cur {
+        return Ok(());
+    }
+    let p = store_dir.join(INCLUDE_HWM_NAME);
+    crate::file::write_synced_tmp_rename(&p, &max_create_fk.to_le_bytes())
+}
+
+fn clamp_include_hwm(store_dir: &Path, max_create_fk: u64) -> Result<(), StoreError> {
+    let cur = try_load_include_hwm(store_dir)?;
+    if cur <= max_create_fk {
         return Ok(());
     }
     let p = store_dir.join(INCLUDE_HWM_NAME);
@@ -584,6 +599,15 @@ struct IngestBatch<'a> {
     alloc_moved: bool,
     /// Those bodies, as they were before this batch's first change.
     snaps: Vec<AllocSnap<'a>>,
+}
+
+enum KeyCreateWork {
+    Append(Vec<Fk>),
+    Rewrite {
+        merged: Vec<Fk>,
+        added: usize,
+        old_frees: Vec<(u8, u64)>,
+    },
 }
 
 /// Body slab allocator state (persisted in alloc header).
@@ -1249,9 +1273,19 @@ pub const SH_PAGE_CHAIN_MAX: u32 = 1_000_000;
 #[doc(hidden)]
 pub fn follow_page_chain(
     body: &TableFile,
-    mut off: u64,
+    off: u64,
     page_cap: u32,
     mut visit: impl FnMut(&TableFile, u64) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    walk_page_chain(body, off, page_cap, |off, _| visit(body, off))
+}
+
+/// [`follow_page_chain`] handing each visit the page it read.
+fn walk_page_chain(
+    body: &TableFile,
+    mut off: u64,
+    page_cap: u32,
+    mut visit: impl FnMut(u64, &[u8; SH_PAGE_SIZE]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let mut seen = HashSet::new();
     let mut guard = 0u32;
@@ -1266,7 +1300,7 @@ pub fn follow_page_chain(
         let mut page = [0u8; SH_PAGE_SIZE];
         body.read_at(off, &mut page)?;
         let next = sh_page_next(&page)?;
-        visit(body, off)?;
+        visit(off, &page)?;
         off = next;
     }
     Ok(())
@@ -1318,6 +1352,36 @@ pub fn collect_page_chain_linked(body: &TableFile, first_page: u64) -> Result<Ve
     Ok(out)
 }
 
+/// Collect a list by its `next` links from `first`, reading each page once.
+/// The links must end at `last_page`; otherwise the list is Corrupt, whatever
+/// its pages decode to, and no entries are returned.
+fn collect_links_ending_at(
+    body: &TableFile,
+    first: u64,
+    last_page: u64,
+) -> Result<Vec<Fk>, StoreError> {
+    let mut out = Vec::new();
+    let mut prev_last = None;
+    let mut entries_err = None;
+    let mut end = 0u64;
+    walk_page_chain(body, first, SH_PAGE_CHAIN_MAX, |off, page| {
+        end = off;
+        if entries_err.is_none() {
+            let at = out.len();
+            entries_err = sh_page_entries_into(page, &mut out)
+                .and_then(|()| extend_page_entries(&out, &mut prev_last, at))
+                .err();
+        }
+        Ok(())
+    })?;
+    if end != last_page {
+        return Err(StoreError::Corrupt(
+            "scripthash extent prefix next links broken",
+        ));
+    }
+    entries_err.map_or(Ok(out), Err)
+}
+
 #[doc(hidden)]
 pub fn collect_extent_then_tail(body: &TableFile, last_page: u64) -> Result<Vec<Fk>, StoreError> {
     if last_page == 0 {
@@ -1341,9 +1405,12 @@ pub fn collect_extent_then_tail(body: &TableFile, last_page: u64) -> Result<Vec<
         return collect_page_chain_linked(body, first);
     }
     let last_in_ext = base.saturating_add(((n - 1) as u64).saturating_mul(SH_PAGE_SIZE as u64));
-    let (mut out, tail_off) = collect_page_chain_span(body, base, n)?.ok_or(
-        StoreError::Corrupt("scripthash extent prefix next links broken"),
-    )?;
+    let Some((mut out, tail_off)) = collect_page_chain_span(body, base, n)? else {
+        // The extent's pages do not link in a row: a list whose extent_n was
+        // grown by a page linked after a tail. Its `next` links from the
+        // first page are whole and in order, and they end at `last_page`.
+        return collect_links_ending_at(body, base, last_page);
+    };
     if last_page == last_in_ext {
         return Ok(out);
     }
@@ -1844,9 +1911,19 @@ impl ScriptHashTable {
         load_include_hwm(self.store_dir())
     }
 
+    /// Fallible [`Self::include_hwm`] (`Ok(0)` when missing or short; I/O errors propagate).
+    pub fn try_include_hwm(&self) -> Result<u64, StoreError> {
+        try_load_include_hwm(self.store_dir())
+    }
+
     /// Advance inclusion HWM after successful cold/warm materialize.
     pub fn note_include_hwm(&self, max_create_fk: u64) -> Result<(), StoreError> {
         store_include_hwm(self.store_dir(), max_create_fk)
+    }
+
+    /// Lower inclusion HWM to `max_create_fk` after disconnecting above it.
+    pub fn clamp_include_hwm(&self, max_create_fk: u64) -> Result<(), StoreError> {
+        clamp_include_hwm(self.store_dir(), max_create_fk)
     }
 
     /// True when every main shard's pack mark is durable.
@@ -2099,6 +2176,15 @@ impl ScriptHashTable {
         Ok(u32::try_from(fks.len()).unwrap_or(u32::MAX))
     }
 
+    /// The newest durable create of a scripthash: the last entry of its
+    /// list, read from the last page only.
+    pub fn last_create_fk(&self, scripthash: &[u8; 32]) -> Result<Option<Fk>, StoreError> {
+        let Some((val, home)) = self.locate_head(scripthash)? else {
+            return Ok(None);
+        };
+        self.last_create_fk_on(self.body_for(scripthash, KeyHome::from(home)), &val)
+    }
+
     /// Live create_tx_fks for a scripthash (oldest → newest).
     pub fn create_fks(&self, scripthash: &[u8; 32]) -> Result<Vec<Fk>, StoreError> {
         let Some((val, home)) = self.locate_head(scripthash)? else {
@@ -2159,10 +2245,12 @@ impl ScriptHashTable {
 
     /// Forward-append creates. Each call locates heads from disk.
     ///
-    /// Per scripthash key: sort create_tx_fks ascending, skip every `fk ≤` durable
-    /// max (last page only), append the rest. **No full page-chain walk** on
-    /// insert. Callers must apply SH batches in non-decreasing block/batch time
-    /// order so skipped re-queues do not leave permanent holes.
+    /// Per scripthash key: sort create_tx_fks ascending. Normal forward batches
+    /// (`min_fk >= durable max`) check only the last page and append `fk > max`.
+    /// When a reconnected lower FK sits below the stored tail (e.g. archived
+    /// block replayed under a materialized orphan), reads the key, skips fks
+    /// already present, and copy-on-write rewrites the sorted list if any
+    /// lower FK is missing.
     ///
     /// Head upserts: existing sorted-main / sealed-ovf keys update in place;
     /// new keys go to ingest OA (seal → `SHSR` ovf at ~0.80).
@@ -2301,8 +2389,8 @@ impl ScriptHashTable {
         Ok(heads)
     }
 
-    /// Pack one key's creates past its durable max into its body's stage.
-    /// Nothing is written to the body here.
+    /// Pack one key's creates into its body's stage. Nothing is written to the
+    /// body here.
     fn stage_key_creates<'a>(
         &'a self,
         batch: &mut IngestBatch<'a>,
@@ -2314,17 +2402,14 @@ impl ScriptHashTable {
         fk_vals.sort_unstable();
         fk_vals.dedup();
         let body = self.body_for(&key, kh);
-        let max = self.last_create_fk_on(body, cur)?;
-        let max_u = max.map(|f| f.0).unwrap_or(0);
-        let add: Vec<Fk> = fk_vals
-            .into_iter()
-            .filter(|&fk| max.is_none() || fk > max_u)
-            .map(Fk)
-            .collect();
-        if add.is_empty() {
+        let Some(work) = self.plan_key_creates(body, cur, fk_vals)? else {
             return Ok(());
-        }
-        batch.written += add.len();
+        };
+        let added_count = match &work {
+            KeyCreateWork::Append(add) => add.len(),
+            KeyCreateWork::Rewrite { added, .. } => *added,
+        };
+        batch.written += added_count;
         let alloc_mu = self.alloc_for(&key, kh);
         let stage = batch
             .stages
@@ -2340,7 +2425,25 @@ impl ScriptHashTable {
         let free_before = alloc.free_head;
         let bump_before = alloc.bump;
         let live_before = alloc.live_count;
-        let staged = self.append_sorted_creates(body, &mut alloc, cur, &add, &mut stage.slabs);
+        let staged = match work {
+            KeyCreateWork::Append(add) => {
+                self.append_sorted_creates(body, &mut alloc, cur, &add, &mut stage.slabs)
+            }
+            KeyCreateWork::Rewrite {
+                merged,
+                added,
+                old_frees,
+            } => {
+                alloc.live_count = alloc.live_count.saturating_add(added as u64);
+                let res = self.pack_entries(body, &mut alloc, &merged, true, &mut stage.slabs);
+                if res.is_ok() {
+                    for (class, off) in old_frees {
+                        stage.slabs.free(class, off);
+                    }
+                }
+                res
+            }
+        };
         if alloc.bump != bump_before
             || alloc.live_count != live_before
             || alloc.free_head != free_before
@@ -2352,6 +2455,71 @@ impl ScriptHashTable {
         drop(alloc);
         batch.head_final.push((key, new_val, kh));
         Ok(())
+    }
+
+    fn plan_key_creates(
+        &self,
+        body: &TableFile,
+        cur: &ShHeadValue,
+        fk_vals: Vec<u64>,
+    ) -> Result<Option<KeyCreateWork>, StoreError> {
+        let max = self.last_create_fk_on(body, cur)?;
+        let max_u = max.map(|f| f.0).unwrap_or(0);
+        if let Some(max_fk) = max {
+            if fk_vals[0] < max_fk.0 {
+                let existing = self.collect_entries_from(body, cur)?;
+                let mut missing_below = Vec::new();
+                let mut above = Vec::new();
+                for fk in fk_vals {
+                    if fk > max_fk.0 {
+                        above.push(Fk(fk));
+                    } else if fk < max_fk.0 && existing.binary_search_by_key(&fk, |e| e.0).is_err()
+                    {
+                        missing_below.push(Fk(fk));
+                    }
+                }
+                if missing_below.is_empty() {
+                    return Ok((!above.is_empty()).then_some(KeyCreateWork::Append(above)));
+                }
+                let added = missing_below.len() + above.len();
+                let mut merged = Vec::with_capacity(existing.len() + added);
+                merged.extend_from_slice(&existing);
+                merged.extend_from_slice(&missing_below);
+                merged.extend_from_slice(&above);
+                merged.sort_unstable_by_key(|fk| fk.0);
+                let old_frees = Self::collect_old_slabs(body, cur)?;
+                return Ok(Some(KeyCreateWork::Rewrite {
+                    merged,
+                    added,
+                    old_frees,
+                }));
+            }
+        }
+        let add: Vec<Fk> = fk_vals
+            .into_iter()
+            .filter(|&fk| fk > max_u)
+            .map(Fk)
+            .collect();
+        Ok((!add.is_empty()).then_some(KeyCreateWork::Append(add)))
+    }
+
+    fn collect_old_slabs(
+        body: &TableFile,
+        old: &ShHeadValue,
+    ) -> Result<Vec<(u8, u64)>, StoreError> {
+        let mut out = Vec::new();
+        match old {
+            ShHeadValue::Slab { class, off, .. } => out.push((*class, *off)),
+            ShHeadValue::Extent { last_page } => {
+                let first = paged_first_from_last(body, *last_page)?;
+                follow_page_chain(body, first, SH_PAGE_CHAIN_MAX, |_, off| {
+                    out.push((SH_PAGE_SLAB_CLASS, off));
+                    Ok(())
+                })?;
+            }
+            ShHeadValue::Empty | ShHeadValue::Inline { .. } => {}
+        }
+        Ok(out)
     }
 
     /// Land a packed batch: payloads, alloc headers, heads, then the frees.
@@ -3161,7 +3329,15 @@ impl ScriptHashTable {
                 let new_off = self.alloc_page(body, alloc, &mut staged.gaps)?;
                 sh_page_set_next(&mut page, new_off)?;
                 staged.write(last, &page);
-                let glued = new_off == base.saturating_add(u64::from(n) * SH_PAGE_SIZE as u64);
+                // The new page joins the extent only when it follows the
+                // extent's own last page. A page after a linked tail stays a
+                // tail page even when it lands at `base + n*4096` (a freed
+                // page there, or the bump): growing extent_n then would count
+                // it as extent page n while page n-1 still links to the tail.
+                let extent_last =
+                    base.saturating_add(u64::from(n.saturating_sub(1)) * SH_PAGE_SIZE as u64);
+                let glued = last == extent_last
+                    && new_off == base.saturating_add(u64::from(n) * SH_PAGE_SIZE as u64);
                 n = if glued { n.saturating_add(1) } else { n };
                 sh_page_pack_extent_last_fks(&mut page, &[fk.0], base, n, 0)?;
                 if creates > 0 {

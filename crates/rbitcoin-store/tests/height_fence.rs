@@ -108,6 +108,17 @@ fn height_fence_max_connected_fk_is_last_run_end() {
 }
 
 #[test]
+fn height_fence_min_height_above_fk_handles_out_of_order_heights() {
+    assert_eq!(HeightFence::empty().min_height_above_fk(0), None);
+    let f = HeightFence::from_runs(vec![run(1, 1, 0), run(5, 2, 1), run(2, 2, 2)]);
+    assert_eq!(f.min_height_above_fk(0), Some(0));
+    assert_eq!(f.min_height_above_fk(1), Some(1));
+    assert_eq!(f.min_height_above_fk(3), Some(1));
+    assert_eq!(f.min_height_above_fk(5), Some(1));
+    assert_eq!(f.min_height_above_fk(6), None);
+}
+
+#[test]
 fn height_fence_fk_before_first_and_empty() {
     let f = HeightFence::from_runs(vec![run(10, 2, 4)]);
     assert_eq!(f.height_of(Fk(9)), None);

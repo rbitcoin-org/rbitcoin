@@ -822,7 +822,7 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
     let after_drain = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();
     assert_eq!(after_drain["bestblock"], json!(hash_c), "{after_drain}");
 
-    let mp = ctx.mempool.as_deref().expect("mempool attached");
+    let mp = &ctx.mempool;
     let cb3_txid = height_coinbase_txid(ctx, 3);
     let cb3_val = generated_coinbase_value(ctx, 3);
     let (spend3_hex, _) =
@@ -852,7 +852,7 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
     );
 
     after_next_gettxout_fk_lookup(|ctx: &RpcContext| {
-        let _hold = ctx.mempool.as_deref().unwrap().template_hold();
+        let _hold = ctx.mempool.template_hold();
     });
     let after_settle_bump = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();
     assert_eq!(

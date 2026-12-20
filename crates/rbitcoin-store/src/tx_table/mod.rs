@@ -766,6 +766,13 @@ pub struct TxTable {
     /// Output records materialized from packed bodies (instance stats).
     #[cfg(debug_assertions)]
     pub outputs_decoded: std::sync::atomic::AtomicU64,
+    /// [`Self::get_outputs_at`] calls, failed ones included (instance stats).
+    #[cfg(debug_assertions)]
+    pub outputs_at_calls: std::sync::atomic::AtomicU64,
+    /// Create fk whose [`Self::get_outputs_at`] fails (0: none). Tests set it
+    /// to make a parent read fail.
+    #[cfg(debug_assertions)]
+    pub refuse_outputs_at_fk: std::sync::atomic::AtomicU64,
     /// `Store::input_edges_span` reads (instance stats).
     #[cfg(debug_assertions)]
     pub input_edge_spans: std::sync::atomic::AtomicU64,
@@ -1749,6 +1756,10 @@ impl TxTable {
             #[cfg(debug_assertions)]
             outputs_decoded: std::sync::atomic::AtomicU64::new(0),
             #[cfg(debug_assertions)]
+            outputs_at_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            refuse_outputs_at_fk: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(debug_assertions)]
             input_edge_spans: std::sync::atomic::AtomicU64::new(0),
             rebuild_seal_bits: seal_bits,
             rebuild_workers: workers,
@@ -2053,6 +2064,10 @@ impl TxTable {
             body_decodes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(debug_assertions)]
             outputs_decoded: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            outputs_at_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            refuse_outputs_at_fk: std::sync::atomic::AtomicU64::new(0),
             #[cfg(debug_assertions)]
             input_edge_spans: std::sync::atomic::AtomicU64::new(0),
             rebuild_seal_bits: seal_bits,
@@ -3389,6 +3404,14 @@ impl TxTable {
         fk: Fk,
         vouts: &[u32],
     ) -> Result<Vec<(u32, OutputRecord)>, StoreError> {
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.outputs_at_calls.fetch_add(1, Relaxed);
+            if fk.0 != 0 && self.refuse_outputs_at_fk.load(Relaxed) == fk.0 {
+                return Err(StoreError::Corrupt("outputs read refused for a test"));
+            }
+        }
         let pair = self
             .create_loc_range_batch(&[fk])?
             .into_iter()
@@ -3414,6 +3437,13 @@ impl TxTable {
     #[cfg(debug_assertions)]
     pub fn sample_reset_body_decodes(&self) -> u64 {
         self.body_decodes
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sample-and-reset [`Self::get_outputs_at`] calls (instance stats).
+    #[cfg(debug_assertions)]
+    pub fn sample_reset_outputs_at_calls(&self) -> u64 {
+        self.outputs_at_calls
             .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -4567,5 +4597,44 @@ impl TxTable {
         self.spent.flush_async()?;
         self.head.flush_async()?;
         Ok(())
+    }
+
+    pub(crate) fn trim_prealloc(
+        &self,
+        tighten_slab: bool,
+        released: &mut u64,
+    ) -> Result<(), StoreError> {
+        use std::sync::atomic::Ordering;
+        if tighten_slab {
+            for file in self.class_a_files() {
+                file.tighten_slab();
+            }
+        }
+        loop {
+            self.refuse_if_class_a_failed()?;
+            let mine = class_a_writer_depth(self as *const Self as *const ());
+            if self.class_a_writes.load(Ordering::Acquire) != mine {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            let _one = self.class_a_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = class_a_writer_depth(self as *const Self as *const ());
+            if self.class_a_writes.load(Ordering::Acquire) != mine {
+                continue;
+            }
+            self.refuse_if_class_a_failed()?;
+            let mut first_err: Option<StoreError> = None;
+            for file in self.class_a_files() {
+                match file.trim_prealloc() {
+                    Ok(n) => *released = released.saturating_add(n),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            return first_err.map_or(Ok(()), Err);
+        }
     }
 }

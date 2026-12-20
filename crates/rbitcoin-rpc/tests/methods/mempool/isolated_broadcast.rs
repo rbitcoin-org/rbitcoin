@@ -87,15 +87,15 @@ fn isolated_submit_reaches_no_standing_peer(
     params: Vec<Value>,
     txs: &[Transaction],
 ) {
-    let mp: Arc<MempoolHub> = Arc::clone(ctx.mempool.as_ref().unwrap());
-    let chain = Arc::clone(ctx.chain.as_ref().unwrap());
+    let mp: Arc<MempoolHub> = Arc::clone(&ctx.mempool);
+    let chain = Arc::clone(&ctx.chain);
     mp.set_isolated_broadcast(true);
     let peers = PeerHub::new();
     let announced_to = standing_outbound(&peers, 1);
     let (announce_out, mut announce_rx) = announced_to.open_out();
     let walked = standing_outbound(&peers, 2);
     let (walk_out, mut walk_rx) = walked.open_out();
-    ctx.peers = Some(Arc::clone(&peers));
+    ctx.peers = Arc::clone(&peers);
     let mut ann_rx = mp.subscribe_announces();
     let follow = rbitcoin_net::peer::PeerFollowState::new();
 
@@ -177,7 +177,7 @@ fn submitpackage_is_local_before_its_announces() {
 #[test]
 fn submitpackage_kicks_only_members_that_survive_the_trim() {
     let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let mp = Arc::clone(ctx.mempool.as_ref().unwrap());
+    let mp = Arc::clone(&ctx.mempool);
     mp.set_isolated_broadcast(true);
     let (parent_hex, parent) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 10_000);
     let cheap_child = child_of(&parent, 1_000);
@@ -214,7 +214,7 @@ fn submitpackage_kicks_only_members_that_survive_the_trim() {
 #[test]
 fn submitpackage_async_kicks_only_members_that_survive_the_trim() {
     let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
-    let mp = Arc::clone(ctx.mempool.as_ref().unwrap());
+    let mp = Arc::clone(&ctx.mempool);
     mp.set_isolated_broadcast(true);
     let (parent_hex, parent) = mature_coinbase_spend_hex(&ctx, 50_0000_0000 - 10_000);
     let cheap_child = child_of(&parent, 1_000);

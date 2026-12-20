@@ -1,0 +1,1 @@
+- **test**: consolidated redundant micro-tests in `rbitcoin-cli` and `rbitcoin-mempool` into contract-grouped tests and shared helpers without reducing coverage.

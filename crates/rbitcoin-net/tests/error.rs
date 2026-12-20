@@ -100,3 +100,20 @@ fn display_and_source_surface() {
         "a mutated rule is mutated even when the message is not"
     );
 }
+
+/// `format_serve_perf` reports the window in microseconds. Two serves at
+/// 1.25ms average and a 1.5ms max are 1250 and 1500, not a remainder or a product.
+#[test]
+fn serve_perf_window_reports_microseconds() {
+    use rbitcoin_net::serve_perf::{format_serve_perf, ServePerfSample};
+
+    let line = format_serve_perf(&ServePerfSample {
+        n: 2,
+        bytes: 400,
+        tx_count: 3,
+        wall_ns: 2_500_000,
+        max_ns: 1_500_000,
+    });
+    assert!(line.contains(" avg_us=1250 "), "{line}");
+    assert!(line.ends_with("max_us=1500"), "{line}");
+}

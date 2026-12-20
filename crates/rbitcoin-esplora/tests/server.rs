@@ -33,17 +33,6 @@ use tokio::net::TcpStream;
 
 use rbitcoin_query::testutil::FixtureChain;
 
-#[test]
-fn esplora_accept_cap_stays_inside_the_semaphore() {
-    let max = tokio::sync::Semaphore::MAX_PERMITS;
-    assert_eq!(esplora_accept_cap(4), 32);
-    assert!(
-        esplora_accept_cap(max) <= max,
-        "accept cap {} exceeds the semaphore",
-        esplora_accept_cap(max)
-    );
-}
-
 /// A client that stops reading a response cannot hold the connection. The
 /// write deadline cancels the response once it makes no progress. A duplex
 /// stream with a small buffer stalls the write without a large body.
@@ -156,97 +145,58 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, bod
     len
 }
 
-/// A reader that accepts a little before each deadline keeps the no-progress
-/// timer moving but drains far below the minimum rate. The response is
-/// cancelled anyway. The pipe is in memory and every wait is a tokio timer,
-/// so the clock is paused and each 5 ms read pause is exact.
+/// A reader draining below `min_drain_rate` is cut even when each write makes
+/// progress; the same trickle survives once the configured minimum rate allows
+/// it. The pipe is in memory with paused tokio timers so each 5 ms pause is exact.
 #[tokio::test(start_paused = true)]
-async fn trickled_response_write_hits_the_minimum_drain_rate() {
+async fn trickled_response_write_enforces_minimum_drain_rate() {
     const BODY: usize = 16 * 1024;
-    let (server, mut client) = tokio::io::duplex(128);
-    client
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
-    let server_task = tokio::spawn(serve_http_connection(
-        server,
-        app,
-        Duration::from_secs(30),
-        Duration::from_millis(200),
-        64 * 1024,
-    ));
-    let reader = tokio::spawn(async move {
-        let mut total = 0usize;
-        let mut buf = [0u8; 64];
-        loop {
-            match client.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    total += n;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+    async fn run_trickle(min_drain_rate: u64, reader_timeout_secs: u64) -> usize {
+        let (server, mut client) = tokio::io::duplex(128);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
+        let server_task = tokio::spawn(serve_http_connection(
+            server,
+            app,
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+            min_drain_rate,
+        ));
+        let reader = tokio::spawn(async move {
+            let mut total = 0usize;
+            let mut buf = [0u8; 64];
+            loop {
+                match client.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
             }
-        }
+            total
+        });
+        let total = tokio::time::timeout(Duration::from_secs(reader_timeout_secs), reader)
+            .await
+            .expect("reader")
+            .expect("read task");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .is_ok(),
+            "server task hung for min_drain_rate={min_drain_rate}"
+        );
         total
-    });
-    let total = tokio::time::timeout(Duration::from_secs(5), reader)
-        .await
-        .expect("reader")
-        .expect("read task");
-    let joined = tokio::time::timeout(Duration::from_secs(5), server_task).await;
-    assert!(
-        joined.is_ok(),
-        "a response draining below the minimum rate held the connection"
-    );
-    assert!(
-        total < BODY,
-        "the trickled response was not cut: {total} bytes"
-    );
-}
+    }
 
-/// The same trickle is served when it meets the configured minimum rate. The
-/// clock is paused as above.
-#[tokio::test(start_paused = true)]
-async fn trickled_response_write_survives_a_lower_minimum_rate() {
-    const BODY: usize = 16 * 1024;
-    let (server, mut client) = tokio::io::duplex(128);
-    client
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
-    let server_task = tokio::spawn(serve_http_connection(
-        server,
-        app,
-        Duration::from_secs(30),
-        Duration::from_millis(200),
-        4 * 1024,
-    ));
-    let reader = tokio::spawn(async move {
-        let mut total = 0usize;
-        let mut buf = [0u8; 64];
-        loop {
-            match client.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    total += n;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }
-        }
-        total
-    });
-    let total = tokio::time::timeout(Duration::from_secs(10), reader)
-        .await
-        .expect("reader")
-        .expect("read task");
-    let joined = tokio::time::timeout(Duration::from_secs(5), server_task).await;
-    assert!(
-        joined.is_ok(),
-        "a response that met the minimum rate was cut"
-    );
-    assert!(total > BODY, "the response was cut: {total} bytes");
+    let cut = run_trickle(64 * 1024, 5).await;
+    assert!(cut < BODY, "the trickled response was not cut: {cut} bytes");
+
+    let full = run_trickle(4 * 1024, 10).await;
+    assert!(full > BODY, "the response was cut: {full} bytes");
 }
 
 /// A keep-alive connection starts a new budget at each response. Three
@@ -422,87 +372,70 @@ async fn trickled_response_write_closes_the_esplora_listener() {
     let _ = std::fs::remove_dir_all(&short);
 }
 
-/// Esplora caps accepted TCP sockets, not only in-flight requests, and closes
-/// a connection that never sends headers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn listener_cap_esplora_idle_tcp_is_closed() {
-    let (_dir, q) = temp_query("esplora-idle-tcp");
+async fn open_capped_idle_tcp(
+    label: &str,
+    max_connections: usize,
+    idle_timeout: Duration,
+) -> (rbitcoin_query::testutil::TempDir, EsploraHandle, TcpStream) {
+    let (dir, q) = temp_query(label);
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    cfg.limits.max_connections = 4;
-    cfg.limits.idle_timeout = Duration::from_millis(300);
-    let cap = rbitcoin_esplora::server::esplora_accept_cap(4);
+    cfg.limits.max_connections = max_connections;
+    cfg.limits.idle_timeout = idle_timeout;
+    let cap = rbitcoin_esplora::server::esplora_accept_cap(max_connections);
     let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
-    let addr = handle.local_addr;
-
     let mut opened = Vec::new();
     for _ in 0..(cap + 16) {
-        opened.push(TcpStream::connect(addr).await.expect("connect"));
+        opened.push(
+            TcpStream::connect(handle.local_addr)
+                .await
+                .expect("connect"),
+        );
     }
     let mut still = accepted_within(opened, cap).await;
     assert!(
         !still.is_empty() && still.len() <= cap,
-        "esplora held {} idle TCP connections; cap is {cap}",
+        "{label}: esplora held {} idle TCP connections; cap is {cap}",
         still.len()
     );
-    let mut idle = still.pop().expect("accepted idle client");
+    let idle = still.pop().expect("accepted idle client");
     drop(still);
-    let closed = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut buf = [0u8; 8];
-        loop {
-            match idle.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-        }
-    })
-    .await;
-    assert!(
-        closed.is_ok(),
-        "an esplora connection that sent no headers was still open after 2s"
-    );
-    handle.shutdown().await;
+    (dir, handle, idle)
 }
 
-/// Shutdown closes an accepted idle socket. The header timer is not what
-/// closes it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn listener_cap_esplora_shutdown_closes_idle_tcp() {
-    let (_dir, q) = temp_query("esplora-shutdown-idle");
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
-    let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    cfg.limits.max_connections = 1;
-    cfg.limits.idle_timeout = Duration::from_secs(30);
-    let cap = rbitcoin_esplora::server::esplora_accept_cap(1);
-    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
-    let addr = handle.local_addr;
-
-    let mut opened = Vec::new();
-    for _ in 0..(cap + 16) {
-        opened.push(TcpStream::connect(addr).await.expect("connect"));
-    }
-    let mut still = accepted_within(opened, cap).await;
-    assert!(
-        !still.is_empty() && still.len() <= cap,
-        "esplora held {} idle TCP connections before shutdown; cap is {cap}",
-        still.len()
-    );
-    let mut idle = still.pop().expect("accepted idle client");
-    drop(still);
-    handle.shutdown().await;
-    let closed = tokio::time::timeout(Duration::from_secs(1), async {
+async fn assert_tcp_closes(mut stream: TcpStream, wait: Duration, msg: &str) {
+    let closed = tokio::time::timeout(wait, async {
         let mut buf = [0u8; 8];
-        loop {
-            match idle.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-        }
+        while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
     })
     .await;
-    assert!(closed.is_ok(), "shutdown left an idle esplora socket open");
+    assert!(closed.is_ok(), "{msg}");
+}
+
+/// Esplora caps accepted TCP sockets and closes an accepted idle socket both on
+/// header idle timeout and on explicit shutdown (even with a 30 s idle window).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_cap_esplora_idle_and_shutdown_close_tcp() {
+    let (_dir1, handle1, idle1) =
+        open_capped_idle_tcp("esplora-idle-tcp", 4, Duration::from_millis(300)).await;
+    assert_tcp_closes(
+        idle1,
+        Duration::from_secs(2),
+        "an esplora connection that sent no headers was still open after 2s",
+    )
+    .await;
+    handle1.shutdown().await;
+
+    let (_dir2, handle2, idle2) =
+        open_capped_idle_tcp("esplora-shutdown-idle", 1, Duration::from_secs(30)).await;
+    handle2.shutdown().await;
+    assert_tcp_closes(
+        idle2,
+        Duration::from_secs(1),
+        "shutdown left an idle esplora socket open",
+    )
+    .await;
 }
 
 /// `store(true)` ends the serve task without waiting out the shutdown poll.
@@ -795,7 +728,14 @@ async fn http_post_raw(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, Strin
 }
 
 #[test]
-fn esplora_listen_parse_tcp_and_path() {
+fn esplora_config_listen_stop_and_perf_helpers() {
+    let max = tokio::sync::Semaphore::MAX_PERMITS;
+    assert_eq!(esplora_accept_cap(4), 32);
+    assert!(esplora_accept_cap(max) <= max);
+
+    let cfg = EsploraConfig::new("0.0.0.0:3000".parse().unwrap());
+    assert_eq!(cfg.limits, ServeLimits::for_public_proxy());
+
     assert!(matches!(
         EsploraListen::parse("127.0.0.1:3000", 3000).unwrap(),
         EsploraListen::Tcp(_)
@@ -805,176 +745,39 @@ fn esplora_listen_parse_tcp_and_path() {
         EsploraListen::Tcp(a) if a.port() == 3000
     ));
     #[cfg(unix)]
-    {
-        assert!(matches!(
-            EsploraListen::parse("/run/rbitcoin/esplora.sock", 3000).unwrap(),
-            EsploraListen::Unix(_)
-        ));
-        assert!(matches!(
-            EsploraListen::parse("./esplora.sock", 3000).unwrap(),
-            EsploraListen::Unix(_)
-        ));
-        // One path arm each: a leading dot, a slash, a `.sock` suffix.
-        assert!(matches!(
-            EsploraListen::parse(".hidden", 3000).unwrap(),
-            EsploraListen::Unix(_)
-        ));
-        assert!(matches!(
-            EsploraListen::parse("foo/bar", 3000).unwrap(),
-            EsploraListen::Unix(_)
-        ));
-        assert!(matches!(
-            EsploraListen::parse("esplora.sock", 3000).unwrap(),
-            EsploraListen::Unix(_)
-        ));
-    }
-    assert!(EsploraListen::parse("not-an-addr", 3000).is_err());
-}
-
-#[test]
-fn join_idle_evicts_after_ttl() {
-    let mut map = HashMap::new();
-    let now = Instant::now();
-    map.insert(
-        "stale".into(),
-        ClientJoins {
-            last_req: now.checked_sub(JOIN_IDLE + Duration::from_secs(1)).unwrap(),
-            ..ClientJoins::default()
-        },
-    );
-    map.insert(
-        "fresh".into(),
-        ClientJoins {
-            last_req: now,
-            ..ClientJoins::default()
-        },
-    );
-    sweep_clients(&mut map, now);
-    assert!(!map.contains_key("stale"));
-    assert!(map.contains_key("fresh"));
-}
-
-#[test]
-fn join_idle_at_the_ttl_is_gone_and_the_client_cap_keeps_256() {
-    let mut map = HashMap::new();
-    let now = Instant::now();
-    map.insert(
-        "edge".into(),
-        ClientJoins {
-            last_req: now.checked_sub(JOIN_IDLE).unwrap(),
-            ..ClientJoins::default()
-        },
-    );
-    map.insert(
-        "inside".into(),
-        ClientJoins {
-            last_req: now
-                .checked_sub(JOIN_IDLE - Duration::from_nanos(1))
-                .unwrap(),
-            ..ClientJoins::default()
-        },
-    );
-    sweep_clients(&mut map, now);
-    assert!(!map.contains_key("edge"));
-    assert!(map.contains_key("inside"));
-
-    let mut full = HashMap::new();
-    for i in 0..JOIN_MAX_CLIENTS {
-        full.insert(
-            format!("c{i}"),
-            ClientJoins {
-                last_req: now,
-                ..ClientJoins::default()
-            },
+    for path in [
+        "/run/rbitcoin/esplora.sock",
+        "./esplora.sock",
+        ".hidden",
+        "foo/bar",
+        "esplora.sock",
+    ] {
+        assert!(
+            matches!(
+                EsploraListen::parse(path, 3000).unwrap(),
+                EsploraListen::Unix(_)
+            ),
+            "{path}"
         );
     }
-    sweep_clients(&mut full, now);
-    assert_eq!(full.len(), JOIN_MAX_CLIENTS);
+    assert!(EsploraListen::parse("not-an-addr", 3000).is_err());
 
-    full.insert(
-        "oldest".into(),
-        ClientJoins {
-            last_req: now.checked_sub(Duration::from_secs(1)).unwrap(),
-            ..ClientJoins::default()
-        },
-    );
-    sweep_clients(&mut full, now);
-    assert_eq!(full.len(), JOIN_MAX_CLIENTS);
-    assert!(!full.contains_key("oldest"));
-}
-
-#[test]
-fn join_bulk_cap_is_16_mib_and_keeps_a_two_mib_slot() {
-    assert_eq!(JOIN_BULK_CAP, 16_777_216);
-    let two_mib = rbitcoin_query::ShJoinSlot::with_spender_fk_count((2 * 1024 * 1024 - 144) / 8);
-    assert!(two_mib.packed_bytes() > 1_048_576);
-    assert!(two_mib.packed_bytes() < JOIN_BULK_CAP);
-    let mut c = ClientJoins {
-        last_bulk: HashMap::from([([1u8; 32], two_mib)]),
-        ..ClientJoins::default()
-    };
-    cap_bulk(&mut c);
-    assert_eq!(c.last_bulk.len(), 1);
-}
-
-#[test]
-fn cap_bulk_keeps_the_cap_and_drops_one_byte_over() {
-    let exact = rbitcoin_query::ShJoinSlot::with_spender_fk_count((JOIN_BULK_CAP - 144) / 8);
-    assert_eq!(exact.packed_bytes(), JOIN_BULK_CAP);
-    let mut at = ClientJoins {
-        last_bulk: HashMap::from([([2u8; 32], Arc::clone(&exact))]),
-        ..ClientJoins::default()
-    };
-    cap_bulk(&mut at);
-    assert_eq!(at.last_bulk.len(), 1);
-
-    let over = rbitcoin_query::testutil::sh_join_slot_over_16mib();
-    let mut c = ClientJoins {
-        last_bulk: HashMap::from([([3u8; 32], over)]),
-        ..ClientJoins::default()
-    };
-    cap_bulk(&mut c);
-    assert!(c.last_bulk.is_empty());
-}
-
-#[test]
-fn retain_join_budget_keeps_a_last_sh_at_the_cap() {
-    let exact = rbitcoin_query::ShJoinSlot::with_spender_fk_count((JOIN_BULK_CAP - 144) / 8);
-    let mut c = ClientJoins {
-        last_sh: Some(([4u8; 32], exact, 1)),
-        ..ClientJoins::default()
-    };
-    retain_join_budget(&mut c);
-    assert!(c.last_sh.is_some());
-}
-
-#[test]
-fn named_join_client_drops_only_an_empty_id() {
     assert_eq!(named_join_client(None), None);
     assert_eq!(named_join_client(Some("")), None);
     assert_eq!(named_join_client(Some("c1")), Some("c1"));
-}
 
-#[test]
-fn esplora_stop_load_follows_store() {
     let stop = EsploraStop::new(false);
     assert!(!stop.load());
     stop.store(true);
     assert!(stop.load());
-}
 
-#[test]
-fn blindbit_default_inflight_is_half_the_pool() {
     let pool = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(4)
         .max(4);
     assert_eq!(rbitcoin_esplora::blindbit::default_max_inflight(), pool / 2);
     assert!(rbitcoin_esplora::blindbit::default_max_inflight() >= 2);
-}
 
-#[test]
-fn esplora_perf_window_resets_and_totals_keep_the_note() {
     const NOTE: u64 = 1_000_000_000;
     let _ = sample_reset_perf();
     let before = perf_totals();
@@ -986,14 +789,70 @@ fn esplora_perf_window_resets_and_totals_keep_the_note() {
     assert!(after.1 >= before.1.saturating_add(NOTE));
 }
 
-fn join_only_state(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>) -> AppState {
+#[test]
+fn join_cache_idle_eviction_and_bulk_caps() {
+    let now = Instant::now();
+    let entry = |age: Duration| ClientJoins {
+        last_req: now.checked_sub(age).unwrap(),
+        ..ClientJoins::default()
+    };
+    let mut map = HashMap::from([
+        ("stale".into(), entry(JOIN_IDLE + Duration::from_secs(1))),
+        ("edge".into(), entry(JOIN_IDLE)),
+        ("inside".into(), entry(JOIN_IDLE - Duration::from_nanos(1))),
+        ("fresh".into(), entry(Duration::ZERO)),
+    ]);
+    sweep_clients(&mut map, now);
+    assert!(!map.contains_key("stale"));
+    assert!(!map.contains_key("edge"));
+    assert!(map.contains_key("inside"));
+    assert!(map.contains_key("fresh"));
+
+    let mut full: HashMap<String, ClientJoins> = (0..JOIN_MAX_CLIENTS)
+        .map(|i| (format!("c{i}"), entry(Duration::ZERO)))
+        .collect();
+    sweep_clients(&mut full, now);
+    assert_eq!(full.len(), JOIN_MAX_CLIENTS);
+    full.insert("oldest".into(), entry(Duration::from_secs(1)));
+    sweep_clients(&mut full, now);
+    assert_eq!(full.len(), JOIN_MAX_CLIENTS);
+    assert!(!full.contains_key("oldest"));
+
+    assert_eq!(JOIN_BULK_CAP, 16_777_216);
+    let two_mib = rbitcoin_query::ShJoinSlot::with_spender_fk_count((2 * 1024 * 1024 - 144) / 8);
+    assert!(two_mib.packed_bytes() > 1_048_576 && two_mib.packed_bytes() < JOIN_BULK_CAP);
+    let exact = rbitcoin_query::ShJoinSlot::with_spender_fk_count((JOIN_BULK_CAP - 144) / 8);
+    assert_eq!(exact.packed_bytes(), JOIN_BULK_CAP);
+    let over = rbitcoin_query::testutil::sh_join_slot_over_16mib();
+    for (key, slot, want_len) in [
+        ([1u8; 32], two_mib, 1),
+        ([2u8; 32], Arc::clone(&exact), 1),
+        ([3u8; 32], over, 0),
+    ] {
+        let mut c = ClientJoins {
+            last_bulk: HashMap::from([(key, slot)]),
+            ..ClientJoins::default()
+        };
+        cap_bulk(&mut c);
+        assert_eq!(c.last_bulk.len(), want_len);
+    }
+
+    let mut at_sh_cap = ClientJoins {
+        last_sh: Some(([4u8; 32], exact, 1)),
+        ..ClientJoins::default()
+    };
+    retain_join_budget(&mut at_sh_cap);
+    assert!(at_sh_cap.last_sh.is_some());
+}
+
+fn test_app_state(q: Arc<Query>) -> AppState {
     AppState {
         query: q,
         network: Network::Regtest,
         mempool: None,
         max_body: 1 << 20,
-        sh_join: cache,
-        join_header_trusted: true,
+        sh_join: Arc::new(Mutex::new(JoinCache::default())),
+        join_header_trusted: false,
         block_template: None,
         gbt_cache: Arc::new(Mutex::new(None)),
         gbt_build: Arc::new(GbtFlight::default()),
@@ -1001,6 +860,14 @@ fn join_only_state(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>) -> AppState {
         mempool_txids_cache: Arc::new(Mutex::new(None)),
         mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
         send_stall: Duration::from_secs(120),
+    }
+}
+
+fn join_only_state(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>) -> AppState {
+    AppState {
+        sh_join: cache,
+        join_header_trusted: true,
+        ..test_app_state(q)
     }
 }
 
@@ -1317,19 +1184,9 @@ fn two_script_pay(tag: u8, spk: bitcoin::ScriptBuf) -> TxApply {
 
 fn app_with_join(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>, trusted: bool) -> Router {
     let state = AppState {
-        query: q,
-        network: Network::Regtest,
-        mempool: None,
-        max_body: 1 << 20,
         sh_join: cache,
         join_header_trusted: trusted,
-        block_template: None,
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
+        ..test_app_state(q)
     };
     Router::new()
         .route("/scripthash/{hash}", get(handlers::scripthash_info))
@@ -1445,158 +1302,80 @@ async fn history_walk_waits_for_the_first_body_poll() {
     producer.await.unwrap();
 }
 
-/// TCP mounts no `/internal` route, so with the SH index off an internal
-/// stats path is still the unknown-path 404 while the public twin is 503.
+/// With the SH index off, TCP leaves `/internal` unmounted (404), public
+/// address/scripthash GET and POST routes answer 503 disabled, and tip routes
+/// keep serving 200.
 #[tokio::test]
-async fn tcp_internal_stats_path_is_404_without_sh_index() {
-    let (_dir, q) = temp_query("esplora-internal-sh-off");
+async fn sh_index_disabled_returns_503_public_and_404_internal() {
+    let (_dir, q) = temp_query("esplora-sh-off");
     q.set_sh_index_enabled(false);
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+    let addr = handle.local_addr;
     let zeros = "00".repeat(32);
-    let (st, body) = http_get(handle.local_addr, &format!("/scripthash/{zeros}")).await;
-    assert_eq!(st, 503, "{body}");
+    let dummy = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz8z5y2";
+
+    for path in [
+        format!("/scripthash/{zeros}"),
+        format!("/address/{dummy}/utxo"),
+    ] {
+        let (st, body) = http_get(addr, &path).await;
+        assert_eq!(st, 503, "{path}: {body}");
+        assert_eq!(body, rbitcoin_query::SCRIPTHASH_INDEX_DISABLED, "{path}");
+    }
+    for path in ["/addresses/txs", "/scripthashes/txs"] {
+        let (st, body) = http_post(addr, path, b"[]").await;
+        assert_eq!(st, 503, "{path}: {body}");
+        assert_eq!(body, rbitcoin_query::SCRIPTHASH_INDEX_DISABLED, "{path}");
+    }
+    let (st, body) = http_get(addr, "/blocks/tip/height").await;
+    assert_eq!(st, 200, "tip must work without SH: {body}");
     for p in [
         format!("/internal/scripthash/{zeros}"),
         format!("/internal/address/bcrt1q?asof={zeros}"),
     ] {
-        let (st, body) = http_get(handle.local_addr, &p).await;
+        let (st, body) = http_get(addr, &p).await;
         assert_eq!((st, body.as_str()), (404, "Not Found"), "{p}");
     }
     handle.shutdown().await;
 }
 
+/// Chain-view middleware and pin helpers: empty chain pins `Ok(None)`, a tip
+/// disconnect mid-handler returns 503 without `HDR_CHAIN_TIP`, a moved `?asof=`
+/// view returns 404, and bulk outspends attaches the view its slots read on.
 #[tokio::test]
-async fn address_without_sh_index_is_503_disabled() {
-    let (_dir, q) = temp_query("esplora-sh-off");
-    q.set_sh_index_enabled(false);
-    let (h0, t0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let state = AppState {
-        query: Arc::new(q),
-        network: Network::Regtest,
-        mempool: None,
-        max_body: 1024,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
-        block_template: None,
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
-    };
-    let app = Router::new()
-        .route("/address/{addr}/utxo", get(handlers::address_utxo))
-        .route("/addresses/txs", post(handlers::post_addresses_txs))
-        .route("/scripthashes/txs", post(handlers::post_scripthashes_txs))
-        .route("/blocks/tip/height", get(tip_height))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            stamp_chain_view_mw,
-        ))
-        .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let dummy = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz8z5y2";
-    let (st, body) = http_get(addr, &format!("/address/{dummy}/utxo")).await;
-    assert_eq!(st, 503, "{body}");
-    assert_eq!(body, rbitcoin_query::SCRIPTHASH_INDEX_DISABLED);
-    let (st, body) = http_get(addr, "/blocks/tip/height").await;
-    assert_eq!(st, 200, "tip must work without SH: {body}");
-    let (st, body) = http_post(addr, "/addresses/txs", b"[]").await;
-    assert_eq!(st, 503, "{body}");
-    assert_eq!(body, rbitcoin_query::SCRIPTHASH_INDEX_DISABLED);
-    let (st, body) = http_post(addr, "/scripthashes/txs", b"[]").await;
-    assert_eq!(st, 503, "{body}");
-    assert_eq!(body, rbitcoin_query::SCRIPTHASH_INDEX_DISABLED);
-}
+async fn chain_view_middleware_moved_empty_asof_and_outspends() {
+    let (_empty_dir, empty_q) = temp_query("pin-empty");
+    assert!(
+        pin_or_reject(&empty_q, rbitcoin_query::ChainViewKind::Tip, None)
+            .expect("empty chain pin")
+            .is_none(),
+        "empty chain pinned a view"
+    );
 
-#[tokio::test]
-async fn http_503_chain_view_moved_omits_tip_header() {
-    let (_dir, q) = temp_query("http-503-moved");
+    let (_dir, q) = temp_query("chain-view-mw");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
+    let hash = h0.hash;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let state = AppState {
-        query: Arc::new(q),
-        network: Network::Regtest,
-        mempool: None,
-        max_body: 1024,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
-        block_template: None,
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
-    };
+    let q = Arc::new(q);
+
+    // Bulk outspends carries the view its slots were read on.
+    let join_st = join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())));
+    let resp =
+        rbitcoin_esplora::internal::outspends_for_txid_opts(&join_st, vec![Some([0xab; 32])]);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tip = q.pin_chain_view().unwrap().expect("tip view");
+    assert_eq!(
+        resp.extensions().get::<rbitcoin_query::ChainView>(),
+        Some(&tip)
+    );
+
     async fn die_tip(State(st): State<AppState>) -> &'static str {
         st.query.disconnect_tip().unwrap();
         "ok"
     }
-    let app = Router::new()
-        .route("/blocks/tip/hash", get(die_tip))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            stamp_chain_view_mw,
-        ))
-        .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let (st, raw, body) = http_get_raw(addr, "/blocks/tip/hash").await;
-    assert_eq!(st, 503, "body={body}");
-    assert!(
-        body.contains("chain view moved"),
-        "503 body must name the move: {body}"
-    );
-    assert!(
-        header_value(&raw, HDR_CHAIN_TIP).is_none(),
-        "503 must not stamp a fork tip"
-    );
-}
-
-#[test]
-fn pin_or_reject_without_asof_on_an_empty_chain() {
-    let (_dir, q) = temp_query("pin-empty");
-    match pin_or_reject(&q, rbitcoin_query::ChainViewKind::Tip, None) {
-        Ok(None) => {}
-        Ok(Some(_)) => panic!("empty chain pinned a view"),
-        Err(r) => panic!("status {}", r.status()),
-    }
-}
-
-#[tokio::test]
-async fn asof_of_a_moved_view_is_404() {
-    let (_dir, q) = temp_query("asof-moved");
-    let (h0, t0) = coinbase(0, Fk::NULL, None);
-    let hash = h0.hash;
-    q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let state = AppState {
-        query: Arc::new(q),
-        network: Network::Regtest,
-        mempool: None,
-        max_body: 1024,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
-        block_template: None,
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
-    };
     async fn pin_then_move(State(st): State<AppState>, AsOf(asof): AsOf) -> Response {
         let view = match pin_or_reject(&st.query, rbitcoin_query::ChainViewKind::Tip, asof) {
             Ok(v) => v,
@@ -1605,7 +1384,12 @@ async fn asof_of_a_moved_view_is_404() {
         st.query.disconnect_tip().unwrap();
         maybe_attach_view("ok".into_response(), view)
     }
+    let state = AppState {
+        max_body: 1024,
+        ..test_app_state(Arc::clone(&q))
+    };
     let app = Router::new()
+        .route("/blocks/tip/hash", get(die_tip))
         .route("/tx/{txid}/status", get(pin_then_move))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1617,6 +1401,21 @@ async fn asof_of_a_moved_view_is_404() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
+
+    let (st, raw, body) = http_get_raw(addr, "/blocks/tip/hash").await;
+    assert_eq!(st, 503, "body={body}");
+    assert!(
+        body.contains("chain view moved"),
+        "503 body must name the move: {body}"
+    );
+    assert!(
+        header_value(&raw, HDR_CHAIN_TIP).is_none(),
+        "503 must not stamp a fork tip"
+    );
+
+    // Reconnect genesis so `pin_then_move` pins `hash` then disconnects it.
+    let (h0_again, t0_again) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0_again, &[t0_again]).unwrap();
     let (st, body) = http_get(
         addr,
         &format!("/tx/ab/status?asof={}", block_hash_hex(&hash)),
@@ -1624,25 +1423,6 @@ async fn asof_of_a_moved_view_is_404() {
     .await;
     assert_eq!(st, 404, "{body}");
     assert!(!body.contains("chain view moved"), "{body}");
-}
-
-/// The bulk outspends reply carries the view its slots were read on, so the
-/// middleware checks that view, not its own earlier pin, after the body is
-/// built.
-#[test]
-fn bulk_outspends_reply_carries_its_view() {
-    let (_dir, q) = temp_query("outspends-view");
-    let (h0, t0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[t0]).unwrap();
-    let q = Arc::new(q);
-    let st = join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())));
-    let resp = rbitcoin_esplora::internal::outspends_for_txid_opts(&st, vec![Some([0xab; 32])]);
-    assert_eq!(resp.status(), StatusCode::OK);
-    let tip = q.pin_chain_view().unwrap().expect("tip view");
-    assert_eq!(
-        resp.extensions().get::<rbitcoin_query::ChainView>(),
-        Some(&tip)
-    );
 }
 
 #[tokio::test]
@@ -1656,19 +1436,9 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
     std::fs::create_dir_all(&mp).unwrap();
     let hub = rbitcoin_net::MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
     let state = |max_body: usize, mempool: bool| AppState {
-        query: Arc::clone(&q),
-        network: Network::Regtest,
         mempool: mempool.then(|| Arc::clone(&hub)),
         max_body,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
-        block_template: None,
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
+        ..test_app_state(Arc::clone(&q))
     };
     let at = Bytes::new();
     let over = Bytes::from_static(b"x");
@@ -1773,64 +1543,58 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
 }
 
 #[test]
-fn output_by_position_paths_accept_asof() {
-    assert!(path_accepts_asof("/block-height/1/tx/0"));
-    assert!(path_accepts_asof("/block-height/1/tx/0/out/0"));
-    assert!(path_accepts_asof("/tx/ab/out/0"));
-    assert!(path_accepts_asof("/block-heights/txs/outs"));
-    assert!(!path_accepts_asof("/block-height/1"));
-    assert!(!path_accepts_asof("/tx/ab"));
-    assert!(!path_accepts_asof("/block/ab/tx/0"));
-}
-
-#[test]
-fn config_defaults_use_public_proxy_limits() {
-    let cfg = EsploraConfig::new("0.0.0.0:3000".parse().unwrap());
-    assert_eq!(cfg.limits, ServeLimits::for_public_proxy());
-}
-
-/// The socket's uncapped stats twins pin and accept `?asof=` like `/address/:a`.
-#[test]
-fn internal_stats_paths_pin_the_sh_view() {
+fn route_asof_and_chain_view_gates() {
+    for path in [
+        "/block-height/1/tx/0",
+        "/block-height/1/tx/0/out/0",
+        "/tx/ab/out/0",
+        "/block-heights/txs/outs",
+        "/tx/ab/status",
+        "/tx/ab/outspends",
+        "/tx/ab/outspend/0",
+        "/scripthash/ab/utxo",
+        "/address/bcrt1q/txs/chain/cd",
+        "/address/bcrt1q/txs/summary",
+        "/scripthash/ab/txs/summary/cd",
+    ] {
+        assert!(path_accepts_asof(path), "expected asof: {path}");
+    }
+    for path in [
+        "/block-height/1",
+        "/tx/ab",
+        "/block/ab/tx/0",
+        "/address/bcrt1q/txs/mempool",
+        "/mempool",
+        "/scripthash/ab/txs/mempool",
+        "/internal/block/ab/txs",
+    ] {
+        assert!(!path_accepts_asof(path), "unexpected asof: {path}");
+    }
     for internal in ["/internal/address/bcrt1q", "/internal/scripthash/ab"] {
         assert!(path_accepts_asof(internal), "{internal}");
         assert!(path_uses_sh_view(internal), "{internal}");
     }
-    assert!(!path_accepts_asof("/internal/block/ab/txs"));
     assert!(!path_uses_sh_view("/internal/block/ab/txs"));
-}
-
-#[test]
-fn asof_query_is_gated_to_documented_routes() {
-    assert!(path_accepts_asof("/tx/ab/status"));
-    assert!(path_accepts_asof("/tx/ab/outspends"));
-    assert!(path_accepts_asof("/tx/ab/outspend/0"));
-    assert!(path_accepts_asof("/scripthash/ab/utxo"));
-    assert!(path_accepts_asof("/address/bcrt1q/txs/chain/cd"));
-    assert!(path_accepts_asof("/address/bcrt1q/txs/summary"));
-    assert!(path_accepts_asof("/scripthash/ab/txs/summary/cd"));
-    assert!(!path_accepts_asof("/address/bcrt1q/txs/mempool"));
-    assert!(!path_accepts_asof("/tx/ab"));
-    assert!(!path_accepts_asof("/block-height/1"));
-    assert!(!path_accepts_asof("/mempool"));
-    assert!(!path_accepts_asof("/scripthash/ab/txs/mempool"));
-    assert!(path_never_pins("/mempool"));
-    assert!(path_never_pins("/mempool/txids"));
-    assert!(path_never_pins("/mempool/removed"));
-    assert!(path_never_pins("/fee-estimates"));
-    assert!(path_never_pins("/tx"));
+    for path in [
+        "/mempool",
+        "/mempool/txids",
+        "/mempool/removed",
+        "/fee-estimates",
+        "/tx",
+    ] {
+        assert!(path_never_pins(path), "expected never-pin: {path}");
+    }
     assert!(!path_never_pins("/tx/ab"));
+
     assert!(parse_asof_param(&AsOfQuery { asof: None })
         .unwrap()
         .is_none());
-    assert!(parse_asof_param(&AsOfQuery {
-        asof: Some(String::new())
-    })
-    .is_err());
-    assert!(parse_asof_param(&AsOfQuery {
-        asof: Some("zz".into())
-    })
-    .is_err());
+    for bad in ["", "zz"] {
+        assert!(parse_asof_param(&AsOfQuery {
+            asof: Some(bad.into())
+        })
+        .is_err());
+    }
     assert!(parse_hash32("aa").is_err());
     assert!(parse_hash32("zz".repeat(32).as_str()).is_err());
 }
@@ -1856,7 +1620,7 @@ async fn remaining_routes_fixture() {
 
     // No mempool, no estimate. Regtest returns an empty map so a client can
     // apply its own fallback. It must not invent a sat/vB.
-    let (st, body) = http_get(addr, "/fee-estimates").await;
+    let (st, raw, body) = http_get_raw(addr, "/fee-estimates").await;
     assert_eq!(st, 200, "{body}");
     let estimates: Value = serde_json::from_str(&body).expect("fee-estimates json");
     assert_eq!(
@@ -1864,14 +1628,22 @@ async fn remaining_routes_fixture() {
         json!({}),
         "an empty estimator must not invent a target: {body}"
     );
+    // electrs sends every 200 here, `{}` included, with TTL_SHORT.
+    assert_eq!(
+        header_value(&raw, "cache-control").as_deref(),
+        Some("public, max-age=10"),
+        "{raw}"
+    );
 
     let main_cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Bitcoin);
     let main_handle = run_esplora(main_cfg, Arc::clone(&q), None)
         .await
         .expect("mainnet listen");
-    let (st, body) = http_get(main_handle.local_addr, "/fee-estimates").await;
+    let (st, raw, body) = http_get_raw(main_handle.local_addr, "/fee-estimates").await;
     assert_eq!(st, 503, "{body}");
     assert!(body.contains("fee estimates unavailable"), "{body}");
+    // The mainnet 503 sends no `Cache-Control`.
+    assert_eq!(header_value(&raw, "cache-control"), None, "{raw}");
 
     // mempool.space's tiers are its backend's /api/v1 surface, not Esplora's.
     for path in ["/fees/recommended", "/v1/fees/recommended"] {
@@ -2319,55 +2091,63 @@ impl Drop for ScriptHold {
     }
 }
 
-/// A heavy JSON reply at 4 KiB does not encode until a script worker is free.
+/// Poll `fut` once with a no-op waker.
+fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    fut.poll(&mut cx)
+}
+
+/// Light replies encode inline while every script worker is held; heavy
+/// `Value` and self-serializing replies (`>= 4 KiB`) park until a worker frees.
 #[test]
-fn heavy_json_reply_encode_waits_for_a_script_worker() {
-    use std::future::Future;
-    use std::task::{Context, Poll, Wake, Waker};
-    use std::thread;
+fn json_reply_encode_script_worker_gating() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
 
-    let chars = rbitcoin_electrum::JSON_CPU_MIN - 2;
-    let body = Value::String("a".repeat(chars));
-    assert!(rbitcoin_electrum::json_is_cpu_heavy(&body));
-    let hold = ScriptHold::all();
-    let resp = json_reply_here(body.clone());
-
-    struct Unpark(thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
+    // Light `/utxo` body (< 4 KiB) finishes immediately with all workers held.
+    let (_dir, q) = temp_query("esplora-utxo-light");
+    let utxo = rbitcoin_esplora::tx_json::utxo_list_body(&q, Vec::new()).expect("body");
+    {
+        let _hold = ScriptHold::all();
+        let mut pending = Box::pin(ensure_json(json_body_reply(utxo)));
+        let std::task::Poll::Ready(ready) = poll_once(pending.as_mut()) else {
+            panic!("a light /utxo body waited for a script worker");
+        };
+        assert_eq!(ready.status(), StatusCode::OK);
+        let mut bytes = Box::pin(axum::body::to_bytes(ready.into_body(), usize::MAX));
+        let std::task::Poll::Ready(bytes) = poll_once(bytes.as_mut()) else {
+            panic!("a light /utxo body is not in the response");
+        };
+        assert_eq!(bytes.expect("utxo body").as_ref(), b"[]");
     }
-    let waker = Waker::from(Arc::new(Unpark(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut pending = Box::pin(ensure_json(resp));
-    assert!(
-        matches!(pending.as_mut().poll(&mut cx), Poll::Pending),
-        "a heavy reply at 4 KiB encoded while script workers were held"
-    );
-    drop(hold);
-    let start = Instant::now();
-    let ready = loop {
-        match pending.as_mut().poll(&mut cx) {
-            Poll::Ready(resp) => break resp,
-            Poll::Pending => {
-                assert!(start.elapsed() < Duration::from_secs(2));
-                thread::park_timeout(Duration::from_millis(10));
-            }
-        }
-    };
-    assert_eq!(ready.status(), axum::http::StatusCode::OK);
-    let mut body_fut = Box::pin(axum::body::to_bytes(ready.into_body(), usize::MAX));
-    let bytes = loop {
-        match body_fut.as_mut().poll(&mut cx) {
-            Poll::Ready(bytes) => break bytes.expect("heavy json body"),
-            Poll::Pending => {
-                assert!(start.elapsed() < Duration::from_secs(2));
-                thread::park_timeout(Duration::from_millis(10));
-            }
-        }
-    };
-    assert_eq!(bytes.as_ref(), serde_json::to_vec(&body).unwrap());
+
+    // Heavy `Value` (`json_reply_here`) and heavy body (`json_body_reply`) wait for a worker.
+    let heavy_str = "a".repeat(rbitcoin_electrum::JSON_CPU_MIN - 2);
+    let heavy_val = Value::String(heavy_str.clone());
+    assert!(rbitcoin_electrum::json_is_cpu_heavy(&heavy_val));
+    let expected = serde_json::to_vec(&heavy_val).unwrap();
+    for (label, resp) in [
+        ("json_reply_here", json_reply_here(heavy_val)),
+        ("json_body_reply", json_body_reply(heavy_str)),
+    ] {
+        let hold = ScriptHold::all();
+        let mut pending = Box::pin(ensure_json(resp));
+        assert!(
+            poll_once(pending.as_mut()).is_pending(),
+            "{label} encoded while script workers were held"
+        );
+        drop(hold);
+        let ready = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), pending).await })
+            .expect(label);
+        assert_eq!(ready.status(), StatusCode::OK, "{label}");
+        let bytes = rt
+            .block_on(axum::body::to_bytes(ready.into_body(), usize::MAX))
+            .expect(label);
+        assert_eq!(bytes.as_ref(), expected.as_slice(), "{label}");
+    }
 }
 
 fn queued_join() -> InflightJoin {
@@ -2381,101 +2161,66 @@ fn queued_join() -> InflightJoin {
 }
 
 #[test]
-fn a_flag_set_before_the_waiter_arms_is_still_visible() {
-    let inf = queued_join();
-    {
+fn inflight_join_wait_queued_before_and_after_lock() {
+    let set_queued = |inf: &InflightJoin| {
         let mut queued = inf.queued.lock().unwrap_or_else(|p| p.into_inner());
         *queued = true;
         inf.queued_cv.notify_all();
-    }
+    };
+
+    let pre = queued_join();
+    set_queued(&pre);
     assert!(
-        inf.wait_queued(Duration::from_millis(20)),
+        pre.wait_queued(Duration::from_millis(20)),
         "a notify with no waiter must still be visible on the flag"
     );
-}
 
-#[test]
-fn a_waiter_that_locks_first_wakes_when_the_flag_is_stored() {
-    let inf = Arc::new(queued_join());
-    let waiting = Arc::clone(&inf);
+    let post = Arc::new(queued_join());
+    let waiting = Arc::clone(&post);
     let waiter = std::thread::spawn(move || waiting.wait_queued(Duration::from_secs(2)));
-    {
-        let mut queued = inf.queued.lock().unwrap_or_else(|p| p.into_inner());
-        *queued = true;
-        inf.queued_cv.notify_all();
-    }
+    set_queued(&post);
     assert!(
         waiter.join().expect("waiter"),
         "the queued flag is under the mutex the waiter holds"
     );
 }
 
-/// `/blocks` takes the shared store budget. A held permit stalls the GET.
-/// Releasing it lets the handler finish. The route uses `spawn_join`.
+/// `/blocks` takes the shared store budget (stalling when the only permit is
+/// held by RPC) and respects Esplora's per-surface ceiling (stalling at 1 of 2
+/// permits even while one permit remains for other surfaces).
 #[tokio::test]
-async fn esplora_blocks_waits_on_the_store_budget() {
-    let (_dir, q) = temp_query("esplora-budget");
-    q.set_api_read_budget(1);
-    let q = Arc::new(q);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), None)
-        .await
-        .expect("listen");
-    let hold = q
-        .api_read_budget()
-        .acquire(rbitcoin_query::ApiSurface::Rpc)
-        .await;
-    let addr = handle.local_addr;
-    let stalled = tokio::spawn(async move { http_get(addr, "/blocks").await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        !stalled.is_finished(),
-        "GET /blocks ran while the only store permit was held"
-    );
-    drop(hold);
-    let (st, body) = tokio::time::timeout(Duration::from_secs(5), stalled)
-        .await
-        .expect("GET finishes after the permit")
-        .expect("join");
-    assert_eq!(st, 200, "{body}");
-    handle.shutdown().await;
-}
+async fn esplora_blocks_waits_on_store_budget_and_surface_ceiling() {
+    use rbitcoin_query::ApiSurface::{Esplora, Rpc};
 
-/// Esplora reads count against Esplora's ceiling of the store budget. With
-/// a budget of two and the other surfaces on, Esplora may hold one permit:
-/// with it held, `/blocks` waits although the budget has room, so Esplora
-/// and BlindBit clients alone cannot hold every permit; it answers once the
-/// permit is free.
-#[tokio::test]
-async fn esplora_blocks_waits_at_its_ceiling_of_the_store_budget() {
-    let (_dir, q) = temp_query("esplora-share");
-    q.set_api_read_budget(2);
+    let (_dir, q) = temp_query("esplora-budget");
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::clone(&q), None)
         .await
         .expect("listen");
-    let budget = q.api_read_budget();
-    assert_eq!(
-        budget.ceil(rbitcoin_query::ApiSurface::Esplora),
-        1,
-        "one short of a budget of two"
-    );
-    let hold = budget.acquire(rbitcoin_query::ApiSurface::Esplora).await;
     let addr = handle.local_addr;
-    let stalled = tokio::spawn(async move { http_get(addr, "/blocks").await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        !stalled.is_finished(),
-        "GET /blocks ran at Esplora's ceiling"
-    );
-    assert_eq!(budget.available(), 1, "the budget has room");
-    drop(hold);
-    let (st, body) = tokio::time::timeout(Duration::from_secs(5), stalled)
-        .await
-        .expect("GET finishes once Esplora holds a permit less")
-        .expect("join");
-    assert_eq!(st, 200, "{body}");
+
+    for (budget_cap, holder_surface, want_avail) in [(1, Rpc, 0), (2, Esplora, 1)] {
+        q.set_api_read_budget(budget_cap);
+        let budget = q.api_read_budget();
+        if budget_cap == 2 {
+            assert_eq!(budget.ceil(Esplora), 1, "one short of a budget of two");
+        }
+        let hold = budget.acquire(holder_surface).await;
+        let stalled = tokio::spawn(async move { http_get(addr, "/blocks").await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !stalled.is_finished(),
+            "GET /blocks ran under cap={budget_cap} holder={holder_surface:?}"
+        );
+        assert_eq!(budget.available(), want_avail);
+        drop(hold);
+        let (st, body) = tokio::time::timeout(Duration::from_secs(5), stalled)
+            .await
+            .expect("GET finishes after release")
+            .expect("join");
+        assert_eq!(st, 200, "{body}");
+    }
     handle.shutdown().await;
 }
 
@@ -2493,22 +2238,12 @@ async fn block_template_rebuilds_for_pool_churn_after_5s() {
     let calls = Arc::new(AtomicU64::new(0));
     let calls_fn = Arc::clone(&calls);
     let st = AppState {
-        query: Arc::clone(&q),
-        network: Network::Regtest,
         mempool: Some(Arc::clone(&mp)),
-        max_body: 1 << 20,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
         block_template: Some(BlockTemplateFn(Arc::new(move || {
             calls_fn.fetch_add(1, Ordering::Relaxed);
             Ok(json!({"height": 1}))
         }))),
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
+        ..test_app_state(Arc::clone(&q))
     };
     let gbt_cache = Arc::clone(&st.gbt_cache);
     let app = Router::new()
@@ -2560,23 +2295,13 @@ async fn block_template_does_not_lock_the_cache_across_template_prev() {
     let calls_fn = Arc::clone(&calls);
     let mp_fn = Arc::clone(&mp);
     let st = AppState {
-        query: q,
-        network: Network::Regtest,
         mempool: Some(mp),
-        max_body: 1 << 20,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
         block_template: Some(BlockTemplateFn(Arc::new(move || {
             let _ = mp_fn.template_prev();
             calls_fn.fetch_add(1, Ordering::Relaxed);
             Ok(json!({"height": 1}))
         }))),
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
+        ..test_app_state(q)
     };
     let cache = Arc::clone(&st.gbt_cache);
     let task = tokio::spawn(async move { handlers::block_template(State(st)).await });
@@ -2613,22 +2338,11 @@ async fn block_template_caches_encoded_bytes_without_reencoding_on_hit() {
     let calls = Arc::new(AtomicU64::new(0));
     let calls_fn = Arc::clone(&calls);
     let st = AppState {
-        query: q,
-        network: Network::Regtest,
-        mempool: None,
-        max_body: 1 << 20,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
         block_template: Some(BlockTemplateFn(Arc::new(move || {
             calls_fn.fetch_add(1, Ordering::Relaxed);
             Ok(json!({"height": 1, "pad": pad_first}))
         }))),
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
-        reply_bytes: ReplyBytes::new(ESPLORA_REPLY_BYTES),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
+        ..test_app_state(q)
     };
 
     let hold = ScriptHold::all();
@@ -2694,19 +2408,9 @@ fn gbt_test_state(
     f: impl Fn() -> Result<serde_json::Value, String> + Send + Sync + 'static,
 ) -> AppState {
     AppState {
-        query: Arc::clone(q),
-        network: Network::Regtest,
-        mempool: None,
-        max_body: 1 << 20,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
         block_template: Some(BlockTemplateFn(Arc::new(f))),
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
         reply_bytes: ReplyBytes::with_wait(budget, wait),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
+        ..test_app_state(Arc::clone(q))
     }
 }
 
@@ -3340,19 +3044,9 @@ fn mempool_txids_state(
     wait: Duration,
 ) -> AppState {
     AppState {
-        query: Arc::clone(q),
-        network: Network::Regtest,
         mempool: Some(Arc::clone(hub)),
-        max_body: 1 << 20,
-        sh_join: Arc::new(Mutex::new(JoinCache::default())),
-        join_header_trusted: false,
-        block_template: None,
-        gbt_cache: Arc::new(Mutex::new(None)),
-        gbt_build: Arc::new(GbtFlight::default()),
         reply_bytes: ReplyBytes::with_wait(budget, wait),
-        mempool_txids_cache: Arc::new(Mutex::new(None)),
-        mempool_txids_flight: Arc::new(MempoolTxidsFlight::default()),
-        send_stall: Duration::from_secs(120),
+        ..test_app_state(Arc::clone(q))
     }
 }
 
@@ -4429,70 +4123,74 @@ include!("esplora_sh_journey.rs");
 include!("esplora_http_journey.rs");
 include!("blindbit_journey.rs");
 
-/// `POST /txs/package` reads `maxfeerate` as bitcoind `submitpackage` does,
-/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000.
+/// `POST /txs/package` and `POST /txs/test` preserve sat/kvB and satoshi
+/// precision and return 400 on out-of-range or over-precision values.
 #[test]
-fn package_maxfeerate_keeps_sat_per_kvb_precision() {
-    let ok = |s: Option<&str>| handlers::parse_package_maxfeerate(s.map(str::to_string)).ok();
-    let status = |s: &str| {
-        handlers::parse_package_maxfeerate(Some(s.to_string()))
+fn package_and_txs_test_fee_and_burn_precision() {
+    let fee_cases = [
+        (Some("0.000015"), 1_500u64),
+        (Some("0.00001501"), 1_501),
+        (Some("0.00000001"), 1),
+        (Some("0.99999999"), 99_999_999),
+        (Some("0.1"), 10_000_000),
+        (None, 10_000_000),
+        (Some(""), 10_000_000),
+        (Some("0"), 0),
+    ];
+    for (raw, want) in fee_cases {
+        assert_eq!(
+            handlers::parse_package_maxfeerate(raw.map(str::to_string)).ok(),
+            Some(want),
+            "package maxfeerate {raw:?}"
+        );
+        assert_eq!(
+            handlers::parse_maxfeerate_btc_kvb(handlers::MaxFeeQuery {
+                maxfeerate: raw.map(str::to_string),
+            })
+            .ok(),
+            Some(want),
+            "txs/test maxfeerate {raw:?}"
+        );
+    }
+    for bad in ["1", "0.000000015", "-1", "x"] {
+        assert_eq!(
+            handlers::parse_package_maxfeerate(Some(bad.into()))
+                .err()
+                .map(|r| r.status()),
+            Some(StatusCode::BAD_REQUEST),
+            "package bad {bad}"
+        );
+        assert_eq!(
+            handlers::parse_maxfeerate_btc_kvb(handlers::MaxFeeQuery {
+                maxfeerate: Some(bad.into()),
+            })
             .err()
-            .map(|r| r.status())
-    };
-    assert_eq!(ok(Some("0.000015")), Some(1500));
-    assert_eq!(ok(Some("0.00001501")), Some(1501));
-    assert_eq!(ok(Some("0.1")), Some(10_000_000));
-    assert_eq!(ok(None), Some(10_000_000));
-    assert_eq!(ok(Some("")), Some(10_000_000));
-    assert_eq!(ok(Some("0")), Some(0));
-    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
-}
+            .map(|r| r.status()),
+            Some(StatusCode::BAD_REQUEST),
+            "txs/test bad {bad}"
+        );
+    }
 
-/// `POST /txs/test` reads `maxfeerate` as bitcoind `testmempoolaccept` does,
-/// at sat/kvB precision: 0.000015 BTC/kvB is 1500 sat/kvB, not 2000. A value
-/// bitcoind refuses (more than 8 decimals, 1 BTC/kvB or more) is 400.
-#[test]
-fn txs_test_maxfeerate_keeps_sat_per_kvb_precision() {
-    let parse = |s: Option<&str>| {
-        handlers::parse_maxfeerate_btc_kvb(handlers::MaxFeeQuery {
-            maxfeerate: s.map(str::to_string),
-        })
-    };
-    let ok = |s: Option<&str>| parse(s).ok();
-    let status = |s: &str| parse(Some(s)).err().map(|r| r.status());
-    assert_eq!(ok(Some("0.000015")), Some(1500));
-    assert_eq!(ok(Some("0.00001501")), Some(1501));
-    assert_eq!(ok(Some("0.00000001")), Some(1));
-    assert_eq!(ok(Some("0.99999999")), Some(99_999_999));
-    assert_eq!(ok(Some("0.1")), Some(10_000_000));
-    assert_eq!(ok(None), Some(10_000_000));
-    assert_eq!(ok(Some("")), Some(10_000_000));
-    assert_eq!(ok(Some("0")), Some(0));
-    assert_eq!(status("1"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("0.000000015"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
-}
-
-/// `POST /txs/package` reads `maxburnamount` as bitcoind `submitpackage` does,
-/// at satoshi precision: a fraction of a satoshi is refused, not rounded.
-#[test]
-fn package_maxburnamount_keeps_satoshi_precision() {
-    let ok = |s: Option<&str>| handlers::parse_maxburnamount_btc(s.map(str::to_string)).ok();
-    let status = |s: &str| {
-        handlers::parse_maxburnamount_btc(Some(s.to_string()))
-            .err()
-            .map(|r| r.status())
-    };
-    assert_eq!(ok(None), Some(0));
-    assert_eq!(ok(Some("")), Some(0));
-    assert_eq!(ok(Some("0")), Some(0));
-    assert_eq!(ok(Some("0.00000001")), Some(1));
-    assert_eq!(ok(Some("0.5")), Some(50_000_000));
-    assert_eq!(status("0.000000006"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("-1"), Some(StatusCode::BAD_REQUEST));
-    assert_eq!(status("x"), Some(StatusCode::BAD_REQUEST));
+    for (raw, want) in [
+        (None, 0u64),
+        (Some(""), 0),
+        (Some("0"), 0),
+        (Some("0.00000001"), 1),
+        (Some("0.5"), 50_000_000),
+    ] {
+        assert_eq!(
+            handlers::parse_maxburnamount_btc(raw.map(str::to_string)).ok(),
+            Some(want),
+            "burn {raw:?}"
+        );
+    }
+    for bad in ["0.000000006", "-1", "x"] {
+        assert_eq!(
+            handlers::parse_maxburnamount_btc(Some(bad.into()))
+                .err()
+                .map(|r| r.status()),
+            Some(StatusCode::BAD_REQUEST),
+            "burn bad {bad}"
+        );
+    }
 }

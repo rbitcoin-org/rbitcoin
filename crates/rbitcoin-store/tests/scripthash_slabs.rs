@@ -58,6 +58,28 @@ fn alloc_header_rejects_a_free_head_past_bump() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A free head whose slab ends on the bump is inside the body.
+#[test]
+fn alloc_header_accepts_a_free_head_that_ends_on_the_bump() {
+    let dir = rbitcoin_store::testutil::fresh_path("sh-alloc-fit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("scripthash.body");
+    let file = TableFile::create(&path, TableKind::ScriptHash).unwrap();
+    let bump = (SH_PREFIX_PAGE as u64).saturating_add(slab_bytes(0));
+    file.set_logical_len(bump).unwrap();
+    let mut state = AllocState {
+        live_count: 1,
+        bump,
+        free_head: [0u64; SH_MAX_CLASS as usize + 1],
+    };
+    state.free_head[0] = SH_PREFIX_PAGE as u64;
+    write_alloc_header(&file, &state).unwrap();
+    let (got, _) = read_alloc_header(&file).unwrap();
+    assert_eq!(got.free_head[0], SH_PREFIX_PAGE as u64);
+    assert_eq!(got.bump, bump);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn alloc_header_rejects_a_bump_outside_the_body() {
     let dir = rbitcoin_store::testutil::fresh_path("sh-alloc-bump");

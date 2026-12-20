@@ -86,13 +86,11 @@ pub fn io_uring_enabled() -> bool {
             }
             let ok = probe.is_ok();
             URING_MODE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-            if !ok {
-                if !URING_FAIL_LOGGED.swap(true, Ordering::Relaxed) {
-                    rbitcoin_log::warn!(
-                        "store: completion session unavailable — bulk reads use pread fallback \
+            if !ok && !URING_FAIL_LOGGED.swap(true, Ordering::Relaxed) {
+                rbitcoin_log::warn!(
+                    "store: completion session unavailable — bulk reads use pread fallback \
                          (set RBITCOIN_IO=pread to silence)"
-                    );
-                }
+                );
             }
             ok
         }
@@ -459,10 +457,8 @@ pub fn pread_batch_on_session_inner(
     }
 
     for op in ops.iter_mut() {
-        if !op.buf.is_empty() {
-            if op.result == i32::MIN {
-                op.result = -5; // EIO
-            }
+        if !op.buf.is_empty() && op.result == i32::MIN {
+            op.result = -5; // EIO
         }
     }
     session.drain_all().is_ok()
@@ -694,11 +690,9 @@ pub fn abandoned_sync_results(mut res: Vec<i32>, submitted: usize) -> Vec<i32> {
 pub fn finish_pwrite_wave(ops: &mut [WriteOp<'_>]) -> bool {
     let mut any_fail = false;
     for op in ops.iter_mut() {
-        if !op.buf.is_empty() {
-            if op.result == i32::MIN {
-                op.result = -5;
-                any_fail = true;
-            }
+        if !op.buf.is_empty() && op.result == i32::MIN {
+            op.result = -5;
+            any_fail = true;
         }
         if op.result < 0 {
             any_fail = true;
@@ -714,15 +708,7 @@ pub fn pread_batch_fallback(ops: &mut [ReadOp<'_>]) {
     }
     let n = ops.len();
     let workers = bulk_io_workers();
-    let mut serial = false;
-    if n == 1 {
-        serial = true;
-    } else if workers <= 1 {
-        serial = true;
-    } else if n < 8 {
-        serial = true;
-    }
-    if serial {
+    if n < 8 || workers <= 1 {
         for op in ops.iter_mut() {
             pread_one(op);
         }

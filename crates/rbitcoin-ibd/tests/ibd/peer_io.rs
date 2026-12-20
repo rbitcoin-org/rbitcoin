@@ -54,20 +54,29 @@ fn dummy_slot(id: usize) -> PeerSlot {
     }
 }
 
-/// `sample_peer_rates` copies the on-wire getdata time into the rate.
+/// Rate sampling, slot shutdown, IO/decode task cancellation, and error labeling.
 #[test]
-fn pio_pin_write_time_enters_the_rate() {
+fn peer_io_lifecycle_and_error_neighborhood() {
     let mut s = dummy_slot(4);
     s.getdata_wire.wrote(1, 55);
     s.rate.work_started_ms = 0;
     sample_peer_rates(std::slice::from_mut(&mut s), 55);
     assert_eq!(s.rate.work_started_ms, 55);
-}
 
-/// Cancelling the parent aborts both halves. A detached handle would leave
-/// the oneshot open.
-#[test]
-fn pio_pin_dropping_io_tasks_aborts_both_halves() {
+    let (cmd_tx, mut rx) = mpsc::unbounded_channel();
+    let mut s = dummy_slot(1);
+    s.cmd_tx = cmd_tx;
+    drop(s);
+    assert!(matches!(rx.try_recv(), Ok(PeerCmd::Shutdown)));
+
+    let (mut ctx, _, mut body_rx, _) = test_ctx(1);
+    let err = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "no");
+    assert!(ctx.dispatch_err(NetError::Io(err)));
+    match body_rx.try_recv() {
+        Ok(PeerEvent::Dead { reason, .. }) => assert!(!reason.starts_with("eof:"), "{reason}"),
+        _ => panic!("expected a dead event"),
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -95,43 +104,13 @@ fn pio_pin_dropping_io_tasks_aborts_both_halves() {
             write_rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
-    });
-}
 
-/// Drop tells the peer task to stop.
-#[test]
-fn pio_pin_dropping_a_slot_shuts_the_peer() {
-    let (cmd_tx, mut rx) = mpsc::unbounded_channel();
-    let mut s = dummy_slot(1);
-    s.cmd_tx = cmd_tx;
-    drop(s);
-    assert!(matches!(rx.try_recv(), Ok(PeerCmd::Shutdown)));
-}
-
-/// A decode that is still running stays beside the one just pushed.
-#[test]
-fn pio_pin_a_live_decode_is_kept() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
         let mut light = LightDecodes { tasks: Vec::new() };
         light.push(tokio::spawn(std::future::pending::<()>()));
         light.push(tokio::spawn(std::future::pending::<()>()));
         assert_eq!(light.tasks.len(), 2);
-    });
-}
 
-/// Dropping the reader aborts a decode that is still waiting.
-#[test]
-fn pio_pin_dropping_decodes_aborts_them() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut dec_rx) = tokio::sync::oneshot::channel::<()>();
         let light = LightDecodes {
             tasks: vec![tokio::spawn(async move {
                 let _hold = tx;
@@ -141,45 +120,10 @@ fn pio_pin_dropping_decodes_aborts_them() {
         drop(light);
         tokio::task::yield_now().await;
         assert!(matches!(
-            rx.try_recv(),
+            dec_rx.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
     });
-}
-
-/// An IO error that is not EOF or reset is not labeled as one.
-#[test]
-fn pio_pin_a_refused_connection_is_not_an_eof() {
-    let (mut ctx, _, mut body_rx, _) = test_ctx(1);
-    let err = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "no");
-    assert!(ctx.dispatch_err(NetError::Io(err)));
-    match body_rx.try_recv() {
-        Ok(PeerEvent::Dead { reason, .. }) => {
-            assert!(!reason.starts_with("eof:"), "{reason}");
-        }
-        other => {
-            let _ = other;
-            panic!("expected a dead event");
-        }
-    }
-}
-
-/// A repeated progress stamp does not move the byte cursor. A later stamp does.
-#[test]
-fn unchanged_progress_keeps_the_byte_mark() {
-    let mut s = dummy_slot(3);
-    s.rate.progress_ms = 40;
-    s.rate.bytes_at_progress = 7;
-    s.solicited_ms.store(40, Ordering::Relaxed);
-    s.solicited_bytes.store(90, Ordering::Relaxed);
-    sample_peer_rates(std::slice::from_mut(&mut s), 40);
-    assert_eq!(s.rate.progress_ms, 40);
-    assert_eq!(s.rate.bytes_at_progress, 7);
-
-    s.solicited_ms.store(41, Ordering::Relaxed);
-    sample_peer_rates(std::slice::from_mut(&mut s), 41);
-    assert_eq!(s.rate.progress_ms, 41);
-    assert_eq!(s.rate.bytes_at_progress, 90);
 }
 
 #[test]
@@ -197,34 +141,47 @@ fn usable_dial_and_services_filters() {
 
     let good = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 8333);
     assert!(usable_dial_addr(&good));
-    let zero_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 0);
-    assert!(!usable_dial_addr(&zero_port));
-    let unspec = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8333);
-    assert!(!usable_dial_addr(&unspec));
-    let bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 8333);
-    assert!(!usable_dial_addr(&bcast));
-    let multi = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), 8333);
-    assert!(!usable_dial_addr(&multi));
+    for bad in [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 0),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8333),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 8333),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), 8333),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8333),
+    ] {
+        assert!(!usable_dial_addr(&bad), "{bad} must be rejected");
+    }
     let v6_good = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8333);
     assert!(usable_dial_addr(&v6_good));
-    let v6_unspec = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8333);
-    assert!(!usable_dial_addr(&v6_unspec));
 }
 
+/// Repeated progress stamps keep the byte mark, while solicited block bytes
+/// and open frames past `MAX_HEADERS_CONTENTS` advance progress independently
+/// of raw socket bytes.
 #[test]
-fn stream_bytes_sample_and_first_data() {
+fn solicited_progress_stamps_and_open_block_frame_accounting() {
+    // Unchanged progress stamp keeps the byte cursor; a later stamp advances it.
+    let mut s = dummy_slot(3);
+    s.rate.progress_ms = 40;
+    s.rate.bytes_at_progress = 7;
+    s.solicited_ms.store(40, Ordering::Relaxed);
+    s.solicited_bytes.store(90, Ordering::Relaxed);
+    sample_peer_rates(std::slice::from_mut(&mut s), 40);
+    assert_eq!((s.rate.progress_ms, s.rate.bytes_at_progress), (40, 7));
+    s.solicited_ms.store(41, Ordering::Relaxed);
+    sample_peer_rates(std::slice::from_mut(&mut s), 41);
+    assert_eq!((s.rate.progress_ms, s.rate.bytes_at_progress), (41, 90));
+
+    // Stream byte totals, bps sampling, and first-data stamp.
     let mut s = dummy_slot(7);
     note_stream_bytes(&s.bytes_rx_total, 0);
     assert_eq!(s.bytes_rx_total.load(Ordering::Relaxed), 0);
     note_stream_bytes(&s.bytes_rx_total, 100);
     note_stream_bytes(&s.bytes_rx_total, 50);
     assert_eq!(s.bytes_rx_total.load(Ordering::Relaxed), 150);
-
     s.in_flight.insert(BlockHash::from_byte_array([1u8; 32]));
     sample_peer_rates(std::slice::from_mut(&mut s), 0);
     sample_peer_rates(std::slice::from_mut(&mut s), 5_000);
     assert!(s.rate.bps().is_some());
-
     wait_past_mono_sentinel();
     note_block_rx(std::slice::from_mut(&mut s), 7, 0);
     assert_eq!(s.first_data_ms, 0);
@@ -234,10 +191,116 @@ fn stream_bytes_sample_and_first_data() {
     note_block_progress(std::slice::from_mut(&mut s), 99);
     note_block_rx(std::slice::from_mut(&mut s), 99, 1);
     assert!(ibd_mono_ms() > 0);
+
+    // Progress baseline records solicited bytes, not the raw socket total.
+    let step = rbitcoin_ibd::ibd::rate::PROGRESS_STEP;
+    let mut slot = dummy_slot(8);
+    slot.in_flight.insert(BlockHash::from_byte_array([8u8; 32]));
+    slot.bytes_rx_total.store(1, Ordering::Relaxed);
+    slot.solicited_bytes.store(step, Ordering::Relaxed);
+    slot.solicited_ms.store(5_000, Ordering::Relaxed);
+    sample_peer_rates(std::slice::from_mut(&mut slot), 5_000);
+    assert_eq!(slot.rate.progress_ms, 5_000);
+    assert_eq!(slot.rate.bytes_at_progress, step);
+    slot.bytes_rx_total.store(2, Ordering::Relaxed);
+    slot.solicited_bytes
+        .store(step.saturating_mul(2), Ordering::Relaxed);
+    note_block_progress(std::slice::from_mut(&mut slot), 8);
+    assert_eq!(slot.rate.bytes_at_progress, step.saturating_mul(2));
+    slot.bytes_rx_total.store(3, Ordering::Relaxed);
+    slot.solicited_bytes
+        .store(step.saturating_mul(3), Ordering::Relaxed);
+    note_block_rx(std::slice::from_mut(&mut slot), 8, 1_000);
+    assert_eq!(slot.rate.bytes_at_progress, step.saturating_mul(3));
+
+    // Open block bytes count only frames larger than a headers message while owed.
+    let hash = BlockHash::from_byte_array([9u8; 32]);
+    let requested = Mutex::new(rbitcoin_ibd::ibd::state::BlockHashSet::from_iter([hash]));
+    let open = AtomicU64::new(0);
+    let headers = rbitcoin_net::codec::MAX_HEADERS_CONTENTS;
+    note_open_block(&open, &requested, headers, step as usize);
+    assert_eq!(open.load(Ordering::Relaxed), 0, "a headers message is chat");
+    note_open_block(&open, &requested, headers + 1, step as usize);
+    assert_eq!(open.load(Ordering::Relaxed), step);
+    requested.lock().unwrap().clear();
+    note_open_block(&open, &requested, headers + 1, step as usize);
+    assert_eq!(open.load(Ordering::Relaxed), 0);
 }
 
+/// Unsolicited blocks, socket read deltas, and replayed solicited hashes must
+/// not advance the solicited progress clock; read deltas refresh `any_rx_ms`
+/// and track buffer shrinkage.
 #[test]
-fn track_retain_judges_each_hash_once() {
+fn unsolicited_socket_bytes_and_replays_do_not_refresh_progress() {
+    let hash = BlockHash::from_byte_array([7u8; 32]);
+    let (requested, bytes, ms) = solicit_track();
+    assert!(!note_solicited_block(&requested, &bytes, &ms, &hash, 80));
+    assert_eq!(
+        (bytes.load(Ordering::Relaxed), ms.load(Ordering::Relaxed)),
+        (0, 0)
+    );
+
+    wait_past_mono_sentinel();
+    requested.lock().unwrap().insert(hash);
+    let len = rbitcoin_ibd::ibd::rate::PROGRESS_STEP as usize;
+    assert!(note_solicited_block(&requested, &bytes, &ms, &hash, len));
+    assert_eq!(bytes.load(Ordering::Relaxed), len as u64);
+    let marked = ms.load(Ordering::Relaxed);
+    assert!(marked > 0, "a requested block stamps the read time");
+    assert!(!requested.lock().unwrap().contains(&hash));
+    assert!(
+        !note_solicited_block(&requested, &bytes, &ms, &hash, 50),
+        "a resend of a solicited block is not another request"
+    );
+    assert_eq!(bytes.load(Ordering::Relaxed), len as u64);
+    assert_eq!(ms.load(Ordering::Relaxed), marked);
+
+    let mut quiet = PeerRate::default();
+    quiet.sample(0, 0, true);
+    quiet.sample(10_000, 0, true);
+    assert_eq!(quiet.progress_ms, 0);
+    let mut moved = PeerRate::default();
+    moved.sample(0, 0, true);
+    moved.sample(1_000, bytes.load(Ordering::Relaxed), true);
+    assert_eq!(moved.progress_ms, 1_000);
+
+    let mut slot = dummy_slot(4);
+    slot.in_flight.insert(hash);
+    assert_eq!(slot.solicited_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(slot.solicited_ms.load(Ordering::Relaxed), 0);
+    sample_peer_rates(std::slice::from_mut(&mut slot), 0);
+    note_stream_bytes(&slot.bytes_rx_total, 8_000_000);
+    sample_peer_rates(std::slice::from_mut(&mut slot), 10_000);
+    assert_eq!(slot.rate.progress_ms, 0);
+    slot.solicited_ms.store(marked, Ordering::Relaxed);
+    sample_peer_rates(std::slice::from_mut(&mut slot), 0);
+    assert_eq!(slot.rate.progress_ms, marked);
+
+    // Socket read progress counts positive deltas, tracks shrinkage, and updates `any_rx_ms` only.
+    let mut slot = dummy_slot(4);
+    slot.in_flight.insert(BlockHash::from_byte_array([4u8; 32]));
+    slot.rate.note_connected(0);
+    let mut mark = 0usize;
+    note_read_progress(&slot.bytes_rx_total, &slot.any_rx_ms, &mut mark, 10);
+    note_read_progress(&slot.bytes_rx_total, &slot.any_rx_ms, &mut mark, 25);
+    assert_eq!(slot.bytes_rx_total.load(Ordering::Relaxed), 25);
+    assert_eq!(mark, 25);
+    let stamped = slot.any_rx_ms.load(Ordering::Relaxed);
+    assert!(stamped > 0);
+    note_read_progress(&slot.bytes_rx_total, &slot.any_rx_ms, &mut mark, 4);
+    assert_eq!(slot.bytes_rx_total.load(Ordering::Relaxed), 25);
+    assert_eq!(mark, 4);
+    assert_eq!(slot.any_rx_ms.load(Ordering::Relaxed), stamped);
+    sample_peer_rates(std::slice::from_mut(&mut slot), 5_000);
+    assert!(slot.rate.any_rx_ms > 0);
+    assert_eq!(slot.rate.progress_ms, 0);
+    assert_eq!(slot.solicited_ms.load(Ordering::Relaxed), 0);
+}
+
+/// `track_retain` judges each in-flight hash once (moving dropped hashes into
+/// `late_answers`), and the on-wire `getdata` window owns stall/quiet clocks.
+#[test]
+fn peer_slot_track_retain_and_on_wire_stall_window() {
     let mut slot = dummy_slot(3);
     let keep_hash = BlockHash::from_byte_array([1u8; 32]);
     let drop_hash = BlockHash::from_byte_array([2u8; 32]);
@@ -251,141 +314,12 @@ fn track_retain_judges_each_hash_once() {
     assert_eq!(calls, 2, "one judgment per in-flight hash");
     assert!(slot.in_flight.contains(&keep_hash));
     assert!(!slot.in_flight.contains(&drop_hash));
-    assert!(
-        slot.late_answers.contains_key(&drop_hash),
-        "a withdrawn getdata is still owed an answer"
-    );
-    let requested = slot.requested.lock().unwrap().clone();
+    assert!(slot.late_answers.contains_key(&drop_hash));
     assert_eq!(
-        requested,
+        slot.requested.lock().unwrap().clone(),
         rbitcoin_ibd::ibd::state::BlockHashSet::from_iter([keep_hash, drop_hash])
     );
-}
 
-#[test]
-fn unsolicited_block_does_not_refresh_progress() {
-    let hash = BlockHash::from_byte_array([7u8; 32]);
-    let requested = Mutex::new(Default::default());
-    let bytes = AtomicU64::new(0);
-    let ms = AtomicU64::new(0);
-    assert!(
-        !note_solicited_block(&requested, &bytes, &ms, &hash, 80),
-        "an unsolicited block does not count"
-    );
-    assert_eq!(bytes.load(Ordering::Relaxed), 0);
-    assert_eq!(ms.load(Ordering::Relaxed), 0);
-
-    wait_past_mono_sentinel();
-    requested.lock().unwrap().insert(hash);
-    let len = rbitcoin_ibd::ibd::rate::PROGRESS_STEP as usize;
-    assert!(
-        note_solicited_block(&requested, &bytes, &ms, &hash, len),
-        "a requested block records its bytes"
-    );
-    assert_eq!(bytes.load(Ordering::Relaxed), len as u64);
-    let marked = ms.load(Ordering::Relaxed);
-    assert!(marked > 0, "a requested block stamps the read time");
-
-    let mut quiet = PeerRate::default();
-    quiet.sample(0, 0, true);
-    quiet.sample(10_000, 0, true);
-    assert_eq!(
-        quiet.progress_ms, 0,
-        "zero solicited bytes over 10s leave the stall clock"
-    );
-    let mut moved = PeerRate::default();
-    moved.sample(0, 0, true);
-    moved.sample(1_000, bytes.load(Ordering::Relaxed), true);
-    assert_eq!(moved.progress_ms, 1_000);
-
-    let mut slot = dummy_slot(4);
-    slot.in_flight.insert(hash);
-    assert_eq!(slot.solicited_bytes.load(Ordering::Relaxed), 0);
-    assert_eq!(slot.solicited_ms.load(Ordering::Relaxed), 0);
-    sample_peer_rates(std::slice::from_mut(&mut slot), 0);
-    note_stream_bytes(&slot.bytes_rx_total, 8_000_000);
-    sample_peer_rates(std::slice::from_mut(&mut slot), 10_000);
-    assert_eq!(
-        slot.rate.progress_ms, 0,
-        "unsolicited stream bytes do not refresh progress"
-    );
-
-    slot.solicited_ms.store(marked, Ordering::Relaxed);
-    sample_peer_rates(std::slice::from_mut(&mut slot), 0);
-    assert_eq!(slot.rate.progress_ms, marked);
-}
-
-/// The progress baseline is the solicited total. Socket bytes that are not
-/// a requested block stay off that stamp.
-#[test]
-fn block_progress_stamp_records_solicited_bytes() {
-    let step = rbitcoin_ibd::ibd::rate::PROGRESS_STEP;
-    let mut slot = dummy_slot(8);
-    slot.in_flight.insert(BlockHash::from_byte_array([8u8; 32]));
-    slot.bytes_rx_total.store(1, Ordering::Relaxed);
-    slot.solicited_bytes.store(step, Ordering::Relaxed);
-    slot.solicited_ms.store(5_000, Ordering::Relaxed);
-    sample_peer_rates(std::slice::from_mut(&mut slot), 5_000);
-    assert_eq!(slot.rate.progress_ms, 5_000);
-    assert_eq!(
-        slot.rate.bytes_at_progress, step,
-        "a moved solicited clock stamps solicited bytes, not the socket total"
-    );
-
-    slot.bytes_rx_total.store(2, Ordering::Relaxed);
-    slot.solicited_bytes
-        .store(step.saturating_mul(2), Ordering::Relaxed);
-    note_block_progress(std::slice::from_mut(&mut slot), 8);
-    assert_eq!(slot.rate.bytes_at_progress, step.saturating_mul(2));
-
-    slot.bytes_rx_total.store(3, Ordering::Relaxed);
-    slot.solicited_bytes
-        .store(step.saturating_mul(3), Ordering::Relaxed);
-    note_block_rx(std::slice::from_mut(&mut slot), 8, 1_000);
-    assert_eq!(slot.rate.bytes_at_progress, step.saturating_mul(3));
-}
-
-#[test]
-fn open_block_bytes_count_a_frame_past_a_headers_message() {
-    let hash = BlockHash::from_byte_array([9u8; 32]);
-    let requested = Mutex::new(rbitcoin_ibd::ibd::state::BlockHashSet::from_iter([hash]));
-    let open = AtomicU64::new(0);
-    let step = rbitcoin_ibd::ibd::rate::PROGRESS_STEP as usize;
-    let headers = rbitcoin_net::codec::MAX_HEADERS_CONTENTS;
-    note_open_block(&open, &requested, headers, step);
-    assert_eq!(open.load(Ordering::Relaxed), 0, "a headers message is chat");
-    note_open_block(&open, &requested, headers + 1, step);
-    assert_eq!(
-        open.load(Ordering::Relaxed),
-        step as u64,
-        "a longer frame while a block is owed is that frame"
-    );
-    requested.lock().unwrap().clear();
-    note_open_block(&open, &requested, headers + 1, step);
-    assert_eq!(
-        open.load(Ordering::Relaxed),
-        0,
-        "a long frame with nothing owed is not a block"
-    );
-}
-
-#[test]
-fn socket_bytes_refresh_the_quiet_clock_only() {
-    let mut slot = dummy_slot(4);
-    let hash = BlockHash::from_byte_array([4u8; 32]);
-    slot.in_flight.insert(hash);
-    slot.rate.note_connected(0);
-    wait_past_mono_sentinel();
-    let mut mark = 0usize;
-    note_read_progress(&slot.bytes_rx_total, &slot.any_rx_ms, &mut mark, 32);
-    sample_peer_rates(std::slice::from_mut(&mut slot), 5_000);
-    assert!(slot.rate.any_rx_ms > 0);
-    assert_eq!(slot.rate.progress_ms, 0);
-    assert_eq!(slot.solicited_ms.load(Ordering::Relaxed), 0);
-}
-
-#[test]
-fn on_wire_window_owns_stall_and_quiet() {
     let mut idle = dummy_slot(1);
     idle.rate.note_rx(0);
     idle.rate.note_any_rx(0);
@@ -404,36 +338,6 @@ fn on_wire_window_owns_stall_and_quiet() {
     assert!(!getdata_on_wire_quiet(&asked, 30_000, 30_000));
     assert!(getdata_on_wire_stalled(&asked, 30_001, 30_000));
     assert!(getdata_on_wire_quiet(&asked, 30_001, 30_000));
-}
-
-#[test]
-fn light_decode_permit_does_not_wait() {
-    let sem = Arc::new(Semaphore::new(1));
-    let first = try_light_decode_permit(&sem);
-    assert!(first.is_some(), "one permit is available immediately");
-    assert!(
-        try_light_decode_permit(&sem).is_none(),
-        "a second permit does not wait"
-    );
-    drop(first);
-    assert!(try_light_decode_permit(&sem).is_some());
-}
-
-#[test]
-fn solicited_replay_does_not_refresh_progress() {
-    let (req, bytes, ms) = solicit_track();
-    let hash = BlockHash::from_byte_array([9u8; 32]);
-    req.lock().unwrap().insert(hash);
-    assert!(note_solicited_block(&req, &bytes, &ms, &hash, 100));
-    let stamped = ms.load(Ordering::Relaxed);
-    assert_eq!(bytes.load(Ordering::Relaxed), 100);
-    assert!(!req.lock().unwrap().contains(&hash));
-    assert!(
-        !note_solicited_block(&req, &bytes, &ms, &hash, 50),
-        "a resend of a solicited block is not another request"
-    );
-    assert_eq!(bytes.load(Ordering::Relaxed), 100);
-    assert_eq!(ms.load(Ordering::Relaxed), stamped);
 }
 
 fn framed(command: [u8; 12], payload: Vec<u8>) -> FramedMessage {
@@ -471,41 +375,33 @@ fn notfound_frame(hashes: &[BlockHash]) -> FramedMessage {
     framed(*b"notfound\0\0\0\0", payload)
 }
 
-/// `headers` and `notfound` are heavy decodes like any other session frame:
-/// they take the message and byte window before the decode is spawned.
+/// `headers` and `notfound` charge the session rate window, one `getheaders`
+/// ask exempts exactly one `headers` reply (never a `notfound`), and
+/// unsolicited empty `headers` are dropped before a later ask while solicited
+/// empty replies still reach `ctrl`.
 #[tokio::test]
-async fn headers_and_notfound_charge_the_session_window() {
+async fn headers_and_notfound_session_window_and_ask_exemptions() {
     use rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC;
 
+    // Heavy headers/notfound charge message + byte window and hit ban threshold on overflow.
     let (mut ctx, _out, _body, _ctrl) = test_ctx(1);
     ctx.rate = PeerRateLimiter::new(2, DEFAULT_MAX_BYTES_PER_SEC);
     assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
-    assert_eq!(ctx.rate.cur_msgs, 1, "a headers frame is one message");
+    assert_eq!(ctx.rate.cur_msgs, 1);
     let hash = BlockHash::from_byte_array([11u8; 32]);
     assert!(!ctx.handle(Ok(notfound_frame(&[hash]))));
-    assert_eq!(ctx.rate.cur_msgs, 2, "a notfound frame is one message");
+    assert_eq!(ctx.rate.cur_msgs, 2);
     assert_eq!(
         ctx.rate.cur_bytes,
         (headers_frame(&[one_header()]).payload_len() + notfound_frame(&[hash]).payload_len())
-            as u64,
-        "the framed payload bytes are charged"
+            as u64
     );
-
-    assert!(
-        !ctx.handle(Ok(headers_frame(&[one_header()]))),
-        "the first overflow stays connected"
-    );
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
     assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
     assert!(ctx.handle(Ok(notfound_frame(&[hash]))));
     assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE * 2);
-}
 
-/// One `getheaders` exempts exactly one `headers` reply. A second reply is
-/// unsolicited spam and takes the window like any heavy frame.
-#[tokio::test]
-async fn one_solicited_headers_reply_stays_off_the_session_window() {
-    use rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC;
-
+    // One getheaders exempts one reply (decoded onto ctrl); a second reply is charged.
     let (mut ctx, _out, mut body_rx, mut ctrl_rx) = test_ctx(1);
     ctx.rate = PeerRateLimiter::new(1, DEFAULT_MAX_BYTES_PER_SEC);
     ctx.headers_asks.note_ask(ibd_mono_ms());
@@ -515,16 +411,22 @@ async fn one_solicited_headers_reply_stays_off_the_session_window() {
         .await
         .expect("an exempt reply is still decoded")
         .expect("ctrl open");
-    match ev {
-        PeerEvent::Headers { headers, .. } => assert_eq!(headers.len(), 1),
-        _ => panic!("the exempt reply must reach ctrl"),
-    }
-
+    assert!(matches!(ev, PeerEvent::Headers { ref headers, .. } if headers.len() == 1));
     assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
     assert_eq!(ctx.rate.cur_msgs, 1, "a second reply is charged");
     assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
     assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
     assert!(body_rx.try_recv().is_err(), "the overflow stays connected");
+
+    // `notfound` neither spends an ask nor skips the window.
+    let (mut ctx, _out, _body, _ctrl) = test_ctx(1);
+    ctx.rate = PeerRateLimiter::new(1, DEFAULT_MAX_BYTES_PER_SEC);
+    ctx.headers_asks.note_ask(ibd_mono_ms());
+    let hash = BlockHash::from_byte_array([12u8; 32]);
+    assert!(!ctx.handle(Ok(notfound_frame(&[hash]))));
+    assert_eq!(ctx.rate.cur_msgs, 1, "notfound is charged");
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
+    assert_eq!(ctx.rate.cur_msgs, 1, "headers reply still uses the ask");
 }
 
 /// An unsolicited empty `headers` frame is charged to the session window and
@@ -539,23 +441,16 @@ async fn unsolicited_empty_headers_is_dropped_at_reader_before_later_ask() {
     assert!(!ctx.handle(Ok(headers_frame(&[]))));
     assert_eq!(ctx.rate.cur_msgs, 1, "unsolicited empty frame is charged");
 
-    // A later ask arrives while the unsolicited empty frame may still decode,
-    // followed by a solicited non-empty reply. Only the solicited reply may
-    // arrive on `ctrl`, never the earlier unsolicited empty frame.
     ctx.headers_asks.note_ask(ibd_mono_ms());
     assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
     let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
         .await
         .expect("solicited reply reaches ctrl")
         .expect("ctrl open");
-    match ev {
-        PeerEvent::Headers { headers, .. } => assert_eq!(
-            headers.len(),
-            1,
-            "the earlier unsolicited empty frame must not reach ctrl"
-        ),
-        _ => panic!("expected solicited headers event"),
-    }
+    assert!(
+        matches!(ev, PeerEvent::Headers { ref headers, .. } if headers.len() == 1),
+        "the earlier unsolicited empty frame must not reach ctrl"
+    );
 
     ctx.headers_asks.note_ask(ibd_mono_ms());
     assert!(!ctx.handle(Ok(headers_frame(&[]))));
@@ -563,84 +458,39 @@ async fn unsolicited_empty_headers_is_dropped_at_reader_before_later_ask() {
         .await
         .expect("solicited empty reply reaches ctrl")
         .expect("ctrl open");
-    match ev {
-        PeerEvent::Headers { headers, .. } => assert!(headers.is_empty()),
-        _ => panic!("expected solicited empty headers event"),
-    }
+    assert!(matches!(ev, PeerEvent::Headers { ref headers, .. } if headers.is_empty()));
 }
 
-/// A `notfound` is not a headers reply: it neither spends the ask nor skips
-/// the window.
-#[tokio::test]
-async fn notfound_does_not_spend_a_headers_exemption() {
-    use rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC;
-
-    let (mut ctx, _out, _body, _ctrl) = test_ctx(1);
-    ctx.rate = PeerRateLimiter::new(1, DEFAULT_MAX_BYTES_PER_SEC);
-    ctx.headers_asks.note_ask(ibd_mono_ms());
-    let hash = BlockHash::from_byte_array([12u8; 32]);
-    assert!(!ctx.handle(Ok(notfound_frame(&[hash]))));
-    assert_eq!(ctx.rate.cur_msgs, 1, "notfound is charged");
-
-    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
-    assert_eq!(
-        ctx.rate.cur_msgs, 1,
-        "the headers reply still uses the outstanding ask"
-    );
-}
-
+/// `HeaderAsks` keys freshness to each ask's timestamp, drops expired asks
+/// without banking credit for newer asks, and caps stacked asks at `HEADERS_ASKS_MAX`.
 #[test]
-fn a_fresh_headers_ask_is_not_stale_against_process_start() {
+fn header_asks_freshness_ttl_expiry_and_stacking_cap() {
+    // Fresh ask is not stale against process start and exempts one reply.
     let asks = HeaderAsks::new();
     let now = HEADERS_ASK_TTL_MS + 1;
     asks.note_ask(now);
-    assert!(
-        asks.take_reply(now),
-        "the ask's own time is the freshness mark"
-    );
-    assert!(!asks.take_reply(now), "one ask exempts one reply");
-}
+    assert!(asks.take_reply(now));
+    assert!(!asks.take_reply(now));
 
-#[test]
-fn a_stale_headers_ask_does_not_bank_credit_for_the_next_one() {
+    // Stale ask is forgotten when a newer ask arrives.
     let asks = HeaderAsks::new();
     asks.note_ask(0);
     asks.note_ask(HEADERS_ASK_TTL_MS + 1);
-    assert!(
-        asks.take_reply(HEADERS_ASK_TTL_MS + 2),
-        "the fresh ask exempts its reply"
-    );
-    assert!(
-        !asks.take_reply(HEADERS_ASK_TTL_MS + 2),
-        "the stale ask is forgotten when the next one arrives"
-    );
-}
+    assert!(asks.take_reply(HEADERS_ASK_TTL_MS + 2));
+    assert!(!asks.take_reply(HEADERS_ASK_TTL_MS + 2));
 
-#[test]
-fn a_newer_ask_does_not_keep_an_expired_one() {
+    // A newer in-window ask does not keep an older expired ask alive.
     let asks = HeaderAsks::new();
     asks.note_ask(0);
     asks.note_ask(50_000);
-    assert!(
-        asks.take_reply(100_000),
-        "the ask 50 s old is still inside the window"
-    );
-    assert!(
-        !asks.take_reply(100_000),
-        "the ask 100 s old did not bank a second exemption"
-    );
-}
+    assert!(asks.take_reply(100_000));
+    assert!(!asks.take_reply(100_000));
 
-#[test]
-fn a_stale_or_stacked_headers_ask_does_not_bank_exemptions() {
+    // Expired reply clears the stale ask; stacked asks stay capped at HEADERS_ASKS_MAX.
     let asks = HeaderAsks::new();
     asks.note_ask(1_000);
-    assert!(
-        !asks.take_reply(1_000 + HEADERS_ASK_TTL_MS + 1),
-        "a reply after the ask window is charged"
-    );
-    assert!(!asks.take_reply(1_000), "the stale ask is forgotten");
-
+    assert!(!asks.take_reply(1_000 + HEADERS_ASK_TTL_MS + 1));
+    assert!(!asks.take_reply(1_000));
     let newest = 1_000 + HEADERS_ASKS_MAX as u64 + 3;
     for now in 1_000..newest {
         asks.note_ask(now);
@@ -707,38 +557,11 @@ fn recv_body(rx: &mut mpsc::UnboundedReceiver<PeerEvent>) -> PeerEvent {
     rx.try_recv().expect("body event")
 }
 
-#[test]
-fn read_progress_counts_the_delta_from_the_mark() {
-    let bytes = AtomicU64::new(0);
-    let mut mark = 0usize;
-    let rx_ms = AtomicU64::new(0);
-    // The process clock starts at 0. A stamp of 0 is "no read yet".
-    wait_past_mono_sentinel();
-    note_read_progress(&bytes, &rx_ms, &mut mark, 10);
-    note_read_progress(&bytes, &rx_ms, &mut mark, 25);
-    assert_eq!(bytes.load(Ordering::Relaxed), 25);
-    assert_eq!(mark, 25);
-    assert!(rx_ms.load(Ordering::Relaxed) > 0);
-    let stamped = rx_ms.load(Ordering::Relaxed);
-    // The reader stores the latest buffered size, even when it shrinks.
-    note_read_progress(&bytes, &rx_ms, &mut mark, 4);
-    assert_eq!(bytes.load(Ordering::Relaxed), 25);
-    assert_eq!(mark, 4);
-    assert_eq!(rx_ms.load(Ordering::Relaxed), stamped);
-}
-
-#[test]
-fn second_decoy_past_the_window_is_the_threshold() {
-    let mut rate = PeerRateLimiter::default_limits();
-    let mut score = 0u32;
-    let n = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
-    assert!(decoy_hook(&mut rate, &mut score, n).is_ok());
-    assert_eq!(score, RATE_LIMIT_BAN_SCORE);
-    let err = decoy_hook(&mut rate, &mut score, n).unwrap_err();
-    assert!(matches!(
-        err,
-        NetError::Protocol("peer misbehavior threshold")
-    ));
+fn recv_dead_reason(rx: &mut mpsc::UnboundedReceiver<PeerEvent>) -> (usize, String) {
+    match recv_body(rx) {
+        PeerEvent::Dead { peer, reason } => (peer, reason),
+        _ => panic!("expected PeerEvent::Dead"),
+    }
 }
 
 fn ping_frame(nonce: u64) -> FramedMessage {
@@ -900,102 +723,98 @@ fn ping_and_solicited_block_stay_on_their_channels() {
     assert!(body_rx.try_recv().is_err(), "a short block has no hash");
 }
 
+/// Oversized blocks, short blocks, permit-exhausted light frames, and decoys
+/// all score against the session rate window and stop the reader on the second
+/// overflow; invalid v2 types and transport errors emit their shipped reasons.
 #[test]
-fn second_unsolicited_block_past_the_window_stops_the_reader() {
+fn rate_overflow_and_transport_errors_stop_the_reader() {
+    let over = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
+
+    // Decoy hook reaches the threshold on the second overflow.
+    let mut rate = PeerRateLimiter::default_limits();
+    let mut score = 0u32;
+    assert!(decoy_hook(&mut rate, &mut score, over).is_ok());
+    assert_eq!(score, RATE_LIMIT_BAN_SCORE);
+    assert!(matches!(
+        decoy_hook(&mut rate, &mut score, over),
+        Err(NetError::Protocol("peer misbehavior threshold"))
+    ));
+
+    // Unsolicited oversized block stops on the second overflow.
     let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(1);
     assert!(!ctx.handle(Ok(oversized_block())));
-    assert!(body_rx.try_recv().is_err(), "the first overflow stays");
+    assert!(body_rx.try_recv().is_err());
     assert!(ctx.handle(Ok(oversized_block())));
-    match recv_body(&mut body_rx) {
-        PeerEvent::Dead { peer, reason } => {
-            assert_eq!(peer, 3);
-            assert_eq!(reason, "peer misbehavior threshold");
-        }
-        _ => panic!("second overflow must stop"),
-    }
-}
+    assert_eq!(
+        recv_dead_reason(&mut body_rx),
+        (3, "peer misbehavior threshold".into())
+    );
 
-#[test]
-fn short_block_frames_score_like_other_frames() {
+    // Short block frames score against the message window too.
     let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(1);
-    // One message per window: three frames reach the threshold without a wait.
     ctx.rate = PeerRateLimiter::new(1, rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC);
     let short = || framed(*b"block\0\0\0\0\0\0\0", vec![1, 2, 3]);
-    assert!(
-        !ctx.handle(Ok(short())),
-        "the first short block fits the window"
-    );
-    assert_eq!(ctx.ban_score, 0, "a frame inside the window scores nothing");
-    assert!(
-        !ctx.handle(Ok(short())),
-        "the first overflow stays connected"
-    );
-    assert_eq!(
-        ctx.ban_score, RATE_LIMIT_BAN_SCORE,
-        "a short block past the window scores like any other frame"
-    );
-    assert!(body_rx.try_recv().is_err(), "the first overflow stays");
-    assert!(
-        ctx.handle(Ok(short())),
-        "the next short block reaches the threshold"
-    );
-    match recv_body(&mut body_rx) {
-        PeerEvent::Dead { peer, reason } => {
-            assert_eq!(peer, 3);
-            assert_eq!(reason, "peer misbehavior threshold");
-        }
-        _ => panic!("short block frames must stop the reader"),
-    }
-}
-
-#[test]
-fn light_permit_exhaustion_scores_like_other_frames() {
-    let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(0);
-    let n = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
-    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
-    assert!(!ctx.handle(Ok(frame)));
+    assert!(!ctx.handle(Ok(short())));
+    assert_eq!(ctx.ban_score, 0);
+    assert!(!ctx.handle(Ok(short())));
+    assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
     assert!(body_rx.try_recv().is_err());
-    let frame = framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; n]);
-    assert!(ctx.handle(Ok(frame)));
-    match recv_body(&mut body_rx) {
-        PeerEvent::Dead { reason, .. } => assert_eq!(reason, "peer misbehavior threshold"),
-        _ => panic!("a second permit miss past the window must stop"),
-    }
+    assert!(ctx.handle(Ok(short())));
+    assert_eq!(
+        recv_dead_reason(&mut body_rx),
+        (3, "peer misbehavior threshold".into())
+    );
+
+    // Light permit exhaustion past the window stops on the second overflow.
+    let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(0);
+    let tx = || framed(*b"tx\0\0\0\0\0\0\0\0\0\0", vec![0u8; over]);
+    assert!(!ctx.handle(Ok(tx())));
+    assert!(body_rx.try_recv().is_err());
+    assert!(ctx.handle(Ok(tx())));
+    assert_eq!(
+        recv_dead_reason(&mut body_rx).1,
+        "peer misbehavior threshold"
+    );
 }
 
+/// Invalid v2 frames past the rate window and transport/protocol errors emit
+/// the shipped disconnect reasons.
 #[test]
 fn invalid_v2_and_io_errors_stop_on_the_shipped_reasons() {
+    let over = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
     let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(1);
-    let n = (rbitcoin_net::peer_dos::DEFAULT_MAX_BYTES_PER_SEC as usize) + 1;
-    assert!(!ctx.handle(Err(NetError::InvalidV2Type { contents_len: n })));
-    assert!(ctx.handle(Err(NetError::InvalidV2Type { contents_len: n })));
-    match recv_body(&mut body_rx) {
-        PeerEvent::Dead { reason, .. } => assert_eq!(reason, "peer misbehavior threshold"),
-        _ => panic!("second invalid type must stop"),
-    }
+    assert!(!ctx.handle(Err(NetError::InvalidV2Type { contents_len: over })));
+    assert!(ctx.handle(Err(NetError::InvalidV2Type { contents_len: over })));
+    assert_eq!(
+        recv_dead_reason(&mut body_rx).1,
+        "peer misbehavior threshold"
+    );
 
-    let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(1);
-    let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed");
-    assert!(ctx.handle(Err(NetError::Io(eof))));
-    match recv_body(&mut body_rx) {
-        PeerEvent::Dead { reason, .. } => assert!(reason.starts_with("eof:"), "{reason}"),
-        _ => panic!("eof must be a dead peer"),
+    for (err, prefix) in [
+        (
+            NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "closed",
+            )),
+            "eof:",
+        ),
+        (
+            NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
+            "eof:",
+        ),
+    ] {
+        let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(1);
+        assert!(ctx.handle(Err(err)));
+        let (_, reason) = recv_dead_reason(&mut body_rx);
+        assert!(reason.starts_with(prefix), "{reason}");
     }
-
-    let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(1);
-    let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
-    assert!(ctx.handle(Err(NetError::Io(reset))));
-    match recv_body(&mut body_rx) {
-        PeerEvent::Dead { reason, .. } => assert!(reason.starts_with("eof:"), "{reason}"),
-        _ => panic!("reset must be a dead peer"),
-    }
-
     let (mut ctx, _out, mut body_rx, _ctrl) = test_ctx(1);
     assert!(ctx.handle(Err(NetError::Protocol("bye"))));
-    match recv_body(&mut body_rx) {
-        PeerEvent::Dead { reason, .. } => assert!(reason.contains("bye"), "{reason}"),
-        _ => panic!("protocol error must be a dead peer"),
-    }
+    let (_, reason) = recv_dead_reason(&mut body_rx);
+    assert!(reason.contains("bye"), "{reason}");
 }
 
 #[test]
@@ -1187,7 +1006,7 @@ fn decoded_messages_fan_out_blocks_and_addrs_only() {
 }
 
 #[test]
-fn block_inventory_hashes_keeps_blocks_only() {
+fn block_inventory_hashes_and_event_sinks_route_body_and_ctrl() {
     let block = BlockHash::from_byte_array([1u8; 32]);
     let witness = BlockHash::from_byte_array([2u8; 32]);
     let tx = bitcoin::Txid::from_byte_array([3u8; 32]);
@@ -1197,10 +1016,7 @@ fn block_inventory_hashes_keeps_blocks_only() {
         Inventory::WitnessBlock(witness),
     ];
     assert_eq!(block_inventory_hashes(&inv), vec![block, witness]);
-}
 
-#[test]
-fn event_sinks_send_body_and_ctrl() {
     let (body_tx, mut body_rx) = mpsc::unbounded_channel();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
@@ -1490,73 +1306,54 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// A light frame that holds a decode permit is charged to the peer window.
+/// Light-decode permits never block, permitted or permit-less frames charge
+/// the window once, over-budget frames keep permits free and disconnect on the
+/// second strike, and a redundant post-handshake `version` is charged and ignored.
 #[test]
-fn a_permitted_light_frame_is_charged_to_the_rate_window() {
+fn light_frame_permits_rate_budget_and_redundant_version() {
+    let sem = Arc::new(Semaphore::new(1));
+    let first = try_light_decode_permit(&sem);
+    assert!(first.is_some());
+    assert!(try_light_decode_permit(&sem).is_none());
+    drop(first);
+    assert!(try_light_decode_permit(&sem).is_some());
+
     rt().block_on(async {
+        // Permitted light frame charges window and spawns decode.
         let (mut ctx, _, _, _) = test_ctx(1);
-        let payload = vec![1u8, 2, 3, 4];
-        let n = payload.len() as u64;
-        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", payload)));
-        assert_eq!(ctx.rate.cur_msgs, 1);
-        assert_eq!(ctx.rate.cur_bytes, n);
-        assert_eq!(ctx.light.tasks.len(), 1);
-        assert_eq!(ctx.ban_score, 0);
-    });
-}
+        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", vec![1u8, 2, 3, 4])));
+        assert_eq!((ctx.rate.cur_msgs, ctx.rate.cur_bytes), (1, 4));
+        assert_eq!((ctx.light.tasks.len(), ctx.ban_score), (1, 0));
 
-/// A light frame that fits, with no decode permit left, is charged once and
-/// not decoded.
-#[test]
-fn a_light_frame_with_no_permit_is_charged_once() {
-    rt().block_on(async {
+        // Permit-less light frame charges window once without decoding or banning.
         let (mut ctx, _, mut body_rx, _) = test_ctx(0);
-        let payload = vec![1u8, 2, 3, 4];
-        let n = payload.len() as u64;
-        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", payload)));
-        assert_eq!(ctx.rate.cur_msgs, 1);
-        assert_eq!(ctx.rate.cur_bytes, n);
+        assert!(!ctx.on_light(framed(*b"verack\0\0\0\0\0\0", vec![1u8, 2, 3, 4])));
+        assert_eq!((ctx.rate.cur_msgs, ctx.rate.cur_bytes), (1, 4));
         assert!(ctx.light.tasks.is_empty());
-        assert_eq!(ctx.ban_score, 0);
-        assert_eq!(ctx.light_decode.available_permits(), 0);
-        assert!(body_rx.try_recv().is_err(), "no permit is not a ban");
-    });
-}
+        assert_eq!(
+            (ctx.ban_score, ctx.light_decode.available_permits()),
+            (0, 0)
+        );
+        assert!(body_rx.try_recv().is_err());
 
-/// Over budget, the frame is not decoded and its permit stays free. The
-/// failed charge is not repeated. The second strike reaches the disconnect.
-#[test]
-fn a_permitted_light_frame_over_budget_is_not_decoded() {
-    rt().block_on(async {
+        // Over-budget light frame is not decoded, keeps permits free, and disconnects on strike 2.
         let (mut ctx, _, mut body_rx, _) = test_ctx(2);
         let permits = ctx.light_decode.available_permits();
         ctx.rate.max_bytes = 4;
         let frame = || framed(*b"verack\0\0\0\0\0\0", vec![0u8; 10]);
         assert!(!ctx.on_light(frame()));
-        assert_eq!(ctx.rate.cur_msgs, 0);
-        assert_eq!(ctx.rate.cur_bytes, 0);
+        assert_eq!((ctx.rate.cur_msgs, ctx.rate.cur_bytes), (0, 0));
         assert!(ctx.light.tasks.is_empty());
         assert_eq!(ctx.light_decode.available_permits(), permits);
         assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
-        assert!(body_rx.try_recv().is_err(), "one strike stays connected");
+        assert!(body_rx.try_recv().is_err());
         assert!(ctx.on_light(frame()));
         assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE * 2);
         assert_eq!(ctx.light_decode.available_permits(), permits);
-        match body_rx.try_recv() {
-            Ok(PeerEvent::Dead { reason, .. }) => {
-                assert!(reason.contains("misbehavior"), "{reason}");
-            }
-            Ok(_) => panic!("expected a threshold disconnect"),
-            Err(_) => panic!("expected a threshold disconnect"),
-        }
-    });
-}
+        let (_, reason) = recv_dead_reason(&mut body_rx);
+        assert!(reason.contains("misbehavior"), "{reason}");
 
-/// A redundant `version` frame after IBD handshake is charged to the rate
-/// window and ignored without decoding or disconnecting the live peer.
-#[test]
-fn redundant_oversize_version_is_ignored_without_disconnecting() {
-    rt().block_on(async {
+        // Redundant oversize post-handshake `version` is charged and ignored without disconnecting.
         let (mut ctx, _, mut body_rx, _) = test_ctx(2);
         let mut payload = vec![0u8; 80];
         payload.push(0xfd);
@@ -1564,8 +1361,7 @@ fn redundant_oversize_version_is_ignored_without_disconnecting() {
         payload.resize(payload.len() + 257 + 5, b'a');
         let n = payload.len() as u64;
         assert!(!ctx.dispatch_frame(framed(*b"version\0\0\0\0\0", payload)));
-        assert_eq!(ctx.rate.cur_msgs, 1);
-        assert_eq!(ctx.rate.cur_bytes, n);
+        assert_eq!((ctx.rate.cur_msgs, ctx.rate.cur_bytes), (1, n));
         assert!(ctx.light.tasks.is_empty());
         assert_eq!(ctx.ban_score, 0);
         assert!(body_rx.try_recv().is_err());

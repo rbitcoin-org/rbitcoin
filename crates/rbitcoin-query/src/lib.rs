@@ -769,9 +769,15 @@ pub struct Query {
     /// [`Self::block_touch`] sets of the last few blocks, keyed by height and
     /// hash, shared by every subscriber. Each is built under this lock, once.
     pub block_touch_cache: Mutex<VecDeque<scripthash::CachedTouch>>,
-    /// Scripthash posting-list loads. Debug builds only.
+    /// Durable scripthash posting-list loads. Debug builds only.
     #[cfg(debug_assertions)]
     pub sh_posting_loads: AtomicU64,
+    /// Most outputs one scripthash create decode held at once: the join
+    /// expansion ([`Self::expand_create_fks_wave`]) and the body decode of a
+    /// newest-first page. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub sh_decode_wave_peak: AtomicU64,
     /// [`Self::block_touch`] sets built from the store. Debug builds only.
     #[cfg(debug_assertions)]
     pub block_touch_builds: AtomicU64,
@@ -858,7 +864,8 @@ pub struct Query {
     seqsigwit_window_floor_cache: AtomicU32,
     /// This process created `seqsigwit.keep` and has not synced `store/` since.
     seqsigwit_window_dir_fresh: AtomicBool,
-    /// True while the net IBD engine is active.
+    /// True while catch-up owns the chain (`ChainHub::begin_catch_up` in
+    /// rbitcoin-net). Only the IBD engine connects blocks then.
     pub ibd_mode: AtomicBool,
     /// In prune+IBD mode, cap for recent witness kept in RAM.
     pub seqsigwit_ram_threshold_bytes: AtomicU64,
@@ -910,8 +917,7 @@ impl MilestonePath {
         self.live == 0
     }
 
-    #[doc(hidden)]
-    pub fn logical_len(&self) -> usize {
+    fn logical_len(&self) -> usize {
         self.slots.len().saturating_sub(self.start)
     }
 
@@ -1044,13 +1050,9 @@ impl MilestonePath {
     }
 
     /// Copy the live tail once the dropped prefix is the larger part.
-    #[doc(hidden)]
-    pub fn compact(&mut self) {
+    fn compact(&mut self) {
         let live_len = self.logical_len();
-        if self.start == 0 {
-            return;
-        }
-        if self.start < live_len {
+        if self.start == 0 || self.start < live_len {
             return;
         }
         let tail = self.slots.split_off(self.start);
@@ -1215,6 +1217,8 @@ impl Query {
             block_touch_cache: Mutex::new(VecDeque::new()),
             #[cfg(debug_assertions)]
             sh_posting_loads: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            sh_decode_wave_peak: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             block_touch_builds: AtomicU64::new(0),
             genesis_coinbase_txid: std::sync::OnceLock::new(),
@@ -2711,10 +2715,7 @@ impl Query {
         wants: &[(Fk, u32)],
     ) -> Result<std::collections::HashMap<Fk, Vec<InputRecord>>, QueryError> {
         let mut out = std::collections::HashMap::new();
-        if wants.is_empty() {
-            return Ok(out);
-        }
-        if !self.retained_for_height(height)? {
+        if wants.is_empty() || !self.retained_for_height(height)? {
             return Ok(out);
         }
         note_seqsigwit_spill_read_hook(self);
@@ -2854,17 +2855,13 @@ impl Query {
         self.note_seqsigwit_ram_at(height, hash, tx_fks)
     }
 
-    #[doc(hidden)]
-    pub fn note_seqsigwit_ram_at(
+    fn note_seqsigwit_ram_at(
         &self,
         height: Height,
         block_hash: [u8; 32],
         tx_fks: &[Fk],
     ) -> Result<(), QueryError> {
-        if !self.prune_seqsigwit() {
-            return Ok(());
-        }
-        if tx_fks.is_empty() {
+        if !self.prune_seqsigwit() || tx_fks.is_empty() {
             return Ok(());
         }
         let threshold = self.seqsigwit_ram_threshold_bytes();
@@ -2930,31 +2927,21 @@ impl Query {
             }
         }
         g.by_height.insert(height.0, at_height);
-        loop {
-            let mut evict = false;
-            if g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize {
-                evict = true;
-            } else if g.bytes > threshold {
-                evict = true;
-            }
-            if evict {
-                let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
-                    break;
-                };
-                let old_fks = old_fks.clone();
-                g.by_height.remove(&old_h);
-                for fk in old_fks {
-                    if let Some(id) = fk.get() {
-                        if let Some(old) = g.by_fk.remove(&id) {
-                            g.bytes = g.bytes.saturating_sub(
-                                old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
-                            );
-                            g.evictions = g.evictions.saturating_add(1);
-                        }
+        while g.by_height.len() > Self::SEQSIGWIT_KEEP_HEIGHTS as usize || g.bytes > threshold {
+            let Some((&old_h, old_fks)) = g.by_height.first_key_value() else {
+                break;
+            };
+            let old_fks = old_fks.clone();
+            g.by_height.remove(&old_h);
+            for fk in old_fks {
+                if let Some(id) = fk.get() {
+                    if let Some(old) = g.by_fk.remove(&id) {
+                        g.bytes = g.bytes.saturating_sub(
+                            old.iter().map(|i| i.encoded_len() as u64).sum::<u64>(),
+                        );
+                        g.evictions = g.evictions.saturating_add(1);
                     }
                 }
-            } else {
-                break;
             }
         }
         Ok(())
@@ -3282,6 +3269,13 @@ impl Query {
         self.sh_posting_loads.swap(0, AtomicOrdering::Relaxed)
     }
 
+    /// Sample-and-reset the most outputs one scripthash create decode held.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn sample_reset_sh_decode_wave_peak(&self) -> u64 {
+        self.sh_decode_wave_peak.swap(0, AtomicOrdering::Relaxed)
+    }
+
     /// Sample-and-reset [`Self::block_touch`] sets built from the store.
     #[cfg(debug_assertions)]
     pub fn sample_reset_block_touch_builds(&self) -> u64 {
@@ -3425,7 +3419,76 @@ impl Query {
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
         sealable?;
         pins?;
-        flushed
+        flushed?;
+        match self.trim_side_indexes_prealloc(false) {
+            Ok(0) => {}
+            Ok(bytes) => rbitcoin_log::info!(
+                "store: shutdown flush — side-index prealloc trim released={bytes} B"
+            ),
+            Err(e) => {
+                rbitcoin_log::warn!(
+                    "store: shutdown flush — side-index prealloc trim skipped: {e}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn trim_side_indexes_prealloc(&self, tighten_slab: bool) -> Result<u64, QueryError> {
+        let mut released = 0u64;
+        let mut first_err: Option<QueryError> = None;
+        {
+            let guard = self.sp_tweaks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = guard.as_ref() {
+                match t.trim_prealloc(tighten_slab) {
+                    Ok(n) => released = released.saturating_add(n),
+                    Err(e) => first_err = Some(e),
+                }
+            }
+        }
+        if let Some(bf) = self.block_filters.get() {
+            match bf.trim_prealloc(tighten_slab) {
+                Ok(n) => released = released.saturating_add(n),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if first_err.is_some() || released > 0 {
+            self.store.invalidate_datadir_bytes_cache();
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(released),
+        }
+    }
+
+    /// Release excess preallocated tail on quiescent store tables at tip entry
+    /// and switch Slab tables to tight growth.
+    pub fn trim_prealloc_for_tip(&self, trim_side_indexes: bool) -> Result<u64, QueryError> {
+        let _commit = self.lock_tip_commit()?;
+        let mut released = 0u64;
+        let mut first_err: Option<QueryError> = None;
+        match self.store.trim_prealloc(true) {
+            Ok(n) => released = released.saturating_add(n),
+            Err(e) => first_err = Some(e),
+        }
+        if trim_side_indexes {
+            match self.trim_side_indexes_prealloc(true) {
+                Ok(n) => released = released.saturating_add(n),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(released),
+        }
     }
 }
 

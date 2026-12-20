@@ -29,7 +29,7 @@ pub fn net_addr_unspecified(addr: NetAddr) -> bool {
 }
 
 /// Skip a recently dialed addr while any other candidate remains.
-pub const DIAL_ATTEMPT_RECENT: Duration = Duration::from_secs(10 * 60);
+pub const DIAL_ATTEMPT_RECENT: Duration = Duration::from_mins(10);
 
 #[doc(hidden)]
 pub fn attempt_is_recent(when: Instant, now: Instant) -> bool {
@@ -960,10 +960,7 @@ impl AddrMan {
         }
         let self_seen = self.last_seen_of(&addr);
         let normalized = other.seen_replaced.get(&addr).copied() == Some(self_seen);
-        if normalized {
-            self.seen.insert(addr, other_seen);
-            self.seen_replaced.remove(&addr);
-        } else if other_seen > self_seen {
+        if normalized || other_seen > self_seen {
             self.seen.insert(addr, other_seen);
             self.seen_replaced.remove(&addr);
         }
@@ -1297,10 +1294,7 @@ impl AddrMan {
         exclude: &HashSet<SocketAddr>,
         occupied: &[SocketAddr],
     ) -> (Vec<SocketAddr>, bool) {
-        if max == 0 {
-            return (Vec::new(), false);
-        }
-        if self.order.is_empty() {
+        if max == 0 || self.order.is_empty() {
             return (Vec::new(), false);
         }
         let mut ranked: Vec<(u8, bool, bool, SocketAddr)> = self
@@ -1368,33 +1362,6 @@ impl AddrMan {
             out.extend(picked);
         }
         (out, paced)
-    }
-
-    /// Round-robin-ish: take up to `max` peers starting at `offset`.
-    /// Still prefers better dial tiers by walking a ranked list.
-    pub fn take_outbound_offset_occupied(
-        &self,
-        max: usize,
-        offset: usize,
-        occupied: &[SocketAddr],
-    ) -> Vec<SocketAddr> {
-        if self.order.is_empty() {
-            return Vec::new();
-        }
-        if max == 0 {
-            return Vec::new();
-        }
-        let exclude: HashSet<SocketAddr> = occupied.iter().copied().collect();
-        let ranked = self.take_dial_candidates(self.order.len(), &exclude, occupied);
-        if ranked.is_empty() {
-            return Vec::new();
-        }
-        let n = ranked.len();
-        let mut out = Vec::with_capacity(max.min(n));
-        for i in 0..max.min(n) {
-            out.push(ranked[(offset + i) % n]);
-        }
-        out
     }
 
     /// Snapshot of all entries (for tests / diagnostics).
@@ -1505,11 +1472,9 @@ impl AddrMan {
                 am.seen.insert(addr, last_seen);
             }
         }
-        if !saw_magic {
-            if am.is_empty() {
-                // Empty or comment-only without magic — treat as empty book.
-                return Ok(Self::new());
-            }
+        if !saw_magic && am.is_empty() {
+            // Empty or comment-only without magic — treat as empty book.
+            return Ok(Self::new());
         }
         am.trim_to_cap(MAX_ADDR_MAN);
         am.sort_order_ipv4_first();

@@ -206,18 +206,27 @@ fn refuse(why: impl std::fmt::Display) -> StoreError {
 /// can put anything at the name, and opening a FIFO for reading blocks, so
 /// anything but a regular file is refused before the open. The read stops
 /// one byte past `len`, enough to see a file of the wrong length.
-fn read_own_file(path: &Path, len: usize) -> Result<Option<Vec<u8>>, StoreError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => {}
-        Ok(_) => return Err(refuse(format!("{} is not a regular file", path.display()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(StoreError::io(path, e)),
+#[doc(hidden)]
+pub fn read_own_file(path: &Path, len: usize) -> Result<Option<Vec<u8>>, StoreError> {
+    if !regular_file_present(path)? {
+        return Ok(None);
     }
     let file = std::fs::File::open(path).map_err(|e| StoreError::io(path, e))?;
     let mut raw = Vec::with_capacity(len + 1);
     std::io::Read::read_to_end(&mut std::io::Read::take(file, len as u64 + 1), &mut raw)
         .map_err(|e| StoreError::io(path, e))?;
     Ok(Some(raw))
+}
+
+/// Whether `path` is present, refusing it unless it is a regular file and
+/// not a symlink. A FIFO blocks a read, and a link to `/dev/zero` never ends.
+fn regular_file_present(path: &Path) -> Result<bool, StoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => Err(refuse(format!("{} is not a regular file", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StoreError::io(path, e)),
+    }
 }
 
 /// Refuse a copied store adoption cannot fit: another schema, a cold split,
@@ -322,6 +331,7 @@ fn restore_torn_pages(store_dir: &Path) -> Result<(), StoreError> {
     // linked directory) was not left by it.
     refuse_linked_dir(&store_dir.join(crate::page_guard::GUARD_DIR))?;
     let class_c = store_dir.join(crate::page_guard::CLASS_C_MARK);
+    regular_file_present(&class_c)?;
     for name in crate::page_guard::marked_files(&class_c)? {
         if !crate::page_guard::CLASS_C_FILES.contains(&name.as_str()) {
             return Err(refuse(format!(
@@ -531,10 +541,12 @@ fn refuse_past_seal(store_dir: &Path, hash: &[u8; 32], height: u32) -> Result<()
 /// The copy's seal: moved aside once the reset ran, else still `tip_seal`.
 fn copied_seal(store_dir: &Path) -> Result<Option<crate::integrity::TipSeal>, StoreError> {
     let kept = store_dir.join(SEAL_KEPT_NAME);
-    if std::fs::symlink_metadata(&kept).is_ok() {
+    if regular_file_present(&kept)? {
         return crate::integrity::TipSeal::load_from(&kept);
     }
-    crate::integrity::TipSeal::load(store_dir)
+    let live = crate::integrity::TipSeal::path(store_dir);
+    regular_file_present(&live)?;
+    crate::integrity::TipSeal::load_from(&live)
 }
 
 fn header_offset(fk: u64) -> u64 {
@@ -966,7 +978,8 @@ fn set_secret_aside(store_dir: &Path) -> Result<(), StoreError> {
 }
 
 fn load_secret(path: &Path) -> Result<StoreSecret, StoreError> {
-    let raw = std::fs::read(path).map_err(|e| StoreError::io(path, e))?;
+    let raw = read_own_file(path, SECRET_LEN)?
+        .ok_or_else(|| refuse(format!("{} is missing", path.display())))?;
     let bytes: [u8; SECRET_LEN] = raw
         .as_slice()
         .try_into()

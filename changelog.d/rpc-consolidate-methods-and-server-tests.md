@@ -1,0 +1,1 @@
+- `rbitcoin-rpc` tests: consolidated fast micro-tests across `auth.rs`, `methods/decode.rs`, `methods/logging.rs`, `methods/mod.rs`, and `server.rs` (`-722` net LOC, 276 -> 198 tests), keeping all slow tests parallelized and cutting consolidated-test CPU time (`2.0s` -> `1.4s`).

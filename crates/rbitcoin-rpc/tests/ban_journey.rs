@@ -37,7 +37,7 @@ async fn ban_journey_disconnect_refuse_list_clear_reconnect() {
         let peer_dir = TempDir::labeled("ban-journey-peer").expect("peer dir");
         let mut banner = start_ban_node(&dir, "banner-store").await;
         let mut peer = start_ban_node(&peer_dir, "peer-store").await;
-        ctx.peers = Some(std::sync::Arc::clone(&banner.peers));
+        ctx.peers = std::sync::Arc::clone(&banner.peers);
 
         banner
             .peers

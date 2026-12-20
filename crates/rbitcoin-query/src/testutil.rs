@@ -267,21 +267,47 @@ pub fn fixture_header(
 
 /// Coinbase-shaped tx with one unspent output to `script`.
 pub fn fixture_pay(txid_seed: u32, script: &[u8]) -> TxApply {
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
     let mut txid = [0u8; 32];
     txid[..4].copy_from_slice(&txid_seed.to_le_bytes());
     txid[31] = 217;
+    fixture_coinbase_tx(txid, 2, vec![1], 1, script.to_vec())
+}
+
+/// Coinbase [`TxApply`] with explicit `txid`, `version`, `script_sig`, and one
+/// unspent output (`value_sat`, `script`).
+pub fn fixture_coinbase_tx(
+    txid: [u8; 32],
+    version: i32,
+    script_sig: Vec<u8>,
+    value_sat: u64,
+    script: Vec<u8>,
+) -> TxApply {
+    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
     TxApply {
         tx: TxRecord {
             txid,
-            version: 2,
+            version,
             locktime: 0,
             input_count: 1,
             output_count: 1,
         },
-        inputs: vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
-        outputs: vec![OutputRecord::unspent(1, script.to_vec())],
+        inputs: vec![InputRecord::coinbase(u32::MAX, script_sig, vec![])],
+        outputs: vec![OutputRecord::unspent(value_sat, script)],
     }
+}
+
+/// Minimal records-backed [`crate::CreatePin`] tagged by a uniform txid byte.
+pub fn fixture_bare_pin(tag: u8) -> crate::CreatePin {
+    crate::CreatePinInner::records(
+        rbitcoin_store::TxRecord {
+            txid: [tag; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 0,
+            output_count: 0,
+        },
+        Vec::new(),
+    )
 }
 
 /// Script `heavy_sh_extent_query` pays on every create.

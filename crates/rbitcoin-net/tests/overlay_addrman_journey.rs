@@ -84,24 +84,6 @@ fn advertise_then_self_announce(hub: &Arc<PeerHub>) {
     hub.set_clearnet_listen(true);
     hub.set_listen_port(8333);
     hub.set_external_endpoints(vec![rbitcoin_net::netaddr::ExternalEndpoint::BareIp(IpAddr::V6(ip))]);
-    assert!(hub.advertise_local_socket().is_none());
-    hub.set_cjdns_reporting(true);
-    let connecting = hub.register_connecting(
-        SocketAddr::from((ip, 18444)),
-        SocketAddr::from((ip, 8333)),
-        true,
-        PeerConnType::Inbound,
-    );
-    let rows = hub.snapshot();
-    let row = rows.iter().find(|row| row.id == connecting.id).unwrap();
-    assert_eq!(row.network, "cjdns");
-    assert!(!row.handshake_complete);
-    assert!(hub.advertise_local_socket().is_none());
-    hub.unregister(connecting.id);
-    hub.set_cjdns_reachable(true);
-    let sock = hub.advertise_local_socket().expect("cjdns listen");
-    assert_eq!(sock.ip(), IpAddr::V6(ip));
-    assert_eq!(sock.port(), 8333);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18444);
     let ver = VersionMessage {
         version: 70016,
@@ -114,24 +96,39 @@ fn advertise_then_self_announce(hub: &Arc<PeerHub>) {
         start_height: 0,
         relay: true,
     };
+    let cjdns_peer = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfc00, 9, 9, 9, 9, 9, 9, 9)), 8333);
+    let v2_peer = hub.register(cjdns_peer, cjdns_peer, &ver, false, PeerConnType::OutboundFullRelay);
+    v2_peer.set_wants_addrv2();
+    assert!(v2_peer.take_self_announce_msg().is_none());
+    hub.set_cjdns_reporting(true);
+    let connecting = hub.register_connecting(
+        SocketAddr::from((ip, 18444)),
+        SocketAddr::from((ip, 8333)),
+        true,
+        PeerConnType::Inbound,
+    );
+    let rows = hub.snapshot();
+    let row = rows.iter().find(|row| row.id == connecting.id).unwrap();
+    assert_eq!(row.network, "cjdns");
+    assert!(!row.handshake_complete);
+    assert!(v2_peer.take_self_announce_msg().is_none());
+    hub.unregister(connecting.id);
+    hub.set_cjdns_reachable(true);
     let clearnet = hub.register(addr, addr, &ver, false, PeerConnType::OutboundFullRelay);
     clearnet.set_wants_addrv2();
     assert!(
         clearnet.take_self_announce_msg().is_none(),
         "a clearnet peer is never sent the CJDNS address"
     );
-    let cjdns_peer = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfc00, 9, 9, 9, 9, 9, 9, 9)), 8333);
     let v1_peer = hub.register(cjdns_peer, cjdns_peer, &ver, false, PeerConnType::OutboundFullRelay);
     assert!(
         v1_peer.take_self_announce_msg().is_none(),
         "v1 ADDR must not re-encode CJDNS as IPv6"
     );
-    let v2_peer = hub.register(cjdns_peer, cjdns_peer, &ver, false, PeerConnType::OutboundFullRelay);
-    v2_peer.set_wants_addrv2();
     match v2_peer.take_self_announce_msg().expect("cjdns addrv2") {
         NetworkMessage::AddrV2(v) => {
             assert_eq!(v.len(), 1, "{v:?}");
-            assert!(matches!(v[0].addr, AddrV2::Cjdns(_)), "{v:?}");
+            assert!(matches!(v[0].addr, AddrV2::Cjdns(got) if got == ip), "{v:?}");
             assert_eq!(v[0].port, 8333);
         }
         other => panic!("expected AddrV2 CJDNS, got {other:?}"),

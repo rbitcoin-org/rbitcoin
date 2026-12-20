@@ -32,11 +32,10 @@ fn create_syncs_the_head_and_multi_list_before_any_mark() {
 }
 
 #[test]
-fn dense_load_inserts_until_full_without_rehash() {
+fn dense_load_and_multi_list_survive_full_head() {
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
-    assert!(!h.at_load_cap());
-    assert_eq!(h.multi_count(), 0);
+    assert!(!h.at_load_cap() && h.multi_count() == 0);
     for i in 0u64..50 {
         let mut key = [0u8; 32];
         key[0..8].copy_from_slice(&i.to_le_bytes());
@@ -47,27 +46,44 @@ fn dense_load_inserts_until_full_without_rehash() {
         key[0..8].copy_from_slice(&i.to_le_bytes());
         assert_eq!(h.get(&key).unwrap(), Some(Fk(i + 1)));
     }
-    let mut overflow = None;
-    for i in 50u64..70 {
+    let overflow = (50u64..70).find_map(|i| {
         let mut key = [0u8; 32];
         key[0..8].copy_from_slice(&i.to_le_bytes());
-        match h.insert(&key, Fk(i + 1)) {
-            Ok(_) => continue,
-            Err(e) => {
-                overflow = Some(e);
-                break;
-            }
-        }
-    }
-    let err = overflow.expect("64-slot head must refuse past 7/8");
-    assert!(
-        matches!(err, StoreError::Corrupt(HASH_HEAD_FULL)),
-        "got {err}"
+        h.insert(&key, Fk(i + 1)).err()
+    });
+    assert!(matches!(
+        overflow,
+        Some(StoreError::Corrupt(HASH_HEAD_FULL))
+    ));
+    assert_eq!(
+        (h.slots(), h.get(&[0u8; 32]).unwrap(), h.at_load_cap()),
+        (64, Some(Fk(1)), true)
     );
-    assert_eq!(h.slots(), 64);
-    assert_eq!(h.get(&[0u8; 32]).unwrap(), Some(Fk(1)));
-    assert!(h.at_load_cap());
     cleanup_hh(&path);
+
+    let path2 = tmp_path();
+    let h = HashHead::create_with_slots(&path2, DEFAULT_SLOTS).unwrap();
+    let mut k1 = [0u8; 32];
+    k1[0..4].copy_from_slice(&1u32.to_le_bytes());
+    let mut k2 = k1;
+    k2[20] = 9;
+    h.insert(&k1, Fk(100)).unwrap();
+    h.insert(&k2, Fk(200)).unwrap();
+    let mut n = 0u64;
+    loop {
+        let mut key = [0u8; 32];
+        key[0..8].copy_from_slice(&(n + 1000).to_le_bytes());
+        match h.insert(&key, Fk(n + 1)) {
+            Ok(_) => n += 1,
+            Err(StoreError::Corrupt(HASH_HEAD_FULL)) => break,
+            Err(e) => panic!("unexpected {e}"),
+        }
+        assert!(n < 64, "must refuse before rewriting slots");
+    }
+    assert_eq!(h.slots(), 64);
+    let all = h.get_all(&k1).unwrap();
+    assert!(all.contains(&Fk(100)) && all.contains(&Fk(200)));
+    cleanup_hh(&path2);
 }
 
 fn key_in_chunk(chunk: u64, slots: u64, skip: &[[u8; 32]]) -> [u8; 32] {
@@ -321,16 +337,17 @@ fn a_failed_mlt_length_flush_refuses_inserts_until_reopen() {
 }
 
 #[test]
-fn persist_survives_reopen() {
+fn create_presize_insert_many_and_reopen_roundtrip() {
     let path = tmp_path();
     {
         let h = HashHead::create_with_slots(&path, 256).unwrap();
-        let mut batch = Vec::new();
-        for i in 0u64..100 {
-            let mut key = [0u8; 32];
-            key[0..8].copy_from_slice(&i.to_le_bytes());
-            batch.push((key, Fk(i + 1)));
-        }
+        let batch: Vec<_> = (0u64..100)
+            .map(|i| {
+                let mut key = [0u8; 32];
+                key[0..8].copy_from_slice(&i.to_le_bytes());
+                (key, Fk(i + 1))
+            })
+            .collect();
         h.insert_many(&batch).unwrap();
         h.flush().unwrap();
     }
@@ -342,6 +359,45 @@ fn persist_survives_reopen() {
         assert_eq!(h.get(&key).unwrap(), Some(Fk(i + 1)));
     }
     cleanup_hh(&path);
+
+    let pre = tmp_path();
+    let h = HashHead::create_with_slots(&pre, 1024).unwrap();
+    assert_eq!(h.state.lock().unwrap().slots, 1024);
+    assert_eq!(h.occupied(), 0);
+    h.insert(&[1u8; 32], Fk(1)).unwrap();
+    assert_eq!(h.get(&[1u8; 32]).unwrap(), Some(Fk(1)));
+    cleanup_hh(&pre);
+
+    let p3 = tmp_path();
+    {
+        let h = HashHead::create_with_slots(&p3, DEFAULT_SLOTS).unwrap();
+        h.insert(&[1u8; 32], Fk(42)).unwrap();
+        h.flush().unwrap();
+    }
+    assert_eq!(
+        HashHead::open(&p3).unwrap().get(&[1u8; 32]).unwrap(),
+        Some(Fk(42))
+    );
+    cleanup_hh(&p3);
+
+    let p4 = tmp_path();
+    let h = HashHead::create_with_slots(&p4, 64).unwrap();
+    let mut k0 = [0u8; 32];
+    k0[0] = 0x01;
+    h.insert(&k0, Fk(1)).unwrap();
+    let batch: Vec<_> = (2u64..6)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[0] = i as u8;
+            (key, Fk(i))
+        })
+        .collect();
+    h.insert_many(&batch).unwrap();
+    assert_eq!((h.occupied(), h.get(&k0).unwrap()), (5, Some(Fk(1))));
+    for (key, fk) in &batch {
+        assert_eq!(h.get(key).unwrap(), Some(*fk));
+    }
+    cleanup_hh(&p4);
 }
 
 #[test]
@@ -429,39 +485,41 @@ fn create_and_replace_reserve_exactly_the_slot_table() {
 }
 
 #[test]
-fn create_with_slots_presize() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, 1024).unwrap();
-    assert_eq!(h.state.lock().unwrap().slots, 1024);
-    assert_eq!(h.occupied(), 0);
-    h.insert(&[1u8; 32], Fk(1)).unwrap();
-    assert_eq!(h.get(&[1u8; 32]).unwrap(), Some(Fk(1)));
-    cleanup_hh(&path);
-}
-
-#[test]
-fn mainnet_scale_slot_targets() {
-    assert_eq!(HeadScale::Tiny.initial_slots(), 64);
-    assert_eq!(HeadScale::Mainnet.initial_slots(), 1 << 22);
-    assert_eq!(HeadScale::Tiny.sh_main_shards(), 1);
-    assert_eq!(HeadScale::Mainnet.sh_main_shards(), SH_MAIN_SHARDS_MAINNET);
-    assert_eq!(sh_main_shard_count(HeadScale::Tiny), 1);
+fn head_scale_targets_prefix_and_pack_helpers() {
     assert_eq!(
-        sh_main_shard_count(HeadScale::Mainnet),
-        SH_MAIN_SHARDS_MAINNET
+        (
+            HeadScale::Tiny.initial_slots(),
+            HeadScale::Mainnet.initial_slots(),
+            HeadScale::Tiny.sh_main_shards(),
+            HeadScale::Mainnet.sh_main_shards(),
+            sh_main_shard_count(HeadScale::Tiny),
+            sh_main_shard_count(HeadScale::Mainnet),
+            initial_slots_for(HeadScale::Tiny),
+            initial_slots_for(HeadScale::Mainnet),
+        ),
+        (
+            DEFAULT_SLOTS,
+            1 << 22,
+            1,
+            SH_MAIN_SHARDS_MAINNET,
+            1,
+            SH_MAIN_SHARDS_MAINNET,
+            DEFAULT_SLOTS,
+            1 << 22,
+        )
     );
-}
+    let full = [0xABu8; 32];
+    assert_eq!(&head_key_prefix(&full)[..], &full[..16]);
+    assert_eq!(pack_sole(Fk(7)), 7);
 
-#[test]
-fn open_does_not_require_full_ram_copy() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
-    h.insert(&[1u8; 32], Fk(42)).unwrap();
-    h.flush().unwrap();
-    drop(h);
-    let h = HashHead::open(&path).unwrap();
-    assert_eq!(h.get(&[1u8; 32]).unwrap(), Some(Fk(42)));
-    cleanup_hh(&path);
+    let pm = pack_multi(Fk(3));
+    assert_eq!(pm, (1u64 << 63) | 3);
+    assert_eq!(unpack_value(pm), (true, Fk(3)));
+    let wide = Fk((1u64 << 56) | 3);
+    let pm = pack_multi(wide);
+    assert_eq!(pm, (1u64 << 63) | (1u64 << 56) | 3);
+    assert_eq!(unpack_value(pm), (true, wide));
+    assert_eq!(unpack_value(42), (false, Fk(42)));
 }
 
 #[test]
@@ -509,10 +567,10 @@ fn cleanup_hh(path: &std::path::Path) {
 }
 
 #[test]
-fn prefix_collision_multi_list() {
+fn multi_list_prefix_collision_bip30_and_direct_reads() {
+    // Prefix collision (same first 16 bytes, different trailing bytes).
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
-    // Same first 16 bytes, different trailing bytes.
     let mut k1 = [0u8; 32];
     k1[0] = 0xab;
     k1[15] = 1;
@@ -521,95 +579,84 @@ fn prefix_collision_multi_list() {
     k2[16] = 2;
     h.insert(&k1, Fk(10)).unwrap();
     h.insert(&k2, Fk(20)).unwrap();
-    assert_eq!(h.occupied(), 1); // one prefix slot
+    assert_eq!(h.occupied(), 1);
     let all1 = h.get_all(&k1).unwrap();
-    let all2 = h.get_all(&k2).unwrap();
-    assert_eq!(all1, all2);
+    assert_eq!(all1, h.get_all(&k2).unwrap());
     assert!(all1.contains(&Fk(10)) && all1.contains(&Fk(20)));
-    assert_eq!(all1[0], Fk(20));
-    assert_eq!(h.get(&k1).unwrap(), Some(Fk(20)));
+    assert_eq!((all1[0], h.get(&k1).unwrap()), (Fk(20), Some(Fk(20))));
     cleanup_hh(&path);
-}
 
-#[test]
-fn bip30_same_full_key_multi() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
+    // BIP30 same full key multi-list + dedup + reopen.
+    let p2 = tmp_path();
+    let h = HashHead::create_with_slots(&p2, DEFAULT_SLOTS).unwrap();
     let key = [0x42u8; 32];
     h.insert(&key, Fk(1)).unwrap();
-    h.insert(&key, Fk(2)).unwrap(); // same txid, second Class A row
-    let all = h.get_all(&key).unwrap();
-    assert_eq!(all, vec![Fk(2), Fk(1)]);
-    assert_eq!(h.occupied(), 1);
+    h.insert(&key, Fk(2)).unwrap();
+    assert_eq!(
+        (h.get_all(&key).unwrap(), h.occupied()),
+        (vec![Fk(2), Fk(1)], 1)
+    );
     h.insert(&key, Fk(2)).unwrap();
     assert_eq!(h.get_all(&key).unwrap(), vec![Fk(2), Fk(1)]);
     h.flush().unwrap();
-    let h2 = HashHead::open(&path).unwrap();
-    assert_eq!(h2.get_all(&key).unwrap(), vec![Fk(2), Fk(1)]);
-    cleanup_hh(&path);
-}
-
-#[test]
-fn multi_list_survives_when_head_is_full() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, DEFAULT_SLOTS).unwrap();
-    let mut k1 = [0u8; 32];
-    k1[0..4].copy_from_slice(&1u32.to_le_bytes());
-    let mut k2 = k1;
-    k2[20] = 9;
-    h.insert(&k1, Fk(100)).unwrap();
-    h.insert(&k2, Fk(200)).unwrap();
-    let mut n = 0u64;
-    loop {
-        let mut key = [0u8; 32];
-        key[0..8].copy_from_slice(&(n + 1000).to_le_bytes());
-        match h.insert(&key, Fk(n + 1)) {
-            Ok(_) => n += 1,
-            Err(StoreError::Corrupt(HASH_HEAD_FULL)) => break,
-            Err(e) => panic!("unexpected {e}"),
-        }
-        assert!(n < 64, "must refuse before rewriting slots");
-    }
-    assert_eq!(h.slots(), 64);
-    let all = h.get_all(&k1).unwrap();
-    assert!(all.contains(&Fk(100)) && all.contains(&Fk(200)));
-    cleanup_hh(&path);
-}
-
-#[test]
-fn head_scale_prefix_and_pack_helpers() {
-    assert_eq!(HeadScale::Tiny.initial_slots(), DEFAULT_SLOTS);
-    assert_eq!(HeadScale::Mainnet.initial_slots(), 1 << 22);
     assert_eq!(
-        sh_main_shard_count(HeadScale::Mainnet),
-        SH_MAIN_SHARDS_MAINNET
+        HashHead::open(&p2).unwrap().get_all(&key).unwrap(),
+        vec![Fk(2), Fk(1)]
     );
-    assert_eq!(initial_slots_for(HeadScale::Tiny), DEFAULT_SLOTS);
-    assert_eq!(initial_slots_for(HeadScale::Mainnet), 1 << 22);
-    let full = [0xABu8; 32];
-    let p = head_key_prefix(&full);
-    assert_eq!(&p[..], &full[..16]);
-    assert_eq!(pack_sole(Fk(7)), 7);
-    // Multi-list journeys pack a small fk. Bit 56 is the low field those
-    // journeys never place; subtracting 128 from that byte clears bit 63.
-    let pm = pack_multi(Fk(3));
-    assert_eq!(pm, (1u64 << 63) | 3);
-    let (multi, fk) = unpack_value(pm);
-    assert!(multi);
-    assert_eq!(fk, Fk(3));
-    let wide = Fk((1u64 << 56) | 3);
-    let pm = pack_multi(wide);
-    assert_eq!(pm, (1u64 << 63) | (1u64 << 56) | 3);
-    let (multi, fk) = unpack_value(pm);
-    assert!(multi);
-    assert_eq!(fk, wide);
-    let (multi, fk) = unpack_value(42);
-    assert!(!multi);
-    assert_eq!(fk, Fk(42));
+    cleanup_hh(&p2);
+
+    // Direct MultiList append/get/NotFound.
+    let p3 = tmp_path();
+    let list = MultiList::create(&p3).unwrap();
+    let create = Fk(0x0102_0304_0506_0708);
+    let a = list.append(create, Fk::NULL).unwrap();
+    let b = list.append(Fk(9), a).unwrap();
+    assert_eq!(
+        (list.get(a).unwrap(), list.get(b).unwrap()),
+        ((create, Fk::NULL), (Fk(9), a))
+    );
+    assert!(matches!(list.get(Fk(99)), Err(StoreError::NotFound)));
+    cleanup_hh(&p3);
 }
 
 #[test]
-fn rewrite_to_slots_replaces_file_keeps_keys() {
+fn hashhead_empty_batch_multi_reopen_and_single_key_batch() {
+    let path = tmp_path();
+    let h = HashHead::create_with_slots(&path, 16).unwrap();
+    h.insert_many(&[]).unwrap();
+    assert!(h.get(&[0u8; 32]).unwrap().is_none() && h.get_all(&[0u8; 32]).unwrap().is_empty());
+    let key = [0x55u8; 32];
+    h.insert(&key, Fk(1)).unwrap();
+    h.insert(&key, Fk(2)).unwrap();
+    h.insert(&key, Fk(3)).unwrap();
+    assert_eq!(
+        (h.get_all(&key).unwrap(), h.get(&key).unwrap()),
+        (vec![Fk(3), Fk(2), Fk(1)], Some(Fk(3)))
+    );
+    h.flush().unwrap();
+    h.flush_async().unwrap();
+    drop(h);
+    let h = HashHead::open(&path).unwrap();
+    assert_eq!(h.get_all(&key).unwrap(), vec![Fk(3), Fk(2), Fk(1)]);
+    let mut mlt = path.as_os_str().to_os_string();
+    mlt.push(".mlt");
+    assert!(std::path::PathBuf::from(mlt).exists());
+    cleanup_hh(&path);
+
+    let p2 = tmp_path();
+    let h = HashHead::create_with_slots(&p2, 64).unwrap();
+    let mut key = [0u8; 32];
+    key[0] = 9;
+    h.insert_many(&[(key, Fk(77)), (key, Fk(78))]).unwrap();
+    assert_eq!(
+        (h.get_all(&key).unwrap(), h.occupied()),
+        (vec![Fk(78), Fk(77)], 1)
+    );
+    cleanup_hh(&p2);
+}
+
+#[test]
+fn rewrite_to_slots_replaces_inode_cleans_grow_and_wraps_last_slot() {
     let path = tmp_path();
     let h = HashHead::create_with_slots(&path, 32).unwrap();
     let mut k_multi = [0u8; 32];
@@ -629,103 +676,94 @@ fn rewrite_to_slots_replaces_file_keeps_keys() {
         old.metadata().unwrap().ino()
     };
     let h = h.rewrite_to_slots(64).unwrap();
-    assert_eq!(h.slots(), 64);
-    assert_eq!(h.get_all(&k_multi).unwrap(), vec![Fk(2), Fk(1)]);
-    assert_eq!(h.get(&k_sole).unwrap(), Some(Fk(3)));
+    assert_eq!(
+        (
+            h.slots(),
+            h.get_all(&k_multi).unwrap(),
+            h.get(&k_sole).unwrap()
+        ),
+        (64, vec![Fk(2), Fk(1)], Some(Fk(3)))
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        assert_ne!(
-            std::fs::metadata(&path).unwrap().ino(),
-            old_ino,
-            "open-grow must replace the OA file, not zero the live inode"
-        );
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), old_ino);
         drop(old);
     }
     cleanup_hh(&path);
-}
 
-#[test]
-fn rewrite_to_slots_discards_leftover_grow_keeps_old_keys() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, 32).unwrap();
+    let p2 = tmp_path();
+    let h = HashHead::create_with_slots(&p2, 32).unwrap();
     let mut k = [0u8; 32];
     k[0] = 0x33;
     h.insert(&k, Fk(9)).unwrap();
     h.flush().unwrap();
-    let grow = grow_part_path(&path);
+    let grow = grow_part_path(&p2);
     std::fs::write(&grow, b"stale-grow").unwrap();
     let h = h.rewrite_to_slots(64).unwrap();
-    assert_eq!(h.slots(), 64);
-    assert_eq!(h.get(&k).unwrap(), Some(Fk(9)));
-    assert!(
-        !grow.exists(),
-        "leftover .grow must not remain after rewrite"
+    assert_eq!(
+        (h.slots(), h.get(&k).unwrap(), grow.exists()),
+        (64, Some(Fk(9)), false)
     );
-    cleanup_hh(&path);
-}
+    cleanup_hh(&p2);
 
-#[test]
-fn hashhead_empty_insert_get_miss_flush_and_reopen_multi() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, 16).unwrap();
-    h.insert_many(&[]).unwrap();
-    assert!(h.get(&[0u8; 32]).unwrap().is_none());
-    assert!(h.get_all(&[0u8; 32]).unwrap().is_empty());
-    let key = [0x55u8; 32];
-    h.insert(&key, Fk(1)).unwrap();
-    h.insert(&key, Fk(2)).unwrap();
-    h.insert(&key, Fk(3)).unwrap();
-    assert_eq!(h.get_all(&key).unwrap(), vec![Fk(3), Fk(2), Fk(1)]);
-    assert_eq!(h.get(&key).unwrap(), Some(Fk(3)));
+    let p3 = tmp_path();
+    let k1 = key_for_slot(63, 64);
+    let k2 = (0u64..)
+        .map(|i| {
+            let mut key = [0u8; 32];
+            key[0..8].copy_from_slice(&i.to_le_bytes());
+            key
+        })
+        .find(|key| *key != k1 && HashHead::hash_slot(&head_key_prefix(key), 64) == 63)
+        .expect("second key for slot 63");
+    let h = HashHead::create_with_slots(&p3, 32).unwrap();
+    h.insert(&k1, Fk(1)).unwrap();
+    h.insert(&k2, Fk(2)).unwrap();
     h.flush().unwrap();
-    h.flush_async().unwrap();
-    drop(h);
-    let h = HashHead::open(&path).unwrap();
-    assert_eq!(h.get_all(&key).unwrap(), vec![Fk(3), Fk(2), Fk(1)]);
-    let mut mlt = path.as_os_str().to_os_string();
-    mlt.push(".mlt");
-    assert!(std::path::PathBuf::from(mlt).exists());
-    cleanup_hh(&path);
+    let h = h.rewrite_to_slots(64).unwrap();
+    assert_eq!(
+        (h.slots(), h.get_all(&k1).unwrap(), h.get_all(&k2).unwrap()),
+        (64, vec![Fk(1)], vec![Fk(2)])
+    );
+    cleanup_hh(&p3);
 }
 
 #[test]
-fn multi_list_get_reads_create_and_next() {
+fn open_rejects_bare_name_and_bad_body_sizes() {
+    assert!(matches!(
+        HashHead::open("hashhead-bare-name"),
+        Err(StoreError::Rejected(_))
+    ));
+
     let path = tmp_path();
-    let list = MultiList::create(&path).unwrap();
-    let create = Fk(0x0102_0304_0506_0708);
-    let a = list.append(create, Fk::NULL).unwrap();
-    let b = list.append(Fk(9), a).unwrap();
-    assert_eq!(list.get(a).unwrap(), (create, Fk::NULL));
-    assert_eq!(list.get(b).unwrap(), (Fk(9), a));
-    match list.get(Fk(99)) {
-        Err(StoreError::NotFound) => {}
-        other => panic!("missing multi row must be NotFound, got {other:?}"),
-    }
-    cleanup_hh(&path);
-}
+    std::fs::write(
+        &path,
+        rbitcoin_store::file::encode_leading_header(
+            rbitcoin_primitives::TableKind::HashHead,
+            rbitcoin_store::file::FILE_HEADER_LEN as u64,
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        HashHead::open(&path),
+        Err(StoreError::Corrupt(m)) if m.contains("hash head size")
+    ));
 
-#[test]
-fn hashhead_one_key_roundtrip() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, 64).unwrap();
-    let mut key = [0u8; 32];
-    key[0] = 9;
-    h.insert_many(&[(key, Fk(77)), (key, Fk(78))]).unwrap();
-    assert_eq!(h.get_all(&key).unwrap(), vec![Fk(78), Fk(77)]);
-    assert_eq!(h.occupied(), 1);
+    let short = tmp_path();
+    let mut raw = rbitcoin_store::file::encode_leading_header(
+        rbitcoin_primitives::TableKind::HashHead,
+        rbitcoin_store::file::FILE_HEADER_LEN as u64 + 8,
+    )
+    .to_vec();
+    raw.resize(rbitcoin_store::file::FILE_HEADER_LEN + 8, 0);
+    std::fs::write(&short, &raw).unwrap();
+    assert!(matches!(
+        HashHead::open(&short),
+        Err(StoreError::Corrupt(m)) if m.contains("hash head size")
+    ));
     cleanup_hh(&path);
-}
-
-/// A bare file name has no directory for `guard/header.head`. Open refuses
-/// it, as the arm and the clear do, instead of skipping the restore.
-#[test]
-fn open_refuses_a_bare_file_name() {
-    match HashHead::open("hashhead-bare-name") {
-        Err(StoreError::Rejected(_)) => {}
-        Err(e) => panic!("bare name opened past the guard: {e:?}"),
-        Ok(_) => panic!("bare name opened"),
-    }
+    cleanup_hh(&short);
 }
 
 /// The first insert into an empty head writes and images only the pages its
@@ -787,96 +825,6 @@ fn open_reads_a_key_in_the_second_4096_slot_batch() {
     let h = h.rewrite_to_slots(16_384).unwrap();
     assert_eq!(h.slots(), 16_384);
     assert_eq!(h.get(&key).unwrap(), Some(Fk(9)));
-    cleanup_hh(&path);
-}
-
-/// Rewrite copies with the same batch offset. Two keys whose new home is the
-/// last slot wrap with `(slot + 1) & (slots - 1)`.
-#[test]
-fn rewrite_places_keys_that_wrap_the_last_slot() {
-    let path = tmp_path();
-    let k1 = key_for_slot(63, 64);
-    let k2 = {
-        let skip = k1;
-        let mut found = None;
-        for i in 0u64.. {
-            let mut key = [0u8; 32];
-            key[0..8].copy_from_slice(&i.to_le_bytes());
-            if key == skip {
-                continue;
-            }
-            if HashHead::hash_slot(&head_key_prefix(&key), 64) == 63 {
-                found = Some(key);
-                break;
-            }
-        }
-        found.expect("second key for slot 63")
-    };
-    let h = HashHead::create_with_slots(&path, 32).unwrap();
-    h.insert(&k1, Fk(1)).unwrap();
-    h.insert(&k2, Fk(2)).unwrap();
-    h.flush().unwrap();
-    let h = h.rewrite_to_slots(64).unwrap();
-    assert_eq!(h.slots(), 64);
-    assert_eq!(h.get_all(&k1).unwrap(), vec![Fk(1)]);
-    assert_eq!(h.get_all(&k2).unwrap(), vec![Fk(2)]);
-    cleanup_hh(&path);
-}
-
-/// A header-only file is `body == 0`, not a non-multiple of the slot size.
-/// A short remainder is the other arm of that or.
-#[test]
-fn open_rejects_an_empty_hash_head_body() {
-    let path = tmp_path();
-    std::fs::write(
-        &path,
-        rbitcoin_store::file::encode_leading_header(
-            rbitcoin_primitives::TableKind::HashHead,
-            rbitcoin_store::file::FILE_HEADER_LEN as u64,
-        ),
-    )
-    .unwrap();
-    match HashHead::open(&path) {
-        Err(StoreError::Corrupt(m)) => assert!(m.contains("hash head size"), "{m}"),
-        _ => panic!("empty body must be Corrupt size"),
-    }
-    let short = tmp_path();
-    let mut raw = rbitcoin_store::file::encode_leading_header(
-        rbitcoin_primitives::TableKind::HashHead,
-        rbitcoin_store::file::FILE_HEADER_LEN as u64 + 8,
-    )
-    .to_vec();
-    raw.resize(rbitcoin_store::file::FILE_HEADER_LEN + 8, 0);
-    std::fs::write(&short, &raw).unwrap();
-    match HashHead::open(&short) {
-        Err(StoreError::Corrupt(m)) => assert!(m.contains("hash head size"), "{m}"),
-        _ => panic!("a non-multiple body must be Corrupt size"),
-    }
-    cleanup_hh(&path);
-    cleanup_hh(&short);
-}
-
-/// Insert into a non-empty table walks `i += 1` per placed key.
-#[test]
-fn insert_many_after_the_first_key_places_the_rest() {
-    let path = tmp_path();
-    let h = HashHead::create_with_slots(&path, 64).unwrap();
-    let mut k0 = [0u8; 32];
-    k0[0] = 0x01;
-    h.insert(&k0, Fk(1)).unwrap();
-    let batch: Vec<_> = (2u64..6)
-        .map(|i| {
-            let mut key = [0u8; 32];
-            key[0] = i as u8;
-            (key, Fk(i))
-        })
-        .collect();
-    h.insert_many(&batch).unwrap();
-    assert_eq!(h.occupied(), 5);
-    assert_eq!(h.get(&k0).unwrap(), Some(Fk(1)));
-    for (key, fk) in &batch {
-        assert_eq!(h.get(key).unwrap(), Some(*fk));
-    }
     cleanup_hh(&path);
 }
 

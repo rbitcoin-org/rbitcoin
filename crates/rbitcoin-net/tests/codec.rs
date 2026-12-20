@@ -42,6 +42,22 @@ fn block_hash_from_header_matches_full_block() {
         NetworkMessage::Block(b) => assert_eq!(b.block_hash(), want),
         _ => panic!("expected block"),
     }
+    // The header alone is enough. One byte less is not a header.
+    let mut header = serialize(&genesis.header);
+    assert_eq!(header.len(), 80);
+    let header_only = FramedMessage {
+        magic,
+        command: *b"block\0\0\0\0\0\0\0",
+        payload: header.clone(),
+    };
+    assert_eq!(header_only.block_hash_from_header(), Some(want));
+    header.pop();
+    let short = FramedMessage {
+        magic,
+        command: *b"block\0\0\0\0\0\0\0",
+        payload: header,
+    };
+    assert_eq!(short.block_hash_from_header(), None);
 }
 
 /// Core reads a `block` message with `vRecv >> TX_WITH_WITNESS(*pblock)` and
@@ -724,6 +740,13 @@ fn a_count_that_cannot_fit_is_message_too_large() {
                 assert_eq!(n, 1_000, "{name}")
             }
             other => panic!("{name}: a short frame with a large count, got {other:?}"),
+        }
+        // Core p2p_invalid_messages.py test_corrupt_compactsize: MAX_SIZE + 1.
+        match frame(padded(name), counted_payload(prefix, 0x0200_0001, 0)).try_decode() {
+            Err(rbitcoin_net::error::NetError::MessageTooLarge(n)) => {
+                assert_eq!(n, 0x0200_0001, "{name}")
+            }
+            other => panic!("{name}: a count past Core's MAX_SIZE, got {other:?}"),
         }
     }
 }

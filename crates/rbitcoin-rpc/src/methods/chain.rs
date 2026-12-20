@@ -9,9 +9,7 @@ use std::sync::atomic::Ordering;
 
 #[doc(hidden)]
 pub fn wait_chain_tip(ctx: &RpcContext) {
-    if let Some(c) = ctx.chain.as_ref() {
-        c.wait_tip_stable_for_rpc();
-    }
+    ctx.chain.wait_tip_stable_for_rpc();
 }
 
 /// The block a `hash_or_height` argument names.
@@ -168,13 +166,10 @@ fn received_tip(ctx: &RpcContext) -> Result<Option<(String, u32)>, Value> {
     let snap = if super::http_wait_satisfied() {
         super::take_http_wait_snap()
     } else {
-        let Some(chain) = &ctx.chain else {
-            return Ok(None);
-        };
-        chain
+        ctx.chain
             .wait_received_tip_for_rpc(RECEIVED_TIP_TIMEOUT)
             .map_err(received_tip_error)?;
-        if !chain.rpc_wait_received_blocks() {
+        if !ctx.chain.rpc_wait_received_blocks() {
             return Ok(None);
         }
         ctx.query
@@ -213,13 +208,10 @@ pub fn getblockhash(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
     Ok(json!(hash_hex_display(&rec.hash)))
 }
 
-/// Live hub latch, not the tip-follow copy: `feature_maxtipage` asserts
-/// immediately after `sync_all`, before the 50ms RPC tick may store.
+/// Live hub latch, not a tip-follow copy: `feature_maxtipage` asserts
+/// immediately after `sync_all`, before any 50ms tick.
 pub(crate) fn in_ibd(ctx: &RpcContext) -> bool {
-    ctx.chain
-        .as_ref()
-        .map(|c| c.in_ibd())
-        .unwrap_or_else(|| ctx.initial_block_download.load(Ordering::Relaxed))
+    ctx.chain.in_ibd()
 }
 
 pub fn getblockchaininfo(ctx: &RpcContext) -> Result<Value, Value> {
@@ -235,11 +227,7 @@ pub fn getblockchaininfo(ctx: &RpcContext) -> Result<Value, Value> {
         String::new()
     };
     let ibd = in_ibd(ctx);
-    let headers = ctx
-        .chain
-        .as_ref()
-        .map(|c| c.best_header_height())
-        .unwrap_or(tip);
+    let headers = ctx.chain.best_header_height();
     let verificationprogress = if headers == 0 {
         1.0
     } else {
@@ -295,14 +283,15 @@ pub fn signet_challenge_hex(ctx: &RpcContext) -> Option<String> {
     }
     let script = ctx
         .chain
-        .as_ref()
-        .and_then(|c| c.params.signet_challenge.clone())
+        .params
+        .signet_challenge
+        .clone()
         .unwrap_or_else(rbitcoin_consensus::default_signet_challenge);
     Some(rbitcoin_primitives::hex_encode(script.as_bytes()))
 }
 
 pub fn rpc_warnings(ctx: &RpcContext) -> Vec<String> {
-    let who = ctx.peers.as_ref().and_then(|p| p.trust_peer_label());
+    let who = ctx.peers.trust_peer_label();
     let mut w = rbitcoin_net::versionbit_warning_strings(
         ctx.query.as_ref(),
         ctx.network,
@@ -475,7 +464,7 @@ fn off_chain_block_header(
     // A held side block also has a header row (`hold_body` writes it), but
     // only the body knows `nTx`, so the body answers first.
     let typed = BlockHash::from_byte_array(*hash);
-    if let Some(block) = ctx.chain.as_ref().and_then(|c| c.held_body(&typed)) {
+    if let Some(block) = ctx.chain.held_body(&typed) {
         return held_header_value(ctx, &block, verbose);
     }
     if let Some(loc) = off_chain_header(ctx, hash)? {
@@ -732,10 +721,7 @@ pub fn off_chain_header(
             }
             fill_mtp_below(ctx, &mut times, h.0)?;
             let height = h.0.saturating_add(works.len() as u32);
-            let active = ctx
-                .chain
-                .as_ref()
-                .and_then(|hub| hub.work_through_height(h.0).ok());
+            let active = ctx.chain.work_through_height(h.0).ok();
             let cw = sum_header_work(works.into_iter().chain(active));
             return Ok(Some(off_chain_done(
                 rec,
@@ -774,27 +760,18 @@ pub fn off_chain_done(
 }
 
 /// Ancestors strictly below an active parent, until the 11-timestamp window is full.
-#[doc(hidden)]
-pub fn fill_mtp_below(
-    ctx: &RpcContext,
-    times: &mut Vec<u32>,
-    parent_height: u32,
-) -> Result<(), Value> {
+fn fill_mtp_below(ctx: &RpcContext, times: &mut Vec<u32>, parent_height: u32) -> Result<(), Value> {
     let mut h = parent_height;
-    while times.len() < 11 {
-        if h > 0 {
-            h -= 1;
-            let Some((_, rec)) = ctx
-                .query
-                .header_at_height(Height(h))
-                .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-            else {
-                break;
-            };
-            times.push(rec.timestamp);
-        } else {
+    while times.len() < 11 && h > 0 {
+        h -= 1;
+        let Some((_, rec)) = ctx
+            .query
+            .header_at_height(Height(h))
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
+        else {
             break;
-        }
+        };
+        times.push(rec.timestamp);
     }
     Ok(())
 }
@@ -939,10 +916,8 @@ pub fn held_header_value(ctx: &RpcContext, block: &Block, verbose: bool) -> Resu
 }
 
 pub(crate) fn work_through_height(ctx: &RpcContext, tip: Height) -> bitcoin::Work {
-    if let Some(hub) = ctx.chain.as_ref() {
-        if let Ok(w) = hub.work_through_height(tip.0) {
-            return w;
-        }
+    if let Ok(w) = ctx.chain.work_through_height(tip.0) {
+        return w;
     }
     let mut works = Vec::new();
     for h in 0..=tip.0 {
@@ -1038,7 +1013,7 @@ pub fn enrich_block_header_json(
 /// parent is on the active chain, a stored header, or another held body.
 #[doc(hidden)]
 pub fn held_height_and_work(ctx: &RpcContext, block: &Block) -> Option<(u32, bitcoin::Work)> {
-    let hub = ctx.chain.as_ref()?;
+    let hub = &ctx.chain;
     let mut works = vec![block.header.work()];
     let mut prev = block.header.prev_blockhash;
     for depth in 1..=OFF_CHAIN_WALK_MAX {
@@ -1529,7 +1504,7 @@ pub fn getblock_unknown_hash(
         return disconnected_block_value(ctx, &hash, &block, verbosity);
     }
     let typed = BlockHash::from_byte_array(hash);
-    if let Some(block) = ctx.chain.as_ref().and_then(|c| c.held_body(&typed)) {
+    if let Some(block) = ctx.chain.held_body(&typed) {
         return disconnected_block_value(ctx, &hash, &block, verbosity);
     }
     if knows_header(ctx, &hash) {
@@ -1544,8 +1519,7 @@ pub fn getblock_unknown_hash(
 /// A header row, or a side-branch body held in RAM.
 fn knows_header(ctx: &RpcContext, hash: &[u8; 32]) -> bool {
     let typed = BlockHash::from_byte_array(*hash);
-    ctx.chain.as_ref().is_some_and(|c| c.knows_header(&typed))
-        || ctx.query.get_header_by_hash(hash).ok().flatten().is_some()
+    ctx.chain.knows_header(&typed) || ctx.query.get_header_by_hash(hash).ok().flatten().is_some()
 }
 
 pub fn confirmations(ctx: &RpcContext, height: Height) -> u32 {
@@ -1682,7 +1656,7 @@ fn apply_mempool_overlay(
     confirmed: Vec<ConfirmedCoin>,
     include_mempool: bool,
 ) -> Vec<Option<PinnedCoin>> {
-    let Some(mp) = include_mempool.then_some(ctx.mempool.as_deref()).flatten() else {
+    if !include_mempool {
         return confirmed
             .into_iter()
             .map(|slot| match slot {
@@ -1690,7 +1664,8 @@ fn apply_mempool_overlay(
                 ConfirmedCoin::Unavailable | ConfirmedCoin::NotInChain => None,
             })
             .collect();
-    };
+    }
+    let mp = &ctx.mempool;
     let ops: Vec<bitcoin::OutPoint> = outpoints
         .iter()
         .map(|&(txid, vout)| bitcoin::OutPoint {
@@ -1755,8 +1730,8 @@ pub(crate) fn lookup_utxos_pinned(
         |e: rbitcoin_query::QueryError| UtxoLookupError::Rpc(rpc_error(ERR_MISC, e.to_string()));
     let mut last_error = "chain view moved";
     for attempt in 0..UTXO_VIEW_SAMPLES {
-        let settle0 = rbitcoin_net::pool_settle(ctx.mempool.as_deref());
-        if rbitcoin_net::require_settled(ctx.mempool.as_deref(), settle0).is_err() {
+        let settle0 = rbitcoin_net::pool_settle(Some(ctx.mempool.as_ref()));
+        if rbitcoin_net::require_settled(Some(ctx.mempool.as_ref()), settle0).is_err() {
             return Err(UtxoLookupError::Busy("chain view moved"));
         }
         let view = match ctx.query.sample_utxo_view().map_err(misc)? {
@@ -1774,13 +1749,11 @@ pub(crate) fn lookup_utxos_pinned(
         let coins = read_utxos_at_view(ctx, &view.chain, outpoints, include_mempool)
             .map_err(UtxoLookupError::Rpc)?;
         let current = view.still_current(&ctx.query).map_err(misc)?;
-        if current {
-            if rbitcoin_net::require_settled(ctx.mempool.as_deref(), settle0).is_ok() {
-                return Ok(PinnedUtxoBatch {
-                    view: view.chain,
-                    coins,
-                });
-            }
+        if current && rbitcoin_net::require_settled(Some(ctx.mempool.as_ref()), settle0).is_ok() {
+            return Ok(PinnedUtxoBatch {
+                view: view.chain,
+                coins,
+            });
         }
         last_error = "chain view moved";
     }
@@ -1870,35 +1843,20 @@ pub fn getindexinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
 
 pub fn getchaintips(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&[])?;
-    if let Some(chain) = ctx.chain.as_ref() {
-        let tips: Vec<Value> = chain
-            .chaintips()
-            .into_iter()
-            .map(|t| {
-                json!({
-                    "height": t.height,
-                    "hash": hash_hex_display(&t.hash.to_byte_array()),
-                    "branchlen": t.branchlen,
-                    "status": t.status,
-                })
+    let tips: Vec<Value> = ctx
+        .chain
+        .chaintips()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "height": t.height,
+                "hash": hash_hex_display(&t.hash.to_byte_array()),
+                "branchlen": t.branchlen,
+                "status": t.status,
             })
-            .collect();
-        return Ok(json!(tips));
-    }
-    let Some(h) = ctx.query.tip_height() else {
-        return Ok(json!([]));
-    };
-    let (_, rec) = ctx
-        .query
-        .header_at_height(h)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-        .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
-    Ok(json!([{
-        "height": h.0,
-        "hash": hash_hex_display(&rec.hash),
-        "branchlen": 0,
-        "status": "active",
-    }]))
+        })
+        .collect();
+    Ok(json!(tips))
 }
 
 pub fn wait_timeout_ms(params: &RpcParams, idx: usize, name: &str) -> Result<u64, Value> {
@@ -1929,15 +1887,25 @@ pub fn buried_row(height: u32, at: u32) -> Value {
 }
 
 /// Buried deployments from the node's `ChainParams` (overlay heights included).
+/// The P2MR and P-521 key drafts (`p2mr`, `p521`) have a row only where they
+/// have a height (regtest, or a `name@H` overlay): Core leaves out a
+/// deployment that is not enabled.
 pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> Value {
-    json!({
+    let mut rows = json!({
         "bip34": buried_row(params.btc.bip34_height, at),
         "bip66": buried_row(params.btc.bip66_height, at),
         "bip65": buried_row(params.btc.bip65_height, at),
         "csv": buried_row(params.csv_height(), at),
         "segwit": buried_row(params.segwit_height(), at),
         "taproot": buried_row(params.taproot_height(), at),
-    })
+    });
+    if params.p2mr_height() != u32::MAX {
+        rows["p2mr"] = buried_row(params.p2mr_height(), at);
+    }
+    if params.p521_height() != u32::MAX {
+        rows["p521"] = buried_row(params.p521_height(), at);
+    }
+    rows
 }
 
 pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
@@ -2153,12 +2121,6 @@ fn block_missing_or_misc(e: impl std::fmt::Display) -> Value {
     }
 }
 
-pub fn require_chain(ctx: &RpcContext) -> Result<&rbitcoin_net::ChainHub, Value> {
-    ctx.chain
-        .as_deref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "chain hub not attached"))
-}
-
 pub fn parse_blockhash_param(params: &RpcParams) -> Result<bitcoin::BlockHash, Value> {
     let hex = params.req_str(0, "blockhash")?;
     let b = parse_hash32_display(hex)?;
@@ -2167,12 +2129,9 @@ pub fn parse_blockhash_param(params: &RpcParams) -> Result<bitcoin::BlockHash, V
 
 pub async fn invalidateblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
-    let hub = ctx
-        .chain
-        .clone()
-        .ok_or_else(|| rpc_error(ERR_MISC, "chain hub not attached"))?;
     let hash = parse_blockhash_param(params)?;
-    hub.invalidate_block_async(hash)
+    ctx.chain
+        .invalidate_block_async(hash)
         .await
         .map_err(block_missing_or_misc)?;
     Ok(Value::Null)
@@ -2180,10 +2139,10 @@ pub async fn invalidateblock_async(ctx: &RpcContext, params: &RpcParams) -> Resu
 
 pub fn submitheader(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["hexdata"])?;
-    let hub = require_chain(ctx)?;
     let hex = params.req_str(0, "hexdata")?;
     let header = decode_header_hex(hex)?;
-    hub.process_submitted_header(&header)
+    ctx.chain
+        .process_submitted_header(&header)
         .map_err(|e| rpc_error(ERR_VERIFY_ERROR, e))?;
     Ok(Value::Null)
 }
@@ -2203,12 +2162,9 @@ pub fn decode_header_hex(hex: &str) -> Result<bitcoin::block::Header, Value> {
 
 pub async fn reconsiderblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
-    let hub = ctx
-        .chain
-        .clone()
-        .ok_or_else(|| rpc_error(ERR_MISC, "chain hub not attached"))?;
     let hash = parse_blockhash_param(params)?;
-    hub.reconsider_block_async(hash)
+    ctx.chain
+        .reconsider_block_async(hash)
         .await
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
     Ok(Value::Null)
@@ -2216,12 +2172,9 @@ pub async fn reconsiderblock_async(ctx: &RpcContext, params: &RpcParams) -> Resu
 
 pub async fn preciousblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
-    let hub = ctx
-        .chain
-        .clone()
-        .ok_or_else(|| rpc_error(ERR_MISC, "chain hub not attached"))?;
     let hash = parse_blockhash_param(params)?;
-    hub.precious_block_async(hash)
+    ctx.chain
+        .precious_block_async(hash)
         .await
         .map_err(block_missing_or_misc)?;
     Ok(Value::Null)

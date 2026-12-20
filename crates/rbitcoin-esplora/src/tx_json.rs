@@ -137,25 +137,71 @@ pub fn confirmed_status_json_in(
     Ok(out)
 }
 
+/// One `/utxo` row's status. Fields in key order, so the body is the
+/// one a `serde_json::Value` (sorted keys) encodes.
 #[derive(Serialize)]
-#[doc(hidden)]
-pub struct EsploraUtxoStatus {
-    pub confirmed: bool,
+struct UtxoStatus<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub block_height: Option<u32>,
+    block_hash: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub block_hash: Option<String>,
+    block_height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub block_time: Option<u32>,
+    block_time: Option<u32>,
+    confirmed: bool,
 }
 
+/// One `/utxo` row, fields in key order as [`UtxoStatus`]'s.
 #[derive(Serialize)]
+struct UtxoRow<'a> {
+    status: UtxoStatus<'a>,
+    txid: String,
+    value: i64,
+    vout: u32,
+}
+
+/// An Esplora `/utxo` array that serializes straight from the listing and
+/// the status of each create height, one row at a time. A confirmed row
+/// has `block_height` and, when that height has a header, `block_hash` and
+/// `block_time`; a mempool row (`create_tx_fk` null) is `{ confirmed:
+/// false }`. It owns both, so a large body can be encoded on another
+/// thread.
 #[doc(hidden)]
-pub struct EsploraUtxo {
-    pub txid: String,
-    pub vout: u32,
-    pub value: i64,
-    pub status: EsploraUtxoStatus,
+pub struct UtxoListBody {
+    list: Vec<ScriptHashUtxo>,
+    by_h: HashMap<u32, (String, u32)>,
+}
+
+impl Serialize for UtxoListBody {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.list.len()))?;
+        for u in &self.list {
+            let status = if u.create_tx_fk.is_null() {
+                UtxoStatus {
+                    block_hash: None,
+                    block_height: None,
+                    block_time: None,
+                    confirmed: false,
+                }
+            } else {
+                let height = u32::try_from(u.height).unwrap_or(0);
+                let at = self.by_h.get(&height);
+                UtxoStatus {
+                    block_hash: at.map(|(h, _)| h.as_str()),
+                    block_height: Some(height),
+                    block_time: at.map(|(_, t)| *t),
+                    confirmed: true,
+                }
+            };
+            seq.serialize_element(&UtxoRow {
+                status,
+                txid: block_hash_hex(&u.tx_hash),
+                value: u.value,
+                vout: u.tx_pos,
+            })?;
+        }
+        seq.end()
+    }
 }
 
 /// Unique create-height → `(block_hash, block_time)` for Esplora `/utxo` status.
@@ -175,52 +221,19 @@ pub fn utxo_status_by_height(
     Ok(map)
 }
 
-/// Confirmed (and optional mempool) Esplora `/utxo` array.
-///
-/// Mempool rows (`create_tx_fk` null) are `{ confirmed: false }` with no block_*.
-pub fn utxo_list_json(query: &Query, list: &[ScriptHashUtxo]) -> Result<Value, QueryError> {
+/// The Esplora `/utxo` array of `list` ([`UtxoListBody`]), with the
+/// block hash and time of each create height read once.
+pub fn utxo_list_body(
+    query: &Query,
+    list: Vec<ScriptHashUtxo>,
+) -> Result<UtxoListBody, QueryError> {
     let by_h = utxo_status_by_height(
         query,
         list.iter()
             .filter(|u| !u.create_tx_fk.is_null())
             .filter_map(|u| u32::try_from(u.height).ok()),
     )?;
-    let rows: Vec<EsploraUtxo> = list
-        .iter()
-        .map(|u| {
-            if u.create_tx_fk.is_null() {
-                return EsploraUtxo {
-                    txid: block_hash_hex(&u.tx_hash),
-                    vout: u.tx_pos,
-                    value: u.value,
-                    status: EsploraUtxoStatus {
-                        confirmed: false,
-                        block_height: None,
-                        block_hash: None,
-                        block_time: None,
-                    },
-                };
-            }
-            let height = u32::try_from(u.height).unwrap_or(0);
-            let (block_hash, block_time) = match by_h.get(&height) {
-                Some((h, t)) => (Some(h.clone()), Some(*t)),
-                None => (None, None),
-            };
-            EsploraUtxo {
-                txid: block_hash_hex(&u.tx_hash),
-                vout: u.tx_pos,
-                value: u.value,
-                status: EsploraUtxoStatus {
-                    confirmed: true,
-                    block_height: Some(height),
-                    block_hash,
-                    block_time,
-                },
-            }
-        })
-        .collect();
-    serde_json::to_value(rows)
-        .map_err(|_| rbitcoin_store::StoreError::Corrupt("invariant: utxo json"))
+    Ok(UtxoListBody { list, by_h })
 }
 
 /// Confirmed history rows → Esplora tx JSON using join fks (no `tx.head`).
@@ -277,7 +290,9 @@ pub fn build_tx_json(
     )
 }
 
-/// Parent txid and vout from `input.body`. No scriptSig, witness, or sequence.
+/// Parent txid and vout from `input.body`, and `prevout` (`null` for a
+/// coinbase or an output the store does not hold). No scriptSig, witness,
+/// or sequence.
 #[doc(hidden)]
 pub fn pruned_vin(
     query: &Query,
@@ -294,21 +309,26 @@ pub fn pruned_vin(
                 "txid": "0".repeat(64),
                 "vout": 0xFFFFFFFFu32,
                 "is_coinbase": true,
+                "prevout": Value::Null,
             }));
             continue;
         }
         let parent_txid = query.store().txs.body_txid(edge.parent)?;
-        let mut obj = json!({
+        let prevout = query
+            .store()
+            .get_tx_meta_and_outputs(edge.parent)
+            .ok()
+            .and_then(|(_meta, outs)| {
+                outs.get(edge.vout as usize)
+                    .map(|o| vout_fields(&o.script, o.value, network))
+            })
+            .unwrap_or(Value::Null);
+        vin.push(json!({
             "txid": block_hash_hex(&parent_txid),
             "vout": edge.vout,
             "is_coinbase": false,
-        });
-        if let Ok((_meta, outs)) = query.store().get_tx_meta_and_outputs(edge.parent) {
-            if let Some(o) = outs.get(edge.vout as usize) {
-                obj["prevout"] = vout_fields(&o.script, o.value, network);
-            }
-        }
-        vin.push(obj);
+            "prevout": prevout,
+        }));
     }
     Ok(Some(vin))
 }
@@ -402,6 +422,7 @@ pub fn tx_json_from_wire(
     let mut vin = Vec::with_capacity(wire.input.len());
     let mut fee_in: Option<i64> = Some(0);
     let mut prev_spks: Vec<Vec<u8>> = Vec::with_capacity(wire.input.len());
+    let mut prevouts = prevouts_json(query, stored_inputs, wire, network, mempool)?;
     for (i, tin) in wire.input.iter().enumerate() {
         let is_coinbase = tin.previous_output.is_null();
         let mut vin_obj = json!({
@@ -413,6 +434,10 @@ pub fn tx_json_from_wire(
             "vout": if is_coinbase { 0xFFFFFFFFu32 } else { tin.previous_output.vout },
             "is_coinbase": is_coinbase,
             "sequence": tin.sequence.to_consensus_u32(),
+            // electrs serializes `TxInValue.prevout` as an `Option` without
+            // `skip_serializing_if`: `null` for a coinbase or an unknown
+            // parent, never left out.
+            "prevout": Value::Null,
         });
 
         let ss = tin.script_sig.as_bytes();
@@ -431,9 +456,7 @@ pub fn tx_json_from_wire(
 
         if is_coinbase {
             prev_spks.push(Vec::new());
-        } else if let Some((prev, sats, spk)) =
-            prevout_json(query, stored_inputs, i, tin, network, mempool)?
-        {
+        } else if let Some((prev, sats, spk)) = prevouts.get_mut(i).and_then(Option::take) {
             match i64::try_from(sats) {
                 Ok(v) => {
                     if let Some(acc) = fee_in.as_mut() {
@@ -533,6 +556,143 @@ pub fn prevout_json(
         }
     }
     Ok(None)
+}
+
+/// One input's prevout: its JSON, its value in sats and its script.
+type PrevoutJson = (Value, u64, Vec<u8>);
+
+/// [`prevout_json`] for every input of `wire`, in input order (`None` for a
+/// coinbase input). Each parent body is read once for all the vouts the
+/// inputs spend of it: by its stored create fk first, then by txid for an
+/// input the stored fk does not answer. The lookups and their fallbacks are
+/// those of [`prevout_json`], input by input, so the results are the same.
+/// A `tx_fk_by_txid` error ends the call, as it ends [`prevout_json`].
+fn prevouts_json(
+    query: &Query,
+    stored_inputs: &[InputParent],
+    wire: &Transaction,
+    network: Network,
+    mempool: Option<&MempoolHub>,
+) -> Result<Vec<Option<PrevoutJson>>, QueryError> {
+    let mut outs = ParentOutputs::default();
+    let stored = |i: usize| {
+        stored_inputs
+            .get(i)
+            .filter(|inp| !inp.create_fk().is_null())
+            .map(|inp| (inp.create_fk(), inp.prev_index()))
+    };
+    let spends = |tin: &&bitcoin::TxIn| !tin.previous_output.is_null();
+    let mut by_fk = VoutsByParent::default();
+    for (i, _) in wire.input.iter().enumerate().filter(|(_, t)| spends(t)) {
+        if let Some((fk, vout)) = stored(i) {
+            by_fk.push(fk, vout);
+        }
+    }
+    for (fk, vouts) in &by_fk.parents {
+        outs.read(query, *fk, vouts);
+    }
+    // Inputs the stored fk does not answer: parent by txid, in input order.
+    let mut parent_fk: HashMap<Txid, Option<Fk>> = HashMap::new();
+    let mut by_txid: Vec<(usize, Option<Fk>)> = Vec::new();
+    let mut by_pfk = VoutsByParent::default();
+    for (i, tin) in wire.input.iter().enumerate().filter(|(_, t)| spends(t)) {
+        if stored(i).is_some_and(|(fk, vout)| outs.get(fk, vout).is_some()) {
+            continue;
+        }
+        let prev = tin.previous_output;
+        let pfk = match parent_fk.get(&prev.txid) {
+            Some(pfk) => *pfk,
+            None => {
+                let pfk = query.tx_fk_by_txid(&prev.txid.to_byte_array())?;
+                parent_fk.insert(prev.txid, pfk);
+                pfk
+            }
+        };
+        if let Some(pfk) = pfk {
+            by_pfk.push(pfk, prev.vout);
+        }
+        by_txid.push((i, pfk));
+    }
+    for (fk, vouts) in &by_pfk.parents {
+        outs.read(query, *fk, vouts);
+    }
+    let mut out: Vec<Option<PrevoutJson>> = vec![None; wire.input.len()];
+    for (i, _) in wire.input.iter().enumerate().filter(|(_, t)| spends(t)) {
+        if let Some(rec) = stored(i).and_then(|(fk, vout)| outs.get(fk, vout)) {
+            out[i] = Some(prevout_value(rec.script.clone(), rec.value, network));
+        }
+    }
+    for (i, pfk) in by_txid {
+        let prev = wire.input[i].previous_output;
+        if let Some(rec) = pfk.and_then(|pfk| outs.get(pfk, prev.vout)) {
+            out[i] = Some(prevout_value(rec.script.clone(), rec.value, network));
+        } else if let Some(tx) = mempool.and_then(|m| m.get_tx(&prev.txid)) {
+            if let Some(o) = tx.output.get(prev.vout as usize) {
+                out[i] = Some(prevout_value(
+                    o.script_pubkey.as_bytes().to_vec(),
+                    o.value.to_sat(),
+                    network,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The vouts spent of each parent, parents in first-spent order.
+#[derive(Default)]
+struct VoutsByParent {
+    parents: Vec<(Fk, Vec<u32>)>,
+    at: HashMap<Fk, usize>,
+}
+
+impl VoutsByParent {
+    fn push(&mut self, fk: Fk, vout: u32) {
+        let next = self.parents.len();
+        let i = *self.at.entry(fk).or_insert(next);
+        if i == next {
+            self.parents.push((fk, Vec::new()));
+        }
+        self.parents[i].1.push(vout);
+    }
+}
+
+/// Parent outputs read for one tx, by create fk and vout: `None` where
+/// [`Query::tx_output_at_fk`] would not answer `Ok`. One body read per fk.
+/// Whether a read fails does not depend on the vouts asked: it walks every
+/// output through the end of the row, decoding the asked ones and skipping
+/// the others by the same length rules. So a failed read leaves every vout
+/// of that fk unanswered, as a read of each vout alone would.
+#[derive(Default)]
+struct ParentOutputs {
+    read: HashMap<(Fk, u32), Option<rbitcoin_store::OutputRecord>>,
+}
+
+impl ParentOutputs {
+    fn read(&mut self, query: &Query, fk: Fk, vouts: &[u32]) {
+        let mut need: Vec<u32> = vouts
+            .iter()
+            .copied()
+            .filter(|v| !self.read.contains_key(&(fk, *v)))
+            .collect();
+        need.sort_unstable();
+        need.dedup();
+        if need.is_empty() {
+            return;
+        }
+        for v in &need {
+            self.read.insert((fk, *v), None);
+        }
+        if let Ok(recs) = query.tx_outputs_at_fk(fk, &need) {
+            for (v, rec) in recs {
+                self.read.insert((fk, v), Some(rec));
+            }
+        }
+    }
+
+    fn get(&self, fk: Fk, vout: u32) -> Option<&rbitcoin_store::OutputRecord> {
+        self.read.get(&(fk, vout)).and_then(Option::as_ref)
+    }
 }
 
 fn prevout_value(script: Vec<u8>, value: u64, network: Network) -> (Value, u64, Vec<u8>) {

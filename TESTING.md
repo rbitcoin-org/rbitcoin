@@ -597,7 +597,7 @@ matches scalar in default tests). Owner: [`docs/quality.md`](./docs/quality.md).
 | **coverage ignore / badge** | `./scripts/coverage.test.sh` (filename ignore, Tier A IBD not skipped, 92% floor, Shields JSON). Publish dry-run: `BADGE_DRY_RUN=1 ./scripts/publish-coverage-badge.sh` | `test` job self-test; `coverage` job writes `coverage/badge.json` and, on green `master`, pushes `badges/coverage.json` |
 | **Miri** | `./scripts/miri.sh` → `cargo +nightly miri test -p rbitcoin-primitives`. Dry-run: `MIRI_DRY_RUN=1 ./scripts/miri.sh`. Self-test: `./scripts/miri.test.sh` | Nightly `miri.yml` (not required). Never `--workspace` |
 | **Forward suite** | `cargo test --workspace --exclude rbitcoin-bench --features skip-flushes` on the channel in `rust-forward.toml` | Nightly `forward-suite.yml` (not required), `workflow_dispatch`, and PRs labeled `rust-forward` (the channel bump PR carries it) |
-| **cargo-mutants** | Nightly, not a PR check. `./scripts/mutants-nightly.sh` lists `--workspace` mutants, runs new diff lines first, then walks a cursor through the rest. `rbitcoin-bench` is excluded (`.cargo/mutants.toml` and `--exclude` on both invocations; CLI replaces the config glob). This tree does not use `#[mutants::skip]`. A mutant the suite cannot split stays `MISSED` and stays in the next kill until a pull records it as deleted, already gone, or pinned. Each job starts with one green `cargo test --features mutants --workspace --exclude rbitcoin-bench` (build, then a timed run). That run does not warm the mutants copy. Its test time, times five, floored at 60 seconds and capped at 20 minutes, is the timeout for a dependent rerun. A failing baseline prints at most 40 matching failure lines and the last 80 lines of that log, then exits before any mutant and leaves the cursor where the job found it. Each file batch then runs only that crate's tests: `--test-package` for the crate, no `--baseline=skip`, no `--timeout`, so cargo-mutants times the unmutated crate suite and kills a mutant at five times that. `-j 1`. Test binaries stay on tmpfs; the mutants copy stays on disk. A name that comes back `MISSED` is run again, only if another package links this one, with `--baseline=skip` and that workspace timeout, against the reverse cone (normal and dev dependencies, not `rbitcoin-bench`, not build-dependencies). The cone does not advance the cursor. A dependent catch is dropped from `missed.txt`. A batch that does not start a dependent run keeps the crate misses. An older log at that offset is not a catch. A dependent timeout or unviable result keeps the crate miss. A requested miss the dependent run did not finish stays. A dependent run that prints no outcome leaves the cursor where it was, so the next night tries that batch again. 8 hour budget across two jobs of 4 hours (a hosted job dies at 6). While both the new queue and the backlog have mutants, a job starts new batches only until half of its own budget has elapsed, then walks the backlog. Time the new queue does not use goes to the backlog. The second job resumes the cursor and does not open another new window after that half is used. An empty side does not block the other. When the backlog walk finishes, the job sets `new_base` to that job's HEAD, clears `new_skip`, sets `old_index` to 0, sets `old_name` to the first listed mutant, and rebuilds the backlog as every listed mutant at that commit. It keeps walking that backlog for whatever budget remains. The published cursor records `new_len`, `old_len`, `new_remaining`, `old_remaining`, `completed_new`, and `completed_old` for that job. Cursor and `MISSED` lines are pushed to the `mutants-state` branch; that branch wins over the `mutants-cursor` artifact, which is still uploaded and expires after 14 days. Resume continues at the saved backlog mutant name, or at the saved index modulo the current backlog length when that name is gone. A failed push fails the run. `MISSED` is uploaded and does not fail the run. Each invocation passes `--file` for one source file and at most `MUTANTS_BATCH` queued names from that file (default 200). cargo-mutants 27.1.0 emits `..` struct-field deletes without applying `--re`; one file keeps that repeat inside the file under test instead of retesting every such delete in the workspace on every batch. Those extra deletes are not given the dependent run. The crate run writes `caught.txt` under `--output`, the script adds every other phase-1 name that is not a requested miss, and the dependent run passes `--iterate`, which skips that list. `..` deletes the crate tests already caught are not run again. A dependent catch of one that still runs is dropped from `missed.txt`. The miss list is `missed.txt` on the `mutants-state` branch. | `mutants.yml` daily `47 0 * * *` (17:47 Pacific during PDT) and `workflow_dispatch`. Each job timeout 270 minutes. |
+| **cargo-mutants** | Nightly, not a PR check. `./scripts/mutants-nightly.sh` lists `--workspace` mutants, runs new diff lines first, then walks a cursor through the rest. `rbitcoin-bench`, `rbitcoin-test`, `**/testutil.rs`, `**/write_probe.rs`, and `**/src/main.rs` are excluded from mutation (`.cargo/mutants.toml` and explicit `--exclude` flags on all three `cargo mutants` invocations, matching `scripts/coverage.sh`; cargo-mutants merges both lists). `rbitcoin-test` still runs in the baseline and reverse dependent cone because its catalog journeys catch production mutants. This tree does not use `#[mutants::skip]`. A mutant the suite cannot split stays `MISSED` and stays in the next kill until a pull records it as deleted, already gone, or pinned. Each job starts with one green `cargo test --features mutants --workspace --exclude rbitcoin-bench` (build, then a timed run). That run does not warm the mutants copy. Its test time, times five, floored at 60 seconds and capped at 20 minutes, is the timeout for a dependent rerun. A failing baseline prints at most 40 matching failure lines and the last 80 lines of that log, then exits before any mutant and leaves the cursor where the job found it. Each file batch then runs only that crate's tests: `--test-package` for the crate, no `--baseline=skip`, no `--timeout`, so cargo-mutants times the unmutated crate suite and kills a mutant at five times that. `-j 1`. Test binaries stay on tmpfs; the mutants copy stays on disk. A name that comes back `MISSED` is run again, only if another package links this one, with `--baseline=skip` and that workspace timeout, against the reverse cone (normal and dev dependencies, not `rbitcoin-bench`, not build-dependencies). The cone does not advance the cursor. A dependent catch is dropped from `missed.txt`. A batch that does not start a dependent run keeps the crate misses. An older log at that offset is not a catch. A dependent timeout or unviable result keeps the crate miss. A requested miss the dependent run did not finish stays. A dependent run that prints no outcome leaves the cursor where it was, so the next night tries that batch again. 8 hour budget across two jobs of 4 hours (a hosted job dies at 6). While both the new queue and the backlog have mutants, a job starts new batches only until half of its own budget has elapsed, then walks the backlog. Time the new queue does not use goes to the backlog. The second job resumes the cursor and does not open another new window after that half is used. An empty side does not block the other. When the backlog walk finishes, the job sets `new_base` to that job's HEAD, clears `new_skip`, sets `old_index` to 0, sets `old_name` to the first listed mutant, and rebuilds the backlog as every listed mutant at that commit. It keeps walking that backlog for whatever budget remains. The published cursor records `new_len`, `old_len`, `new_remaining`, `old_remaining`, `completed_new`, and `completed_old` for that job. Cursor and `MISSED` lines are pushed to the `mutants-state` branch; that branch wins over the `mutants-cursor` artifact, which is still uploaded and expires after 14 days. Resume continues at the saved backlog mutant name, or at the saved index modulo the current backlog length when that name is gone. A failed push fails the run. `MISSED` is uploaded and does not fail the run. Each invocation passes `--file` for one source file and at most `MUTANTS_BATCH` queued names from that file (default 200). cargo-mutants 27.1.0 emits `..` struct-field deletes without applying `--re`; one file keeps that repeat inside the file under test instead of retesting every such delete in the workspace on every batch. Those extra deletes are not given the dependent run. The crate run writes `caught.txt` under `--output`, the script adds every other phase-1 name that is not a requested miss, and the dependent run passes `--iterate`, which skips that list. `..` deletes the crate tests already caught are not run again. A dependent catch of one that still runs is dropped from `missed.txt`. The miss list is `missed.txt` on the `mutants-state` branch. | `mutants.yml` daily `47 0 * * *` (17:47 Pacific during PDT) and `workflow_dispatch`. Each job timeout 270 minutes. |
 
 Artifact silos above are unchanged: ast-grep / Miri dry-run / crap dry-run do
 not write `target/`. `mutants.out/` is gitignored.
@@ -901,11 +901,11 @@ With no hub, `estimatefee` is `-1.0`, the histogram is empty, and Cake `tweaks.s
 
 Relay-off leftover is confirmed, not a second mempool UTXO.
 With hub attached, `transaction.broadcast` of non-hex and consensus-invalid rejects (not hang / not admit).
-Same pad: confirmed `outpoint.get_status` (tip height, no `spending_txid`).
+Same pad: confirmed `outpoint.get_status` (`funder_height`, `spender_txhash`, and the spending block as `spender_height`); a vout past the outputs is `{}`.
 
 `broadcast_package` invalid hex / verbose reject / verbose success / non-verbose `{"success": true}`.
 A non-verbose refusal is `{"success": false, "errors": [...]}` naming the member that failed, and a refused package leaves no member in the pool.
-Mempool-spent outpoint is `height=0` with `spending_txid`.
+Mempool-spent outpoint is `spender_height` 0 with `spender_txhash`.
 Mempool verbose `transaction.get` is `confirmations=0` with no `time`/`blocktime`/`blockhash`.
 
 ### `electrum_and_esplora_asof_hides_later_spend`
@@ -968,8 +968,9 @@ Merkleblock-proof.
 `/tx/:id/status` + full JSON (`unknown` OP_TRUE type, coinbase vin) and missing-tx 404s.
 OP_TRUE scripthash info/summary/utxo/`txs/chain` cursor and combined `/txs`.
 
-No-hub regtest `/fee-estimates` is 200 `{}` and `POST /tx` without a hub is 503.
-No-hub mainnet `/fee-estimates` is 503 in `remaining_routes_fixture`.
+No-hub regtest `/fee-estimates` is 200 `{}` with `Cache-Control: public, max-age=10`, and `POST /tx` without a hub is 503.
+No-hub mainnet `/fee-estimates` is 503 without `Cache-Control` in `remaining_routes_fixture`.
+`fee_estimates_cache_control_follows_electrs` pins that header on every network: on each 200, never on the mainnet 503.
 Header bytes match the wire header.
 
 `tx_status_json` matches the status route.
@@ -1589,7 +1590,7 @@ The official tarball is glibc; GitHub Actions `ubuntu-latest` runs it. A NixOS
 host cannot exec it without a foreign-glibc loader — that is CI-only, not a
 default-suite concern.
 
-Inventory for Bitcoin Core functional tests (master `e211dd01`) lives in [`scripts/core-functional/`](scripts/core-functional/) ([`docs/core-functional.md`](docs/core-functional.md)).
+Inventory for Bitcoin Core functional tests (master `f9e4b897`) lives in [`scripts/core-functional/`](scripts/core-functional/) ([`docs/core-functional.md`](docs/core-functional.md)).
 `python3 scripts/core-functional/check_inventory.py` is the completeness gate.
 `run.sh` may only invoke inventory `run` names (see `./scripts/core-functional/run.sh --list`).
 
@@ -1647,26 +1648,32 @@ A journey outside the mutated crate must be able to catch the mutant.
 A tight machine never runs it (Tight machines, above).
 
 A new production behavior still needs a test that fails when that behavior
-is removed or inverted. Kill a `MISSED` mutant in this order:
+is removed or inverted. Kill a `MISSED` mutant in this order (preferring
+production simplification and compact edits over adding new standalone
+tests):
 
-1. Add the assert on a catalog journey that already reaches the expression.
-2. A unit of the shipped function, when the mutant is one cell of a
-   neighborhood and a journey already reaches the function. The test or
-   the pull request names that neighborhood. That unit is a kill.
-3. Delete the expression when no session result changes.
-4. Change the expression so the missed operator is not the same word.
-   Two fields that do not share bits are not joined with `|`. Replacing
-   `|` with `^` is still the same value when the bits do not overlap,
-   and cargo-mutants turns `^` back into `|`. Place the high field in
-   bits the low field does not use, by adding a shifted field, and add
-   a test that fails when the high field lands in the low field's bits.
-   Adding and subtracting `1 << 63` are the same `u64`, and adding and
-   subtracting `0x80` are the same `u8`, so that is not the join for
-   the top bit. `&&` and `||` that agree on every outcome production
-   can reach (only both true and both false) become separate `if`s.
-   Deleting one of those `if`s has to change a result the suite can see.
-   An operator whose operands can differ stays. There is no source count
-   of `&&` and `||` ([`docs/code-shape.md`](docs/code-shape.md)).
+1. Delete the expression when no session result changes, or refactor the
+   production shape so the mutant cannot be written (disjoint bit fields
+   that do not overlap add a shifted field rather than `|`/`^` — adding and
+   subtracting `1 << 63` are the same `u64`, and adding and subtracting
+   `0x80` are the same `u8`, so that is not the join for the top bit;
+   [`docs/code-shape.md`](docs/code-shape.md)). Logical `&&` ↔ `||` swaps
+   are excluded globally in `.cargo/mutants.toml` and
+   `scripts/mutants-nightly.sh`, so do not split `if`s or add pin tests for
+   them.
+2. Add 1–5 assert lines on a catalog journey that already reaches the
+   expression.
+3. Add a row to an existing table-driven unit of the shipped function, when
+   the mutant is one cell of a neighborhood and a journey already reaches
+   the function. Create a new `#[test]` only when no existing journey or
+   table reaches that neighborhood, and group neighboring cases in one
+   table instead of copying setup per mutant.
+4. Do not write tests to kill mutants inside `#[cfg(debug_assertions)]`
+   test-only hooks, `testutil.rs`, or `rbitcoin-test`. Test harnesses are
+   excluded from mutation; a mutant inside a `#[cfg(debug_assertions)]`
+   test-only hook is either eliminated by deleting or simplifying the hook
+   or left `MISSED` (recorded as `still open` in the through-pull) rather
+   than pinned with a test of the hook.
 5. A unit whose assert is a counter, a log sentence, or a private field
    is not a kill. A unit added only to hold the line-coverage floor is
    not a kill.

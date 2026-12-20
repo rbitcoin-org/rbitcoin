@@ -56,7 +56,9 @@ unknown-height bodies (mark missing → re-getdata).
   [`io-modality.md`](./io-modality.md).
 - **Consensus scripts** are verified in **pure Rust** (secp256k1 only as the
   crypto primitive via the rust-bitcoin stack — **no** `libbitcoinconsensus`
-  dual-eval).
+  dual-eval). The P-521 key draft (regtest, or wherever `p521@H` gives it
+  a height) verifies through libsecp521r1, another C primitive
+  (`rbitcoin-p521`).
 - **Electrum** is **native** to the store (optional **scripthash** tables via
   `--sh-index`, default off), not a second process re-indexing blk files.
   Tip-follow does **not** wait on SH materialize; Electrum and Esplora do. SH
@@ -227,13 +229,14 @@ create_fk; verify on **`txid.body`**). Header hashes use `header.head`
 
 ---
 
-## Pure-Rust consensus (secp exception)
+## Pure-Rust consensus (C signature primitives excepted)
 
 | Piece | Implementation |
 |-------|----------------|
 | Headers, structure, connect, BIP68, sigops, … | `rbitcoin-consensus` |
 | Script interpreter + typed paths (P2PKH/WPKH/WSH/TR/…) | `rbitcoin-consensus::script` (**no** `bitcoinconsensus` / libbitcoinconsensus) |
 | ECDSA / Schnorr primitives | **secp256k1** via the **rust-bitcoin** dependency stack only |
+| P-521 Schnorr (bip-p521-tapscript draft; regtest, or a `p521@H` height) | **libsecp521r1**, vendored C in `rbitcoin-p521` |
 | Types / wire at edges | rust-bitcoin |
 
 Consensus workarounds where rust-bitcoin is not Core-faithful: living list

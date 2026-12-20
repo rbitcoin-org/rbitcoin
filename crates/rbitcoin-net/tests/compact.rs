@@ -1,20 +1,32 @@
 use crate::Admit;
 use bitcoin::absolute::LockTime;
 use bitcoin::bip152::{BlockTransactions, HeaderAndShortIds, ShortId};
-use bitcoin::block::Header;
-use bitcoin::block::Version;
+use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
-use bitcoin::{Block, BlockHash, Transaction};
+use bitcoin::script::ScriptBuf;
+use bitcoin::{
+    Amount, Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode,
+    TxOut, Witness,
+};
 use rbitcoin_net::compact::*;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 
-use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, CompactTarget, OutPoint, Sequence, TxIn, TxMerkleNode, TxOut, Witness};
-
 fn empty_avail() -> HashMap<ShortId, Vec<&'static Transaction>> {
     HashMap::new()
+}
+
+fn fill_sets(
+    mempool: &[&Transaction],
+    extra: &[&Transaction],
+    orphan: &[&Transaction],
+) -> CmpctFillSets {
+    CmpctFillSets {
+        mempool: mempool.iter().map(|t| t.compute_wtxid()).collect(),
+        extra: extra.iter().map(|t| t.compute_wtxid()).collect(),
+        orphan: orphan.iter().map(|t| t.compute_wtxid()).collect(),
+    }
 }
 
 fn must_partial<T: Borrow<Transaction>>(
@@ -98,11 +110,16 @@ fn spend(n: u8) -> Transaction {
     }
 }
 
-/// The relay hashes wtxids once and builds short ids from them. The message
-/// is the one `HeaderAndShortIds::from_block` builds, for both versions,
-/// and an index list `from_block` refuses is refused here too.
+fn spend_padded(n: u8, pad: usize) -> Transaction {
+    let mut tx = spend(n);
+    tx.input[0].witness = Witness::from_slice(&[vec![n], vec![0u8; pad]]);
+    tx
+}
+
+/// The relay hashes wtxids once and builds short ids from them for both
+/// versions, refusing the same prefill lists as `HeaderAndShortIds::from_block`.
 #[test]
-fn short_ids_from_hashes_match_from_block() {
+fn short_ids_from_hashes_and_weight_ratio_cap() {
     let mut cb = coinbase();
     cb.input[0].witness = Witness::from_slice(&[vec![0u8; 32]]);
     let block = sealed_block(vec![cb, spend(1), spend(2), spend(3), spend(4)]);
@@ -119,125 +136,113 @@ fn short_ids_from_hashes_match_from_block() {
     let ids = short_id_hashes(&block, 2);
     assert!(header_and_short_ids(&block, &ids, 0xbeef, 3, &[]).is_none());
     assert!(header_and_short_ids(&block, &ids[1..], 0xbeef, 2, &[]).is_none());
-}
 
-#[test]
-fn reconstruct_rejects_tx_count_above_weight_ratio() {
+    // Tx count cap matches MAX_BLOCK_WEIGHT / MIN_TX_WEIGHT.
     assert_eq!(
         rbitcoin_consensus::MAX_BLOCK_TX_COUNT,
         (rbitcoin_consensus::MAX_BLOCK_WEIGHT / rbitcoin_consensus::MIN_TX_WEIGHT) as usize
     );
     assert_eq!(rbitcoin_consensus::MAX_BLOCK_TX_COUNT, 100_000);
-    let block = sealed_block(vec![coinbase()]);
-    let mut hsi = HeaderAndShortIds::from_block(&block, 1, 2, &[]).unwrap();
+    let one = sealed_block(vec![coinbase()]);
+    let mut hsi = HeaderAndShortIds::from_block(&one, 1, 2, &[]).unwrap();
     hsi.short_ids = vec![ShortId::from([0u8; 6]); rbitcoin_consensus::MAX_BLOCK_TX_COUNT];
-    assert!(
-        matches!(reconstruct(&hsi, &empty_avail()), Reconstruct::Fail),
-        "count at the cap plus the prefilled coinbase is over"
-    );
+    assert!(matches!(
+        reconstruct(&hsi, &empty_avail()),
+        Reconstruct::Fail
+    ));
     let n_pref = hsi.prefilled_txs.len();
     hsi.short_ids = vec![ShortId::from([0u8; 6]); rbitcoin_consensus::MAX_BLOCK_TX_COUNT - n_pref];
-    assert!(
-        !matches!(reconstruct(&hsi, &empty_avail()), Reconstruct::Fail),
-        "exactly the cap is still a partial, not a count failure"
-    );
+    assert!(!matches!(
+        reconstruct(&hsi, &empty_avail()),
+        Reconstruct::Fail
+    ));
 }
 
 #[test]
-fn reconstruct_full_from_mempool_map() {
-    let b1 = spend(1);
-    let b2 = spend(2);
+fn reconstruct_v1_v2_caller_shortids_missing_and_duplicates() {
+    let (b1, b2) = (spend(1), spend(2));
     let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
+
+    // v2 full fill from mempool map.
     let hsi = HeaderAndShortIds::from_block(&block, 0xdead_beef, 2, &[]).unwrap();
     let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1, &b2]);
-    let recon = try_reconstruct(&hsi, &avail).expect("full fill");
+    let recon = try_reconstruct(&hsi, &avail).expect("v2 full fill");
     assert_eq!(recon.txdata.len(), 3);
     assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
     assert_eq!(recon.txdata[2].compute_txid(), b2.compute_txid());
-}
 
-#[test]
-fn reconstruct_fill_keeps_matching_shortid_not_rehash() {
-    let b1 = spend(1);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let mut hsi = HeaderAndShortIds::from_block(&block, 0xdead_beef, 2, &[]).unwrap();
-    let keys = ShortId::calculate_siphash_keys(&block.header, hsi.nonce);
-    let hashed = short_id_for_tx(&b1, 2, keys);
+    // v1 txid short-id fill.
+    let v1_block = sealed_block(vec![coinbase(), spend(7)]);
+    let hsi_v1 = HeaderAndShortIds::from_block(&v1_block, 4, 1, &[]).unwrap();
+    let avail_v1 = shortid_map_from_txs(&v1_block.header, hsi_v1.nonce, 1, [&v1_block.txdata[1]]);
+    assert_eq!(
+        try_reconstruct(&hsi_v1, &avail_v1).expect("v1 fill").txdata[1].compute_txid(),
+        v1_block.txdata[1].compute_txid()
+    );
+
+    // Caller-supplied short-id map is matched directly rather than rehashed.
+    let single = sealed_block(vec![coinbase(), b1.clone()]);
+    let mut hsi_fake = HeaderAndShortIds::from_block(&single, 0xdead_beef, 2, &[]).unwrap();
+    let keys = ShortId::calculate_siphash_keys(&single.header, hsi_fake.nonce);
     let fake = ShortId::with_siphash_keys(
         &bitcoin::hashes::sha256d::Hash::from_byte_array([0xab; 32]),
         keys,
     );
-    assert_ne!(fake, hashed, "caller key must differ from clone siphash");
-    hsi.short_ids[0] = fake;
-
-    let mut owned: HashMap<ShortId, Vec<Transaction>> = HashMap::new();
-    owned.insert(fake, vec![b1.clone()]);
-
-    let rehashed = shortid_map_from_txs(&block.header, hsi.nonce, 2, owned.values().flatten());
-    assert!(
-        try_reconstruct(&hsi, &rehashed).is_err(),
-        "rehashing clones must miss a caller short-id"
+    assert_ne!(fake, short_id_for_tx(&b1, 2, keys));
+    hsi_fake.short_ids[0] = fake;
+    let owned: HashMap<ShortId, Vec<Transaction>> = HashMap::from([(fake, vec![b1.clone()])]);
+    let rehashed =
+        shortid_map_from_txs(&single.header, hsi_fake.nonce, 2, owned.values().flatten());
+    assert!(try_reconstruct(&hsi_fake, &rehashed).is_err());
+    assert_eq!(
+        try_reconstruct(&hsi_fake, &owned)
+            .expect("caller key")
+            .txdata[1]
+            .compute_txid(),
+        b1.compute_txid()
     );
 
-    let recon = try_reconstruct(&hsi, &owned).expect("matching short-id must place body");
-    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-}
-
-#[test]
-fn missing_indexes_when_mempool_empty() {
-    let b1 = spend(3);
-    let block = Block {
+    // Empty mempool misses index 1; missing_request keeps absolute indexes.
+    let unsealed = Block {
         header: dummy_header(),
-        txdata: vec![coinbase(), b1],
+        txdata: vec![coinbase(), spend(3)],
     };
-    let hsi = HeaderAndShortIds::from_block(&block, 1, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let missing = try_reconstruct(&hsi, &empty).unwrap_err();
-    // coinbase prefilled; one short id missing at abs index 1
-    assert_eq!(missing, vec![1]);
-}
+    let hsi_miss = HeaderAndShortIds::from_block(&unsealed, 1, 2, &[]).unwrap();
+    assert_eq!(
+        try_reconstruct(&hsi_miss, &empty_avail()).unwrap_err(),
+        vec![1]
+    );
+    let req = missing_request(BlockHash::from_byte_array([9; 32]), &[1, 3, 5]);
+    assert_eq!(req.indexes, vec![1, 3, 5]);
 
-#[test]
-fn repeated_short_id_is_requested_not_duplicated() {
-    let b1 = spend(7);
-    let block = Block {
+    // Repeated short-id is requested, not duplicated into both slots.
+    let rep_tx = spend(7);
+    let rep_block = Block {
         header: dummy_header(),
-        txdata: vec![coinbase(), b1.clone(), b1.clone()],
+        txdata: vec![coinbase(), rep_tx.clone(), rep_tx.clone()],
     };
-    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
-    let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]);
-    let missing = try_reconstruct(&hsi, &avail).expect_err("repeat must not fully fill");
-    assert!(
-        !missing.is_empty(),
-        "second slot of the same short-id must be missing"
-    );
-    assert!(
-        missing.contains(&2) || missing == vec![2] || missing.contains(&1),
-        "expected a missing index for the duplicate slot, got {missing:?}"
-    );
-}
+    let hsi_rep = HeaderAndShortIds::from_block(&rep_block, 3, 2, &[]).unwrap();
+    let avail_rep = shortid_map_from_txs(&rep_block.header, hsi_rep.nonce, 2, [&rep_tx]);
+    let missing = try_reconstruct(&hsi_rep, &avail_rep).expect_err("repeat must not fill");
+    assert!(missing.contains(&2) || missing.contains(&1), "{missing:?}");
 
-#[test]
-fn unique_shortid_wrong_body_is_not_a_block() {
-    let b1 = spend(8);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 4, 2, &[]).unwrap();
-    let keys = ShortId::calculate_siphash_keys(&block.header, hsi.nonce);
-    let sid = short_id_for_tx(&b1, 2, keys);
-    let mut avail: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
+    // Unique short-id mapped to a wrong body triggers getdata (empty missing).
+    let b8 = spend(8);
+    let wrong_block = sealed_block(vec![coinbase(), b8.clone()]);
+    let hsi_w = HeaderAndShortIds::from_block(&wrong_block, 4, 2, &[]).unwrap();
+    let sid = short_id_for_tx(
+        &b8,
+        2,
+        ShortId::calculate_siphash_keys(&wrong_block.header, hsi_w.nonce),
+    );
     let wrong = spend(9);
-    avail.insert(sid, vec![&wrong]);
-    let missing = try_reconstruct(&hsi, &avail).expect_err("wrong unique fill");
-    assert!(
-        missing.is_empty(),
-        "merkle-mutated fill must getdata (empty missing), got {missing:?}"
-    );
+    let avail_w = HashMap::from([(sid, vec![&wrong])]);
+    assert!(try_reconstruct(&hsi_w, &avail_w).unwrap_err().is_empty());
 }
 
-/// One txid list matches rust-bitcoin's root. The mutation bit is the
-/// duplicate pair only: that body still satisfies `check_merkle_root`.
 #[test]
-fn store_merkle_matches_check_merkle_root() {
+fn merkle_root_mutated_bodies_empty_and_init_data_checks() {
+    // Store merkle matches check_merkle_root and flags duplicate-pair mutation.
     let only = sealed_block(vec![coinbase()]);
     let (root, mutated) = block_txid_merkle(&only.txdata).expect("coinbase");
     assert!(only.check_merkle_root());
@@ -250,247 +255,58 @@ fn store_merkle_matches_check_merkle_root() {
     assert!(pair.check_merkle_root());
     assert_eq!(root, pair.header.merkle_root.to_byte_array());
     assert!(mutated);
-}
 
-#[test]
-fn empty_txdata_is_not_a_block() {
+    // Empty body, short txid list, and mutated duplicate pair all fail with empty missing (getdata).
     let header = dummy_header();
     assert_eq!(header.merkle_root.to_byte_array(), [0u8; 32]);
-    let err = finish_with_txids(header, Vec::new(), &[]).expect_err("empty body");
-    assert!(err.is_empty(), "getdata the hash, got {err:?}");
-    let cb = coinbase();
-    let one = sealed_block(vec![cb]);
-    let err = finish_with_txids(one.header, one.txdata, &[]).expect_err("short txid list");
-    assert!(err.is_empty(), "getdata the hash, got {err:?}");
-}
-
-#[test]
-fn repeated_pair_with_matching_root_is_not_a_block() {
-    let cb = coinbase();
-    let block = sealed_block(vec![cb.clone(), cb]);
-    assert!(block.check_merkle_root());
-    assert!(block_txid_merkle(&block.txdata).expect("pair").1);
-    let ids: Vec<[u8; 32]> = block
+    assert!(finish_with_txids(header, Vec::new(), &[])
+        .unwrap_err()
+        .is_empty());
+    assert!(finish_with_txids(only.header, only.txdata, &[])
+        .unwrap_err()
+        .is_empty());
+    let pair_ids: Vec<[u8; 32]> = pair
         .txdata
         .iter()
         .map(|tx| tx.compute_txid().to_byte_array())
         .collect();
-    let err = finish_with_txids(block.header, block.txdata, &ids).expect_err("mutated pair");
-    assert!(err.is_empty(), "getdata the hash, got {err:?}");
-}
+    assert!(finish_with_txids(pair.header, pair.txdata, &pair_ids)
+        .unwrap_err()
+        .is_empty());
 
-#[test]
-fn prefilled_64_byte_body_without_coinbase_is_not_a_block() {
+    // Prefilled 64-byte body without coinbase fails with getdata.
     let inner = rbitcoin_net::chain::sixty_four_byte_body(BlockHash::all_zeros(), 1);
-    let hsi = HeaderAndShortIds::from_block(&inner, 6, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let missing = try_reconstruct(&hsi, &empty).expect_err("possible inner merkle node");
+    let hsi_64 = HeaderAndShortIds::from_block(&inner, 6, 2, &[]).unwrap();
+    assert!(try_reconstruct(&hsi_64, &empty_avail())
+        .unwrap_err()
+        .is_empty());
+
+    // Empty compact block fails reconstruct, try_reconstruct, and apply_block_transactions.
+    let empty_hsi = HeaderAndShortIds {
+        header: dummy_header(),
+        nonce: 0,
+        short_ids: vec![],
+        prefilled_txs: vec![],
+    };
+    assert!(try_reconstruct(&empty_hsi, &empty_avail())
+        .unwrap_err()
+        .is_empty());
+    assert!(matches!(
+        reconstruct(&empty_hsi, &empty_avail()),
+        Reconstruct::Fail
+    ));
+    let mut empty_partial = partial_with(Vec::new(), Vec::new());
+    let empty_txn = BlockTransactions {
+        block_hash: BlockHash::from_byte_array([0; 32]),
+        transactions: vec![],
+    };
     assert!(
-        missing.is_empty(),
-        "a mutated fill must getdata the full block, got {missing:?}"
+        apply_block_transactions(&empty_hsi, &mut empty_partial, &empty_txn)
+            .unwrap_err()
+            .is_empty()
     );
-}
 
-#[test]
-fn apply_blocktxn_wrong_body_is_not_a_block() {
-    let b1 = spend(10);
-    let block = sealed_block(vec![coinbase(), b1]);
-    let hsi = HeaderAndShortIds::from_block(&block, 5, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let mut partial = must_partial(&hsi, &empty);
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![spend(11)],
-    };
-    let err = apply_block_transactions(&hsi, &mut partial, &txn).expect_err("wrong blocktxn body");
-    assert!(
-        err.is_empty(),
-        "merkle-mutated blocktxn must getdata, got {err:?}"
-    );
-}
-
-#[test]
-fn apply_blocktxn_completes() {
-    let b1 = spend(4);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 2, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let mut partial = must_partial(&hsi, &empty);
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b1.clone()],
-    };
-    let recon = apply_block_transactions(&hsi, &mut partial, &txn).unwrap();
-    assert_eq!(recon.txdata.len(), 2);
-}
-
-#[test]
-fn apply_cmpct_blocktxn_moves_fill() {
-    let b1 = spend(4);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 2, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let partial = must_partial(&hsi, &empty);
-    let mut pc = rbitcoin_net::peer::PendingCmpct {
-        hsi,
-        partial,
-        fill: Some(CmpctFillSets {
-            mempool: [b1.compute_wtxid()].into_iter().collect(),
-            extra: Default::default(),
-            orphan: Default::default(),
-        }),
-        since: std::time::Instant::now(),
-        height: 0,
-    };
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b1.clone()],
-    };
-    let (got, returned) = rbitcoin_net::peer::apply_cmpct_blocktxn(&mut pc, &txn).unwrap();
-    assert_eq!(got.txdata.len(), 2);
-    let returned = returned.expect("a finished blocktxn returns the fill");
-    assert!(returned.mempool.contains(&b1.compute_wtxid()));
-    assert!(pc.fill.is_none(), "the pending fill is taken, not copied");
-}
-
-#[test]
-fn apply_cmpct_blocktxn_keeps_fill_when_the_body_is_wrong() {
-    let b1 = spend(4);
-    let block = sealed_block(vec![coinbase(), b1]);
-    let hsi = HeaderAndShortIds::from_block(&block, 2, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let partial = must_partial(&hsi, &empty);
-    let mut pc = rbitcoin_net::peer::PendingCmpct {
-        hsi,
-        partial,
-        fill: Some(CmpctFillSets::default()),
-        since: std::time::Instant::now(),
-        height: 0,
-    };
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![spend(11)],
-    };
-    assert!(rbitcoin_net::peer::apply_cmpct_blocktxn(&mut pc, &txn).is_err());
-    assert!(pc.fill.is_some(), "a bad blocktxn leaves the fill in place");
-}
-
-#[test]
-fn one_wtxid_list_matches_reconstruct_and_prefill() {
-    let b1 = spend(21);
-    let b2 = spend(22);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
-    let fill = CmpctFillSets {
-        mempool: [b1.compute_wtxid()].into_iter().collect(),
-        extra: [b2.compute_wtxid()].into_iter().collect(),
-        orphan: Default::default(),
-    };
-    let wtxids = block_wtxids(&block);
-    assert_eq!(
-        reconstruct_stats_from_wtxids(&hsi, &block, &fill, &[2], &wtxids),
-        reconstruct_stats(&hsi, &block, &fill, &[2])
-    );
-    assert_eq!(
-        prefill_indexes_from_wtxids(&block, &fill, &wtxids),
-        prefill_indexes(&block, &fill)
-    );
-    let missing = prefill_indexes_from_wtxids(&block, &fill, &[]);
-    assert_eq!(
-        missing,
-        vec![0, 1, 2],
-        "a missing wtxid is a primary prefill, not a mempool hit"
-    );
-}
-
-#[test]
-fn missing_request_uses_absolute_indexes() {
-    let missing = vec![1u64, 3, 5];
-    let req = missing_request(BlockHash::from_byte_array([9; 32]), &missing);
-    assert_eq!(req.indexes, missing);
-}
-
-#[test]
-fn partial_mempool_plus_blocktxn() {
-    let b1 = spend(5);
-    let b2 = spend(6);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
-    let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]);
-    let mut partial = must_partial(&hsi, &avail);
-    assert_eq!(partial.missing(), [2]); // abs index of b2
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b2.clone()],
-    };
-    let recon = apply_block_transactions(&hsi, &mut partial, &txn).unwrap();
-    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-    assert_eq!(recon.txdata[2].compute_txid(), b2.compute_txid());
-}
-
-#[test]
-fn apply_moves_filled_slots_and_leaves_missing() {
-    let b1 = spend(5);
-    let b2 = spend(6);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
-    let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]);
-    let mut partial = must_partial(&hsi, &avail);
-    let missing = partial.missing().to_vec();
-    assert!(partial.slots.iter().any(Option::is_some));
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b2.clone()],
-    };
-    let recon = apply_block_transactions(&hsi, &mut partial, &txn).unwrap();
-    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-    assert_eq!(recon.txdata[2].compute_txid(), b2.compute_txid());
-    assert!(partial.slots.is_empty());
-    assert!(partial.txids.is_empty());
-    assert_eq!(partial.missing(), missing.as_slice());
-}
-
-#[test]
-fn apply_keeps_first_pass_when_mempool_map_gone() {
-    let b1 = spend(5);
-    let b2 = spend(6);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
-    let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]);
-    let mut partial = must_partial(&hsi, &avail);
-    assert_eq!(partial.missing(), [2]);
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b2.clone()],
-    };
-    let recon = apply_block_transactions(&hsi, &mut partial, &txn)
-        .expect("blocktxn must complete without a second short-id walk");
-    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-    assert_eq!(recon.txdata[2].compute_txid(), b2.compute_txid());
-}
-
-#[test]
-fn apply_collision_slot_from_blocktxn_only() {
-    let b1 = spend(9);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 9, 2, &[]).unwrap();
-    let keys = ShortId::calculate_siphash_keys(&block.header, hsi.nonce);
-    let sid = ShortId::with_siphash_keys(&b1.compute_wtxid().to_raw_hash(), keys);
-    let b_alt = spend(10);
-    let mut avail: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    avail.insert(sid, vec![&b1, &b_alt]);
-    let mut partial = must_partial(&hsi, &avail);
-    assert_eq!(partial.missing(), [1]);
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b1.clone()],
-    };
-    let recon = apply_block_transactions(&hsi, &mut partial, &txn).unwrap();
-    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-}
-
-#[test]
-fn reconstruct_oob_prefill_is_fail() {
+    // OOB prefill fails reconstruct and cmpct_init_data_ok; inputs-only tx is non-null.
     let oob = HeaderAndShortIds {
         header: dummy_header(),
         nonce: 0,
@@ -504,168 +320,184 @@ fn reconstruct_oob_prefill_is_fail() {
         reconstruct(&oob, &empty_avail()),
         Reconstruct::Fail
     ));
-}
-
-#[test]
-fn apply_rejects_oob_filled_slot_duplicate_and_leftover_hole() {
-    let b1 = spend(1);
-    let b2 = spend(2);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
-    let txn1 = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![b1.clone()],
-    };
-    let mut oob = partial_with(vec![Some(coinbase()), None, None], vec![9]);
-    assert!(apply_block_transactions(&hsi, &mut oob, &txn1)
-        .unwrap_err()
-        .is_empty());
-    let mut already = partial_with(vec![Some(coinbase()), Some(b1.clone()), None], vec![1]);
-    assert!(apply_block_transactions(&hsi, &mut already, &txn1)
-        .unwrap_err()
-        .is_empty());
-    let mut dup = partial_with(vec![Some(coinbase()), Some(b1.clone()), None], vec![2]);
-    assert_eq!(
-        apply_block_transactions(&hsi, &mut dup, &txn1).unwrap_err(),
-        vec![2]
-    );
-    let mut hole = partial_with(vec![Some(coinbase()), None, None], vec![1]);
-    assert_eq!(
-        apply_block_transactions(&hsi, &mut hole, &txn1).unwrap_err(),
-        vec![1]
-    );
-    let mut empty_slots = partial_with(vec![], vec![]);
-    let empty_txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![],
-    };
-    assert!(apply_block_transactions(&hsi, &mut empty_slots, &empty_txn)
-        .unwrap_err()
-        .is_empty());
-    let mut mismatch = CmpctPartial {
-        slots: vec![Some(coinbase()), None],
-        txids: vec![],
-        missing: vec![1],
-    };
-    assert!(apply_block_transactions(&hsi, &mut mismatch, &txn1)
-        .unwrap_err()
-        .is_empty());
-}
-
-#[test]
-fn version1_txid_shortids_fill() {
-    let b1 = spend(7);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 4, 1, &[]).unwrap();
-    let avail = shortid_map_from_txs(&block.header, hsi.nonce, 1, [&b1]);
-    let recon = try_reconstruct(&hsi, &avail).expect("v1 fill");
-    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
-}
-
-#[test]
-fn wrong_count_blocktxn_errors() {
-    let b1 = spend(8);
-    let block = Block {
-        header: dummy_header(),
-        txdata: vec![coinbase(), b1],
-    };
-    let hsi = HeaderAndShortIds::from_block(&block, 5, 2, &[]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let mut partial = must_partial(&hsi, &empty);
-    let txn = BlockTransactions {
-        block_hash: block.block_hash(),
-        transactions: vec![], // wrong count
-    };
-    assert!(apply_block_transactions(&hsi, &mut partial, &txn).is_err());
-}
-
-#[test]
-fn empty_compact_and_ambiguous_shortid() {
-    let hsi = HeaderAndShortIds {
-        header: dummy_header(),
-        nonce: 0,
-        short_ids: vec![],
-        prefilled_txs: vec![],
-    };
-    assert!(
-        try_reconstruct(&hsi, &HashMap::<ShortId, Vec<&Transaction>>::new())
-            .unwrap_err()
-            .is_empty()
-    );
-    assert!(matches!(
-        reconstruct(&hsi, &HashMap::<ShortId, Vec<&Transaction>>::new()),
-        Reconstruct::Fail
-    ));
-    let mut empty_partial = partial_with(Vec::new(), Vec::new());
-    assert!(apply_block_transactions(
-        &hsi,
-        &mut empty_partial,
-        &BlockTransactions {
-            block_hash: BlockHash::from_byte_array([0; 32]),
-            transactions: vec![],
-        },
-    )
-    .unwrap_err()
-    .is_empty());
-
-    // Ambiguous short-id collision → missing.
-    let b1 = spend(9);
-    let block = Block {
-        header: dummy_header(),
-        txdata: vec![coinbase(), b1.clone()],
-    };
-    let hsi = HeaderAndShortIds::from_block(&block, 9, 2, &[]).unwrap();
-    let keys = ShortId::calculate_siphash_keys(&block.header, hsi.nonce);
-    let sid = ShortId::with_siphash_keys(&b1.compute_wtxid().to_raw_hash(), keys);
-    let b_alt = spend(10);
-    let mut avail: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    avail.insert(sid, vec![&b1, &b_alt]);
-    let missing = try_reconstruct(&hsi, &avail).unwrap_err();
-    assert_eq!(missing, vec![1]);
-
-    let idxs = prefilled_absolute_indexes(&hsi);
-    assert!(!idxs.is_empty());
-    assert_eq!(idxs[0].0, 0); // coinbase at abs 0
-    assert!(cmpct_init_data_ok(&hsi));
-
-    let oob = HeaderAndShortIds {
-        header: dummy_header(),
-        nonce: 0,
-        short_ids: vec![],
-        prefilled_txs: vec![bitcoin::bip152::PrefilledTransaction {
-            idx: 1,
-            tx: coinbase(),
-        }],
-    };
     assert!(!cmpct_init_data_ok(&oob));
 
-    let mut inputs_only = coinbase();
-    inputs_only.output.clear();
+    let mut inputs_only_tx = coinbase();
+    inputs_only_tx.output.clear();
     let inputs_only = HeaderAndShortIds {
         header: dummy_header(),
         nonce: 0,
         short_ids: vec![],
         prefilled_txs: vec![bitcoin::bip152::PrefilledTransaction {
             idx: 0,
-            tx: inputs_only,
+            tx: inputs_only_tx,
         }],
     };
-    assert!(
-        cmpct_init_data_ok(&inputs_only),
-        "a prefilled tx with inputs is not null"
-    );
+    assert!(cmpct_init_data_ok(&inputs_only));
+}
+
+#[test]
+fn apply_blocktxn_completes_moves_fill_and_handles_collisions() {
+    // 1. Partial mempool + blocktxn completes, empties slots/txids, keeps missing slice.
+    let (b1, b2) = (spend(5), spend(6));
+    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
+    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
+    let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]);
+    let mut partial = must_partial(&hsi, &avail);
+    assert_eq!(partial.missing(), [2]);
+    assert!(partial.slots.iter().any(Option::is_some));
+    let txn = BlockTransactions {
+        block_hash: block.block_hash(),
+        transactions: vec![b2.clone()],
+    };
+    let recon = apply_block_transactions(&hsi, &mut partial, &txn).unwrap();
+    assert_eq!(recon.txdata[1].compute_txid(), b1.compute_txid());
+    assert_eq!(recon.txdata[2].compute_txid(), b2.compute_txid());
+    assert!(partial.slots.is_empty());
+    assert!(partial.txids.is_empty());
+    assert_eq!(partial.missing(), [2]);
+
+    // 2. Ambiguous short-id collision is left missing, then filled from blocktxn.
+    let b9 = spend(9);
+    let col_block = sealed_block(vec![coinbase(), b9.clone()]);
+    let hsi_col = HeaderAndShortIds::from_block(&col_block, 9, 2, &[]).unwrap();
+    let keys = ShortId::calculate_siphash_keys(&col_block.header, hsi_col.nonce);
+    let sid = ShortId::with_siphash_keys(&b9.compute_wtxid().to_raw_hash(), keys);
+    let b_alt = spend(10);
+    let col_avail = HashMap::from([(sid, vec![&b9, &b_alt])]);
+    assert_eq!(try_reconstruct(&hsi_col, &col_avail).unwrap_err(), vec![1]);
+    let idxs = prefilled_absolute_indexes(&hsi_col);
+    assert_eq!(idxs.first().map(|p| p.0), Some(0));
+    assert!(cmpct_init_data_ok(&hsi_col));
+    let mut partial_col = must_partial(&hsi_col, &col_avail);
+    assert_eq!(partial_col.missing(), [1]);
+    let recon_col = apply_block_transactions(
+        &hsi_col,
+        &mut partial_col,
+        &BlockTransactions {
+            block_hash: col_block.block_hash(),
+            transactions: vec![b9.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(recon_col.txdata[1].compute_txid(), b9.compute_txid());
+
+    // 3. PendingCmpct::apply_cmpct_blocktxn moves fill on success and keeps fill on bad body.
+    let b4 = spend(4);
+    let two = sealed_block(vec![coinbase(), b4.clone()]);
+    let hsi2 = HeaderAndShortIds::from_block(&two, 2, 2, &[]).unwrap();
+    let mut pc_ok = rbitcoin_net::peer::PendingCmpct {
+        hsi: hsi2.clone(),
+        partial: must_partial(&hsi2, &empty_avail()),
+        fill: Some(fill_sets(&[&b4], &[], &[])),
+        since: std::time::Instant::now(),
+        height: 0,
+    };
+    let good_txn = BlockTransactions {
+        block_hash: two.block_hash(),
+        transactions: vec![b4.clone()],
+    };
+    let (got, returned) = rbitcoin_net::peer::apply_cmpct_blocktxn(&mut pc_ok, &good_txn).unwrap();
+    assert_eq!(got.txdata.len(), 2);
+    assert!(returned
+        .expect("fill")
+        .mempool
+        .contains(&b4.compute_wtxid()));
+    assert!(pc_ok.fill.is_none());
+
+    let mut pc_bad = rbitcoin_net::peer::PendingCmpct {
+        hsi: hsi2.clone(),
+        partial: must_partial(&hsi2, &empty_avail()),
+        fill: Some(CmpctFillSets::default()),
+        since: std::time::Instant::now(),
+        height: 0,
+    };
+    let bad_txn = BlockTransactions {
+        block_hash: two.block_hash(),
+        transactions: vec![spend(11)],
+    };
+    assert!(rbitcoin_net::peer::apply_cmpct_blocktxn(&mut pc_bad, &bad_txn).is_err());
+    assert!(pc_bad.fill.is_some());
+
+    // Direct apply_block_transactions rejects wrong body (empty missing) and wrong count.
+    let mut p_wrong = must_partial(&hsi2, &empty_avail());
+    assert!(apply_block_transactions(&hsi2, &mut p_wrong, &bad_txn)
+        .unwrap_err()
+        .is_empty());
+    let mut p_count = must_partial(&hsi2, &empty_avail());
+    assert!(apply_block_transactions(
+        &hsi2,
+        &mut p_count,
+        &BlockTransactions {
+            block_hash: two.block_hash(),
+            transactions: vec![],
+        },
+    )
+    .is_err());
+}
+
+#[test]
+fn apply_rejects_oob_filled_slot_duplicate_and_leftover_hole() {
+    let (b1, b2) = (spend(1), spend(2));
+    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
+    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
+    let txn1 = BlockTransactions {
+        block_hash: block.block_hash(),
+        transactions: vec![b1.clone()],
+    };
+    let empty_txn = BlockTransactions {
+        block_hash: block.block_hash(),
+        transactions: vec![],
+    };
+    let cases = [
+        (
+            partial_with(vec![Some(coinbase()), None, None], vec![9]),
+            &txn1,
+            vec![],
+        ),
+        (
+            partial_with(vec![Some(coinbase()), Some(b1.clone()), None], vec![1]),
+            &txn1,
+            vec![],
+        ),
+        (
+            partial_with(vec![Some(coinbase()), Some(b1.clone()), None], vec![2]),
+            &txn1,
+            vec![2],
+        ),
+        (
+            partial_with(vec![Some(coinbase()), None, None], vec![1]),
+            &txn1,
+            vec![1],
+        ),
+        (partial_with(vec![], vec![]), &empty_txn, vec![]),
+        (
+            CmpctPartial {
+                slots: vec![Some(coinbase()), None],
+                txids: vec![],
+                missing: vec![1],
+            },
+            &txn1,
+            vec![],
+        ),
+    ];
+    for (mut partial, txn, want_err) in cases {
+        assert_eq!(
+            apply_block_transactions(&hsi, &mut partial, txn).unwrap_err(),
+            want_err
+        );
+    }
 }
 
 fn mined_h1_two_tx_hsi() -> HeaderAndShortIds {
     use rbitcoin_consensus::{genesis_block, mine_regtest_paying, ChainParams};
     let genesis = genesis_block(&ChainParams::regtest());
-    let extra = spend(1);
     let block = mine_regtest_paying(
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
         ScriptBuf::from_bytes(vec![0x51]),
-        vec![extra],
+        vec![spend(1)],
     );
     HeaderAndShortIds::from_block(&block, 0x11, 2, &[]).unwrap()
 }
@@ -677,16 +509,17 @@ fn cmpct_fixture_path(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn classify_v2_ping_and_empty_other() {
+fn v2_cmpct_framing_and_mined_h1_fixture() {
+    use rbitcoin_consensus::{genesis_block, ChainParams};
+
     let ping = rbitcoin_net::v2::encode_v2_contents(NetworkMessage::Ping(7)).unwrap();
     assert_eq!(classify_v2_cmpct_peer(&ping), CmpctPeerFrame::Ping(7));
     let pong = rbitcoin_net::v2::encode_v2_contents(NetworkMessage::Pong(7)).unwrap();
     assert_eq!(classify_v2_cmpct_peer(&pong), CmpctPeerFrame::Pong(7));
-    let block_hash = BlockHash::from_byte_array([7; 32]);
     let get = rbitcoin_net::v2::encode_v2_contents(NetworkMessage::GetBlockTxn(
         bitcoin::p2p::message_compact_blocks::GetBlockTxn {
             txs_request: bitcoin::bip152::BlockTransactionsRequest {
-                block_hash,
+                block_hash: BlockHash::from_byte_array([7; 32]),
                 indexes: vec![1, 4],
             },
         },
@@ -697,39 +530,29 @@ fn classify_v2_ping_and_empty_other() {
         CmpctPeerFrame::GetBlockTxn(vec![1, 4])
     );
     assert_eq!(classify_v2_cmpct_peer(&[]), CmpctPeerFrame::Other);
-}
 
-#[test]
-fn v2_header_hashes_reads_a_headers_payload() {
-    use rbitcoin_consensus::{genesis_block, ChainParams};
     let genesis = genesis_block(&ChainParams::regtest());
-    let hash = genesis.block_hash();
-    let frame = rbitcoin_net::v2::encode_v2_contents(NetworkMessage::Headers(vec![genesis.header]))
-        .unwrap();
-    assert_eq!(v2_header_hashes(&frame), Some(vec![hash]));
-    let ping = rbitcoin_net::v2::encode_v2_contents(NetworkMessage::Ping(1)).unwrap();
+    let hdr_frame =
+        rbitcoin_net::v2::encode_v2_contents(NetworkMessage::Headers(vec![genesis.header]))
+            .unwrap();
+    assert_eq!(
+        v2_header_hashes(&hdr_frame),
+        Some(vec![genesis.block_hash()])
+    );
     assert_eq!(v2_header_hashes(&ping), None);
-}
 
-#[test]
-fn try_reconstruct_empty_mempool_two_tx_is_index_1() {
+    // Mined h1 two-tx fixture roundtrip matches checked-in bytes and misses index 1.
     let hsi = mined_h1_two_tx_hsi();
     assert_eq!(try_reconstruct(&hsi, &empty_avail()).unwrap_err(), vec![1]);
-    let raw = bitcoin::consensus::encode::serialize(&hsi);
-    assert_eq!(
-        try_reconstruct(&decode_cmpct_hsi(&raw).unwrap(), &empty_avail()).unwrap_err(),
-        vec![1]
-    );
-}
-
-#[test]
-fn cmpct_h1_two_tx_fixture_matches_mined() {
-    let expected = bitcoin::consensus::encode::serialize(&mined_h1_two_tx_hsi());
+    let expected = bitcoin::consensus::encode::serialize(&hsi);
     let path = cmpct_fixture_path("cmpct_h1_two_tx.bin");
     let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     assert_eq!(raw, expected);
-    let hsi = decode_cmpct_hsi(&raw).unwrap();
-    assert_eq!(try_reconstruct(&hsi, &empty_avail()).unwrap_err(), vec![1]);
+    let decoded = decode_cmpct_hsi(&raw).unwrap();
+    assert_eq!(
+        try_reconstruct(&decoded, &empty_avail()).unwrap_err(),
+        vec![1]
+    );
 }
 
 /// Compact siphash nonce for `cmpct_wtxid_shortid_collision_*.bin`.
@@ -781,7 +604,7 @@ fn collision_hsi(block: &Block, collider: &Transaction) -> HeaderAndShortIds {
     hsi
 }
 
-fn assert_collider_fill_getdata<T: std::borrow::Borrow<Transaction>>(
+fn assert_collider_fill_getdata<T: Borrow<Transaction>>(
     hsi: &HeaderAndShortIds,
     avail: &HashMap<ShortId, Vec<T>>,
 ) {
@@ -792,20 +615,10 @@ fn assert_collider_fill_getdata<T: std::borrow::Borrow<Transaction>>(
     );
 }
 
-fn mutated_collision_body(block: &Block, collider: &Transaction) -> Block {
-    let mutated = Block {
-        header: block.header,
-        txdata: vec![block.txdata[0].clone(), collider.clone()],
-    };
-    assert_eq!(mutated.block_hash(), block.block_hash());
-    assert!(!mutated.check_merkle_root());
-    mutated
-}
-
 fn assert_mutated_not_block_failed(
     hub: &rbitcoin_net::chain::ChainHub,
     mutated: Block,
-    hash: bitcoin::BlockHash,
+    hash: BlockHash,
 ) {
     use rbitcoin_net::error::NetError;
     let err = hub
@@ -829,9 +642,7 @@ fn assert_mutated_not_block_failed(
             );
             assert_eq!(*h, hash.to_byte_array());
         }
-        NetError::Rules(rule) => {
-            assert!(err.is_mutated(), "got {rule:?}");
-        }
+        NetError::Rules(rule) => assert!(err.is_mutated(), "got {rule:?}"),
         other => panic!("expected mutated reject, got {other:?}"),
     }
     assert!(
@@ -852,10 +663,13 @@ fn cmpct_wtxid_shortid_collision_held_fork_journey() {
     assert_eq!(block.header.prev_blockhash, winner.block_hash());
     let hsi = collision_hsi(&block, &collider);
     let sid = hsi.short_ids[0];
-    let mut avail: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    avail.insert(sid, vec![&collider]);
-    assert_collider_fill_getdata(&hsi, &avail);
-    let mutated = mutated_collision_body(&block, &collider);
+    assert_collider_fill_getdata(&hsi, &HashMap::from([(sid, vec![&collider])]));
+    let mutated = Block {
+        header: block.header,
+        txdata: vec![block.txdata[0].clone(), collider.clone()],
+    };
+    assert_eq!(mutated.block_hash(), block.block_hash());
+    assert!(!mutated.check_merkle_root());
 
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-sid-col");
     hub.ensure_genesis().unwrap();
@@ -865,10 +679,10 @@ fn cmpct_wtxid_shortid_collision_held_fork_journey() {
         AcceptOutcome::IgnoredWeaker
     ));
     assert!(hub.held_body(&winner.block_hash()).is_some());
-    assert!(
-        rbitcoin_net::peer::header_is_stored(&hub, &winner.block_hash()),
-        "the accept path holds a losing block with its header row"
-    );
+    assert!(rbitcoin_net::peer::header_is_stored(
+        &hub,
+        &winner.block_hash()
+    ));
 
     let mp =
         rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
@@ -902,9 +716,9 @@ fn cmpct_wtxid_shortid_collision_held_fork_journey() {
 }
 
 #[test]
-fn cmpct_reconstruct_stats_first_shot_all_mempool_fetched_zero() {
-    let b1 = spend(1);
-    let b2 = spend(2);
+fn cmpct_reconstruct_stats_and_send_line_accounting() {
+    // 1. First-shot all-mempool fill + precomputed wtxid equivalence.
+    let (b1, b2) = (spend(1), spend(2));
     let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
     let hsi = HeaderAndShortIds::from_block(&block, 0xdead_beef, 2, &[]).unwrap();
     let recon = try_reconstruct(
@@ -912,258 +726,176 @@ fn cmpct_reconstruct_stats_first_shot_all_mempool_fetched_zero() {
         &shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1, &b2]),
     )
     .expect("full fill");
-    let fill = CmpctFillSets {
-        mempool: [b1.compute_wtxid(), b2.compute_wtxid()]
-            .into_iter()
-            .collect(),
-        extra: Default::default(),
-        orphan: Default::default(),
-    };
-    let stats = reconstruct_stats(&hsi, &recon, &fill, &[]);
-    assert_eq!(stats.fetched_n, 0);
-    assert_eq!(stats.fetched_bytes, 0);
-    assert_eq!(stats.mempool_n, 2);
+    let fill_all = fill_sets(&[&b1, &b2], &[], &[]);
+    let stats = reconstruct_stats(&hsi, &recon, &fill_all, &[]);
     assert_eq!(
-        stats.mempool_bytes,
-        tx_wire_len(&b1) + tx_wire_len(&b2),
-        "mempool fill bytes are the sum of the filled transactions"
+        (stats.fetched_n, stats.fetched_bytes, stats.mempool_n),
+        (0, 0, 2)
     );
-    assert_eq!(stats.prefill_n, 1);
-    assert_eq!(stats.prefill_bytes, tx_wire_len(&block.txdata[0]));
+    assert_eq!(stats.mempool_bytes, tx_wire_len(&b1) + tx_wire_len(&b2));
+    assert_eq!(
+        (stats.prefill_n, stats.prefill_bytes),
+        (1, tx_wire_len(&block.txdata[0]))
+    );
     assert!(!stats.getdata);
     let line = stats.to_string();
-    assert!(
-        line.starts_with(&format!("cmpct reconstruct {}", recon.block_hash())),
-        "{line}"
-    );
-    assert!(line.contains("fetched=0/0"), "{line}");
-    assert!(line.contains("tx=3"), "{line}");
-    assert!(!line.contains("ntx="), "{line}");
-}
+    assert!(line.starts_with(&format!("cmpct reconstruct {}", recon.block_hash())));
+    assert!(line.contains("fetched=0/0") && line.contains("tx=3") && !line.contains("ntx="));
 
-#[test]
-fn cmpct_reconstruct_stats_blocktxn_fetched_bytes() {
-    let b1 = spend(5);
-    let b2 = spend(6);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
+    let fill_mix = fill_sets(&[&b1], &[&b2], &[]);
+    let wtxids = block_wtxids(&block);
+    assert_eq!(
+        reconstruct_stats_from_wtxids(&hsi, &block, &fill_mix, &[2], &wtxids),
+        reconstruct_stats(&hsi, &block, &fill_mix, &[2])
+    );
+    assert_eq!(
+        prefill_indexes_from_wtxids(&block, &fill_mix, &wtxids),
+        prefill_indexes(&block, &fill_mix)
+    );
+    assert_eq!(
+        prefill_indexes_from_wtxids(&block, &fill_mix, &[]),
+        vec![0, 1, 2]
+    );
+
+    // 2. Partial fill + blocktxn fetched bytes.
     let avail = shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]);
     let mut partial = must_partial(&hsi, &avail);
     let txn = BlockTransactions {
         block_hash: block.block_hash(),
         transactions: vec![b2.clone()],
     };
-    let recon = apply_block_transactions(&hsi, &mut partial, &txn).unwrap();
-    let fill = CmpctFillSets {
-        mempool: [b1.compute_wtxid()].into_iter().collect(),
-        extra: Default::default(),
-        orphan: Default::default(),
-    };
-    let stats = reconstruct_stats(&hsi, &recon, &fill, partial.missing());
-    let fetched_bytes = bitcoin::consensus::encode::serialize(&b2).len();
-    assert_eq!(stats.fetched_n, 1);
-    assert_eq!(stats.fetched_bytes, fetched_bytes);
-    assert_eq!(stats.mempool_n, 1);
-    assert_eq!(stats.extra_n, 0);
-    let line = stats.to_string();
-    assert!(
-        line.contains(&format!("fetched=1/{fetched_bytes}")),
-        "{line}"
+    let recon2 = apply_block_transactions(&hsi, &mut partial, &txn).unwrap();
+    let stats2 = reconstruct_stats(
+        &hsi,
+        &recon2,
+        &fill_sets(&[&b1], &[], &[]),
+        partial.missing(),
     );
-}
-
-#[test]
-fn cmpct_reconstruct_stats_redundant_prefill_in_mempool() {
-    let b1 = spend(12);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 7, 2, &[0, 1]).unwrap();
-    let empty: HashMap<ShortId, Vec<&Transaction>> = HashMap::new();
-    let recon = try_reconstruct(&hsi, &empty).expect("prefilled");
-    let fill = CmpctFillSets {
-        mempool: [b1.compute_wtxid()].into_iter().collect(),
-        extra: Default::default(),
-        orphan: Default::default(),
-    };
-    let stats = reconstruct_stats(&hsi, &recon, &fill, &[]);
-    let b1_bytes = bitcoin::consensus::encode::serialize(&b1).len();
-    assert_eq!(stats.prefill_n, 2);
-    assert_eq!(stats.redundant_prefill_n, 1);
-    assert_eq!(stats.redundant_prefill_bytes, b1_bytes);
-    assert_eq!(stats.mempool_n, 0);
-    assert_eq!(stats.fetched_n, 0);
-}
-
-#[test]
-fn cmpct_reconstruct_stats_extra_disjoint_from_mempool() {
-    let b1 = spend(13);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 8, 2, &[]).unwrap();
-    let recon = try_reconstruct(
-        &hsi,
-        &shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]),
-    )
-    .expect("extra fill");
-    let fill = CmpctFillSets {
-        mempool: Default::default(),
-        extra: [b1.compute_wtxid()].into_iter().collect(),
-        orphan: Default::default(),
-    };
-    let stats = reconstruct_stats(&hsi, &recon, &fill, &[]);
-    assert_eq!(stats.extra_n, 1);
-    assert_eq!(stats.extra_bytes, tx_wire_len(&b1));
-    assert_eq!(stats.mempool_n, 0);
-    assert_eq!(stats.fetched_n, 0);
-}
-
-#[test]
-fn cmpct_reconstruct_stats_orphan_bytes_sum() {
-    let b1 = spend(15);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 8, 2, &[]).unwrap();
-    let recon = try_reconstruct(
-        &hsi,
-        &shortid_map_from_txs(&block.header, hsi.nonce, 2, [&b1]),
-    )
-    .expect("orphan fill");
-    let fill = CmpctFillSets {
-        mempool: Default::default(),
-        extra: Default::default(),
-        orphan: [b1.compute_wtxid()].into_iter().collect(),
-    };
-    let stats = reconstruct_stats(&hsi, &recon, &fill, &[]);
-    assert_eq!(stats.orphan_n, 1);
-    assert_eq!(stats.orphan_bytes, tx_wire_len(&b1));
-    assert_eq!(stats.extra_n, 0);
-    assert_eq!(stats.mempool_n, 0);
-}
-
-#[test]
-fn cmpct_reconstruct_stats_getdata_line() {
-    let hash = BlockHash::from_byte_array([0xab; 32]);
-    let stats = reconstruct_getdata_stats(hash, 3);
-    assert!(stats.getdata);
-    assert_eq!(stats.fetched_n, 0);
+    let fetched_bytes = bitcoin::consensus::encode::serialize(&b2).len();
     assert_eq!(
-        stats.to_string(),
+        (
+            stats2.fetched_n,
+            stats2.fetched_bytes,
+            stats2.mempool_n,
+            stats2.extra_n
+        ),
+        (1, fetched_bytes, 1, 0)
+    );
+    assert!(stats2
+        .to_string()
+        .contains(&format!("fetched=1/{fetched_bytes}")));
+
+    // 3. Redundant prefill, extra-pool, and orphan-pool accounting + send line + getdata line.
+    let s12 = spend(12);
+    let two = sealed_block(vec![coinbase(), s12.clone()]);
+    let hsi_pref = HeaderAndShortIds::from_block(&two, 7, 2, &[0, 1]).unwrap();
+    let recon_pref = try_reconstruct(&hsi_pref, &empty_avail()).expect("prefilled");
+    let st_pref = reconstruct_stats(&hsi_pref, &recon_pref, &fill_sets(&[&s12], &[], &[]), &[]);
+    assert_eq!(
+        (
+            st_pref.prefill_n,
+            st_pref.redundant_prefill_n,
+            st_pref.redundant_prefill_bytes,
+            st_pref.mempool_n,
+            st_pref.fetched_n
+        ),
+        (2, 1, tx_wire_len(&s12), 0, 0)
+    );
+    let pref_bytes = tx_wire_len(&two.txdata[0]) + tx_wire_len(&s12);
+    assert_eq!(
+        cmpct_send_line(two.block_hash(), two.txdata.len(), &hsi_pref),
+        format!(
+            "cmpct announce {} tx=2 prefill=2/{pref_bytes}",
+            two.block_hash()
+        )
+    );
+
+    let hsi_one = HeaderAndShortIds::from_block(&two, 8, 2, &[]).unwrap();
+    let recon_one = try_reconstruct(
+        &hsi_one,
+        &shortid_map_from_txs(&two.header, hsi_one.nonce, 2, [&s12]),
+    )
+    .expect("fill");
+    let st_extra = reconstruct_stats(&hsi_one, &recon_one, &fill_sets(&[], &[&s12], &[]), &[]);
+    assert_eq!(
+        (
+            st_extra.extra_n,
+            st_extra.extra_bytes,
+            st_extra.mempool_n,
+            st_extra.fetched_n
+        ),
+        (1, tx_wire_len(&s12), 0, 0)
+    );
+    let st_orphan = reconstruct_stats(&hsi_one, &recon_one, &fill_sets(&[], &[], &[&s12]), &[]);
+    assert_eq!(
+        (
+            st_orphan.orphan_n,
+            st_orphan.orphan_bytes,
+            st_orphan.extra_n,
+            st_orphan.mempool_n
+        ),
+        (1, tx_wire_len(&s12), 0, 0)
+    );
+
+    let hash = BlockHash::from_byte_array([0xab; 32]);
+    let st_gd = reconstruct_getdata_stats(hash, 3);
+    assert!(st_gd.getdata && st_gd.fetched_n == 0);
+    assert_eq!(
+        st_gd.to_string(),
         format!("cmpct reconstruct {hash} getdata missing=3 fetched=0/0")
     );
 }
 
 #[test]
-fn cmpct_send_line_counts_prefill_bodies() {
-    let b1 = spend(14);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let hsi = HeaderAndShortIds::from_block(&block, 9, 2, &[0, 1]).unwrap();
-    let line = cmpct_send_line(block.block_hash(), block.txdata.len(), &hsi);
-    let pref_bytes = tx_wire_len(&block.txdata[0]) + tx_wire_len(&b1);
+fn prefill_indexes_budget_and_membership_selection() {
+    // Omits mempool hits; all-mempool leaves coinbase only; empty fill packs non-coinbase.
+    let (b1, b2) = (spend(21), spend(22));
+    let three = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
     assert_eq!(
-        line,
-        format!(
-            "cmpct announce {} tx=2 prefill=2/{pref_bytes}",
-            block.block_hash()
-        )
+        prefill_indexes(&three, &fill_sets(&[&b1], &[], &[])),
+        vec![0, 2]
     );
-}
 
-fn spend_padded(n: u8, pad: usize) -> Transaction {
-    let mut tx = spend(n);
-    tx.input[0].witness = Witness::from_slice(&[vec![n], vec![0u8; pad]]);
-    tx
-}
+    let two = sealed_block(vec![coinbase(), b1.clone()]);
+    assert_eq!(prefill_indexes(&two, &fill_sets(&[&b1], &[], &[])), vec![0]);
+    assert_eq!(prefill_indexes(&two, &CmpctFillSets::default()), vec![0, 1]);
+    assert!(outbound_prefill_indexes(&two, None).is_none());
 
-#[test]
-fn prefill_indexes_omits_mempool_hits() {
-    let b1 = spend(21);
-    let b2 = spend(22);
-    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
-    let fill = CmpctFillSets {
-        mempool: [b1.compute_wtxid()].into_iter().collect(),
-        extra: Default::default(),
-        orphan: Default::default(),
-    };
-    let idx = prefill_indexes(&block, &fill);
-    assert_eq!(idx, vec![0, 2]);
-}
-
-#[test]
-fn prefill_indexes_all_mempool_is_coinbase_only() {
-    let b1 = spend(23);
-    let block = sealed_block(vec![coinbase(), b1.clone()]);
-    let fill = CmpctFillSets {
-        mempool: [b1.compute_wtxid()].into_iter().collect(),
-        extra: Default::default(),
-        orphan: Default::default(),
-    };
-    assert_eq!(prefill_indexes(&block, &fill), vec![0]);
-}
-
-#[test]
-fn prefill_indexes_prefers_primary_over_extra_when_budget_tight() {
-    let primary = spend_padded(24, 8_000);
-    let extra = spend_padded(25, 8_000);
-    let block = sealed_block(vec![coinbase(), primary.clone(), extra.clone()]);
-    let fill = CmpctFillSets {
-        mempool: Default::default(),
-        extra: [extra.compute_wtxid()].into_iter().collect(),
-        orphan: Default::default(),
-    };
-    let idx = prefill_indexes(&block, &fill);
-    assert_eq!(idx, vec![0, 1], "extra-pool last; 10 KiB cannot fit both");
-    let extra_len = bitcoin::consensus::encode::serialize(&extra).len();
-    assert!(extra_len > 8_000);
-}
-
-#[test]
-fn prefill_indexes_skips_oversize_extra_keeps_later_small() {
-    let huge = spend_padded(26, EXTRA_PREFILL_BUDGET + 100);
-    let small = spend(27);
-    let block = sealed_block(vec![coinbase(), huge.clone(), small.clone()]);
-    let fill = CmpctFillSets {
-        mempool: Default::default(),
-        extra: [huge.compute_wtxid(), small.compute_wtxid()]
-            .into_iter()
-            .collect(),
-        orphan: Default::default(),
-    };
-    let idx = prefill_indexes(&block, &fill);
-    assert_eq!(idx, vec![0, 2]);
-}
-
-#[test]
-fn prefill_indexes_empty_fill_packs_non_coinbase() {
-    let b1 = spend(28);
-    let block = sealed_block(vec![coinbase(), b1]);
+    // Prefers primary over extra when 10 KiB budget is tight.
+    let (primary, extra) = (spend_padded(24, 8_000), spend_padded(25, 8_000));
+    assert!(tx_wire_len(&extra) > 8_000);
+    let tight = sealed_block(vec![coinbase(), primary, extra.clone()]);
     assert_eq!(
-        prefill_indexes(&block, &CmpctFillSets::default()),
-        vec![0, 1],
-        "unknown membership must not be fed to remember"
+        prefill_indexes(&tight, &fill_sets(&[], &[&extra], &[])),
+        vec![0, 1]
     );
-    assert!(
-        outbound_prefill_indexes(&block, None).is_none(),
-        "missed mempool read is not an empty fill"
-    );
-}
 
-#[test]
-fn prefill_indexes_keeps_a_tx_that_fills_the_budget_exactly() {
+    // Skips oversize extra and still packs later small extra.
+    let (huge, small) = (spend_padded(26, EXTRA_PREFILL_BUDGET + 100), spend(27));
+    let mixed = sealed_block(vec![coinbase(), huge.clone(), small.clone()]);
+    assert_eq!(
+        prefill_indexes(&mixed, &fill_sets(&[], &[&huge, &small], &[])),
+        vec![0, 2]
+    );
+
+    // Exact EXTRA_PREFILL_BUDGET boundary is packed.
     let mut pad = EXTRA_PREFILL_BUDGET;
-    let tx = loop {
+    let exact = loop {
         let candidate = spend_padded(40, pad);
         let sz = tx_wire_len(&candidate);
         if sz == EXTRA_PREFILL_BUDGET {
             break candidate;
         }
-        if sz > EXTRA_PREFILL_BUDGET {
-            pad = pad.saturating_sub(sz - EXTRA_PREFILL_BUDGET);
+        pad = if sz > EXTRA_PREFILL_BUDGET {
+            pad.saturating_sub(sz - EXTRA_PREFILL_BUDGET)
         } else {
-            pad += EXTRA_PREFILL_BUDGET - sz;
-        }
+            pad + (EXTRA_PREFILL_BUDGET - sz)
+        };
     };
-    assert_eq!(tx_wire_len(&tx), EXTRA_PREFILL_BUDGET);
-    let block = sealed_block(vec![coinbase(), tx]);
+    assert_eq!(tx_wire_len(&exact), EXTRA_PREFILL_BUDGET);
+    let exact_block = sealed_block(vec![coinbase(), exact]);
     assert_eq!(
-        prefill_indexes(&block, &CmpctFillSets::default()),
-        vec![0, 1],
-        "a transaction that lands on the extra-prefill budget is packed"
+        prefill_indexes(&exact_block, &CmpctFillSets::default()),
+        vec![0, 1]
     );
 }

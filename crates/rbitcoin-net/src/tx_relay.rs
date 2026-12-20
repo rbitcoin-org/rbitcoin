@@ -846,14 +846,30 @@ pub fn package_hash(parent: &Transaction, child: &Transaction) -> Wtxid {
 
 /// What [`MempoolHub::admit_1p1c`] found for a child.
 enum PairLookup {
-    /// Try this parent with the child. A failed peer pair is remembered
-    /// under the key.
-    Try(Transaction, Option<Wtxid>),
+    /// Try this parent with the child, both admitted with these
+    /// `prioritisetransaction` deltas (parent, child). A failed peer pair is
+    /// remembered under the key.
+    Try(Transaction, Option<Wtxid>, (i64, i64)),
+    /// The parent clears the floor on its own modified fee: it enters on its
+    /// own, and the child is judged alone after it.
+    Alone(Transaction),
     /// A peer pair that cannot be tried this block. Remember the key once
     /// the mempool guard drops.
     Remember(Wtxid),
     /// Nothing to try.
     Skip,
+}
+
+/// What a 1p1c attempt for an orphan child did.
+#[doc(hidden)]
+pub enum PairAdmit {
+    /// The pair entered; the child's result.
+    Admitted(Box<AcceptResult>),
+    /// The parent clears the floor on its own. The caller admits it alone
+    /// and then the child alone, as Core's `AcceptPackage` does.
+    ParentAlone(Transaction),
+    /// No pair entered.
+    Not,
 }
 
 #[doc(hidden)]
@@ -1030,8 +1046,9 @@ pub struct MempoolAnnounce {
     pub replaced_scripthashes: Vec<[u8; 32]>,
     /// Output + spent-input scripthashes of the **new** body (Electrum notify filter).
     pub scripthashes: Vec<[u8; 32]>,
-    /// Outpoints whose spend status this accept may have changed: the inputs
-    /// of the new body and of every replaced body, sorted and deduplicated.
+    /// Outpoints whose status this accept may have changed: the inputs and
+    /// outputs of the new body and of every replaced body, sorted and
+    /// deduplicated.
     /// Shared, so each receiver's clone does not copy the list.
     pub outpoints: Arc<[OutPoint]>,
 }
@@ -1246,22 +1263,138 @@ pub struct AdmitSpec {
     pub sibling_eviction: rbitcoin_mempool::SiblingEviction,
 }
 
+/// The hold an async lone-parent call keeps on its child.
+///
+/// [`Self::finish`] releases it and promotes the parent's orphans. Dropped
+/// unfinished (the call's future was dropped, its runtime shut down, or it
+/// unwound), it releases the hold and runs that promotion on a thread of
+/// its own, because a drop cannot await: a parked copy of the child then
+/// still enters once its parent is in the pool or confirmed.
+///
+/// The thread runs [`MempoolHub::promote_orphans_async`] on a one-task
+/// runtime, so scripts verify on the script pool as on the normal path,
+/// never on `rbtc-off-pool`, the thread every commit waits on. The node
+/// keeps no runtime handle to spawn on, and the runtime current at the drop
+/// may be the one shutting down (a cancelled task drops its future during
+/// shutdown), where a spawned task never runs. A drop here is rare, so a
+/// short-lived thread costs little. A panic in the promotion is caught and
+/// logged at WARN. The promotion runs under the call's store budget
+/// ([`crate::with_store_budget`]), as it would on the call's own task.
+struct LoneParentHold {
+    hub: Arc<MempoolHub>,
+    parent: Txid,
+    /// The parent's outputs the held child spends.
+    spends: Vec<OutPoint>,
+    /// The call's store budget, so the promotion's reads stay budgeted.
+    reads: Option<crate::reactor::ArmedReads>,
+    hold: Option<rbitcoin_mempool::OrphanHold>,
+}
+
+impl LoneParentHold {
+    async fn finish(mut self) {
+        drop(self.hold.take());
+        self.hub.promote_orphans_async(self.parent).await;
+    }
+}
+
+impl Drop for LoneParentHold {
+    fn drop(&mut self) {
+        let Some(hold) = self.hold.take() else {
+            return;
+        };
+        drop(hold);
+        let hub = Arc::clone(&self.hub);
+        let parent = self.parent;
+        let spends = std::mem::take(&mut self.spends);
+        let reads = self.reads.take();
+        let spawned = std::thread::Builder::new()
+            .name("rbtc-orphan-promote".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        rbitcoin_log::warn!(
+                            "mempool: no runtime for orphan promotion (parent {parent}): {e}"
+                        );
+                        return;
+                    }
+                };
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let promote = promote_if_parent_available(Arc::clone(&hub), parent, spends);
+                    match reads {
+                        Some(reads) => runtime.block_on(reads.arm(promote)),
+                        None => runtime.block_on(promote),
+                    }
+                }));
+                if run.is_err() {
+                    rbitcoin_log::warn!(
+                        "mempool: orphan promotion after a dropped admit panicked (parent {parent})"
+                    );
+                    #[cfg(debug_assertions)]
+                    hub.orphan_promote_panics.fetch_add(1, Ordering::Release);
+                }
+            });
+        if let Err(e) = spawned {
+            rbitcoin_log::warn!("mempool: no thread for orphan promotion (parent {parent}): {e}");
+        }
+    }
+}
+
+/// The outputs of `parent` that `child` spends.
+fn spends_of(child: &Transaction, parent: Txid) -> Vec<OutPoint> {
+    child
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .filter(|op| op.txid == parent)
+        .collect()
+}
+
+/// Promote `parent`'s orphans if `parent` is in the pool, or if one of
+/// `spends`, its outputs the held child spends, is a confirmed coin.
+///
+/// The check is a job on `rbtc-off-pool`, queued after any commit the
+/// dropped call had queued there, so a parent committed before the drop is
+/// seen. A block that confirmed the parent while the child was held left
+/// the child parked, so a confirmed parent promotes too. Scripts verify on
+/// the script pool.
+async fn promote_if_parent_available(hub: Arc<MempoolHub>, parent: Txid, spends: Vec<OutPoint>) {
+    let probe = Arc::clone(&hub);
+    let available = crate::reactor::off_pool_budgeted(move || {
+        probe.contains(&parent) || {
+            let utxo = probe.utxo_provider();
+            spends.iter().any(|op| utxo.get_coin(op).is_some())
+        }
+    })
+    .await;
+    if available {
+        hub.promote_orphans_async(parent).await;
+    }
+}
+
 /// Who admits through [`MempoolHub::accept_with_utxo`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptPath {
-    /// Relay or a local submit: trims, pairs or parks an orphan, records a
-    /// failure, and may evict a TRUC sibling.
+    /// Relay or a local submit: trims, pairs an orphan (parks it only when
+    /// relayed), records a failure, and may evict a TRUC sibling.
     Relay,
     /// A `submitpackage` member. The caller trims afterwards, and an orphan
     /// comes back instead of being paired or parked.
     PackageMember(Tentative),
+    /// A 1p1c parent that clears the floor on its own modified fee,
+    /// admitted on its own: as [`Self::Relay`], except that a failure does
+    /// not look for a waiting child again.
+    Alone,
 }
 
 impl AcceptPath {
     /// The admit that holds a member this path commits until it settles.
     fn tentative(self) -> Option<Tentative> {
         match self {
-            AcceptPath::Relay => None,
+            AcceptPath::Relay | AcceptPath::Alone => None,
             AcceptPath::PackageMember(admit) => Some(admit),
         }
     }
@@ -1269,7 +1402,7 @@ impl AcceptPath {
     /// The prepare failure goes straight back to the caller.
     fn returns_failure(self, e: &AcceptError) -> bool {
         match self {
-            AcceptPath::Relay => false,
+            AcceptPath::Relay | AcceptPath::Alone => false,
             AcceptPath::PackageMember(_) => matches!(e, AcceptError::Orphaned { .. }),
         }
     }
@@ -1552,6 +1685,26 @@ pub struct MempoolHub {
     /// ([`Self::set_after_tip_txid_read`]). Production leaves it empty.
     #[cfg(debug_assertions)]
     after_tip_txid_read: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once when a parent that failed on fee looks for its
+    /// waiting child ([`Self::set_before_waiting_spender`]). Production
+    /// leaves it empty.
+    #[cfg(debug_assertions)]
+    before_waiting_spender: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once when a child whose parent enters alone
+    /// has set its parked copy aside, before the parent is admitted
+    /// ([`Self::set_before_lone_parent`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    before_lone_parent: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once after that lone parent entered, before the child
+    /// is judged ([`Self::set_after_lone_parent`]). Production leaves it
+    /// empty.
+    #[cfg(debug_assertions)]
+    after_lone_parent: Mutex<Option<crate::chain::TestHook>>,
+    /// Test hook. Runs once on the thread that verifies the scripts of the
+    /// txid it names, right before that check, sync or async
+    /// ([`Self::set_before_scripts`]). Production leaves it empty.
+    #[cfg(debug_assertions)]
+    before_scripts: Mutex<Option<(Txid, crate::chain::TestHook)>>,
     /// Core `m_lazy_recent_rejects` (wtxid). Forcerelay second-send skips ATMP.
     pub recent_rejects: Mutex<RecentRejects>,
     /// Lane for this node's own API clients' admits and tests (Esplora,
@@ -1623,6 +1776,26 @@ pub struct MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub tentative_commit_parked: AtomicBool,
+    /// Test latch. An async lone-parent call parks before it admits the
+    /// parent while this is set.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_before_lone_parent: AtomicBool,
+    /// Test latch. An async lone-parent call parks after its parent entered,
+    /// before the child is judged, while this is set.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub pause_after_lone_parent: AtomicBool,
+    /// Set while a call is parked on [`Self::pause_before_lone_parent`] or
+    /// [`Self::pause_after_lone_parent`].
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub lone_parent_parked: AtomicBool,
+    /// Panics caught in the promotion a dropped lone-parent call leaves
+    /// behind, each also logged at WARN.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub orphan_promote_panics: AtomicU64,
     /// Test latch. A local broadcast parks after its admit and before it
     /// checks whether the admit's mark still holds the tx.
     #[cfg(debug_assertions)]
@@ -1977,10 +2150,8 @@ impl SettleGate {
         if self.gave_up_on.load(Ordering::SeqCst) == gen {
             return gen;
         }
-        if crate::reactor::on_tokio_worker() {
-            if !crate::reactor::in_blocking_region() {
-                return gen;
-            }
+        if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
+            return gen;
         }
         let t0 = Instant::now();
         let max = *self.wait_max.lock().unwrap_or_else(|e| e.into_inner());
@@ -2160,6 +2331,14 @@ impl MempoolHub {
             recent_confirmed: Mutex::new(RecentConfirmed::new()),
             #[cfg(debug_assertions)]
             after_tip_txid_read: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            before_waiting_spender: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            before_lone_parent: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            after_lone_parent: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            before_scripts: Mutex::new(None),
             recent_rejects: Mutex::new(RecentRejects::default()),
             api_script_lane: Arc::new(tokio::sync::Semaphore::new(api_script_lane_permits())),
             confirm_feerate_memory: Mutex::new(std::collections::VecDeque::with_capacity(64)),
@@ -2206,6 +2385,14 @@ impl MempoolHub {
             pause_after_tentative_commit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
             tentative_commit_parked: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            pause_before_lone_parent: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            pause_after_lone_parent: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            lone_parent_parked: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            orphan_promote_panics: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             pause_after_broadcast_admit: AtomicBool::new(false),
             #[cfg(debug_assertions)]
@@ -2272,12 +2459,22 @@ impl MempoolHub {
             let mut u = hub.unbroadcast.lock().unwrap();
             u.live.retain(|t| hub.contains(t));
         }
-        hub.reindex_live_scripthashes();
+        hub.reindex_live_scripthashes()
+            .map_err(|e| format!("mempool open: scripthash index: {e}"))?;
         hub.publish_fee_floor();
         Ok(Arc::new(hub))
     }
 
     /// Output + spent-input Electrum scripthashes for a live (or just-accepted) tx.
+    /// An output or prevout electrs does not index
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) adds none.
+    ///
+    /// A restored input's stored prevout hash carries no script, so it is
+    /// used only for a tx without the trust mark: such a prevout fails every
+    /// script check, and only a trusted-session script fault (which sets the
+    /// mark) admits its spend. A marked tx's confirmed inputs are read from
+    /// the store ([`Self::batch_fill_script_hashes`]), which checks the
+    /// script. That holds for a pool record of any age.
     #[doc(hidden)]
     pub fn collect_tx_scripthashes(
         &self,
@@ -2289,22 +2486,28 @@ impl MempoolHub {
         use rbitcoin_store::script_hash;
         let mut out = Vec::with_capacity(tx.output.len() + tx.input.len());
         for o in &tx.output {
-            out.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                out.push(script_hash(script));
+            }
         }
         let aux = mp.vin_aux(txid);
+        let marked = mp.trust_kept.contains(txid);
         for (i, inp) in tx.input.iter().enumerate() {
             let op = inp.previous_output;
             if let Some(creator) = mp.graph.creator(&op) {
-                if let Some(s) = mp
+                if let Some(o) = mp
                     .get_tx(&creator)
                     .and_then(|t| t.output.get(op.vout as usize))
-                    .map(|o| script_hash(o.script_pubkey.as_bytes()))
                 {
-                    out.push(s);
+                    let script = o.script_pubkey.as_bytes();
+                    if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                        out.push(script_hash(script));
+                    }
                     continue;
                 }
             }
-            if let Some(sh) = aux.get(i).and_then(|a| a.script_hash) {
+            if let Some(sh) = aux.get(i).and_then(|a| a.script_hash).filter(|_| !marked) {
                 out.push(sh);
                 continue;
             }
@@ -2315,8 +2518,11 @@ impl MempoolHub {
         out
     }
 
+    /// Build the scripthash index of every live tx and publish it. A store
+    /// read error fails the rebuild and publishes nothing, so no view serves
+    /// an index without that tx's prevout.
     #[doc(hidden)]
-    pub fn reindex_live_scripthashes(&self) {
+    pub fn reindex_live_scripthashes(&self) -> Result<(), rbitcoin_store::StoreError> {
         let g = self.lock_read();
         let mut idx = MempoolShIndex::new();
         let mut missing_ops: Vec<OutPoint> = Vec::new();
@@ -2333,7 +2539,7 @@ impl MempoolHub {
             }
         }
         drop(g);
-        let filled = self.batch_fill_script_hashes(&missing_ops);
+        let filled = self.batch_fill_script_hashes(&missing_ops)?;
         for (txid, mut shs, miss) in pending {
             for op in miss {
                 if let Some(sh) = filled.get(&op) {
@@ -2345,14 +2551,29 @@ impl MempoolHub {
             idx.insert(txid, shs);
         }
         *self.sh_index.lock().unwrap() = idx;
+        Ok(())
     }
 
+    /// Scripthashes of confirmed prevouts `ops`, read from the store. A
+    /// prevout with no row (unknown txid, or a vout past the outputs) or
+    /// whose script no scripthash view lists
+    /// ([`rbitcoin_query::scripthash::electrs_skips_script`]) gets none. Any
+    /// other read error is returned.
+    ///
+    /// After a power loss `tx.head` can miss a connected create that
+    /// `txid.body` still holds. A txid the head lookup misses is read from
+    /// the unsynced head tail of `txid.body`, as [`Self::chain_create_fks`]
+    /// reads it, so the index keeps the spend of such a parent. That scan
+    /// runs once per call, and only when a lookup missed.
     #[doc(hidden)]
-    pub fn batch_fill_script_hashes(&self, ops: &[OutPoint]) -> HashMap<OutPoint, [u8; 32]> {
+    pub fn batch_fill_script_hashes(
+        &self,
+        ops: &[OutPoint],
+    ) -> Result<HashMap<OutPoint, [u8; 32]>, rbitcoin_store::StoreError> {
         use rbitcoin_store::script_hash;
         let mut out = HashMap::new();
         if ops.is_empty() {
-            return out;
+            return Ok(out);
         }
         let mut by_txid: HashMap<[u8; 32], Vec<u32>> = HashMap::new();
         for op in ops {
@@ -2362,36 +2583,61 @@ impl MempoolHub {
                 .push(op.vout);
         }
         let txids: Vec<[u8; 32]> = by_txid.keys().copied().collect();
-        let Ok(hits) = self.query.store().get_fk_by_txid_batch(&txids) else {
-            return out;
-        };
-        for (tid, row) in hits {
-            let Some((fk, _pair)) = row else { continue };
+        let store = self.query.store();
+        // Read before the head read, so it bounds what that read probed.
+        let unsynced_from = store.head_unsynced_first_fk();
+        let mut hits: Vec<([u8; 32], Fk)> = Vec::with_capacity(txids.len());
+        let mut lost: Vec<[u8; 32]> = Vec::new();
+        for (tid, row) in store.get_fk_by_txid_batch(&txids)? {
+            match row {
+                Some((fk, _pair)) => hits.push((tid, fk)),
+                None => lost.push(tid),
+            }
+        }
+        if !lost.is_empty() {
+            lost.sort_unstable();
+            hits.extend(store.connected_in_unsynced_head(unsynced_from, &lost, || false)?);
+        }
+        for (tid, fk) in hits {
             let Some(vouts) = by_txid.get(&tid) else {
                 continue;
             };
             for &vout in vouts {
-                if let Ok(rec) = self.query.tx_output_at_fk(fk, vout) {
-                    let op = OutPoint {
-                        txid: Txid::from_byte_array(tid),
-                        vout,
-                    };
-                    out.insert(op, script_hash(&rec.script));
+                let rec = match self.query.tx_output_at_fk(fk, vout) {
+                    Ok(rec) => rec,
+                    Err(rbitcoin_store::StoreError::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                if rbitcoin_query::scripthash::electrs_skips_script(&rec.script) {
+                    continue;
                 }
+                let op = OutPoint {
+                    txid: Txid::from_byte_array(tid),
+                    vout,
+                };
+                out.insert(op, script_hash(&rec.script));
             }
         }
-        out
+        Ok(out)
     }
 
+    /// Index `txid` under the scripthashes of its outputs and `prevouts`,
+    /// as [`Self::collect_tx_scripthashes`] collects them.
     #[doc(hidden)]
     pub fn index_txid(&self, txid: Txid, tx: &Transaction, prevouts: &[TxOut]) {
         use rbitcoin_store::script_hash;
         let mut shs = Vec::with_capacity(tx.output.len() + prevouts.len());
         for o in &tx.output {
-            shs.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                shs.push(script_hash(script));
+            }
         }
         for o in prevouts {
-            shs.push(script_hash(o.script_pubkey.as_bytes()));
+            let script = o.script_pubkey.as_bytes();
+            if !rbitcoin_query::scripthash::electrs_skips_script(script) {
+                shs.push(script_hash(script));
+            }
         }
         shs.sort_unstable();
         shs.dedup();
@@ -3238,10 +3484,8 @@ impl MempoolHub {
                 // Still-unconfirmed parents are mempool dependencies, not chain
                 // outputs. A parent this call already knows is confirmed is on
                 // chain even while it sits in the pool, so its output may be spent.
-                if g.graph.contains(&op.txid) {
-                    if !confirmed_resident.contains(&op.txid) {
-                        continue;
-                    }
+                if g.graph.contains(&op.txid) && !confirmed_resident.contains(&op.txid) {
+                    continue;
                 }
                 match aux.get(i).and_then(|a| a.create_fk) {
                     Some(fk) if store.is_confirmed_strong(fk).map_err(|_| ())? => {
@@ -3334,11 +3578,13 @@ impl MempoolHub {
         r: &AcceptResult,
         scripthashes: Vec<[u8; 32]>,
     ) {
-        let mut outpoints: Vec<OutPoint> = tx
-            .input
-            .iter()
-            .chain(r.replaced_txs.iter().flat_map(|old| old.input.iter()))
-            .map(|i| i.previous_output)
+        let mut outpoints: Vec<OutPoint> = std::iter::once(tx)
+            .chain(r.replaced_txs.iter())
+            .flat_map(|t| {
+                let txid = t.compute_txid();
+                let created = (0..t.output.len() as u32).map(move |vout| OutPoint { txid, vout });
+                t.input.iter().map(|i| i.previous_output).chain(created)
+            })
             .collect();
         outpoints.sort_unstable();
         outpoints.dedup();
@@ -3464,6 +3710,123 @@ impl MempoolHub {
     pub fn set_after_tip_txid_read(&self, hook: impl FnOnce() + Send + 'static) {
         *self
             .after_tip_txid_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Run `hook` once when a child next sets its parked copy aside for a
+    /// parent that enters alone, before the parent is admitted.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_before_lone_parent(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_lone_parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Hold `child`, the child of the lone parent `parent`, off the reactor.
+    async fn hold_lone_parent_child(
+        self: &Arc<Self>,
+        child: &Transaction,
+        parent: Txid,
+    ) -> LoneParentHold {
+        let wtxid = child.compute_wtxid();
+        let hub = Arc::clone(self);
+        let hold = crate::reactor::off_pool(move || hub.lock_read().orphanage.hold(wtxid)).await;
+        LoneParentHold {
+            hub: Arc::clone(self),
+            parent,
+            spends: spends_of(child, parent),
+            reads: Some(crate::reactor::ArmedReads::capture()),
+            hold: Some(hold),
+        }
+    }
+
+    /// Run `hook` once when a lone parent next entered, before its child is
+    /// judged.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_after_lone_parent(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_lone_parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Run `hook` once on the thread that next verifies `txid`'s scripts,
+    /// right before that check.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_before_scripts(&self, txid: Txid, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_scripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((txid, Box::new(hook)));
+    }
+
+    /// Runs the hook [`Self::set_before_scripts`] installed for `txid`, once.
+    fn run_before_scripts(&self, txid: &Txid) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = {
+                let mut slot = self
+                    .before_scripts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match slot.take() {
+                    Some((id, hook)) if id == *txid => Some(hook),
+                    other => {
+                        *slot = other;
+                        None
+                    }
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = txid;
+    }
+
+    /// Runs the hook [`Self::set_after_lone_parent`] installed, once.
+    fn run_after_lone_parent(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .after_lone_parent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
+    /// Runs the hook [`Self::set_before_lone_parent`] installed, once.
+    fn run_before_lone_parent(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .before_lone_parent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+
+    /// Run `hook` once when a parent that failed on fee next looks for its
+    /// waiting child, before the pair is looked up.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_before_waiting_spender(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_waiting_spender
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
@@ -3623,10 +3986,8 @@ impl MempoolHub {
         if let Some(fk) = fk {
             if let Ok(c) = self.tip_ctx.lock() {
                 if let Some((cached_fk, ctx)) = *c {
-                    if cached_fk == fk {
-                        if ctx.height == height {
-                            return (Some(fk), ctx);
-                        }
+                    if cached_fk == fk && ctx.height == height {
+                        return (Some(fk), ctx);
                     }
                 }
             }
@@ -3680,7 +4041,7 @@ impl MempoolHub {
             &self.utxo_provider(),
             TxOrigin::Local,
             AcceptPath::PackageMember(admit),
-            &[],
+            0,
         )
     }
 
@@ -3805,6 +4166,7 @@ impl MempoolHub {
         lock_us: &mut u64,
     ) -> Result<rbitcoin_mempool::PreparedAdmit, AcceptError> {
         let prep = self.prepare_admit_only(tx, utxo, spec, tested, stages, lock_us)?;
+        self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
         let verified =
             rbitcoin_consensus::verify_tx_scripts_unconfirmed(prep.prevouts.clone(), tx.clone());
@@ -4002,7 +4364,7 @@ impl MempoolHub {
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: &[u64],
+        taken_gen: u64,
     ) -> Result<AcceptResult, AcceptError> {
         let from = origin.peer();
         let t0 = Instant::now();
@@ -4043,17 +4405,73 @@ impl MempoolHub {
                             },
                         );
                     }
-                    if let Some(r) = self.admit_1p1c(tx, utxo, missing, origin) {
+                    match self.admit_1p1c(tx, utxo, missing, origin) {
+                        PairAdmit::Admitted(r) => {
+                            let us = t0.elapsed().as_micros() as u64;
+                            self.meter_accept_wall(us, true);
+                            return Ok(*r);
+                        }
+                        // The parent enters alone, then this call judges the
+                        // child alone. The child's wtxid is held for the
+                        // whole call, so neither the parent's promotion nor a
+                        // pairing takes a parked copy of it on another
+                        // origin; a copy keeps its entry and is promoted once
+                        // this call has its verdict. A parent that is not in
+                        // the pool after its attempt leaves the child to wait
+                        // in the orphanage.
+                        PairAdmit::ParentAlone(parent) => {
+                            let pid = parent.compute_txid();
+                            let hold = self.lock_read().orphanage.hold(tx.compute_wtxid());
+                            // Caught so that an unwind still releases the
+                            // hold and promotes before it goes on.
+                            let run =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    self.run_before_lone_parent();
+                                    let alone = self.accept_with_utxo(
+                                        &parent,
+                                        utxo,
+                                        origin.pair_parent(),
+                                        AcceptPath::Alone,
+                                        0,
+                                    );
+                                    // Another admit may have put the parent
+                                    // in first: the child is judged then too.
+                                    (alone.is_ok() || self.contains(&pid)).then(|| {
+                                        self.run_after_lone_parent();
+                                        self.meter_accept_stages(lock_us, stages);
+                                        self.accept_with_utxo(tx, utxo, origin, path, taken_gen)
+                                    })
+                                }));
+                            drop(hold);
+                            // A block that confirmed the parent meanwhile
+                            // left the held child parked: promote then too.
+                            let confirmed = || {
+                                spends_of(tx, pid)
+                                    .iter()
+                                    .any(|op| utxo.get_coin(op).is_some())
+                            };
+                            if self.contains(&pid) || confirmed() {
+                                self.promote_orphans_staged(pid, utxo);
+                            }
+                            match run {
+                                Ok(Some(result)) => return result,
+                                Ok(None) => {}
+                                Err(payload) => std::panic::resume_unwind(payload),
+                            }
+                        }
+                        PairAdmit::Not => {}
+                    }
+                    if matches!(origin, TxOrigin::Local) {
                         let us = t0.elapsed().as_micros() as u64;
-                        self.meter_accept_wall(us, true);
-                        return Ok(r);
+                        self.meter_accept_stages(lock_us, stages);
+                        return self.finish_accept_err(us, e);
                     }
                     let parked = {
                         let mut g = self.lock_write();
-                        if announcers.is_empty() {
+                        if taken_gen == 0 {
                             g.park_orphan_from(tx, missing.clone(), from)
                         } else {
-                            g.park_announced(tx, missing.clone(), announcers)
+                            g.park_announced(tx, missing.clone(), taken_gen)
                         }
                     };
                     let us = t0.elapsed().as_micros() as u64;
@@ -4063,7 +4481,10 @@ impl MempoolHub {
                 log_invalid_parent_drop(&self.lock_read(), tx, &e);
                 self.note_if_accept_failure(tx, &e);
                 self.erase_pooled_orphans_of_resent_parent(tx, &e, origin);
-                if let Some(r) = self.admit_with_waiting_spender(tx, &e, utxo, origin) {
+                let waiting = (path != AcceptPath::Alone)
+                    .then(|| self.admit_with_waiting_spender(tx, &e, utxo, origin))
+                    .flatten();
+                if let Some(r) = waiting {
                     let us = t0.elapsed().as_micros() as u64;
                     self.meter_accept_wall(us, true);
                     return Ok(r);
@@ -4194,24 +4615,40 @@ impl MempoolHub {
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         missing: &std::collections::BTreeSet<Txid>,
         origin: TxOrigin,
-    ) -> Option<AcceptResult> {
+    ) -> PairAdmit {
+        let deltas = self.pair_fee_deltas(child, missing);
         let lookup = {
             let g = self.lock_read();
-            self.untried_pair_parent(&g, child, missing, utxo, origin)
+            self.untried_pair_parent(&g, child, missing, utxo, origin, deltas)
         };
-        let (parent, key) = match lookup {
-            PairLookup::Try(parent, key) => (parent, key),
+        let (parent, key, deltas) = match lookup {
+            PairLookup::Try(parent, key, deltas) => (parent, key, deltas),
+            PairLookup::Alone(parent) => return PairAdmit::ParentAlone(parent),
             PairLookup::Remember(key) => {
                 self.note_recent_reject(key);
-                return None;
+                return PairAdmit::Not;
             }
-            PairLookup::Skip => return None,
+            PairLookup::Skip => return PairAdmit::Not,
         };
-        let admitted = self.admit_pair(&parent, child, utxo, origin);
-        if let (None, Some(key)) = (&admitted, key) {
-            self.note_recent_reject(key);
+        match self.admit_pair(&parent, child, utxo, origin, deltas) {
+            Some(r) => PairAdmit::Admitted(Box::new(r)),
+            None => {
+                if let Some(key) = key {
+                    self.note_recent_reject(key);
+                }
+                PairAdmit::Not
+            }
         }
-        admitted
+    }
+
+    /// One snapshot of the `prioritisetransaction` deltas of a 1p1c pair,
+    /// the missing parent's first and the child's second, read under one
+    /// guard. The floor check and both admits use it. Read before the
+    /// mempool guard is taken.
+    fn pair_fee_deltas(&self, child: &Transaction, missing: &BTreeSet<Txid>) -> (i64, i64) {
+        let deltas = self.fee_deltas.lock().unwrap();
+        let get = |txid: &Txid| deltas.get(txid).copied().unwrap_or(0);
+        (missing.first().map_or(0, get), get(&child.compute_txid()))
     }
 
     /// The extra-pool parent that `child` completes as 1p1c, and the key a
@@ -4219,13 +4656,18 @@ impl MempoolHub {
     /// guard, so it only reads the recent rejects; the caller records a key
     /// after the guard drops.
     ///
-    /// A peer's child pairs only with a parent whose dust output it spends.
-    /// A peer's child of any other low-fee parent waits in the orphanage
-    /// (Core functional `p2p_orphan_handling.py`). A peer pair that already
-    /// failed, or a parent that failed inside an earlier pair, is not tried
-    /// again until the next block clears the recent rejects, as Core's
-    /// reconsiderable-rejects filter keyed by package hash. A local submit is
-    /// tried every time.
+    /// A parent whose own modified fee now clears the floor is not a package
+    /// case: it enters alone and the child is judged alone after it
+    /// ([`rbitcoin_mempool::ActiveMempool::try_lone_parent`]). Otherwise a
+    /// child pairs with a parent that failed only on fee, below the rolling
+    /// floor or the static min relay feerate, when the pair's modified fee
+    /// clears the floor
+    /// ([`rbitcoin_mempool::ActiveMempool::package_clears_floor`]). A peer's
+    /// child of a parent the package does not lift waits in the orphanage.
+    /// A peer pair that already failed, or a parent that failed inside an
+    /// earlier pair, is not tried again until the next block clears the
+    /// recent rejects, as Core's reconsiderable-rejects filter keyed by
+    /// package hash. A local submit is tried every time.
     fn untried_pair_parent(
         &self,
         g: &ActiveMempool,
@@ -4233,32 +4675,36 @@ impl MempoolHub {
         missing: &std::collections::BTreeSet<Txid>,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
+        fee_deltas: (i64, i64),
     ) -> PairLookup {
         if origin.peer().is_none() {
-            return match g.try_one_parent_package(child, missing, utxo) {
-                Some(parent) => PairLookup::Try(parent, None),
+            if let Some(parent) = g.try_lone_parent(missing, utxo, fee_deltas.0) {
+                return PairLookup::Alone(parent);
+            }
+            return match g.try_one_parent_package(child, missing, utxo, fee_deltas) {
+                Some(parent) => PairLookup::Try(parent, None, fee_deltas),
                 None => PairLookup::Skip,
             };
         }
-        // The key and the dust check come before the coin reads in
+        // The key check comes before the coin reads in
         // `try_one_parent_package`, so a remembered pair costs no store read.
         let Some(parent) = missing.first().and_then(|p| g.extra_by_txid(*p)) else {
             return PairLookup::Skip;
         };
-        if !rbitcoin_consensus::policy::spends_dust_of(parent, child) {
-            return PairLookup::Skip;
-        }
         let key = package_hash(parent, child);
         if self.try_recent_reject(&parent.compute_wtxid()) || self.try_recent_reject(&key) {
             return PairLookup::Skip;
         }
-        match g.try_one_parent_package(child, missing, utxo) {
-            Some(parent) => PairLookup::Try(parent, Some(key)),
+        if let Some(parent) = g.try_lone_parent(missing, utxo, fee_deltas.0) {
+            return PairLookup::Alone(parent);
+        }
+        match g.try_one_parent_package(child, missing, utxo, fee_deltas) {
+            Some(parent) => PairLookup::Try(parent, Some(key), fee_deltas),
             None => PairLookup::Remember(key),
         }
     }
 
-    /// A peer's 0-fee parent whose child arrived first and waits in the
+    /// A peer's low-fee parent whose child arrived first and waits in the
     /// orphanage: admit both as 1p1c, through the same path as when the
     /// child arrives second. Returns the parent's result.
     fn admit_with_waiting_spender(
@@ -4270,13 +4716,19 @@ impl MempoolHub {
     ) -> Option<AcceptResult> {
         let child = self.waiting_spender(parent, e, origin)?;
         let pid = parent.compute_txid();
-        let admitted = self
-            .admit_1p1c(&child, utxo, &BTreeSet::from([pid]), origin)
-            .is_some();
-        if !admitted {
-            self.drop_rejected_orphan(&child);
+        match self.admit_1p1c(&child, utxo, &BTreeSet::from([pid]), origin) {
+            PairAdmit::Admitted(_) => self.live_accept_result(&pid),
+            // A parent that clears the floor on its own since its fee check
+            // (a delta, or a floor that fell): it enters alone, and its
+            // promotion judges the waiting child.
+            PairAdmit::ParentAlone(parent) => self
+                .accept_with_utxo(&parent, utxo, origin, AcceptPath::Alone, 0)
+                .ok(),
+            PairAdmit::Not => {
+                self.drop_rejected_orphan(&child);
+                None
+            }
         }
-        admitted.then(|| self.live_accept_result(&pid)).flatten()
     }
 
     /// A peer's parent that failed on a different witness of its txid
@@ -4308,9 +4760,8 @@ impl MempoolHub {
         }
     }
 
-    /// The one parked child that spends the dust output of a peer's parent
-    /// that failed only the minimum relay fee. It stays parked until the
-    /// pair's relay admit erases it.
+    /// The one parked child of a peer's parent that failed only on fee. It
+    /// stays parked until the pair's relay admit erases it.
     fn waiting_spender(
         &self,
         parent: &Transaction,
@@ -4325,8 +4776,18 @@ impl MempoolHub {
         if !fee_only {
             return None;
         }
-        rbitcoin_consensus::policy::dust_vouts(parent).next()?;
-        self.lock_read().dust_spender(parent, peer, |child| {
+        #[cfg(debug_assertions)]
+        {
+            let hook = self
+                .before_waiting_spender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.lock_read().pair_child(parent, peer, |child| {
             self.try_recent_reject(&package_hash(parent, child))
         })
     }
@@ -4352,9 +4813,10 @@ impl MempoolHub {
         child: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
+        fee_deltas: (i64, i64),
     ) -> Option<AcceptResult> {
         let guard = TentativeGuardRef::new(self);
-        let admitted = self.admit_pair_held(parent, child, utxo, origin, guard.admit());
+        let admitted = self.admit_pair_held(parent, child, utxo, origin, fee_deltas, guard.admit());
         guard.settle();
         admitted
     }
@@ -4365,13 +4827,14 @@ impl MempoolHub {
         child: &Transaction,
         utxo: &impl rbitcoin_mempool::UtxoProvider,
         origin: TxOrigin,
+        fee_deltas: (i64, i64),
         admit: Tentative,
     ) -> Option<AcceptResult> {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
         let spec_p = AdmitSpec {
             report_orphans: false,
-            fee_delta: self.fee_delta(&parent.compute_txid()),
+            fee_delta: fee_deltas.0,
             time_prepare_lock: false,
             min_relay: Some(0),
             waive: false,
@@ -4390,13 +4853,14 @@ impl MempoolHub {
         // the parent in if the child then fails.
         let sample_p = self.sample_chain_coins(parent, utxo);
         let body_p = Arc::new(parent.clone());
-        let parent_commit = {
+        let (parent_commit, floor) = {
             let mut g = self.lock_write();
+            let floor = g.mempool_min_fee_sat_kvb();
             let committed =
                 self.commit_rechecked(&mut g, body_p, prep_p, utxo, Some(admit), &sample_p);
             self.note_committed(&mut g, parent, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
-            committed
+            (committed, floor)
         };
         let (parent_res, prevouts_p) = match parent_commit.result {
             Ok(r) => (r, parent_commit.prevouts),
@@ -4408,11 +4872,13 @@ impl MempoolHub {
                 return None;
             }
         };
+        // The floor the pool had before this pair's parent went in: the
+        // parent's own weight must not raise its child's fee requirement.
         let spec_c = AdmitSpec {
             report_orphans: false,
-            fee_delta: self.fee_delta(&child.compute_txid()),
+            fee_delta: fee_deltas.1,
             time_prepare_lock: false,
-            min_relay: None,
+            min_relay: Some(floor),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
         };
@@ -4801,14 +5267,13 @@ impl MempoolHub {
             // Core `fRejectedParents`: a child of a rejected parent is rejected
             // by txid too. A consensus-invalid parent makes the child
             // `MissingPrevout` here rather than an orphan.
-            if matches!(e, AcceptError::MissingPrevout(_)) {
-                if tx
+            if matches!(e, AcceptError::MissingPrevout(_))
+                && tx
                     .input
                     .iter()
                     .any(|i| self.try_recent_reject_txid(&i.previous_output.txid))
-                {
-                    self.note_recent_reject_txid(tx.compute_txid());
-                }
+            {
+                self.note_recent_reject_txid(tx.compute_txid());
             }
         }
         if let Some(rec) = rec {
@@ -4925,16 +5390,14 @@ impl MempoolHub {
                                         child.tx,
                                         TxOrigin::Relay(from),
                                         AcceptPath::Relay,
-                                        child.announcers,
+                                        gen,
                                         None,
                                     )
                                     .await;
                                 log_promote_failure(&txid, &wtxid, &result);
                                 let hub = Arc::clone(self);
-                                crate::reactor::off_pool(move || {
-                                    hub.forget_taken_orphan(wtxid, gen)
-                                })
-                                .await;
+                                crate::reactor::off_pool(move || hub.forget_taken_orphan(gen))
+                                    .await;
                             }
                         }
                     }
@@ -4969,12 +5432,10 @@ impl MempoolHub {
                 utxo,
                 TxOrigin::Relay(from),
                 AcceptPath::Relay,
-                &child.announcers,
+                child.taken_gen,
             );
             log_promote_failure(&child.tx.compute_txid(), &wtxid, &result);
-            // Admitted or rejected without a repark. A repark already consumed
-            // this generation. A newer take of the same wtxid keeps its own.
-            self.forget_taken_orphan(wtxid, child.taken_gen);
+            self.forget_taken_orphan(child.taken_gen);
             self.enqueue_noted_orphans(&mut queue);
         }
     }
@@ -5023,7 +5484,7 @@ impl MempoolHub {
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<AcceptResult, AcceptError> {
         let result = self
-            .accept_with_utxo_async(tx, origin, AcceptPath::Relay, Vec::new(), max_fee_sat_kvb)
+            .accept_with_utxo_async(tx, origin, AcceptPath::Relay, 0, max_fee_sat_kvb)
             .await;
         if let (TxOrigin::Local, Ok(r)) = (origin, &result) {
             let txid = r.txid;
@@ -5158,7 +5619,7 @@ impl MempoolHub {
             tx,
             TxOrigin::Local,
             AcceptPath::PackageMember(admit),
-            Vec::new(),
+            0,
             None,
         )
         .await
@@ -5169,7 +5630,7 @@ impl MempoolHub {
         tx: Transaction,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: Vec<u64>,
+        taken_gen: u64,
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<AcceptResult, AcceptError> {
         let from = origin.peer();
@@ -5202,7 +5663,7 @@ impl MempoolHub {
                         tx,
                         origin,
                         path,
-                        announcers,
+                        taken_gen,
                         e,
                         stages,
                         lock_us,
@@ -5301,6 +5762,7 @@ impl MempoolHub {
         *stages = stages_out;
         *lock_us = lock_out;
         let prep = prepared?;
+        self.run_before_scripts(&prep.txid);
         let t_script = Instant::now();
         let verified = rbitcoin_consensus::verify_tx_scripts_unconfirmed_cpu(
             prep.prevouts.clone(),
@@ -5317,7 +5779,7 @@ impl MempoolHub {
         tx: Transaction,
         origin: TxOrigin,
         path: AcceptPath,
-        announcers: Vec<u64>,
+        taken_gen: u64,
         e: AcceptError,
         stages: rbitcoin_mempool::AcceptStageUs,
         lock_us: u64,
@@ -5368,12 +5830,12 @@ impl MempoolHub {
                 .admit_1p1c_work(&tx, &missing, origin, max_fee_sat_kvb)
                 .await
             {
-                Ok(Some(r)) => {
+                Ok(PairAdmit::Admitted(r)) => {
                     let hub = Arc::clone(self);
                     return crate::reactor::off_pool(move || {
                         let us = t0.elapsed().as_micros() as u64;
                         hub.meter_accept_wall(us, true);
-                        Ok(r)
+                        Ok(*r)
                     })
                     .await;
                 }
@@ -5386,7 +5848,62 @@ impl MempoolHub {
                     })
                     .await;
                 }
-                Ok(None) => {}
+                // The parent enters alone, then this call judges the child
+                // alone, with its own origin and fee cap. The child's wtxid is
+                // held for the whole call, so neither the parent's promotion
+                // nor a pairing admits a parked copy of it uncapped; a copy
+                // keeps its entry and is promoted, without the cap, once this
+                // call has its verdict. The pair path caps only the child, so
+                // the parent goes without one. A parent that is not in the
+                // pool after its attempt leaves the child to wait in the
+                // orphanage.
+                Ok(PairAdmit::ParentAlone(parent)) => {
+                    let pid = parent.compute_txid();
+                    let hold = self.hold_lone_parent_child(&tx, pid).await;
+                    self.run_before_lone_parent();
+                    self.park_lone_parent(false).await;
+                    let alone = Box::pin(self.accept_with_utxo_async(
+                        parent,
+                        origin.pair_parent(),
+                        AcceptPath::Alone,
+                        0,
+                        None,
+                    ))
+                    .await;
+                    // Another admit may have put the parent in first: the
+                    // child is judged then too.
+                    let pooled = alone.is_ok() || {
+                        let probe = Arc::clone(self);
+                        crate::reactor::off_pool(move || probe.contains(&pid)).await
+                    };
+                    if pooled {
+                        self.run_after_lone_parent();
+                        self.park_lone_parent(true).await;
+                        let hub = Arc::clone(self);
+                        crate::reactor::off_pool(move || hub.meter_accept_stages(lock_us, stages))
+                            .await;
+                        let result = Box::pin(self.accept_with_utxo_async(
+                            tx,
+                            origin,
+                            path,
+                            taken_gen,
+                            max_fee_sat_kvb,
+                        ))
+                        .await;
+                        hold.finish().await;
+                        return result;
+                    }
+                }
+                Ok(PairAdmit::Not) => {}
+            }
+            if matches!(origin, TxOrigin::Local) {
+                let hub = Arc::clone(self);
+                return crate::reactor::off_pool(move || {
+                    let us = t0.elapsed().as_micros() as u64;
+                    hub.meter_accept_stages(lock_us, stages);
+                    hub.finish_accept_err(us, e)
+                })
+                .await;
             }
             let hub = Arc::clone(self);
             let tx_p = tx;
@@ -5394,10 +5911,10 @@ impl MempoolHub {
             return crate::reactor::off_pool(move || {
                 let parked = {
                     let mut g = hub.lock_write();
-                    if announcers.is_empty() {
+                    if taken_gen == 0 {
                         g.park_orphan_from(&tx_p, missing_p, from)
                     } else {
-                        g.park_announced(&tx_p, missing_p, &announcers)
+                        g.park_announced(&tx_p, missing_p, taken_gen)
                     }
                 };
                 let us = t0.elapsed().as_micros() as u64;
@@ -5411,7 +5928,9 @@ impl MempoolHub {
             log_invalid_parent_drop(&hub.lock_read(), &tx, &e);
             hub.note_if_accept_failure(&tx, &e);
             hub.erase_pooled_orphans_of_resent_parent(&tx, &e, origin);
-            let child = hub.waiting_spender(&tx, &e, origin);
+            let child = (path != AcceptPath::Alone)
+                .then(|| hub.waiting_spender(&tx, &e, origin))
+                .flatten();
             (tx, e, child)
         })
         .await;
@@ -5472,7 +5991,21 @@ impl MempoolHub {
                 .await;
                 return Err(e);
             }
-            Ok(result) => result.is_some(),
+            // A parent that clears the floor on its own since its fee check
+            // (a delta, or a floor that fell): it enters alone, and its
+            // promotion judges the waiting child.
+            Ok(PairAdmit::ParentAlone(parent)) => {
+                let alone = Box::pin(self.accept_with_utxo_async(
+                    parent,
+                    origin,
+                    AcceptPath::Alone,
+                    0,
+                    max_fee_sat_kvb,
+                ))
+                .await;
+                return Ok(alone.ok());
+            }
+            Ok(result) => matches!(result, PairAdmit::Admitted(_)),
         };
         let hub = Arc::clone(self);
         let out = crate::reactor::off_pool(move || {
@@ -5535,33 +6068,38 @@ impl MempoolHub {
         missing: &BTreeSet<Txid>,
         origin: TxOrigin,
         max_fee_sat_kvb: Option<u64>,
-    ) -> Result<Option<AcceptResult>, AcceptError> {
+    ) -> Result<PairAdmit, AcceptError> {
         let hub = Arc::clone(self);
         let child_c = child.clone();
         let missing_c = missing.clone();
         let lookup = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
+            let deltas = hub.pair_fee_deltas(&child_c, &missing_c);
             let g = hub.lock_read();
-            hub.untried_pair_parent(&g, &child_c, &missing_c, &utxo, origin)
+            hub.untried_pair_parent(&g, &child_c, &missing_c, &utxo, origin, deltas)
         })
         .await;
-        let (parent, key) = match lookup {
-            PairLookup::Try(parent, key) => (parent, key),
+        let (parent, key, deltas) = match lookup {
+            PairLookup::Try(parent, key, deltas) => (parent, key, deltas),
+            PairLookup::Alone(parent) => return Ok(PairAdmit::ParentAlone(parent)),
             PairLookup::Remember(key) => {
                 let hub = Arc::clone(self);
                 crate::reactor::off_pool(move || hub.note_recent_reject(key)).await;
-                return Ok(None);
+                return Ok(PairAdmit::Not);
             }
-            PairLookup::Skip => return Ok(None),
+            PairLookup::Skip => return Ok(PairAdmit::Not),
         };
         let admitted = self
-            .admit_pair_work(parent, child, origin, max_fee_sat_kvb)
+            .admit_pair_work(parent, child, origin, deltas, max_fee_sat_kvb)
             .await;
         if let (Ok(None), Some(key)) = (&admitted, key) {
             let hub = Arc::clone(self);
             crate::reactor::off_pool(move || hub.note_recent_reject(key)).await;
         }
-        admitted
+        Ok(match admitted? {
+            Some(r) => PairAdmit::Admitted(Box::new(r)),
+            None => PairAdmit::Not,
+        })
     }
 
     /// [`Self::admit_pair`] with scripts awaited on the caller.
@@ -5570,11 +6108,19 @@ impl MempoolHub {
         parent: Transaction,
         child: &Transaction,
         origin: TxOrigin,
+        fee_deltas: (i64, i64),
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<Option<AcceptResult>, AcceptError> {
         let guard = self.begin_tentative_guard();
         let admitted = self
-            .admit_pair_work_held(parent, child, origin, guard.admit(), max_fee_sat_kvb)
+            .admit_pair_work_held(
+                parent,
+                child,
+                origin,
+                fee_deltas,
+                guard.admit(),
+                max_fee_sat_kvb,
+            )
             .await;
         guard.settle_async().await;
         admitted
@@ -5585,22 +6131,20 @@ impl MempoolHub {
         parent: Transaction,
         child: &Transaction,
         origin: TxOrigin,
+        fee_deltas: (i64, i64),
         admit: Tentative,
         max_fee_sat_kvb: Option<u64>,
     ) -> Result<Option<AcceptResult>, AcceptError> {
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
-        let hub = Arc::clone(self);
-        let parent_id = parent.compute_txid();
-        let spec_p = crate::reactor::off_pool(move || AdmitSpec {
+        let spec_p = AdmitSpec {
             report_orphans: false,
-            fee_delta: hub.fee_delta(&parent_id),
+            fee_delta: fee_deltas.0,
             time_prepare_lock: false,
             min_relay: Some(0),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-        })
-        .await;
+        };
         let prep_p = match self
             .stage_scripts(&parent, spec_p, None, &mut stages, &mut lock_us)
             .await
@@ -5615,10 +6159,11 @@ impl MempoolHub {
         };
         let hub = Arc::clone(self);
         let parent_c = Arc::new(parent.clone());
-        let parent_commit = crate::reactor::off_pool_budgeted(move || {
+        let (parent_commit, floor) = crate::reactor::off_pool_budgeted(move || {
             let utxo = hub.utxo_provider();
             let sample = hub.sample_chain_coins(&parent_c, &utxo);
             let mut g = hub.lock_write();
+            let floor = g.mempool_min_fee_sat_kvb();
             let committed = hub.commit_rechecked(
                 &mut g,
                 Arc::clone(&parent_c),
@@ -5629,7 +6174,7 @@ impl MempoolHub {
             );
             hub.note_committed(&mut g, &parent_c, origin.pair_parent(), &committed.result);
             Self::hold_committed(&mut g, admit, &committed.result);
-            committed
+            (committed, floor)
         })
         .await;
         let (parent_res, prevouts_p) = match parent_commit.result {
@@ -5651,17 +6196,16 @@ impl MempoolHub {
             }
         };
         self.park_after_tentative_commit().await;
-        let hub = Arc::clone(self);
-        let child_id = child.compute_txid();
-        let spec_c = crate::reactor::off_pool(move || AdmitSpec {
+        // The floor the pool had before this pair's parent went in: the
+        // parent's own weight must not raise its child's fee requirement.
+        let spec_c = AdmitSpec {
             report_orphans: false,
-            fee_delta: hub.fee_delta(&child_id),
+            fee_delta: fee_deltas.1,
             time_prepare_lock: false,
-            min_relay: None,
+            min_relay: Some(floor),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-        })
-        .await;
+        };
         let prep_c = match self
             .stage_scripts(child, spec_c, None, &mut stages, &mut lock_us)
             .await
@@ -6691,11 +7235,12 @@ impl MempoolHub {
         .await;
     }
 
-    fn forget_taken_orphan(&self, wtxid: Wtxid, gen: u64) {
-        let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(&wtxid, gen));
+    fn forget_taken_orphan(&self, gen: u64) {
+        let _ = self.orphan_write(|g| g.orphanage.forget_taken_gen(gen));
     }
 
-    pub fn erase_orphans_for_peer(&self, peer: u64) {
+    /// A busy pool on a Tokio worker hands the erase to `rbtc-off-pool`.
+    pub fn erase_orphans_for_peer(self: &Arc<Self>, peer: u64) {
         self.forget_parent_anns_for_peer(peer);
         let skip = self
             .inner
@@ -6705,7 +7250,17 @@ impl MempoolHub {
         if skip {
             return;
         }
-        let _ = self.orphan_write(|g| g.orphanage.erase_for_peer(peer));
+        if self
+            .orphan_write(|g| g.orphanage.erase_for_peer(peer))
+            .is_none()
+        {
+            let hub = Arc::downgrade(self);
+            crate::reactor::queue_off_pool(move || {
+                if let Some(hub) = hub.upgrade() {
+                    hub.lock_write().orphanage.erase_for_peer(peer);
+                }
+            });
+        }
     }
 
     /// Handshake/INV/disconnect run on the reactor. Prefer `try_write`; wait only off-reactor.
@@ -6714,10 +7269,8 @@ impl MempoolHub {
         if let Ok(mut g) = self.inner.try_write() {
             return Some(f(&mut g));
         }
-        if crate::reactor::on_tokio_worker() {
-            if !crate::reactor::in_blocking_region() {
-                return None;
-            }
+        if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
+            return None;
         }
         Some(f(&mut self.lock_write()))
     }
@@ -6929,6 +7482,13 @@ impl MempoolHub {
             .lock()
             .unwrap()
             .note_inv(from, hash, now, wtxid)
+    }
+
+    /// Locks the tx request tracker, so a Tokio worker never calls it.
+    #[doc(hidden)]
+    pub fn peer_has_waiting_tx_requests(&self, peer: u64) -> bool {
+        crate::reactor::assert_not_reactor("tx request tracker wait check");
+        self.parent_req.lock().unwrap().peer_has_waiting(peer)
     }
 
     pub fn forget_parent_anns_for_peer(&self, peer: u64) {
@@ -7401,6 +7961,29 @@ impl MempoolHub {
         }
     }
 
+    /// [`Self::pause_before_lone_parent`] (`after` false) or
+    /// [`Self::pause_after_lone_parent`]. Returns at once unless a test armed
+    /// it.
+    async fn park_lone_parent(&self, after: bool) {
+        #[cfg(debug_assertions)]
+        {
+            let latch = if after {
+                &self.pause_after_lone_parent
+            } else {
+                &self.pause_before_lone_parent
+            };
+            if latch.load(Ordering::Acquire) {
+                self.lone_parent_parked.store(true, Ordering::Release);
+                while latch.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+                self.lone_parent_parked.store(false, Ordering::Release);
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = after;
+    }
+
     /// [`Self::pause_after_broadcast_admit`]. Returns at once unless a test
     /// armed it.
     #[cfg(debug_assertions)]
@@ -7564,6 +8147,19 @@ impl MempoolHub {
         })
     }
 
+    /// Snapshot the requested live rows under one read lock so a removal
+    /// cannot split a branch while the caller renders it.
+    pub fn live_meta_for(&self, txids: &[Txid]) -> Vec<(Txid, u64, u64)> {
+        let mut rows = Vec::with_capacity(txids.len());
+        let g = self.lock_read();
+        for id in txids {
+            if let Some(e) = g.graph.get(id) {
+                rows.push((*id, e.fee_sat, e.weight));
+            }
+        }
+        rows
+    }
+
     /// Fee/weight for one live mempool txid (no live-set scan).
     pub fn get_live_meta(&self, txid: &Txid) -> Option<(u64, u64)> {
         self.lock_read()
@@ -7672,10 +8268,8 @@ impl MempoolHub {
             extra.insert(w);
             let sid = sid_of(tx);
             if needed.contains(&sid) {
-                if !fill.mempool.contains(&w) {
-                    if !fill.orphan.contains(&w) {
-                        fill.extra.insert(w);
-                    }
+                if !fill.mempool.contains(&w) && !fill.orphan.contains(&w) {
+                    fill.extra.insert(w);
                 }
                 out.entry(sid).or_default().push(tx.clone());
             }
@@ -7960,6 +8554,24 @@ impl MempoolHub {
     /// Live mempool spender of `op`, if any.
     pub fn spending_txid(&self, op: &OutPoint) -> Option<Txid> {
         self.lock_read().graph.conflict_txid(op)
+    }
+
+    /// The live tx that creates `op` and the live tx that spends it, with
+    /// their Electrum heights, under one read lock.
+    pub fn outpoint_pool_status(&self, op: &OutPoint) -> PoolOutpoint {
+        let g = self.lock_read();
+        let funder_height = g
+            .get_tx(&op.txid)
+            .filter(|tx| tx.output.len() > op.vout as usize)
+            .map(|tx| electrum_pool_height(&g, tx));
+        let spender = g.graph.conflict_txid(op).and_then(|txid| {
+            g.get_tx(&txid)
+                .map(|tx| (txid, electrum_pool_height(&g, tx)))
+        });
+        PoolOutpoint {
+            funder_height,
+            spender,
+        }
     }
 
     /// Sequential submitpackage: keep successes, then package-evaluate
@@ -8601,10 +9213,8 @@ impl MempoolHub {
         const JITTER_SECS: u64 = 300;
         let now = self.relay_now_secs();
         let due = self.unbroadcast_reattempt_at.load(Ordering::Relaxed);
-        if due != 0 {
-            if now < due {
-                return;
-            }
+        if due != 0 && now < due {
+            return;
         }
         let jitter = crate::peer::rand_nonce() % JITTER_SECS;
         self.unbroadcast_reattempt_at
@@ -8666,16 +9276,9 @@ impl MempoolHub {
                 continue;
             };
             let Some(tx) = g.get_tx(&txid) else { continue };
-            let mut height = 0i64;
-            for inp in &tx.input {
-                if g.graph.contains(&inp.previous_output.txid) {
-                    height = -1;
-                    break;
-                }
-            }
             out.push(ElectrumMempoolItem {
                 txid: txid.to_byte_array(),
-                height,
+                height: electrum_pool_height(&g, tx),
                 fee: e.fee_sat as i64,
             });
         }
@@ -9169,6 +9772,28 @@ impl MempoolHub {
         self.mark_fee_dirty();
         stats
     }
+}
+
+/// Electrum height of a live tx: -1 when it spends another live tx, else 0.
+fn electrum_pool_height(g: &ActiveMempool, tx: &Transaction) -> i64 {
+    if tx
+        .input
+        .iter()
+        .any(|i| g.graph.contains(&i.previous_output.txid))
+    {
+        return -1;
+    }
+    0
+}
+
+/// The pool side of an Electrum 1.7 outpoint status. A height is 0, or -1
+/// when the tx spends another live tx.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolOutpoint {
+    /// Height of the live tx that creates the outpoint.
+    pub funder_height: Option<i64>,
+    /// The live tx that spends the outpoint, and its height.
+    pub spender: Option<(Txid, i64)>,
 }
 
 /// One Electrum mempool history row.

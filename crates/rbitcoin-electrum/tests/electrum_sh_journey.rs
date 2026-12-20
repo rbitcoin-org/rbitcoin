@@ -1005,6 +1005,12 @@ async fn unconfirmed_until_sh_visible() {
         let stats =
             rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &script_sh, &mut None)
                 .unwrap();
+        // electrs answers the unconfirmed balance from these stats.
+        assert_eq!(
+            bal["unconfirmed"].as_i64(),
+            Some(stats.funded_txo_sum - stats.spent_txo_sum),
+            "{bal} {stats:?}"
+        );
         (
             bal["confirmed"].as_i64().unwrap(),
             bal["unconfirmed"].as_i64().unwrap(),
@@ -1233,13 +1239,33 @@ async fn unconfirmed_until_sh_visible() {
         -(SUBSIDY as i64) - FEE_CHILD as i64,
         "a covered parent still in the pool must not be counted twice: {ids_child:?} {stats_child:?}"
     );
+    // The pooled txs of the script the view does not cover are `pay` (it
+    // spends `cbs[2]`) and the child. The covered parent is no mempool
+    // funding, and its coin is spent once, by the child.
+    assert_eq!(
+        (
+            stats_child.tx_count,
+            stats_child.funded_txo_count,
+            stats_child.funded_txo_sum
+        ),
+        (2, 1, child_value as i64),
+        "{stats_child:?}"
+    );
+    assert_eq!(
+        (stats_child.spent_txo_count, stats_child.spent_txo_sum),
+        (2, (SUBSIDY + SUBSIDY - FEE_B) as i64),
+        "{stats_child:?}"
+    );
 
     handle.shutdown().await;
 }
 
-/// A pooled `OP_RETURN` output is never a coin. listunspent, the
-/// unconfirmed balance, and the mempool funded stats leave it out. The tx
-/// still counts once in that script's mempool stats.
+/// A pooled `OP_RETURN` output is in no view of its script, as in
+/// mempool/electrs run without `--index-unspendables`: it indexes a mempool
+/// output only when `is_spendable` holds (`src/new_index/mempool.rs:563` at
+/// `e55bd2a4`).
+/// listunspent, the balance, the mempool history and the mempool stats of
+/// that script are empty.
 #[tokio::test]
 async fn pooled_unspendable_output_is_not_unspent() {
     const BURN: u64 = 10_000;
@@ -1282,17 +1308,13 @@ async fn pooled_unspendable_output_is_not_unspent() {
         json!({"confirmed": 0, "unconfirmed": 0})
     );
     assert_eq!(
-        call("blockchain.scripthash.get_mempool")
-            .await
-            .as_array()
-            .unwrap()
-            .len(),
-        1,
-        "the burn tx stays in that script's mempool history"
+        call("blockchain.scripthash.get_mempool").await,
+        json!([]),
+        "electrs indexes no row for it"
     );
     let sh = rbitcoin_store::script_hash(&burn_script);
     let stats = rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &sh, &mut None).unwrap();
-    assert_eq!(stats.tx_count, 1);
+    assert_eq!(stats.tx_count, 0);
     assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (0, 0));
     handle.shutdown().await;
 }
@@ -1375,4 +1397,303 @@ fn heavy_turn_wait_holds_no_thread_or_permit() {
         );
         handle.shutdown().await;
     });
+}
+
+/// Esplora `mempool_stats` by the electrs rule: every coin a pooled tx pays
+/// `script` is funded, and every pooled input whose prevout pays `script` is
+/// spent, whether that prevout is confirmed or in the pool. `confirmed` holds
+/// the prevouts on the chain; a prevout from `pool` is looked up there.
+fn electrs_mempool_stats(
+    pool: &[&Transaction],
+    confirmed: &[(OutPoint, TxOut)],
+    script: &[u8],
+) -> rbitcoin_electrum::MempoolShStats {
+    let prevout = |op: &OutPoint| -> Option<TxOut> {
+        confirmed
+            .iter()
+            .find(|(c, _)| c == op)
+            .map(|(_, o)| o.clone())
+            .or_else(|| {
+                pool.iter()
+                    .find(|tx| tx.compute_txid() == op.txid)
+                    .and_then(|tx| tx.output.get(op.vout as usize).cloned())
+            })
+    };
+    let mut stats = rbitcoin_electrum::MempoolShStats::default();
+    for tx in pool {
+        let mut touches = false;
+        for o in &tx.output {
+            if o.script_pubkey.as_bytes() == script {
+                touches = true;
+                stats.funded_txo_count += 1;
+                stats.funded_txo_sum += o.value.to_sat() as i64;
+            }
+        }
+        for inp in &tx.input {
+            if let Some(o) = prevout(&inp.previous_output) {
+                if o.script_pubkey.as_bytes() == script {
+                    touches = true;
+                    stats.spent_txo_count += 1;
+                    stats.spent_txo_sum += o.value.to_sat() as i64;
+                }
+            }
+        }
+        if touches {
+            stats.tx_count += 1;
+        }
+    }
+    stats
+}
+
+/// `mempool_stats` counts every pooled output and every pooled spend of the
+/// script, as electrs does, including a spend of an output that is itself
+/// in the pool. Two cases: an unconfirmed parent, child and grandchild that
+/// each pay the script and spend the previous output; and a pooled spend of
+/// a confirmed coin of the script followed by a pooled spend of that spend.
+/// The unconfirmed balance is `funded_txo_sum - spent_txo_sum` (electrs
+/// `blockchain.scripthash.get_balance`), and listunspent holds only the
+/// coin nothing spends.
+#[tokio::test]
+async fn mempool_stats_count_spends_inside_the_pool() {
+    const FEE: u64 = 1_000;
+    const SUBSIDY: u64 = 50_0000_0000;
+    let chain_script = [0x52u8];
+    let mixed_script = [0x53u8];
+    let elsewhere = [0x54u8];
+
+    let (dir, q) = tmp_store();
+    let params = ChainParams::regtest();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let maturity = params.coinbase_maturity();
+    let (tip, tip_time, cbs) = rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        maturity + 1,
+        2,
+    );
+    // The confirmed coin of the mixed case.
+    let confirmed_pay = tx_spending(cbs[1], SUBSIDY - FEE, &mixed_script);
+    let confirmed_coin = (
+        OutPoint {
+            txid: confirmed_pay.compute_txid(),
+            vout: 0,
+        },
+        confirmed_pay.output[0].clone(),
+    );
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        tip,
+        tip_time + 600,
+        maturity + 2,
+        ScriptBuf::from_bytes(vec![0x51]),
+        vec![confirmed_pay.clone()],
+    );
+    accept_and_connect_block(&q, &params, Height(maturity + 2), &block, Milestone::NONE).unwrap();
+
+    let q = Arc::new(q);
+    let hub = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+
+    let parent = tx_spending(cbs[0], SUBSIDY - FEE, &chain_script);
+    let child = tx_spending(parent.compute_txid(), SUBSIDY - 2 * FEE, &chain_script);
+    let grandchild = tx_spending(child.compute_txid(), SUBSIDY - 3 * FEE, &chain_script);
+    // The pooled spend also pays another script, and the onward tx spends
+    // both outputs: only the first is a coin of the mixed script.
+    const SIDE: u64 = 7_000;
+    let mut mixed_spend = tx_spending(
+        confirmed_coin.0.txid,
+        SUBSIDY - 2 * FEE - SIDE,
+        &mixed_script,
+    );
+    mixed_spend.output.push(TxOut {
+        value: Amount::from_sat(SIDE),
+        script_pubkey: ScriptBuf::from_bytes(elsewhere.to_vec()),
+    });
+    let mut mixed_onward = tx_spending(mixed_spend.compute_txid(), SUBSIDY - 3 * FEE, &elsewhere);
+    let mut side_input = mixed_onward.input[0].clone();
+    side_input.previous_output.vout = 1;
+    mixed_onward.input.push(side_input);
+    for tx in [&parent, &child, &grandchild, &mixed_spend, &mixed_onward] {
+        hub.admit(tx).expect("accept pooled tx");
+    }
+    let pool = [&parent, &child, &grandchild, &mixed_spend, &mixed_onward];
+
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let (handle, mut stream) = electrum_tcp_client(&q, cfg, Some(Arc::clone(&hub))).await;
+    let cases = [
+        (
+            &chain_script[..],
+            &[][..],
+            Some(OutPoint {
+                txid: grandchild.compute_txid(),
+                vout: 0,
+            }),
+        ),
+        (
+            &mixed_script[..],
+            std::slice::from_ref(&confirmed_coin),
+            None,
+        ),
+    ];
+    let mut stats = Vec::new();
+    for (script, confirmed, unspent) in cases {
+        let want = electrs_mempool_stats(&pool, confirmed, script);
+        assert!(want.spent_txo_count > 0, "the fixture spends the script");
+        let sh = rbitcoin_store::script_hash(script);
+        let got =
+            rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &sh, &mut None).unwrap();
+        stats.push((script.to_vec(), got, want.clone()));
+
+        let hex = electrum_scripthash_hex(script);
+        let bal = electrum_tcp_call(
+            &mut stream,
+            "blockchain.scripthash.get_balance",
+            json!([hex]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bal["unconfirmed"].as_i64(),
+            Some(want.funded_txo_sum - want.spent_txo_sum),
+            "{bal}"
+        );
+        let rows = electrum_tcp_call(
+            &mut stream,
+            "blockchain.scripthash.listunspent",
+            json!([hex]),
+        )
+        .await
+        .unwrap();
+        let listed: Vec<OutPoint> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| OutPoint {
+                txid: r["tx_hash"].as_str().unwrap().parse().unwrap(),
+                vout: r["tx_pos"].as_u64().unwrap() as u32,
+            })
+            .collect();
+        assert_eq!(listed, unspent.into_iter().collect::<Vec<_>>(), "{rows}");
+    }
+    for (script, got, want) in &stats {
+        eprintln!("script {script:02x?} got {got:?} want {want:?}");
+    }
+    let (got, want): (Vec<_>, Vec<_>) = stats.into_iter().map(|(_, g, w)| (g, w)).unzip();
+    assert_eq!(got, want);
+    handle.shutdown().await;
+}
+
+/// One transaction paying `spk` with `outputs` outputs.
+fn pay_outputs(tag: u8, outputs: u32, spk: &[u8]) -> TxApply {
+    let mut txid = [0u8; 32];
+    txid[0] = tag;
+    txid[31] = 0xd7;
+    TxApply {
+        tx: TxRecord {
+            txid,
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: outputs,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: (0..u64::from(outputs))
+            .map(|v| OutputRecord::unspent(v + 1, spk.to_vec()))
+            .collect(),
+    }
+}
+
+/// Two scripts, each paid by two transactions, below `--max-sh-creates`
+/// (set to 8). The cap also counts the outputs paying the script:
+/// at the cap in outputs, `get_balance` and `listunspent` answer; one
+/// output past it, both return the cap's error.
+#[test]
+fn output_cap_counts_outputs_not_transactions() {
+    let (_dir, q) = tmp_store();
+    let cap = 8;
+    let half = cap / 2;
+    q.set_max_sh_creates(cap);
+    assert_eq!(q.max_sh_creates(), cap);
+    assert_eq!(
+        q.heavy_sh_creates(),
+        rbitcoin_query::DEFAULT_HEAVY_SH_CREATES
+    );
+    let at: &[u8] = &[
+        0x00, 0x14, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+        0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1,
+    ];
+    let over: &[u8] = &[
+        0x00, 0x14, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+        0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+    ];
+    let (fk, hash, _) = connect_script_block(
+        &q,
+        0,
+        Fk::NULL,
+        [0u8; 32],
+        vec![pay_outputs(1, half, at), pay_outputs(2, half, at)],
+    );
+    connect_script_block(
+        &q,
+        1,
+        fk,
+        hash,
+        vec![pay_outputs(3, half, over), pay_outputs(4, half + 1, over)],
+    );
+    assert_eq!(
+        q.scripthash_create_count(&rbitcoin_store::script_hash(at))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        q.scripthash_create_count(&rbitcoin_store::script_hash(over))
+            .unwrap(),
+        2
+    );
+    let params = ChainParams::regtest();
+    let cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
+    let call = |method: &str, script: &[u8]| {
+        let mut conn = ElectrumConn::new();
+        dispatch_with_join(
+            method,
+            &json!([electrum_scripthash_hex(script)]),
+            &q,
+            &cfg,
+            &params,
+            None,
+            &mut conn,
+        )
+    };
+    let expected: u64 = (1..=u64::from(half)).sum::<u64>() * 2;
+    let bal = call("blockchain.scripthash.get_balance", at).unwrap();
+    assert_eq!(bal["confirmed"], expected, "{bal}");
+    let unspent = call("blockchain.scripthash.listunspent", at).unwrap();
+    assert_eq!(unspent.as_array().unwrap().len(), cap as usize);
+
+    let refusal = format!(
+        "scripthash join exceeds --max-sh-creates (at least {} outputs, cap {cap})",
+        cap + 1
+    );
+    for method in [
+        "blockchain.scripthash.get_balance",
+        "blockchain.scripthash.listunspent",
+        "blockchain.scripthash.get_history",
+    ] {
+        let err = call(method, over).unwrap_err();
+        assert!(err.contains(&refusal), "{method}: {err}");
+    }
+
+    // get_history answers for the at-cap script too: a bare call is unpaged,
+    // so it takes the same output-counting path as balance and listunspent.
+    let hist = call("blockchain.scripthash.get_history", at).unwrap();
+    assert_eq!(hist.as_array().unwrap().len(), 2, "{hist}");
 }

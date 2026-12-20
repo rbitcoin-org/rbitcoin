@@ -908,10 +908,8 @@ pub fn migrate_create_ovf_v22_if_needed(path: &Path) -> Result<(), StoreError> {
         if fk == 0 {
             return Err(StoreError::Corrupt("invariant: create.loc ovf order"));
         }
-        if prev != 0 {
-            if fk <= prev {
-                return Err(StoreError::Corrupt("invariant: create.loc ovf order"));
-            }
+        if prev != 0 && fk <= prev {
+            return Err(StoreError::Corrupt("invariant: create.loc ovf order"));
         }
         prev = fk;
         payload.extend_from_slice(&encode_create_ovf_row(

@@ -1,5 +1,5 @@
 use bitcoin::hashes::Hash;
-use bitcoin::{Block, BlockHash, CompactTarget, Target};
+use bitcoin::{Block, BlockHash, Target};
 use rbitcoin_ibd::ibd::reorg::*;
 use rbitcoin_net::chain::ChainHub;
 use rbitcoin_net::error::NetError;
@@ -7,24 +7,29 @@ use rbitcoin_primitives::Height;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+fn work_state(hub: &ChainHub) -> rbitcoin_ibd::ibd::state::IbdWorkState {
+    rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height())
+}
+
+fn seq_hash(i: u32) -> BlockHash {
+    let mut raw = [0u8; 32];
+    raw[0..4].copy_from_slice(&i.to_le_bytes());
+    BlockHash::from_byte_array(raw)
+}
+
 /// An unproved walk may rewind through its lead, which is deeper than 1,024.
-/// A proved walk still stops at [`REWIND_MAX_DEPTH`].
-///
-/// One chain of 1,025. The refused rewinds do not disconnect, so the unproved
-/// apply is the only call that moves the tip.
+/// A proved walk still stops at [`REWIND_MAX_DEPTH`], while a proved header
+/// fork still rewinds a confirmed tip under the floor.
 #[test]
-fn unproved_lead_rewinds_past_1024_and_a_proved_walk_does_not() {
-    let (dir, mut hub, kept, side) = confirm_past_1024(1_500_080_000);
+fn past_1024_rewind_caps_for_proved_unproved_and_floor_boundary() {
+    let (_dir, mut hub, kept, side) = confirm_past_1024(1_500_080_000);
     let path = [side];
-    assert!(
-        prepare_now(&hub, &path, REWIND_MAX_DEPTH)
-            .unwrap()
-            .is_none(),
-        "1,025 blocks is past the proved cap, and this call must not move the tip"
-    );
+    assert!(prepare_now(&hub, &path, REWIND_MAX_DEPTH)
+        .unwrap()
+        .is_none());
     assert_eq!(hub.tip_height(), Some(1_025));
-    let mut proved =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+
+    let mut proved = work_state(&hub);
     proved.header_walk.origin = true;
     proved.header_walk.proven = true;
     assert_eq!(
@@ -33,33 +38,56 @@ fn unproved_lead_rewinds_past_1024_and_a_proved_walk_does_not() {
     );
     assert!(!rewind_under_own_cap(&mut proved, &hub, &path).unwrap());
     assert_eq!(hub.tip_height(), Some(1_025));
-    let mut unproved =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), Some(1_025));
+
+    // Once confirmed tip meets the floor, 1,025 is refused even via publish_work.
+    let work = hub.chain_work().unwrap();
+    hub.milestone = floor_at(work);
+    let mut at_floor = work_state(&hub);
+    at_floor.header_walk.origin = true;
+    at_floor.header_walk.tip.work = work;
+    rbitcoin_ibd::ibd::header_walk::publish_work(&mut at_floor, &hub);
+    assert!(at_floor.header_walk.proven);
+    assert_eq!(REWIND_MAX_DEPTH, 1_024);
+    assert!(!rewind_under_own_cap(&mut at_floor, &hub, &path).unwrap());
+    assert_eq!(hub.tip_height(), Some(1_025));
+
+    // Unproved walk with floor above confirmed work uses the wide lead cap.
+    let mut unproved = work_state(&hub);
     unproved.header_walk.origin = true;
     unproved.header_walk.proven = false;
-    hub.milestone = floor_just_above(hub.chain_work().unwrap());
+    hub.milestone = floor_just_above(work);
     assert_eq!(
         rbitcoin_ibd::ibd::header_walk::rewind_depth_cap(&unproved, &hub),
         rbitcoin_ibd::ibd::header_walk::UNPROVEN_LEAD_BLOCKS
     );
     assert!(rewind_under_own_cap(&mut unproved, &hub, &path).unwrap());
     assert_eq!(hub.tip_height(), Some(0));
-    assert!(
-        hub.query
-            .get_header_by_hash(kept.as_byte_array())
-            .unwrap()
-            .is_some(),
-        "the abandoned header row stays"
-    );
-    let _ = dir;
-}
+    assert!(hub
+        .query
+        .get_header_by_hash(kept.as_byte_array())
+        .unwrap()
+        .is_some());
 
-/// Unreadable confirmed work keeps an unproved origin walk on the wide cap.
-/// Deleting `!` in that fallback uses 1,024 and would leave a 1,025 tip in
-/// place. A proved walk stays on 1,024 even when the read fails.
-#[test]
-fn unreadable_chain_work_keeps_the_unproved_lead() {
-    let (dir, hub, _kept, _side) = confirm_past_1024(1_500_120_000);
+    // Proved header fork still moves a confirmed tip that is under the floor.
+    let (_dir, mut hub, kept, side) = confirm_past_1024(1_500_110_000);
+    let work = hub.chain_work().unwrap();
+    hub.milestone = floor_just_above(work);
+    let mut st = work_state(&hub);
+    st.header_walk.origin = true;
+    st.header_walk.tip.work = bitcoin::Work::from_be_bytes([0xff; 32]);
+    rbitcoin_ibd::ibd::header_walk::publish_work(&mut st, &hub);
+    assert!(st.header_walk.proven);
+    assert!(rewind_under_own_cap(&mut st, &hub, &[side]).unwrap());
+    assert_eq!(hub.tip_height(), Some(0));
+    assert!(hub
+        .query
+        .get_header_by_hash(kept.as_byte_array())
+        .unwrap()
+        .is_some());
+
+    // Unreadable confirmed work keeps an unproved origin walk on the wide cap,
+    // while a proved walk stays on REWIND_MAX_DEPTH.
+    let (_dir, hub, _kept, _side) = confirm_past_1024(1_500_120_000);
     hub.test_clear_chain_work_prefix();
     hub.query
         .store()
@@ -71,8 +99,7 @@ fn unreadable_chain_work_keeps_the_unproved_lead() {
         )
         .unwrap();
     assert!(hub.chain_work().is_err());
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), Some(1_025));
+    let mut st = work_state(&hub);
     st.header_walk.origin = true;
     st.header_walk.proven = false;
     assert_eq!(
@@ -84,55 +111,6 @@ fn unreadable_chain_work_keeps_the_unproved_lead() {
         rbitcoin_ibd::ibd::header_walk::rewind_depth_cap(&st, &hub),
         REWIND_MAX_DEPTH
     );
-    let _ = dir;
-}
-
-/// `publish_work` marks the heavier headers proved before the confirmed tip
-/// leaves. That tip is still the unproved lead, so the rewind covers it.
-/// Once the confirmed tip meets the floor, 1,025 blocks is refused.
-#[test]
-fn proved_headers_still_rewind_a_tip_under_the_floor() {
-    let (dir, mut hub, kept, side) = confirm_past_1024(1_500_110_000);
-    let work = hub.chain_work().unwrap();
-    // The refused rewind does not disconnect. It runs first on this chain.
-    hub.milestone = floor_at(work);
-    let mut proved =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    proved.header_walk.origin = true;
-    proved.header_walk.tip.work = work;
-    rbitcoin_ibd::ibd::header_walk::publish_work(&mut proved, &hub);
-    assert!(proved.header_walk.proven);
-    assert_eq!(REWIND_MAX_DEPTH, 1_024);
-    assert!(
-        !rewind_under_own_cap(&mut proved, &hub, &[side]).unwrap(),
-        "once the confirmed tip meets the floor, 1,025 is past the cap"
-    );
-    assert_eq!(hub.tip_height(), Some(1_025));
-
-    hub.milestone = floor_just_above(work);
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.header_walk.origin = true;
-    // The new headers already cleared the floor. The confirmed chain has not.
-    st.header_walk.tip.work = bitcoin::Work::from_be_bytes([0xff; 32]);
-    rbitcoin_ibd::ibd::header_walk::publish_work(&mut st, &hub);
-    assert!(
-        st.header_walk.proven,
-        "the heavier headers are proved before the tip moves"
-    );
-    assert!(
-        rewind_under_own_cap(&mut st, &hub, &[side]).unwrap(),
-        "a proved header fork still moves a confirmed tip that is under the floor"
-    );
-    assert_eq!(hub.tip_height(), Some(0));
-    assert!(
-        hub.query
-            .get_header_by_hash(kept.as_byte_array())
-            .unwrap()
-            .is_some(),
-        "the abandoned header row stays"
-    );
-    let _ = dir;
 }
 
 /// 1,025 empty blocks, confirmed once. Each test opens a private copy.
@@ -238,57 +216,12 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
 }
 
 #[test]
-fn header_hashes_to_best_ancestor_walks_mid_path() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let l1 = mine(gen, 1_500_060_100, 1);
-    hub.accept_block(l1.clone()).unwrap();
-    // Side path not confirmed: w1 → w2
-    let mut w1 = mine(gen, 1_500_060_101, 1);
-    if w1.block_hash() == l1.block_hash() {
-        let target = Target::from_compact(w1.header.bits);
-        for nonce in 0..u32::MAX {
-            w1.header.nonce = nonce;
-            if w1.header.validate_pow(target).is_ok() && w1.block_hash() != l1.block_hash() {
-                break;
-            }
-        }
-    }
-    hub.ensure_header(&w1.header).unwrap();
-    let w2 = mine(w1.block_hash(), 1_500_060_200, 2);
-    hub.ensure_header(&w2.header).unwrap();
-    let path = header_hashes_to_best_ancestor(&hub, w2.block_hash()).unwrap();
-    assert_eq!(
-        path,
-        vec![w1.block_hash(), w2.block_hash()],
-        "oldest-first mid path to LCA"
-    );
-    // Already on best chain → empty.
-    assert!(header_hashes_to_best_ancestor(&hub, l1.block_hash())
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn reorg_state_held_awaiting_need_getdata() {
+fn reorg_state_held_explore_and_deferral_caps() {
     let mut st = IbdReorgState::new();
     assert!(st.need_getdata().is_empty());
     let gen = BlockHash::from_byte_array([0x11; 32]);
-    let bits = CompactTarget::from_consensus(0x207f_ffff);
     let held = mine(gen, 1_300_000_000, 1);
-    let mut need_h = mine(gen, 1_300_000_001, 1);
-    if need_h.block_hash() == held.block_hash() {
-        let target = Target::from_compact(bits);
-        for nonce in 0..u32::MAX {
-            need_h.header.nonce = nonce;
-            if need_h.header.validate_pow(target).is_ok()
-                && need_h.block_hash() != held.block_hash()
-            {
-                break;
-            }
-        }
-    }
+    let need_h = distinct_sib(mine(gen, 1_300_000_001, 1), held.block_hash());
     let need = need_h.block_hash();
     st.register_explore([need], None);
     assert_eq!(st.need_getdata(), vec![need]);
@@ -300,13 +233,15 @@ fn reorg_state_held_awaiting_need_getdata() {
     assert_eq!(st.need_getdata(), vec![eh]);
     st.hold_body(explore);
     assert!(st.need_getdata().is_empty());
+
+    // Held map stays at HELD_CAP after overflow inserts.
     let mut st_cap = IbdReorgState::new();
     let mut held_keys = Vec::new();
     let mut prev = gen;
     for i in 0u32..(IbdReorgState::HELD_CAP as u32 + 4) {
         let b = mine(prev, 1_300_001_000 + i, 1);
         prev = b.block_hash();
-        held_keys.push(b.block_hash());
+        held_keys.push(prev);
         st_cap.hold_body(b);
     }
     for k in &held_keys {
@@ -316,12 +251,37 @@ fn reorg_state_held_awaiting_need_getdata() {
         .iter()
         .filter(|k| !st_cap.need_getdata().contains(k))
         .count();
-    assert_eq!(
-        still,
-        IbdReorgState::HELD_CAP,
-        "held map must stay exactly HELD_CAP after overflow inserts"
-    );
-    let _ = held;
+    assert_eq!(still, IbdReorgState::HELD_CAP);
+
+    // Explore need and tips stay capped at 64, keeping the newest entry.
+    let mut st_exp = IbdReorgState::new();
+    let mut last = seq_hash(0);
+    for i in 0..80u32 {
+        last = seq_hash(i);
+        st_exp.register_explore([last], Some(last));
+    }
+    assert!(st_exp.explore_need_hashes().len() <= 64);
+    assert!(st_exp.explore_tips().len() <= 64);
+    assert!(st_exp.explore_need_hashes().contains(&last));
+    assert!(st_exp.explore_tips().contains(&last));
+
+    // Deferral keeps an entire pass and refreshes re-deferred hashes over older ones.
+    let mut st_def = IbdReorgState::new();
+    let cands: Vec<BlockHash> = (0..=IbdReorgState::EXPLORE_CAP as u32)
+        .map(seq_hash)
+        .collect();
+    st_def.defer(&cands);
+    assert_eq!(st_def.deferred, cands);
+
+    let mut st_lru = IbdReorgState::new();
+    let full: Vec<BlockHash> = (0..IbdReorgState::DEFER_CAP as u32).map(seq_hash).collect();
+    st_lru.defer(&full);
+    let late = seq_hash(IbdReorgState::DEFER_CAP as u32);
+    st_lru.defer(&[full[0], late]);
+    assert_eq!(st_lru.deferred.len(), IbdReorgState::DEFER_CAP);
+    assert!(st_lru.deferred.contains(&full[0]));
+    assert!(st_lru.deferred.contains(&late));
+    assert!(!st_lru.deferred.contains(&full[1]));
 }
 
 fn distinct_sib(mut b: Block, avoid: BlockHash) -> Block {
@@ -337,52 +297,64 @@ fn distinct_sib(mut b: Block, avoid: BlockHash) -> Block {
     b
 }
 
-/// Tip on a 2-block loser; heavier winner headers do not connect at
-/// tip+1. Name the connecting hashes (not a dead-tip child).
+/// Ancestor walk, heavier disconnected fork detection, and linear/capped
+/// extension filtering.
 #[test]
-fn heavier_disconnected_path_names_connecting_hashes() {
+fn ancestor_and_disconnected_path_classification() {
     let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let l1 = mine(gen, 1_500_060_100, 1);
-    hub.accept_block(l1.clone()).unwrap();
-    let l2 = mine(l1.block_hash(), 1_500_060_200, 2);
-    hub.accept_block(l2.clone()).unwrap();
-    assert_eq!(hub.tip_hash().unwrap(), l2.block_hash());
-
-    let w1 = distinct_sib(mine(gen, 1_500_060_101, 1), l1.block_hash());
-    hub.ensure_header(&w1.header).unwrap();
-    let w2 = mine(w1.block_hash(), 1_500_060_201, 2);
-    hub.ensure_header(&w2.header).unwrap();
-    let w3 = mine(w2.block_hash(), 1_500_060_301, 3);
-    hub.ensure_header(&w3.header).unwrap();
-    let w4 = mine(w3.block_hash(), 1_500_060_401, 4);
-    hub.ensure_header(&w4.header).unwrap();
-
-    // Connected loser child is not a disconnected heavier path.
-    let l3 = mine(l2.block_hash(), 1_500_060_300, 3);
+    let t = 1_500_060_100;
+    let chain = confirmed_chain(&hub, 2, t);
+    let fork = side_headers(&hub, &chain, 0, 4, t + 1);
+    let l3 = mine(chain[2], t + 200, 3);
     hub.ensure_header(&l3.header).unwrap();
+
+    // Oldest-first mid path to LCA; confirmed block returns empty.
+    assert_eq!(
+        header_hashes_to_best_ancestor(&hub, fork[1]).unwrap(),
+        vec![fork[0], fork[1]]
+    );
+    assert!(header_hashes_to_best_ancestor(&hub, chain[1])
+        .unwrap()
+        .is_empty());
+
+    // Connected tip child is linear; heavier fork names LCA..tip.
     assert!(
         connecting_hashes_heavier_disconnected_n(&hub, l3.block_hash(), ANCESTOR_WALK_MAX)
             .unwrap()
-            .is_none(),
-        "child of current tip is a normal extension, not a connecting search"
+            .is_none()
     );
-
-    let path = connecting_hashes_heavier_disconnected_n(&hub, w4.block_hash(), ANCESTOR_WALK_MAX)
+    let path = connecting_hashes_heavier_disconnected_n(&hub, fork[3], ANCESTOR_WALK_MAX)
         .unwrap()
-        .expect("heavier winner that does not connect at tip must name a path");
-    assert_eq!(
-        path,
-        vec![
-            w1.block_hash(),
-            w2.block_hash(),
-            w3.block_hash(),
-            w4.block_hash()
-        ],
-        "path must be winner mids from LCA, not the loser tip+1"
-    );
+        .expect("heavier winner must name a path");
+    assert_eq!(path, fork);
     assert!(!path.contains(&l3.block_hash()));
+
+    // Linear headers ahead of tip (including a capped walk ending on a header-only mid)
+    // are not a disconnected fork.
+    let (_dir, hub) = tmp_hub();
+    let t = 1_500_070_100;
+    let chain = confirmed_chain(&hub, 1, t);
+    let ahead = side_headers(&hub, &chain, 1, 19, t + 100);
+    assert!(
+        connecting_hashes_heavier_disconnected_n(&hub, ahead[6], ANCESTOR_WALK_MAX)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        connecting_hashes_heavier_disconnected_n(&hub, ahead[18], 8)
+            .unwrap()
+            .is_none(),
+        "capped walk whose join is header-only must not start connecting search"
+    );
+    let mut st = work_state(&hub);
+    for (idx, hash) in ahead[..7].iter().enumerate() {
+        st.record_height(*hash, (idx + 2) as u32);
+    }
+    st.max_ordered_height = 8;
+    let shared = Mutex::new(st);
+    assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
+    let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
+    assert!(st.reorg.need_getdata().is_empty());
 }
 
 /// Work-path tip+1 / far header (no resume seed) still registers the
@@ -390,97 +362,56 @@ fn heavier_disconnected_path_names_connecting_hashes() {
 #[test]
 fn consider_disconnected_from_work_path_without_resume_seed() {
     let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let l1 = mine(gen, 1_500_062_100, 1);
-    hub.accept_block(l1.clone()).unwrap();
-    let l2 = mine(l1.block_hash(), 1_500_062_200, 2);
-    hub.accept_block(l2.clone()).unwrap();
-    let w1 = distinct_sib(mine(gen, 1_500_062_101, 1), l1.block_hash());
-    hub.ensure_header(&w1.header).unwrap();
-    let w2 = mine(w1.block_hash(), 1_500_062_201, 2);
-    hub.ensure_header(&w2.header).unwrap();
-    let w3 = mine(w2.block_hash(), 1_500_062_301, 3);
-    hub.ensure_header(&w3.header).unwrap();
-    let w4 = mine(w3.block_hash(), 1_500_062_401, 4);
-    hub.ensure_header(&w4.header).unwrap();
+    let t = 1_500_062_100;
+    let chain = confirmed_chain(&hub, 2, t);
+    let fork = side_headers(&hub, &chain, 0, 4, t + 1);
 
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.record_height(w3.block_hash(), 3);
-    st.note_path_prev(w3.block_hash(), w2.block_hash());
-    st.record_height(w4.block_hash(), 4);
+    let mut st = work_state(&hub);
+    st.record_height(fork[2], 3);
+    st.note_path_prev(fork[2], fork[1]);
+    st.record_height(fork[3], 4);
     st.max_ordered_height = 4;
     let shared = std::sync::Mutex::new(st);
     assert!(rewind_off_coord_lock(&shared, &hub).unwrap());
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
-    assert_eq!(
-        hub.tip_height(),
-        Some(0),
-        "competing tip+1 must rewind to the LCA"
-    );
-    assert_eq!(st.height_to_hash.get(&1), Some(&w1.block_hash()));
-    assert_eq!(st.height_to_hash.get(&2), Some(&w2.block_hash()));
-    assert!(
-        st.header_fks.contains_key(&w1.block_hash()),
-        "a rewound header keeps the fk the body path needs"
-    );
-    assert!(
-        st.reorg.need_getdata().is_empty(),
-        "winner is a linear extension after rewind; need={:?}",
-        st.reorg.need_getdata()
-    );
+    assert_eq!(hub.tip_height(), Some(0));
+    assert_eq!(st.height_to_hash.get(&1), Some(&fork[0]));
+    assert_eq!(st.height_to_hash.get(&2), Some(&fork[1]));
+    assert!(st.header_fks.contains_key(&fork[0]));
+    assert!(st.reorg.need_getdata().is_empty());
 }
 
 /// The walk's candidate forks below the confirmed tip, as after a retire
-/// walks back and a heavier chain arrives that forked under it. None of it
-/// is planted, so the path's next height names no fork. Its stored tip is
-/// where the rewind walks back from. A walk tip that is not stored is not,
-/// and once the path is planted a second pass does not rewind again.
+/// walks back and a heavier chain arrives that forked under it.
 #[cfg(debug_assertions)]
 #[test]
 fn a_walk_candidate_forked_below_the_tip_is_rewound_to() {
     let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let l1 = mine(gen, 1_500_063_100, 1);
-    hub.accept_block(l1.clone()).unwrap();
-    let l2 = mine(l1.block_hash(), 1_500_063_200, 2);
-    hub.accept_block(l2.clone()).unwrap();
-    let w1 = distinct_sib(mine(gen, 1_500_063_101, 1), l1.block_hash());
-    let w2 = mine(w1.block_hash(), 1_500_063_201, 2);
-    let w3 = mine(w2.block_hash(), 1_500_063_301, 3);
-    for w in [&w1, &w2, &w3] {
-        hub.ensure_header(&w.header).unwrap();
-    }
-    let w4 = mine(w3.block_hash(), 1_500_063_401, 4);
+    let t = 1_500_063_100;
+    let chain = confirmed_chain(&hub, 2, t);
+    let fork = side_headers(&hub, &chain, 0, 3, t + 1);
+    let w4 = mine(fork[2], t + 301, 4);
 
-    let st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let shared = Mutex::new(st);
+    let shared = Mutex::new(work_state(&hub));
     {
         let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
         st.header_walk.tip.hash = Some(w4.block_hash());
         st.header_walk.tip.height = 4;
     }
     assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
-    assert_eq!(
-        hub.tip_height(),
-        Some(2),
-        "an unstored walk tip is not a rewind"
-    );
+    assert_eq!(hub.tip_height(), Some(2));
 
     {
         let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
-        st.header_walk.tip.hash = Some(w3.block_hash());
+        st.header_walk.tip.hash = Some(fork[2]);
         st.header_walk.tip.height = 3;
     }
     assert!(consider_disconnected_heavier(&shared, &hub).unwrap());
-    assert_eq!(hub.tip_height(), Some(0), "rewound to the fork");
+    assert_eq!(hub.tip_height(), Some(0));
     {
         let st = shared.lock().unwrap_or_else(|err| err.into_inner());
-        assert_eq!(st.height_to_hash.get(&1), Some(&w1.block_hash()));
-        assert_eq!(st.height_to_hash.get(&3), Some(&w3.block_hash()));
+        assert_eq!(st.height_to_hash.get(&1), Some(&fork[0]));
+        assert_eq!(st.height_to_hash.get(&3), Some(&fork[2]));
     }
     assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
 }
@@ -648,115 +579,56 @@ fn lower_confirmed_tip_after_select() {
     BEFORE_RAN.store(true, Ordering::Release);
 }
 
-/// The selection measured a fork against a 2-block tip. Confirm extended the
-/// tip past the fork before the rewind could run, so the rewind would
-/// disconnect a confirmed chain that is now the heavier one. The tip must
-/// stay, and the fork waits for the next selection against the new tip.
+/// A selection measured against a 2-block tip must not disconnect a confirmed
+/// extension that landed before prepare — on both off-lock and under-lock paths.
 #[cfg(debug_assertions)]
 #[test]
-fn an_off_lock_rewind_selected_against_an_older_tip_is_skipped() {
+fn rewind_selected_against_an_older_tip_is_skipped() {
     let _serial = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    let _clear = ClearBeforeRewindHook;
-    BEFORE_RAN.store(false, Ordering::Release);
-    let (_dir, hub) = tmp_hub();
-    let t = 1_500_099_900;
-    let chain = confirmed_chain(&hub, 2, t);
-    let fork = side_headers(&hub, &chain, 0, 5, t + 1);
+    for (off_lock, t) in [(true, 1_500_099_900), (false, 1_500_099_920)] {
+        let _clear = ClearBeforeRewindHook;
+        BEFORE_RAN.store(false, Ordering::Release);
+        let (_dir, hub) = tmp_hub();
+        let chain = confirmed_chain(&hub, 2, t);
+        let fork = side_headers(&hub, &chain, 0, 5, t + 1);
 
-    let mut blocks = Vec::new();
-    let mut prev = chain[2];
-    for h in 3..=7u32 {
-        let block = mine(prev, t + 100 * (h - 1), h);
-        prev = block.block_hash();
-        blocks.push(block);
+        let mut blocks = Vec::new();
+        let mut prev = chain[2];
+        for h in 3..=7u32 {
+            let block = mine(prev, t + 100 * (h - 1), h);
+            prev = block.block_hash();
+            blocks.push(block);
+        }
+        let hub = Arc::new(hub);
+        *BEFORE_HUB.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&hub));
+        *BEFORE_BLOCKS.lock().unwrap_or_else(|err| err.into_inner()) = Some(blocks);
+
+        let mut st = work_state(&hub);
+        st.reorg
+            .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
+        arm_before_header_rewind_prepare_for_test(Some(extend_confirmed_tip_after_select));
+
+        let rewound = if off_lock {
+            let shared = Mutex::new(st);
+            let r = rewind_off_coord_lock(&shared, &hub).unwrap();
+            st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
+            r
+        } else {
+            maybe_rewind_to_best_work(&mut st, &hub).unwrap()
+        };
+        assert!(!rewound, "off_lock={off_lock}");
+        assert!(BEFORE_RAN.load(Ordering::Acquire), "off_lock={off_lock}");
+        assert_eq!(hub.tip_height(), Some(7), "off_lock={off_lock}");
+        assert!(!st.height_to_hash.contains_key(&5), "off_lock={off_lock}");
+        assert_eq!(st.reorg.deferred, vec![fork[4]], "off_lock={off_lock}");
     }
-    let hub = Arc::new(hub);
-    *BEFORE_HUB.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&hub));
-    *BEFORE_BLOCKS.lock().unwrap_or_else(|err| err.into_inner()) = Some(blocks);
-
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.reorg
-        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
-    let shared = Mutex::new(st);
-    arm_before_header_rewind_prepare_for_test(Some(extend_confirmed_tip_after_select));
-
-    assert!(!rewind_off_coord_lock(&shared, &hub).unwrap());
-    assert!(
-        BEFORE_RAN.load(Ordering::Acquire),
-        "confirm extended the tip between select and prepare"
-    );
-    assert_eq!(
-        hub.tip_height(),
-        Some(7),
-        "the confirmed extension must not be disconnected"
-    );
-    let st = shared.lock().unwrap_or_else(|err| err.into_inner());
-    assert!(
-        !st.height_to_hash.contains_key(&5),
-        "the fork that lost to the new tip must not be planted"
-    );
-    assert_eq!(
-        st.reorg.deferred,
-        vec![fork[4]],
-        "the fork is retried against the tip that now exists"
-    );
 }
 
-/// The pass under `shared` selects and prepares in one call, but confirm does
-/// not take that lock. An extension that lands during its walk leaves the
-/// same stale selection, so the tip guard covers this path too.
+/// A plant is never committed — neither when a concurrent rewind lowers the
+/// tip onto the fork's LCA after selection nor when the commit is free.
 #[cfg(debug_assertions)]
 #[test]
-fn an_under_lock_rewind_selected_against_an_older_tip_is_skipped() {
-    let _serial = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    let _clear = ClearBeforeRewindHook;
-    BEFORE_RAN.store(false, Ordering::Release);
-    let (_dir, hub) = tmp_hub();
-    let t = 1_500_099_920;
-    let chain = confirmed_chain(&hub, 2, t);
-    let fork = side_headers(&hub, &chain, 0, 5, t + 1);
-
-    let mut blocks = Vec::new();
-    let mut prev = chain[2];
-    for h in 3..=7u32 {
-        let block = mine(prev, t + 100 * (h - 1), h);
-        prev = block.block_hash();
-        blocks.push(block);
-    }
-    let hub = Arc::new(hub);
-    *BEFORE_HUB.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&hub));
-    *BEFORE_BLOCKS.lock().unwrap_or_else(|err| err.into_inner()) = Some(blocks);
-
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.reorg
-        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
-    arm_before_header_rewind_prepare_for_test(Some(extend_confirmed_tip_after_select));
-
-    assert!(!maybe_rewind_to_best_work(&mut st, &hub).unwrap());
-    assert!(
-        BEFORE_RAN.load(Ordering::Acquire),
-        "confirm extended the tip between select and prepare"
-    );
-    assert_eq!(
-        hub.tip_height(),
-        Some(7),
-        "the confirmed extension must not be disconnected"
-    );
-    assert!(
-        !st.height_to_hash.contains_key(&5),
-        "the fork that lost to the new tip must not be planted"
-    );
-    assert_eq!(st.reorg.deferred, vec![fork[4]]);
-}
-
-/// A concurrent rewind can lower the tip onto the fork's LCA while the
-/// selection walks, so the path reads as a plant. A plant is not a rewind:
-/// it never reaches the commit, so a busy commit cannot stall or commit it.
-#[cfg(debug_assertions)]
-#[test]
-fn a_plant_selected_against_an_older_tip_is_skipped() {
+fn plant_is_never_committed_when_tip_lowers_or_commit_is_free() {
     let _before = BEFORE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _after = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _clear = ClearBeforeRewindHook;
@@ -774,54 +646,36 @@ fn a_plant_selected_against_an_older_tip_is_skipped() {
         .unwrap_or_else(|err| err.into_inner()) = Some(1);
     *AFTER_HOLD_HUB.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&hub));
 
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut st = work_state(&hub);
     st.reorg
         .register_explore(std::iter::empty::<BlockHash>(), Some(fork[3]));
     arm_before_header_rewind_prepare_for_test(Some(lower_confirmed_tip_after_select));
     arm_after_header_rewind_prepare_for_test(Some(hold_commit_after_prepare));
 
     assert!(!maybe_rewind_to_best_work(&mut st, &hub).unwrap());
-    assert!(
-        BEFORE_RAN.load(Ordering::Acquire),
-        "the tip was lowered between select and prepare"
-    );
-    assert!(
-        !AFTER_RAN.load(Ordering::Acquire),
-        "a plant must not reach the commit"
-    );
-    assert_eq!(hub.tip_height(), Some(1), "the lowering rewind stays");
-    assert!(
-        !st.height_to_hash.contains_key(&2),
-        "the path is not planted against a tip it was not selected for"
-    );
+    assert!(BEFORE_RAN.load(Ordering::Acquire));
+    assert!(!AFTER_RAN.load(Ordering::Acquire));
+    assert_eq!(hub.tip_height(), Some(1));
+    assert!(!st.height_to_hash.contains_key(&2));
     assert_eq!(st.reorg.deferred, vec![fork[3]]);
-}
 
-/// A child of the tip is a plant, not a rewrite of the path above it. The
-/// commit is free; apply still leaves it for confirm.
-#[cfg(debug_assertions)]
-#[test]
-fn a_plant_with_a_free_commit_is_not_committed() {
+    // Direct child of the tip with a free commit is still a plant, not a rewind.
+    drop(_clear);
+    drop(_clear_after);
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let side = mine(gen, 1_500_099_950, 1);
+    let side = mine(hub.tip_hash().unwrap(), 1_500_099_950, 1);
     hub.ensure_header(&side.header).unwrap();
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut st = work_state(&hub);
     let tip_before = (hub.tip_height(), hub.tip_hash());
-    assert!(
-        !apply_header_rewind(
-            &mut st,
-            &hub,
-            &[side.block_hash()],
-            REWIND_MAX_DEPTH,
-            tip_before
-        )
-        .unwrap(),
-        "a plant is not a rewind"
-    );
+    assert!(!apply_header_rewind(
+        &mut st,
+        &hub,
+        &[side.block_hash()],
+        REWIND_MAX_DEPTH,
+        tip_before
+    )
+    .unwrap());
     assert_eq!(hub.tip_height(), Some(0));
     assert!(!st.height_to_hash.contains_key(&1));
 }
@@ -937,79 +791,44 @@ fn hold_commit_after_prepare() {
     AFTER_RAN.store(true, Ordering::Release);
 }
 
-/// The prepare already disconnected to the LCA. A tip flush or confirm write
-/// holds the commit and the tip has not moved. Returning false here leaves
-/// the store tip at the LCA and the work state on the old path; the next pass
-/// plants where it should rewind, so `note_rewind` never runs. The state
-/// commit must wait for the commit and finish.
+/// Once prepare disconnected to the LCA, a busy tip commit delays the state
+/// commit rather than dropping it — on both under-lock and off-lock paths.
 #[cfg(debug_assertions)]
 #[test]
-fn an_under_lock_commit_survives_a_busy_tip_commit() {
+fn rewind_commit_survives_a_busy_tip_commit() {
     let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    let _clear = ClearAfterRewindHook;
-    AFTER_RAN.store(false, Ordering::Release);
-    let (_dir, hub) = tmp_hub();
-    let t = 1_500_099_980;
-    let chain = confirmed_chain(&hub, 2, t);
-    let fork = side_headers(&hub, &chain, 0, 5, t + 1);
-    let hub = Arc::new(hub);
-    *AFTER_HOLD_HUB.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&hub));
+    for (off_lock, t) in [(false, 1_500_099_980), (true, 1_500_100_020)] {
+        let _clear = ClearAfterRewindHook;
+        AFTER_RAN.store(false, Ordering::Release);
+        let (_dir, hub) = tmp_hub();
+        let chain = confirmed_chain(&hub, 2, t);
+        let fork = side_headers(&hub, &chain, 0, 5, t + 1);
+        let hub = Arc::new(hub);
+        *AFTER_HOLD_HUB.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&hub));
 
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.reorg
-        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
-    arm_after_header_rewind_prepare_for_test(Some(hold_commit_after_prepare));
+        let mut st = work_state(&hub);
+        st.reorg
+            .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
+        arm_after_header_rewind_prepare_for_test(Some(hold_commit_after_prepare));
 
-    assert!(maybe_rewind_to_best_work(&mut st, &hub).unwrap());
-    assert!(
-        AFTER_RAN.load(Ordering::Acquire),
-        "the commit was busy after the prepare"
-    );
-    assert_eq!(hub.tip_height(), Some(0), "the prepare disconnected");
-    assert_eq!(st.height_to_hash.get(&1), Some(&fork[0]));
-    assert_eq!(
-        hub.query.lookup_taken_hi(),
-        Some(0),
-        "the state commit ran once the commit was free"
-    );
-}
-
-/// The off-lock caller has the same rule: once its prepare disconnected, a
-/// busy commit delays the state commit rather than dropping it.
-#[cfg(debug_assertions)]
-#[test]
-fn an_off_lock_commit_survives_a_busy_tip_commit() {
-    let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    let _clear = ClearAfterRewindHook;
-    AFTER_RAN.store(false, Ordering::Release);
-    let (_dir, hub) = tmp_hub();
-    let t = 1_500_100_020;
-    let chain = confirmed_chain(&hub, 2, t);
-    let fork = side_headers(&hub, &chain, 0, 5, t + 1);
-    let hub = Arc::new(hub);
-    *AFTER_HOLD_HUB.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&hub));
-
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.reorg
-        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
-    let shared = Mutex::new(st);
-    arm_after_header_rewind_prepare_for_test(Some(hold_commit_after_prepare));
-
-    assert!(rewind_off_coord_lock(&shared, &hub).unwrap());
-    assert!(
-        AFTER_RAN.load(Ordering::Acquire),
-        "the commit was busy after the prepare"
-    );
-    assert_eq!(hub.tip_height(), Some(0), "the prepare disconnected");
-    let st = shared.lock().unwrap_or_else(|err| err.into_inner());
-    assert_eq!(st.height_to_hash.get(&1), Some(&fork[0]));
-    assert_eq!(
-        hub.query.lookup_taken_hi(),
-        Some(0),
-        "the state commit ran once the commit was free"
-    );
+        let rewound = if off_lock {
+            let shared = Mutex::new(st);
+            let r = rewind_off_coord_lock(&shared, &hub).unwrap();
+            st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
+            r
+        } else {
+            maybe_rewind_to_best_work(&mut st, &hub).unwrap()
+        };
+        assert!(rewound, "off_lock={off_lock}");
+        assert!(AFTER_RAN.load(Ordering::Acquire), "off_lock={off_lock}");
+        assert_eq!(hub.tip_height(), Some(0), "off_lock={off_lock}");
+        assert_eq!(
+            st.height_to_hash.get(&1),
+            Some(&fork[0]),
+            "off_lock={off_lock}"
+        );
+        assert_eq!(hub.query.lookup_taken_hi(), Some(0), "off_lock={off_lock}");
+    }
 }
 
 /// A real block whose prev is not a stored header fails the live confirm
@@ -1084,163 +903,63 @@ fn unknown_prev_header_is_soft_reget_not_a_rewind() {
     );
 }
 
-/// Linear headers ahead of tip are a normal extension, not a fork search.
-/// (CI: two_node IBD hung at tip=1 after consider treated h=8 as disconnected.)
-#[test]
-fn linear_ahead_headers_are_not_a_disconnected_fork() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let b1 = mine(gen, 1_500_070_100, 1);
-    hub.accept_block(b1.clone()).unwrap();
-    let mut prev = b1.block_hash();
-    let mut time = 1_500_070_200u32;
-    let mut ahead = Vec::new();
-    for h in 2..=8u32 {
-        let b = mine(prev, time, h);
-        hub.ensure_header(&b.header).unwrap();
-        prev = b.block_hash();
-        time += 100;
-        ahead.push((h, prev));
-    }
-    let last = ahead.last().unwrap().1;
-    assert!(
-        connecting_hashes_heavier_disconnected_n(&hub, last, ANCESTOR_WALK_MAX)
-            .unwrap()
-            .is_none(),
-        "far header on the same chain as tip is not a disconnected fork"
-    );
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    for (h, hash) in &ahead {
-        st.record_height(*hash, *h);
-    }
-    st.max_ordered_height = 8;
-    let shared = Mutex::new(st);
-    let rewound = consider_disconnected_heavier(&shared, &hub).unwrap();
-    let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
-    assert!(
-        !rewound,
-        "linear work-path must not register connecting search; need={:?}",
-        st.reorg.need_getdata()
-    );
-    assert!(st.reorg.need_getdata().is_empty());
-}
-
-/// Early IBD: headers sit far above a low tip. The ancestor walk hits its
-/// cap on a header-only mid, so join is not a confirmed LCA. That is still
-/// a linear extension, not a connecting search.
-///
-/// Production walk is [`ancestor_walk_max`]; a smaller cap plus ~20 headers hits the same
-/// branch without mining a mainnet-scale horizon.
-#[test]
-fn capped_walk_on_linear_headers_is_not_a_disconnected_fork() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let b1 = mine(gen, 1_500_080_100, 1);
-    hub.accept_block(b1.clone()).unwrap();
-    let mut prev = b1.block_hash();
-    let mut time = 1_500_080_200u32;
-    let mut last = prev;
-    for h in 2..=20u32 {
-        let b = mine(prev, time, h);
-        hub.ensure_header(&b.header).unwrap();
-        prev = b.block_hash();
-        last = prev;
-        time += 100;
-    }
-    let path = connecting_hashes_heavier_disconnected_n(&hub, last, 8).unwrap();
-    assert!(
-        path.is_none(),
-        "capped walk whose join is header-only must not start connecting search; got {path:?}"
-    );
-}
-
 /// Tip on a 2-block loser; a 3-header heavier fork from genesis is stored as
 /// headers only. Its tip w3 sits at tip+1.
 fn fork_three_under_a_two_block_tip(hub: &ChainHub, time0: u32) -> [BlockHash; 3] {
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let l1 = mine(gen, time0, 1);
-    hub.accept_block(l1.clone()).unwrap();
-    let l2 = mine(l1.block_hash(), time0 + 100, 2);
-    hub.accept_block(l2).unwrap();
-    let w1 = distinct_sib(mine(gen, time0 + 1, 1), l1.block_hash());
-    let w2 = mine(w1.block_hash(), time0 + 101, 2);
-    let w3 = mine(w2.block_hash(), time0 + 201, 3);
-    for w in [&w1, &w2, &w3] {
-        hub.ensure_header(&w.header).unwrap();
-    }
-    [w1.block_hash(), w2.block_hash(), w3.block_hash()]
+    let chain = confirmed_chain(hub, 2, time0);
+    let fork = side_headers(hub, &chain, 0, 3, time0 + 1);
+    [fork[0], fork[1], fork[2]]
 }
 
-/// A tip+1 candidate whose LCA is `d` blocks under the tip needs a walk of
-/// `d + 1`. One header short, the fork is not selected.
+/// Selection walk depth, rewind-cap coverage, deep-fork skipping, and unplanted
+/// walk-tip reach bounds.
 #[test]
-fn selection_walk_reaches_an_lca_one_past_its_depth() {
+fn selection_walk_depth_and_cap_bounds() {
+    for cap in [
+        REWIND_MAX_DEPTH,
+        rbitcoin_ibd::ibd::header_walk::UNPROVEN_LEAD_BLOCKS,
+    ] {
+        assert!(ancestor_walk_max(cap) > cap as usize);
+    }
+    assert_eq!(ancestor_walk_max(REWIND_MAX_DEPTH), ANCESTOR_WALK_MAX);
+
+    // Tip+1 candidate whose LCA is d=2 under tip needs walk=3 (walk=2 stops short).
     let (_dir, hub) = tmp_hub();
     let fork = fork_three_under_a_two_block_tip(&hub, 1_500_093_100);
     let none = std::collections::HashSet::new();
     let mut cap = || REWIND_MAX_DEPTH;
     assert_eq!(
         select_heavier_path(&hub, &[fork[2]], &none, 2, &mut cap, Pick::First).unwrap(),
-        None,
-        "a walk of two ends on a header-only row"
+        None
     );
     assert_eq!(
         select_heavier_path(&hub, &[fork[2]], &none, 3, &mut cap, Pick::First).unwrap(),
         Some((fork.to_vec(), REWIND_MAX_DEPTH))
     );
-}
 
-/// Each rewind cap in force has a selection walk that reaches its deepest
-/// LCA from tip+1. A 10,000 walk under the 65,536 unproved cap dropped a
-/// heavier fork the rewind would take. The proved walk is no wider than
-/// [`ANCESTOR_WALK_MAX`], as before.
-#[test]
-fn selection_walk_covers_every_rewind_cap() {
-    for cap in [
-        REWIND_MAX_DEPTH,
-        rbitcoin_ibd::ibd::header_walk::UNPROVEN_LEAD_BLOCKS,
-    ] {
-        assert!(
-            ancestor_walk_max(cap) > cap as usize,
-            "cap {cap} walk {}",
-            ancestor_walk_max(cap)
-        );
-    }
-    assert_eq!(ancestor_walk_max(REWIND_MAX_DEPTH), ANCESTOR_WALK_MAX);
-}
+    // Unplanted walk tip at tip + widest walk is skipped; one height lower rewinds.
+    let widest = ancestor_walk_max(rbitcoin_ibd::ibd::header_walk::UNPROVEN_LEAD_BLOCKS);
+    let mut st = work_state(&hub);
+    st.header_walk.tip.hash = Some(fork[2]);
+    st.header_walk.tip.height = 2 + widest as u32;
+    let shared = Mutex::new(st);
+    assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
+    assert_eq!(hub.tip_height(), Some(2));
+    shared
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .header_walk
+        .tip
+        .height -= 1;
+    assert!(consider_disconnected_heavier(&shared, &hub).unwrap());
+    assert_eq!(hub.tip_height(), Some(0));
 
-/// A heavier fork deeper than the rewind cap is passed over, not returned.
-/// The later candidate the rewind takes is selected, and the rewind under
-/// that same cap disconnects to it.
-#[test]
-fn a_fork_deeper_than_the_cap_does_not_end_selection() {
+    // A fork deeper than the rewind cap is passed over for a shallower candidate.
     let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
     let t = 1_500_095_100;
-    let l1 = mine(gen, t, 1);
-    hub.accept_block(l1.clone()).unwrap();
-    let l2 = mine(l1.block_hash(), t + 100, 2);
-    hub.accept_block(l2.clone()).unwrap();
-    hub.accept_block(mine(l2.block_hash(), t + 200, 3)).unwrap();
-    let side = |from: BlockHash, avoid: BlockHash, h0: u32, n: u32, dt: u32| {
-        let mut out = Vec::new();
-        let mut prev = from;
-        for h in h0..h0 + n {
-            let b = distinct_sib(mine(prev, t + dt + 100 * (h - 1), h), avoid);
-            hub.ensure_header(&b.header).unwrap();
-            prev = b.block_hash();
-            out.push(prev);
-        }
-        out
-    };
-    let deep = side(gen, l1.block_hash(), 1, 4, 1);
-    let shallow = side(l1.block_hash(), l2.block_hash(), 2, 3, 2);
-    let none = std::collections::HashSet::new();
+    let chain = confirmed_chain(&hub, 3, t);
+    let deep = side_headers(&hub, &chain, 0, 4, t + 1);
+    let shallow = side_headers(&hub, &chain, 1, 3, t + 2);
     assert_eq!(
         select_heavier_path(
             &hub,
@@ -1251,47 +970,13 @@ fn a_fork_deeper_than_the_cap_does_not_end_selection() {
             Pick::First
         )
         .unwrap(),
-        Some((shallow.clone(), 2)),
-        "the fork 3 under the tip is past a cap of 2"
+        Some((shallow.clone(), 2))
     );
     let prep = prepare_now(&hub, &shallow, 2)
         .unwrap()
         .expect("the rewind takes the path selection returned");
     assert_eq!(prep.lca_h, 1);
     assert_eq!(hub.tip_height(), Some(1));
-}
-
-/// A selection under `shared` stops at its walk. A heavier fork past that
-/// walk is deferred, and the coordinator's off-lock turn selects it after
-/// the explore tip that named it is cleared, as a missed exploration does.
-#[test]
-fn a_fork_past_the_under_lock_walk_is_selected_off_lock() {
-    let (_dir, hub) = tmp_hub();
-    let fork = fork_three_under_a_two_block_tip(&hub, 1_500_096_100);
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.reorg
-        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[2]));
-    assert!(!maybe_rewind_to_best_work_n(&mut st, &hub, 2).unwrap());
-    assert_eq!(
-        hub.tip_height(),
-        Some(2),
-        "a walk of two does not reach the LCA"
-    );
-    st.reorg.clear_explore();
-    let shared = Mutex::new(st);
-    rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
-    assert_eq!(
-        hub.tip_height(),
-        Some(0),
-        "the off-lock turn rewinds to the fork"
-    );
-    let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
-    assert_eq!(st.height_to_hash.get(&3), Some(&fork[2]));
-    assert!(
-        st.reorg.deferred.is_empty(),
-        "a deferred candidate is retried once"
-    );
 }
 
 /// A confirmed chain of `n` blocks above genesis, oldest first from genesis.
@@ -1384,61 +1069,40 @@ fn hand_off_both(
     st
 }
 
-/// The deeper fork has the most work and an older ancestor.
+/// Under-lock deferral handoff and off-lock most-work ranking across
+/// competing forks (older ancestor, shared ancestor, tied deep fork, header-thread
+/// deferred ranking, and single-fork under-lock walk cutoff).
 #[test]
-fn a_heavier_fork_past_the_under_lock_walk_wins_the_off_lock_pass() {
-    let (_dir, hub) = tmp_hub();
-    let t = 1_500_099_100;
-    let chain = confirmed_chain(&hub, 2, t);
-    let shallow = side_headers(&hub, &chain, 1, 2, t + 2);
-    let deep = side_headers(&hub, &chain, 0, 5, t + 1);
-    let st = hand_off_both(&hub, shallow[1], deep[4]);
-    assert_eq!(hub.tip_height(), Some(0));
-    assert_eq!(st.height_to_hash.get(&5), Some(&deep[4]));
-}
+fn deferred_and_off_lock_fork_ranking_matrix() {
+    // Three two-fork handoffs: (confirmed_len, shallow_from, shallow_len, deep_from, deep_len,
+    // expect_tip_h, expect_deep_wins, base_time).
+    let cases = [
+        (2, 1, 2, 0, 5, 0, true, 1_500_099_100),
+        (2, 1, 2, 1, 4, 1, true, 1_500_099_300),
+        (4, 3, 2, 0, 4, 3, false, 1_500_099_500),
+    ];
+    for (confirmed_n, s_from, s_len, d_from, d_len, want_tip, deep_wins, t) in cases {
+        let (_dir, hub) = tmp_hub();
+        let chain = confirmed_chain(&hub, confirmed_n, t);
+        let shallow = side_headers(&hub, &chain, s_from, s_len, t + 2);
+        let deep = side_headers(&hub, &chain, d_from, d_len, t + 1);
+        let st = hand_off_both(&hub, *shallow.last().unwrap(), *deep.last().unwrap());
+        assert_eq!(hub.tip_height(), Some(want_tip), "t={t}");
+        let want_hash = if deep_wins {
+            *deep.last().unwrap()
+        } else {
+            *shallow.last().unwrap()
+        };
+        assert_eq!(st.height_to_hash.get(&5), Some(&want_hash), "t={t}");
+    }
 
-/// Both forks leave the same confirmed block. Committing the shallow one
-/// first would make that block the tip, and the deeper fork would then read
-/// as a linear extension of it.
-#[test]
-fn forks_from_one_ancestor_rewind_to_the_heavier() {
-    let (_dir, hub) = tmp_hub();
-    let t = 1_500_099_300;
-    let chain = confirmed_chain(&hub, 2, t);
-    let shallow = side_headers(&hub, &chain, 1, 2, t + 2);
-    let deep = side_headers(&hub, &chain, 1, 4, t + 1);
-    let st = hand_off_both(&hub, shallow[1], deep[3]);
-    assert_eq!(hub.tip_height(), Some(1));
-    assert_eq!(st.height_to_hash.get(&5), Some(&deep[3]));
-}
-
-/// The deeper fork only ties the confirmed chain, so it is no rewind. It
-/// would beat the tip a committed shallow rewind leaves behind, and must not
-/// replace the shallow fork that way.
-#[test]
-fn a_fork_lighter_than_the_confirmed_chain_never_replaces_a_heavier_one() {
-    let (_dir, hub) = tmp_hub();
-    let t = 1_500_099_500;
-    let chain = confirmed_chain(&hub, 4, t);
-    let shallow = side_headers(&hub, &chain, 3, 2, t + 2);
-    let deep = side_headers(&hub, &chain, 0, 4, t + 1);
-    let st = hand_off_both(&hub, shallow[1], deep[3]);
-    assert_eq!(hub.tip_height(), Some(3));
-    assert_eq!(st.height_to_hash.get(&5), Some(&shallow[1]));
-}
-
-/// A header batch names a third fork while two deferred forks wait for the
-/// coordinator. The header thread's pass ranks the deferred forks with it,
-/// so it rewinds to the heaviest, not to the one it alone can see.
-#[test]
-fn the_header_thread_ranks_deferred_forks_too() {
+    // Header thread pass ranks deferred forks together with a newly named fork.
     let (_dir, hub) = tmp_hub();
     let t = 1_500_099_700;
     let chain = confirmed_chain(&hub, 2, t);
     let named = side_headers(&hub, &chain, 1, 2, t + 2);
     let deferred = side_headers(&hub, &chain, 1, 4, t + 1);
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut st = work_state(&hub);
     st.reorg.defer(&[deferred[3]]);
     st.reorg
         .register_explore(std::iter::empty::<BlockHash>(), Some(named[1]));
@@ -1447,6 +1111,22 @@ fn the_header_thread_ranks_deferred_forks_too() {
     assert_eq!(hub.tip_height(), Some(1));
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
     assert_eq!(st.height_to_hash.get(&5), Some(&deferred[3]));
+    assert!(st.reorg.deferred.is_empty());
+
+    // Single fork past the under-lock walk is deferred and selected off-lock after explore clears.
+    let (_dir, hub) = tmp_hub();
+    let fork = fork_three_under_a_two_block_tip(&hub, 1_500_096_100);
+    let mut st = work_state(&hub);
+    st.reorg
+        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[2]));
+    assert!(!maybe_rewind_to_best_work_n(&mut st, &hub, 2).unwrap());
+    assert_eq!(hub.tip_height(), Some(2));
+    st.reorg.clear_explore();
+    let shared = Mutex::new(st);
+    rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
+    assert_eq!(hub.tip_height(), Some(0));
+    let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
+    assert_eq!(st.height_to_hash.get(&3), Some(&fork[2]));
     assert!(st.reorg.deferred.is_empty());
 }
 
@@ -1480,227 +1160,70 @@ fn a_fork_refused_by_a_busy_tip_commit_is_retried() {
     );
 }
 
-/// One pass defers a full explore list and the competing tip+1 without
-/// evicting its own first candidate.
 #[test]
-fn deferral_keeps_a_whole_pass() {
-    let mut st = IbdReorgState::new();
-    let cands: Vec<BlockHash> = (0..=IbdReorgState::EXPLORE_CAP as u32)
-        .map(|i| {
-            let mut raw = [0u8; 32];
-            raw[0..4].copy_from_slice(&i.to_le_bytes());
-            BlockHash::from_byte_array(raw)
-        })
-        .collect();
-    st.defer(&cands);
-    assert_eq!(st.deferred, cands);
-}
-
-/// A hash deferred again is the newest entry, so a full list evicts a hash
-/// no later pass offered, not the fork the last pass selected.
-#[test]
-fn deferring_a_queued_hash_again_keeps_it() {
-    let hash = |i: u32| {
-        let mut raw = [0u8; 32];
-        raw[0..4].copy_from_slice(&i.to_le_bytes());
-        BlockHash::from_byte_array(raw)
-    };
-    let mut st = IbdReorgState::new();
-    let full: Vec<BlockHash> = (0..IbdReorgState::DEFER_CAP as u32).map(hash).collect();
-    st.defer(&full);
-    let selected = full[0];
-    let late = hash(IbdReorgState::DEFER_CAP as u32);
-    st.defer(&[selected, late]);
-    assert_eq!(st.deferred.len(), IbdReorgState::DEFER_CAP);
-    assert!(
-        st.deferred.contains(&selected),
-        "the re-deferred fork stays"
-    );
-    assert!(st.deferred.contains(&late));
-    assert!(
-        !st.deferred.contains(&full[1]),
-        "the oldest untouched hash goes"
-    );
-}
-
-/// An unplanted walk tip as far above the confirmed tip as the widest walk
-/// is not walked: that walk ends before any connected header. One height
-/// lower it is. The recorded height alone decides, so a short fork stands in
-/// for a far one.
-#[test]
-fn a_walk_tip_out_of_walk_reach_is_not_a_candidate() {
+fn connecting_search_candidates_matrix() {
+    // 1. Linear tip+1 + far headers (h=3..=20) yields no candidates and no rewind.
     let (_dir, hub) = tmp_hub();
-    let fork = fork_three_under_a_two_block_tip(&hub, 1_500_094_100);
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let widest = ancestor_walk_max(rbitcoin_ibd::ibd::header_walk::UNPROVEN_LEAD_BLOCKS);
-    st.header_walk.tip.hash = Some(fork[2]);
-    st.header_walk.tip.height = 2 + widest as u32;
-    let shared = Mutex::new(st);
-    assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
-    assert_eq!(hub.tip_height(), Some(2));
-    shared
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .header_walk
-        .tip
-        .height -= 1;
-    assert!(consider_disconnected_heavier(&shared, &hub).unwrap());
-    assert_eq!(hub.tip_height(), Some(0), "rewound to the fork");
-}
-
-#[test]
-fn connecting_search_skips_linear_tip_plus_one() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let mut prev = gen;
-    let mut time = 1_500_090_100u32;
-    let b1 = mine(prev, time, 1);
-    hub.accept_block(b1.clone()).unwrap();
-    prev = b1.block_hash();
-    time += 100;
-    let b2 = mine(prev, time, 2);
-    hub.accept_block(b2.clone()).unwrap();
-    prev = b2.block_hash();
-    time += 100;
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let mut last = prev;
-    for h in 3..=20u32 {
-        let b = mine(prev, time, h);
-        hub.ensure_header(&b.header).unwrap();
-        prev = b.block_hash();
-        last = prev;
-        time += 100;
-        st.record_height(prev, h);
+    let t = 1_500_090_100;
+    let chain = confirmed_chain(&hub, 2, t);
+    let linear = side_headers(&hub, &chain, 2, 18, t + 200);
+    let mut st = work_state(&hub);
+    for (idx, hash) in linear.iter().enumerate() {
+        st.record_height(*hash, (idx + 3) as u32);
     }
     st.max_ordered_height = 20;
-    assert!(
-        connecting_search_candidates(&st, &hub).unwrap().is_empty(),
-        "linear tip+1 must not be a connecting-search candidate (avoids a long max_ordered walk)"
-    );
+    assert!(connecting_search_candidates(&st, &hub).unwrap().is_empty());
     let shared = Mutex::new(st);
-    let rewound = consider_disconnected_heavier(&shared, &hub).unwrap();
-    let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
-    assert!(
-        !rewound,
-        "linear tip+1 + far headers must not register; last={last} need={:?}",
-        st.reorg.need_getdata()
-    );
-    assert!(st.reorg.need_getdata().is_empty());
-}
+    assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
+    assert!(shared
+        .into_inner()
+        .unwrap_or_else(|err| err.into_inner())
+        .reorg
+        .need_getdata()
+        .is_empty());
 
-#[test]
-fn connecting_search_uses_recorded_prev_not_the_header_store() {
+    // 2. Recorded prev != tip is a competing child even when the hash is not stored.
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut st = work_state(&hub);
     let child = BlockHash::from_byte_array([0xab; 32]);
     st.record_height(child, 1);
     st.note_path_prev(child, BlockHash::from_byte_array([0xcd; 32]));
-    assert!(
-        hub.query
-            .get_header_by_hash(&child.to_byte_array())
-            .unwrap()
-            .is_none(),
-        "this hash was never stored"
-    );
+    assert!(hub
+        .query
+        .get_header_by_hash(&child.to_byte_array())
+        .unwrap()
+        .is_none());
     assert_eq!(
         connecting_search_candidates(&st, &hub).unwrap(),
-        vec![child],
-        "a recorded parent that is not the tip is a competing child"
+        vec![child]
     );
-}
 
-#[test]
-fn connecting_search_candidates_is_tip_plus_one_when_competing() {
+    // 3. Competing tip+1 is the only candidate; own-child tip+1 + heavier far header is skipped.
     let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let l1 = mine(gen, 1_500_091_100, 1);
-    hub.accept_block(l1.clone()).unwrap();
-    let l2 = mine(l1.block_hash(), 1_500_091_200, 2);
-    hub.accept_block(l2.clone()).unwrap();
-    let w1 = distinct_sib(mine(gen, 1_500_091_101, 1), l1.block_hash());
-    hub.ensure_header(&w1.header).unwrap();
-    let w2 = mine(w1.block_hash(), 1_500_091_201, 2);
-    hub.ensure_header(&w2.header).unwrap();
-    let w3 = mine(w2.block_hash(), 1_500_091_301, 3);
-    hub.ensure_header(&w3.header).unwrap();
-    let w4 = mine(w3.block_hash(), 1_500_091_401, 4);
-    hub.ensure_header(&w4.header).unwrap();
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.record_height(w3.block_hash(), 3);
-    st.note_path_prev(w3.block_hash(), w2.block_hash());
-    st.record_height(w4.block_hash(), 4);
-    st.max_ordered_height = 4;
-    assert_eq!(
-        connecting_search_candidates(&st, &hub).unwrap(),
-        vec![w3.block_hash()],
-        "competing tip+1 is the only candidate; far header is the same fork"
-    );
-}
-
-#[test]
-fn connecting_search_skips_when_tip_plus_one_is_own_child() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let l1 = mine(gen, 1_500_092_100, 1);
-    hub.accept_block(l1.clone()).unwrap();
-    let l2 = mine(l1.block_hash(), 1_500_092_200, 2);
-    hub.accept_block(l2.clone()).unwrap();
-    let l3 = mine(l2.block_hash(), 1_500_092_300, 3);
+    let t = 1_500_091_100;
+    let chain = confirmed_chain(&hub, 2, t);
+    let fork = side_headers(&hub, &chain, 0, 4, t + 1);
+    let l3 = mine(chain[2], t + 200, 3);
     hub.ensure_header(&l3.header).unwrap();
-    let w1 = distinct_sib(mine(gen, 1_500_092_101, 1), l1.block_hash());
-    hub.ensure_header(&w1.header).unwrap();
-    let w2 = mine(w1.block_hash(), 1_500_092_201, 2);
-    hub.ensure_header(&w2.header).unwrap();
-    let w3 = mine(w2.block_hash(), 1_500_092_301, 3);
-    hub.ensure_header(&w3.header).unwrap();
-    let w4 = mine(w3.block_hash(), 1_500_092_401, 4);
-    hub.ensure_header(&w4.header).unwrap();
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.record_height(l3.block_hash(), 3);
-    st.record_height(w4.block_hash(), 4);
-    st.max_ordered_height = 4;
-    assert!(
-        connecting_search_candidates(&st, &hub).unwrap().is_empty(),
-        "own-child tip+1 is linear; heavier far header is not a consider candidate"
-    );
-    let shared = Mutex::new(st);
-    assert!(
-        !consider_disconnected_heavier(&shared, &hub).unwrap(),
-        "accepted miss: heavier fork only at max_ordered while tip+1 is our child"
-    );
-}
 
-#[test]
-fn explore_need_and_tips_stay_capped() {
-    let mut st = IbdReorgState::new();
-    let mut last = BlockHash::from_byte_array([1u8; 32]);
-    for i in 0..80u32 {
-        let mut raw = [0u8; 32];
-        raw[0..4].copy_from_slice(&i.to_le_bytes());
-        last = BlockHash::from_byte_array(raw);
-        st.register_explore([last], Some(last));
-    }
-    assert!(
-        st.explore_need_hashes().len() <= 64,
-        "explore_need grew to {}",
-        st.explore_need_hashes().len()
+    let mut st = work_state(&hub);
+    st.record_height(fork[2], 3);
+    st.note_path_prev(fork[2], fork[1]);
+    st.record_height(fork[3], 4);
+    st.max_ordered_height = 4;
+    assert_eq!(
+        connecting_search_candidates(&st, &hub).unwrap(),
+        vec![fork[2]]
     );
-    assert!(
-        st.explore_tips().len() <= 64,
-        "explore_tips grew to {}",
-        st.explore_tips().len()
-    );
-    assert!(st.explore_need_hashes().contains(&last));
-    assert!(st.explore_tips().contains(&last));
+
+    let mut st = work_state(&hub);
+    st.record_height(l3.block_hash(), 3);
+    st.record_height(fork[3], 4);
+    st.max_ordered_height = 4;
+    assert!(connecting_search_candidates(&st, &hub).unwrap().is_empty());
+    let shared = Mutex::new(st);
+    assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
 }
 
 fn pin_hash(n: u8) -> BlockHash {
@@ -1709,28 +1232,68 @@ fn pin_hash(n: u8) -> BlockHash {
     BlockHash::from_byte_array(raw)
 }
 
-/// Equal tip and LCA is a plant. `>` to `>=` marks it rewound.
+/// Rewind depth/plant bounds, competing-tip selection, extension, and queue gating.
 #[test]
-fn reorg_pin_a_plant_at_the_tip_is_not_a_rewind() {
-    let (dir, hub) = tmp_hub();
+fn reorg_bounds_competing_tips_and_extension_neighborhood() {
+    // Off-lock rewind gate is a single static mutex.
+    assert!(std::ptr::eq(rewind_exclusion(), rewind_exclusion()));
+
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let gen = hub.tip_hash().unwrap();
-    let side = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
-    hub.ensure_header(&side.header).unwrap();
-    let prep = prepare_now(&hub, &[side.block_hash()], 1)
+    let fresh = || rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), Some(gen), Some(0));
+
+    // Equal tip and LCA is a plant (not rewound); valid child extends, invalid does not.
+    let child = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
+    let child_hash = child.block_hash();
+    hub.ensure_header(&child.header).unwrap();
+    let prep = prepare_now(&hub, &[child_hash], 1)
         .unwrap()
         .expect("a child of the tip is a plant");
     assert!(!prep.rewound);
     assert_eq!(hub.tip_height(), Some(0));
-    let _ = dir;
-}
 
-/// Depth equal to the cap still disconnects. `>` to `>=` refuses it.
-#[test]
-fn reorg_pin_a_rewind_at_the_depth_cap_still_disconnects() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
+    let mut by_h = std::collections::HashMap::new();
+    by_h.insert(1u32, vec![child_hash]);
+    let mut st = fresh();
+    assert_eq!(
+        extend_valid_header_tip(&st, &hub, &by_h, gen, 0),
+        child_hash
+    );
+    st.reorg.invalid.mark(child_hash.to_byte_array());
+    assert_eq!(extend_valid_header_tip(&st, &hub, &by_h, gen, 0), gen);
+
+    // Competing valid tips: invalid rows skipped, active tip skipped, sibling kept,
+    // and only heights with >1 hash start forks above the tip.
+    let mut st = fresh();
+    let bad = pin_hash(0xab);
+    st.hash_height.insert(bad, 0);
+    st.reorg.invalid.mark(bad.to_byte_array());
+    assert!(competing_valid_header_tips(&st, &hub).is_empty());
+
+    let sib = pin_hash(0x11);
+    st.hash_height.insert(sib, 0);
+    assert_eq!(competing_valid_header_tips(&st, &hub), vec![sib]);
+
+    let (a, b, c) = (pin_hash(1), pin_hash(2), pin_hash(3));
+    st.hash_height.remove(&sib);
+    st.hash_height.insert(a, 2);
+    st.hash_height.insert(b, 2);
+    st.hash_height.insert(c, 5);
+    let tips = competing_valid_header_tips(&st, &hub);
+    assert!(
+        tips.contains(&a) && tips.contains(&b) && !tips.contains(&c),
+        "{tips:?}"
+    );
+
+    // A non-empty download queue hides the walk tip from heavier-fork checks.
+    let mut st = fresh();
+    st.ordered.push_back(pin_hash(4));
+    st.header_walk.tip.hash = Some(pin_hash(7));
+    st.header_walk.tip.height = 5;
+    assert!(heavier_fork_candidates(&mut st, &hub).unwrap().0.is_empty());
+
+    // Depth equal to the cap still disconnects.
     hub.confirm_empty_regtest(1).unwrap();
     let tip = hub.tip_hash().unwrap();
     let side = distinct_sib(
@@ -1743,137 +1306,14 @@ fn reorg_pin_a_rewind_at_the_depth_cap_still_disconnects() {
         .expect("depth equal to the cap still rewinds");
     assert!(prep.rewound);
     assert_eq!(hub.tip_height(), Some(0));
-    let _ = dir;
 }
 
-/// The off-lock rewind takes one mutex. A leaked mutex each call would not.
+/// A rewind path crossing an unservable header is refused before disconnect,
+/// and a path hash refused after snapshot (unservable or invalid) is not
+/// committed: the store stays at the LCA and the candidate is deferred.
 #[test]
-fn reorg_pin_the_off_lock_rewind_gate_is_one_mutex() {
-    let first = rewind_exclusion();
-    let second = rewind_exclusion();
-    assert!(std::ptr::eq(first, second));
-}
-
-/// Invalid, not rejected. `||` to `&&` keeps the row as a competing tip.
-#[test]
-fn reorg_pin_an_invalid_row_is_not_a_competing_tip() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let tip = hub.tip_hash().unwrap();
-    let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), Some(tip), Some(0));
-    let bad = pin_hash(0xab);
-    st.hash_height.insert(bad, 0);
-    st.reorg.invalid.mark(bad.to_byte_array());
-    let tips = competing_valid_header_tips(&st, &hub);
-    assert!(tips.is_empty(), "{tips:?}");
-    let _ = dir;
-}
-
-/// The active tip is not a start. `==` to `!=` keeps the tip and drops the sibling.
-/// Delete `!` on the duplicate check pushes nothing.
-#[test]
-fn reorg_pin_the_active_tip_is_not_a_competing_start() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let tip = hub.tip_hash().unwrap();
-    let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), Some(tip), Some(0));
-    let sib = pin_hash(0x11);
-    st.hash_height.insert(sib, 0);
-    st.reorg.invalid.mark(pin_hash(0xee).to_byte_array());
-    let tips = competing_valid_header_tips(&st, &hub);
-    assert_eq!(tips, vec![sib]);
-    let _ = dir;
-}
-
-/// One hash at a height is not a fork. Two are. `>` to `>=`, `==`, or `<`
-/// changes that, and delete `!` on the tip list pushes nothing.
-#[test]
-fn reorg_pin_only_a_real_fork_is_a_competing_start() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let tip = hub.tip_hash().unwrap();
-    let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), Some(tip), Some(0));
-    let a = pin_hash(1);
-    let b = pin_hash(2);
-    let c = pin_hash(3);
-    st.hash_height.insert(a, 2);
-    st.hash_height.insert(b, 2);
-    st.hash_height.insert(c, 5);
-    st.reorg.invalid.mark(pin_hash(9).to_byte_array());
-    let tips = competing_valid_header_tips(&st, &hub);
-    assert!(tips.contains(&a) && tips.contains(&b), "{tips:?}");
-    assert!(!tips.contains(&c), "{tips:?}");
-    let _ = dir;
-}
-
-/// An invalid child is not the extension. `||` to `&&` follows it.
-#[test]
-fn reorg_pin_an_invalid_child_does_not_extend_the_tip() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let child = mine(gen, hub.tip_header().unwrap().time.saturating_add(1), 1);
-    hub.ensure_header(&child.header).unwrap();
-    let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), Some(gen), Some(0));
-    st.reorg.invalid.mark(child.block_hash().to_byte_array());
-    let mut by_h = std::collections::HashMap::new();
-    by_h.insert(1u32, vec![child.block_hash()]);
-    let got = extend_valid_header_tip(&st, &hub, &by_h, gen, 0);
-    assert_eq!(got, gen);
-    let _ = dir;
-}
-
-/// A non-empty download queue hides the walk tip. `||` to `&&` requires both
-/// a queue and a tip+1 slot.
-#[test]
-fn reorg_pin_a_planted_queue_hides_the_walk_tip() {
-    let (dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.ordered.push_back(pin_hash(4));
-    st.header_walk.tip.hash = Some(pin_hash(7));
-    st.header_walk.tip.height = 5;
-    let (cands, _) = heavier_fork_candidates(&mut st, &hub).unwrap();
-    assert!(cands.is_empty(), "{cands:?}");
-    let _ = dir;
-}
-
-/// A rewind path that crosses an abandoned (unservable) header is refused, like
-/// one that crosses an invalid header: IBD will not request the abandoned
-/// header's body, so a rewind onto it could never be completed.
-#[test]
-fn rewind_refuses_a_path_through_an_unservable_header() {
-    let (_dir, hub) = tmp_hub();
-    let t = 1_500_099_940;
-    let chain = confirmed_chain(&hub, 2, t);
-    let fork = side_headers(&hub, &chain, 0, 5, t + 1);
-    let mut st =
-        rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.reorg
-        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
-    st.unservable.insert(fork[2]);
-
-    assert!(
-        !maybe_rewind_to_best_work(&mut st, &hub).unwrap(),
-        "a path through an unservable header is not a rewind candidate"
-    );
-    assert_eq!(
-        hub.tip_height(),
-        Some(2),
-        "the confirmed tip is not disconnected for an unservable path"
-    );
-}
-
-/// A path hash refused after the snapshot is not committed, for both refusal
-/// arms: one abandoned as unservable, and one marked invalid. The prepare has
-/// already disconnected, so the existing invalid-arm recovery applies: the
-/// candidate is deferred and the store stays at the LCA, and the next
-/// coordinator turn reseeds and plants from there.
-#[test]
-fn a_refused_commit_leaves_the_store_at_the_lca_and_defers() {
+fn refused_unservable_and_invalid_paths_do_not_commit() {
     use rbitcoin_ibd::ibd::reorg::apply_off_lock_rewind;
-    use std::sync::Mutex;
 
     #[derive(Clone, Copy, Debug)]
     enum Refused {
@@ -1881,16 +1321,25 @@ fn a_refused_commit_leaves_the_store_at_the_lca_and_defers() {
         Invalid,
     }
 
+    // Pre-disconnect selection refuses a path through an unservable header.
+    let (_dir, hub) = tmp_hub();
+    let t = 1_500_099_940;
+    let chain = confirmed_chain(&hub, 2, t);
+    let fork = side_headers(&hub, &chain, 0, 5, t + 1);
+    let mut st = work_state(&hub);
+    st.reorg
+        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
+    st.unservable.insert(fork[2]);
+    assert!(!maybe_rewind_to_best_work(&mut st, &hub).unwrap());
+    assert_eq!(hub.tip_height(), Some(2));
+
+    // Post-snapshot refusal (both arms) leaves the store at the LCA and defers.
     for kind in [Refused::Unservable, Refused::Invalid] {
         let (_dir, hub) = tmp_hub();
         let t = 1_500_099_945;
         let chain = confirmed_chain(&hub, 2, t);
         let fork = side_headers(&hub, &chain, 0, 5, t + 1);
-        let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(
-            Vec::new(),
-            hub.tip_hash(),
-            hub.tip_height(),
-        );
+        let mut st = work_state(&hub);
         st.reorg
             .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
         match kind {
@@ -1902,7 +1351,6 @@ fn a_refused_commit_leaves_the_store_at_the_lca_and_defers() {
             }
         }
         let shared = Mutex::new(st);
-        // Snapshot taken before `fork[2]` was refused.
         let none = std::collections::HashSet::new();
 
         assert!(
@@ -1911,15 +1359,8 @@ fn a_refused_commit_leaves_the_store_at_the_lca_and_defers() {
         );
 
         let st = shared.lock().unwrap_or_else(|err| err.into_inner());
-        assert_eq!(
-            hub.tip_height(),
-            Some(0),
-            "{kind:?}: the prepare had already disconnected to the LCA"
-        );
-        assert!(
-            st.height_to_hash.get(&1).is_none(),
-            "{kind:?}: the refused path is not committed"
-        );
+        assert_eq!(hub.tip_height(), Some(0), "{kind:?}");
+        assert!(st.height_to_hash.get(&1).is_none(), "{kind:?}");
         assert_eq!(st.reorg.deferred, vec![fork[4]], "{kind:?}");
     }
 }

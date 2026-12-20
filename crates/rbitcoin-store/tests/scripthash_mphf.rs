@@ -212,6 +212,35 @@ fn sh_mphf_rewrite_val_oob_does_not_tear() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A short `.val` fails the one-image read. `len <= VAL_REWRITE_FULL_MAX`
+/// replaced with `>` takes 1 MiB windows and rewrites the one present slot.
+#[test]
+fn rewrite_short_val_fails_the_full_image_read() {
+    let dir = tmp("sh-mphf");
+    let base = dir.join("00");
+    let k1 = key(1);
+    let k2 = key(2);
+    let h = MphfHead::write_pack8(&base, &[(k1, 0), (k2, 0)]).unwrap();
+    let s1 = h.slot_for_key16(&k1).unwrap();
+    let val = val_path(&base);
+    assert_eq!(std::fs::metadata(&val).unwrap().len(), 16);
+    OpenOptions::new()
+        .write(true)
+        .open(&val)
+        .unwrap()
+        .set_len(8)
+        .unwrap();
+    let err = h.rewrite_val_slots(&[(s1, 1)]).unwrap_err();
+    match err {
+        StoreError::Io { source, .. } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert!(source.to_string().contains("pread short"), "{source}");
+        }
+        other => panic!("short val image must fail the full read, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn val_window_spans_split_on_gap() {
     let words = [(0u32, 1u64), (1, 2), (10, 3), (10, 4), (11, 5)];

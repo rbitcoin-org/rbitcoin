@@ -186,7 +186,7 @@ fn onion_only_does_not_socks_clearnet() {
         }
         other => panic!("expected onion-only socks dialer, got {other:?}"),
     }
-    match onion_only.listen.isolated_dialer() {
+    match onion_only.listen.isolated_proxies().dialer {
         rbitcoin_net::Dialer::Socks {
             proxy,
             onion,

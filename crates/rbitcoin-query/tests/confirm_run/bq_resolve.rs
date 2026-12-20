@@ -130,6 +130,35 @@ fn resolve_and_take(q: &Query, params: &ChainParams, heights: &[u32]) -> BqResol
     wave.stats
 }
 
+/// Genesis connected, then `n` blocks each spending genesis coinbase on the
+/// body queue. Returns `(genesis, blocks)`.
+fn queue_genesis_spends(q: &Query, params: &ChainParams, n: u32) -> (Block, Vec<Block>) {
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(q, params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let g_cb = genesis.txdata[0].compute_txid();
+    let mut prev = genesis.block_hash();
+    let mut time = genesis.header.time;
+    let mut blocks = Vec::with_capacity(n as usize);
+    for h in 1..=n {
+        time += 600;
+        let b = super::mine(
+            prev,
+            time,
+            h,
+            vec![spend_op_true(
+                g_cb,
+                0,
+                Amount::from_sat(50_0000_0000 - u64::from(h) * 1_0000_0000),
+            )],
+        );
+        prev = b.block_hash();
+        q.block_queue_enqueue(h, prev.to_byte_array(), u64::from(h), &serialize(&b))
+            .unwrap();
+        blocks.push(b);
+    }
+    (genesis, blocks)
+}
+
 fn spend_op_true(prev: Txid, vout: u32, value: Amount) -> Transaction {
     Transaction {
         version: TxVersion::ONE,
@@ -148,16 +177,17 @@ fn spend_op_true(prev: Txid, vout: u32, value: Amount) -> Transaction {
 }
 
 #[test]
-fn wire_input_count_matches_serialized_block() {
+fn wire_input_count_and_push_resolve_keys_contracts() {
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let n: u32 = genesis
-        .txdata
-        .iter()
-        .map(|tx| tx.input.len() as u32)
-        .fold(0u32, u32::saturating_add);
+    let count_inputs = |b: &Block| -> u32 {
+        b.txdata
+            .iter()
+            .map(|tx| tx.input.len() as u32)
+            .fold(0u32, u32::saturating_add)
+    };
     assert_eq!(
         rbitcoin_store::block_wire_input_count(&serialize(&genesis)),
-        Some(n)
+        Some(count_inputs(&genesis))
     );
     let g_cb = genesis.txdata[0].compute_txid();
     let b1 = super::mine(
@@ -166,20 +196,13 @@ fn wire_input_count_matches_serialized_block() {
         1,
         vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
     );
-    let n1: u32 = b1
-        .txdata
-        .iter()
-        .map(|tx| tx.input.len() as u32)
-        .fold(0u32, u32::saturating_add);
+    let n1 = count_inputs(&b1);
     assert_eq!(
         rbitcoin_store::block_wire_input_count(&serialize(&b1)),
         Some(n1)
     );
     assert!(n1 >= 2, "coinbase + spend");
-}
 
-#[test]
-fn push_resolve_keys_dedups_same_prev_txid() {
     let params = ChainParams::regtest();
     let prev = Txid::from_byte_array([0x11u8; 32]);
     let spend = Transaction {
@@ -234,6 +257,7 @@ fn push_resolve_keys_dedups_same_prev_txid() {
         vec![prev.to_byte_array()],
         "one key per parent txid"
     );
+
     let mut skip_same = UndrainedCreates::default();
     skip_same.note_block(height, std::iter::once(prev.to_byte_array()));
     let mut keys2 = WaveKeys::default();
@@ -247,7 +271,6 @@ fn push_resolve_keys_dedups_same_prev_txid() {
         vec![prev.to_byte_array(), prev.to_byte_array()],
         "each skipped input is kept, to go back into the need if its create drains"
     );
-    let empty = UndrainedCreates::default();
     assert_eq!(
         keys2.readmit(&skip_same),
         2,
@@ -255,44 +278,30 @@ fn push_resolve_keys_dedups_same_prev_txid() {
     );
     assert!(keys2.need.is_empty() && keys2.skipped.is_empty());
     keys2.skipped.push(prev.to_byte_array());
-    assert_eq!(keys2.readmit(&empty), 0);
-    assert!(
-        keys2.need.contains(&prev.to_byte_array()),
-        "a prev the set no longer holds is TipOnly need again"
-    );
-    assert_eq!(
-        skipped,
-        vec![prev.to_byte_array()],
-        "spend_keys must still carry same-wave prevs for in-flight stamp"
-    );
+    assert_eq!(keys2.readmit(&UndrainedCreates::default()), 0);
+    assert!(keys2.need.contains(&prev.to_byte_array()));
+    assert_eq!(skipped, vec![prev.to_byte_array()]);
 
     // Regtest BIP34 starts at height 1. Height 0 still records the create txid.
-    let pre = Block {
-        header: block.header,
-        txdata: block.txdata.clone(),
-    };
-    let pre_pres: Vec<TxPrecompute> = pre.txdata.iter().map(TxPrecompute::from_tx).collect();
-    let cb = pre_pres[0].txid;
+    let cb = pres[0].txid;
     let mut pre_keys = WaveKeys::default();
-    push_resolve_keys(&params, 0, &pre, &pre_pres, &skip, &mut pre_keys, 1);
-    assert!(
-        pre_keys.need.contains(&cb),
-        "before BIP34 the create txid is a resolve key"
-    );
+    push_resolve_keys(&params, 0, &block, &pres, &skip, &mut pre_keys, 1);
+    assert!(pre_keys.need.contains(&cb));
     let mut skip_cb = UndrainedCreates::default();
     skip_cb.note_block(0, std::iter::once(cb));
     let mut hidden = WaveKeys::default();
-    push_resolve_keys(&params, 0, &pre, &pre_pres, &skip_cb, &mut hidden, 1);
-    assert!(
-        !hidden.need.contains(&cb),
-        "a skipped create txid is not a TipOnly key"
-    );
+    push_resolve_keys(&params, 0, &block, &pres, &skip_cb, &mut hidden, 1);
+    assert!(!hidden.need.contains(&cb));
 }
 
+/// Same-wave creates and earlier undrained-wave creates skip TipOnly until
+/// drain+fence passes the creating block.
 #[test]
-fn same_wave_create_is_not_tiponly_need() {
-    let (_path, q) = tmp_query();
+fn same_and_earlier_wave_creates_skip_tiponly_until_snapshot() {
     let params = ChainParams::regtest();
+
+    // 1. Same-wave h=1 create is not TipOnly need; archived genesis still is.
+    let (_path, q) = tmp_query();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let g_cb = genesis.txdata[0].compute_txid();
@@ -314,118 +323,77 @@ fn same_wave_create_is_not_tiponly_need() {
     q.block_queue_enqueue(2, b2.block_hash().to_byte_array(), 2, &serialize(&b2))
         .unwrap();
     let wave = resolve_wave(&q, &params, Milestone::NONE, &[1, 2]);
-    assert_eq!(wave.items.len(), 2);
-    assert_eq!(
-        wave.stats.keys, 1,
-        "same-wave h=1 create must not be TipOnly need; archived genesis still is"
-    );
-    assert!(
-        wave.stats.hits >= 1,
-        "archived genesis parent must still TipOnly-hit"
-    );
+    assert_eq!((wave.items.len(), wave.stats.keys), (2, 1));
+    assert!(wave.stats.hits >= 1);
     let h1 = h1_create.to_byte_array();
-    assert!(
-        wave.parent_ids.get(&h1).is_none(),
-        "same-wave create is not a TipOnly skeleton id"
-    );
-    assert!(
-        wave.items[1].2.spend_keys.contains(&h1),
-        "h=2 spend_keys must name the same-wave parent so load stamp can in-flight bind"
-    );
-}
+    assert!(wave.parent_ids.get(&h1).is_none());
+    assert!(wave.items[1].2.spend_keys.contains(&h1));
 
-/// Block 1 went to load in an earlier wave and is not connected. Load holds
-/// its creates in-flight, so the wave for block 2 does not read them from
-/// `tx.head`.
-#[test]
-fn earlier_wave_create_above_the_snapshot_is_not_tiponly_need() {
+    // 2. Earlier wave above drain+fence skips TipOnly; once connected, block 2 reads it again.
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let (_b1, parent) = queue_parent_and_child(&q, &params);
-    let mut undrained = UndrainedCreates::default();
-
-    let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
-    take_emitted(&q, &first);
-
-    let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
-    assert_eq!(second.items.len(), 1);
-    assert_eq!(
-        second.stats.keys, 0,
-        "block 1 is above the drain+fence snapshot: its create is load's in-flight bind"
-    );
-    assert_eq!(second.stats.undrained_skip, 1);
-    assert!(second.parent_ids.get(&parent).is_none());
-    assert!(
-        second.items[0].2.spend_keys.contains(&parent),
-        "spend_keys still name the parent so load can bind it in-flight"
-    );
-}
-
-/// Once the drain and the fence have passed block 1, load may have dropped
-/// its pack: the wave reads the parent from `tx.head` again.
-#[test]
-fn create_the_snapshot_has_passed_is_tiponly_need_again() {
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
     let (b1, parent) = queue_parent_and_child(&q, &params);
     let mut undrained = UndrainedCreates::default();
-
     let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
     take_emitted(&q, &first);
+
+    let above = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(
+        (
+            above.items.len(),
+            above.stats.keys,
+            above.stats.undrained_skip
+        ),
+        (1, 0, 1)
+    );
+    assert!(above.parent_ids.get(&parent).is_none());
+    assert!(above.items[0].2.spend_keys.contains(&parent));
+
     accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
     assert_eq!(q.drain_and_fence_hi(), Some(1));
-
-    let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
-    assert_eq!(second.stats.keys, 1);
-    assert_eq!(second.stats.hits, 1);
-    assert_eq!(second.stats.undrained_skip, 0);
-    assert!(second.parent_ids.get(&parent).is_some());
+    let passed = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(
+        (
+            passed.stats.keys,
+            passed.stats.hits,
+            passed.stats.undrained_skip
+        ),
+        (1, 1, 0)
+    );
+    assert!(passed.parent_ids.get(&parent).is_some());
 }
 
-/// A re-arm makes load drop every in-flight pack, so the next wave reads
-/// every parent again.
+/// Re-arming forces the next wave to read every parent from `tx.head`; re-walking
+/// unsent heights still treats their creates as the wave's own.
 #[test]
-fn rearm_makes_the_next_wave_read_every_parent() {
-    let (_path, q) = tmp_query();
+fn rearm_and_unsent_wave_rewalk_contracts() {
     let params = ChainParams::regtest();
+
+    // 1. Re-arm makes load drop in-flight packs so the next wave reads every parent.
+    let (_path, q) = tmp_query();
     let (_b1, parent) = queue_parent_and_child(&q, &params);
     let mut undrained = UndrainedCreates::default();
-
     let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
     take_emitted(&q, &first);
     q.set_lookup_taken_hi(Some(1));
-
     let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
-    assert_eq!(
-        second.stats.keys, 1,
-        "the parent is TipOnly need after a re-arm"
-    );
-    assert_eq!(second.stats.hits, 0, "block 1 is not connected");
+    assert_eq!((second.stats.keys, second.stats.hits), (1, 0));
     assert!(second.parent_ids.get(&parent).is_none());
-}
 
-/// Rows a wave decoded but did not send are selected again, and their
-/// creates are still this wave's own.
-#[test]
-fn unsent_heights_walked_again_are_still_the_waves_own_creates() {
+    // 2. Unsent heights walked again still keep their creates as this wave's own.
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
     let (_b1, _parent) = queue_parent_and_child(&q, &params);
     let mut undrained = UndrainedCreates::default();
-
     let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1, 2], &mut undrained);
     assert_eq!(first.items.len(), 2);
     let again = resolve_wave_with(&q, &params, Milestone::NONE, &[1, 2], &mut undrained);
-    assert_eq!(again.items.len(), 2);
-    assert_eq!(again.stats.keys, 0, "the parent is this wave's own create");
+    assert_eq!((again.items.len(), again.stats.keys), (2, 0));
 }
 
-/// The table never grows. A create that finds its bucket full overwrites
-/// the lowest height there, so the newest creates are always held and the
-/// oldest give way, and their spends are read from `tx.head` as before.
-/// Twice the table's slots go in here with nothing drained.
+/// Fixed-bucket eviction keeps newest blocks, `drop_through` retires reached
+/// heights monotonically, and `advance_floor` is monotone per re-arm generation.
 #[test]
-fn a_full_table_overwrites_the_oldest_create() {
+fn undrained_creates_table_eviction_drop_and_floor() {
+    // 1. Twice the table's slots: newest 20 blocks stay held, oldest gives way.
     let per_block = 1_000u32;
     let blocks = 2 * UNDRAINED_SLOTS as u32 / per_block;
     let mut undrained = UndrainedCreates::default();
@@ -434,11 +402,14 @@ fn a_full_table_overwrites_the_oldest_create() {
         undrained.note_block(height, (lo..lo + per_block).map(numbered_txid));
     }
     let newest = (blocks - 20) * per_block..blocks * per_block;
-    let held_newest = newest
-        .clone()
-        .filter(|&i| undrained.holds(&numbered_txid(i)))
-        .count();
-    assert_eq!(held_newest, newest.len(), "the newest 20 blocks are held");
+    assert_eq!(
+        newest
+            .clone()
+            .filter(|&i| undrained.holds(&numbered_txid(i)))
+            .count(),
+        newest.len(),
+        "the newest 20 blocks are held"
+    );
     let held_oldest = (0..per_block)
         .filter(|&i| undrained.holds(&numbered_txid(i)))
         .count();
@@ -446,25 +417,107 @@ fn a_full_table_overwrites_the_oldest_create() {
         held_oldest < per_block as usize / 10,
         "the oldest block gave way, {held_oldest} of its creates held"
     );
-}
 
-/// A height the snapshot has reached is dead at once, while the map that
-/// holds it lives on for its higher heights.
-#[test]
-fn a_height_the_snapshot_has_reached_is_not_held() {
+    // 2. drop_through retires reached heights without resurrecting on a lower snapshot.
     let mut undrained = UndrainedCreates::default();
     undrained.note_block(10, std::iter::once(numbered_txid(10)));
     undrained.note_block(11, std::iter::once(numbered_txid(11)));
-
     undrained.drop_through(Some(10));
     assert!(!undrained.holds(&numbered_txid(10)));
     assert!(undrained.holds(&numbered_txid(11)));
-
     undrained.drop_through(Some(9));
-    assert!(
-        !undrained.holds(&numbered_txid(10)),
-        "a lower snapshot brings nothing back"
+    assert!(!undrained.holds(&numbered_txid(10)));
+
+    // 3. advance_floor is monotone within a generation and resets on rearm.
+    let mut undrained = UndrainedCreates::default();
+    undrained.rearm(1);
+    assert_eq!(undrained.advance_floor(Some(100)), Some(100));
+    assert_eq!(undrained.advance_floor(Some(60)), Some(100));
+    assert_eq!(undrained.advance_floor(None), Some(100));
+    assert_eq!(undrained.advance_floor(Some(120)), Some(120));
+    undrained.rearm(2);
+    assert_eq!(undrained.advance_floor(Some(60)), Some(60));
+}
+
+/// When load keeps a retained band below drain+fence, lookup keeps those
+/// heights live in `UndrainedCreates` and emits the lowered floor. Dropping
+/// `retain_extra` advances the floor and re-admits them to TipOnly; growing
+/// `retain_extra` again clamps monotonically and does not move the floor back.
+#[test]
+fn retained_band_below_drain_fence_stays_undrained_and_floor_is_monotone() {
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let (b1, parent) = queue_parent_and_child(&q, &params);
+    let mut undrained = UndrainedCreates::default();
+    undrained.set_retain_extra(64);
+
+    let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
+    take_emitted(&q, &first);
+    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
+    assert_eq!(q.drain_and_fence_hi(), Some(1));
+
+    let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(second.drain_fence_hi, Some(1));
+    assert_eq!(second.prune_floor, Some(0));
+    assert_eq!(second.stats.keys, 0, "block 1 is inside the retained band");
+    assert_eq!(second.stats.undrained_skip, 1);
+    assert!(second.parent_ids.get(&parent).is_none());
+
+    undrained.set_retain_extra(0);
+    let third = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(third.drain_fence_hi, Some(1));
+    assert_eq!(third.prune_floor, Some(1));
+    assert_eq!(third.stats.keys, 1);
+    assert_eq!(third.stats.hits, 1);
+    assert_eq!(third.stats.undrained_skip, 0);
+    assert!(third.parent_ids.get(&parent).is_some());
+
+    undrained.set_retain_extra(64);
+    let fourth = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(fourth.drain_fence_hi, Some(1));
+    assert_eq!(
+        fourth.prune_floor,
+        Some(1),
+        "floor must not retreat below a height already handed to load"
     );
+    assert_eq!(fourth.stats.keys, 1);
+    assert_eq!(fourth.stats.undrained_skip, 0);
+}
+
+/// Already-archived heights enter load's in-flight map as creates-only (no
+/// `CreatePin`). Forgetting those heights keeps surrounding heights intact
+/// while ensuring later waves spending them still probe `tx.head` for their
+/// `create.loc` range even inside the retained band.
+#[test]
+fn forget_heights_drops_only_archived_heights_so_retained_spends_probe_head() {
+    let mut set = UndrainedCreates::default();
+    set.note_block(10, std::iter::once(numbered_txid(10)));
+    set.note_block(11, std::iter::once(numbered_txid(11)));
+    set.note_block(12, std::iter::once(numbered_txid(12)));
+    set.forget_heights(&[11]);
+    assert!(set.holds(&numbered_txid(10)));
+    assert!(!set.holds(&numbered_txid(11)));
+    assert!(set.holds(&numbered_txid(12)));
+
+    let (_path, q) = tmp_query();
+    let params = ChainParams::regtest();
+    let (b1, parent) = queue_parent_and_child(&q, &params);
+    let mut undrained = UndrainedCreates::default();
+    undrained.set_retain_extra(64);
+
+    let first = resolve_wave_with(&q, &params, Milestone::NONE, &[1], &mut undrained);
+    undrained.forget_heights(&[1]);
+    take_emitted(&q, &first);
+    accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
+    assert_eq!(q.drain_and_fence_hi(), Some(1));
+
+    let second = resolve_wave_with(&q, &params, Milestone::NONE, &[2], &mut undrained);
+    assert_eq!(second.drain_fence_hi, Some(1));
+    assert_eq!(second.prune_floor, Some(0));
+    assert_eq!(second.stats.keys, 1);
+    assert_eq!(second.stats.hits, 1);
+    assert_eq!(second.stats.undrained_skip, 0);
+    assert!(second.parent_ids.get(&parent).is_some());
 }
 
 /// The skip and the load bind together. Wave 1 decodes block 1 and load
@@ -688,62 +741,42 @@ fn a_forced_tag_collision_reads_the_parent_from_tx_head_and_warns() {
     assert!(stamp().plan.is_none(), "block 2's body is archived");
 }
 
-/// A height decoded again replaces that height and every height above it.
-/// Lookup walks upward from the first unsent height, so the rows above a
-/// re-walked height were queued again and may differ.
+/// Re-decoding a height replaces it and everything above; heap stays fixed at
+/// 8 MiB once allocated; heights past the 24-bit slot width are ignored.
 #[test]
-fn a_height_decoded_again_replaces_it_and_every_height_above() {
+fn undrained_creates_redecode_fixed_heap_and_slot_width() {
+    // 1. Re-decoding height 11 replaces height 11 and evicts height 12.
     let mut undrained = UndrainedCreates::default();
     undrained.note_block(10, std::iter::once(numbered_txid(10)));
     undrained.note_block(11, std::iter::once(numbered_txid(11)));
     undrained.note_block(12, std::iter::once(numbered_txid(12)));
-
     undrained.note_block(11, std::iter::once(numbered_txid(99)));
-    assert!(undrained.holds(&numbered_txid(10)), "height 10 stays");
+    assert!(undrained.holds(&numbered_txid(10)));
     assert!(undrained.holds(&numbered_txid(99)));
-    assert!(
-        !undrained.holds(&numbered_txid(11)),
-        "the old height 11 left"
-    );
-    assert!(
-        !undrained.holds(&numbered_txid(12)),
-        "height 12 was above the height walked again"
-    );
-
+    assert!(!undrained.holds(&numbered_txid(11)));
+    assert!(!undrained.holds(&numbered_txid(12)));
     undrained.drop_through(Some(11));
     assert!(!undrained.holds(&numbered_txid(99)));
-}
 
-/// The set's heap is its table: none until lookup records a block, then
-/// the same 8 MiB however many creates it holds or has dropped.
-#[test]
-fn the_sets_heap_is_its_fixed_table() {
+    // 2. Fixed 8 MiB heap once allocated across drops and rearms.
     assert_eq!(UNDRAINED_TABLE_BYTES, 8 << 20);
     let mut undrained = UndrainedCreates::default();
     assert_eq!(undrained.heap_bytes(), 0);
-
     undrained.note_block(10, (0..1_000).map(numbered_txid));
     assert_eq!(undrained.heap_bytes(), UNDRAINED_TABLE_BYTES);
     undrained.drop_through(Some(10));
     undrained.rearm(7);
     undrained.note_block(11, (0..1_000).map(numbered_txid));
     assert_eq!(undrained.heap_bytes(), UNDRAINED_TABLE_BYTES);
-}
 
-/// A slot keeps a height in 24 bits. A block above that is not recorded, so
-/// spends of its creates are read from `tx.head` as before, and a snapshot
-/// that high passes every height the table holds.
-#[test]
-fn a_height_past_the_slot_width_is_not_recorded() {
+    // 3. 24-bit slot width boundary.
     let widest = (1u32 << 24) - 2;
     let mut undrained = UndrainedCreates::default();
     undrained.note_block(widest, std::iter::once(numbered_txid(1)));
     assert!(undrained.holds(&numbered_txid(1)));
-
     undrained.note_block(widest + 1, std::iter::once(numbered_txid(2)));
     assert!(!undrained.holds(&numbered_txid(2)));
-    assert!(undrained.holds(&numbered_txid(1)), "the lower height stays");
-
+    assert!(undrained.holds(&numbered_txid(1)));
     undrained.drop_through(Some(u32::MAX));
     assert!(!undrained.holds(&numbered_txid(1)));
 }
@@ -822,106 +855,98 @@ fn undrained_set_cost_per_block() {
 }
 
 #[test]
-fn bq_resolve_wave_attaches_tiponly_hits_multi_height() {
-    let (_path, q) = tmp_query();
+fn bq_resolve_wave_tiponly_hits_and_precompute_omits_midstates() {
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = super::mine(
-        genesis.block_hash(),
-        genesis.header.time + 600,
-        1,
-        vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
-    );
-    let b2 = super::mine(
-        b1.block_hash(),
-        b1.header.time + 600,
-        2,
-        vec![spend_op_true(g_cb, 0, Amount::from_sat(48_0000_0000))],
-    );
-    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
-        .unwrap();
-    q.block_queue_enqueue(2, b2.block_hash().to_byte_array(), 2, &serialize(&b2))
-        .unwrap();
 
+    // 1. Multi-height wave meters all phases, populates TipOnly skeleton, omits legacy midstates.
+    let (_path, q) = tmp_query();
+    let (genesis, blocks) = queue_genesis_spends(&q, &params, 2);
+    let g_cb = genesis.txdata[0].compute_txid();
     let wave = resolve_wave(&q, &params, Milestone::NONE, &[1, 2]);
     let st = wave.stats;
-    assert_eq!(st.heights, 2);
-    assert_eq!(wave.items.len(), 2);
-    assert!(st.keys >= 1);
-    assert!(st.hits >= 1);
+    assert_eq!((st.heights, wave.items.len()), (2, 2));
+    assert!(st.keys >= 1 && st.hits >= 1);
     assert!(
         st.decode_ns > 0 && st.precompute_ns > 0 && st.collect_ns > 0 && st.head_ns > 0,
-        "raw-payload wave must meter decode=/precompute=/collect=/head= (decode={} pre={} collect={} head={})",
-        st.decode_ns,
-        st.precompute_ns,
-        st.collect_ns,
-        st.head_ns
+        "raw-payload wave must meter decode/precompute/collect/head: {st:?}"
     );
-    let g = g_cb.to_byte_array();
     let (fk, _body, spent, n_out) = wave
         .parent_ids
-        .get(&g)
+        .get(&g_cb.to_byte_array())
         .expect("genesis coinbase must be a TipOnly skeleton hit");
-    assert!(!fk.is_null());
-    assert!(
-        spent.is_some(),
-        "archived parent must carry spent range on the skeleton"
-    );
+    assert!(!fk.is_null() && spent.is_some());
     assert_eq!(n_out, Some(1), "loc n_out on TipOnly skeleton");
     take_emitted(&q, &wave);
-    assert!(!q.block_queue_has_height(1));
-    assert!(!q.block_queue_has_height(2));
+    assert!(!q.block_queue_has_height(1) && !q.block_queue_has_height(2));
     let spend_pre = &wave.items[0].2.pres[1];
-    assert!(
-        spend_pre.sha_prevouts().is_none(),
-        "a legacy spend stores no bip143 midstates"
+    assert!(spend_pre.sha_prevouts().is_none());
+    assert_eq!(
+        spend_pre.txid,
+        blocks[0].txdata[1].compute_txid().to_byte_array()
     );
-    assert_eq!(spend_pre.txid, b1.txdata[1].compute_txid().to_byte_array());
-}
 
-#[test]
-fn bq_resolve_wave_connect_precompute_omits_midstates() {
+    // 2. Connect precompute under a milestone still omits bip143 midstates.
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = super::mine(
-        genesis.block_hash(),
-        genesis.header.time + 600,
-        1,
-        vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
-    );
-    let expect_txid = TxPrecompute::from_tx(&b1.txdata[1]).txid;
-    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
-        .unwrap();
+    let (_genesis, blocks) = queue_genesis_spends(&q, &params, 1);
+    let expect_txid = TxPrecompute::from_tx(&blocks[0].txdata[1]).txid;
     let wave = resolve_wave(&q, &params, Milestone::height(100), &[1]);
     assert_eq!(wave.items.len(), 1);
     let spend_pre = &wave.items[0].2.pres[1];
     assert_eq!(spend_pre.txid, expect_txid);
-    assert_eq!(spend_pre.sha_prevouts(), None);
-    assert_eq!(spend_pre.sha_sequences(), None);
-    assert_eq!(spend_pre.sha_outputs(), None);
+    assert_eq!(
+        (
+            spend_pre.sha_prevouts(),
+            spend_pre.sha_sequences(),
+            spend_pre.sha_outputs()
+        ),
+        (None, None, None)
+    );
 }
 
 #[test]
-fn resolve_wave_takes_nine_tiny_heights() {
-    let (_path, q) = tmp_query();
+fn resolve_wave_nine_heights_promoted_and_claimed_skips() {
+    use rbitcoin_query::ResolvedWire;
+    use std::sync::Arc;
     let params = ChainParams::regtest();
+
+    // 1. Nine tiny heights outgrow the old 8-height cap and dequeue on take.
+    let (_path, q) = tmp_query();
     let heights = queue_empty_chain(&q, &params, 9);
     let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
-    assert_eq!(
-        wave.stats.heights, 9,
-        "lookup wave must outgrow the old 8-height cap (soft 64000 inputs / hard 1080 blocks)"
-    );
+    assert_eq!(wave.stats.heights, 9);
     take_emitted(&q, &wave);
-    assert!(
-        !q.block_queue_has_height(1),
-        "take after send dequeues the BQ row"
-    );
+    assert!(!q.block_queue_has_height(1));
     assert!(q.block_queue_resolved(1).is_none());
+
+    // 2. Promoted height is still emitted in a wave.
+    let (_path, q) = tmp_query();
+    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
+    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
+        .unwrap();
+    let pres: Arc<[TxPrecompute]> = b1
+        .txdata
+        .iter()
+        .map(TxPrecompute::from_tx)
+        .collect::<Vec<_>>()
+        .into();
+    q.block_queue_promote_wave(vec![(1, ResolvedWire::new(Arc::new(b1), pres), 64)])
+        .unwrap();
+    assert_eq!(
+        resolve_wave(&q, &params, Milestone::NONE, &[1])
+            .stats
+            .heights,
+        1
+    );
+
+    // 3. Unrequested (claimed/inflight) height stays queued when caller only passes &[1].
+    let (_path, q) = tmp_query();
+    let (_genesis, _blocks) = queue_genesis_spends(&q, &params, 2);
+    let st = resolve_and_take(&q, &params, &[1]);
+    assert_eq!(st.heights, 1);
+    assert!(!q.block_queue_has_height(1));
+    assert!(q.block_queue_has_height(2));
 }
 
 #[test]
@@ -1021,226 +1046,67 @@ fn hold_partial_table() {
     ));
 }
 
+/// Soft-window hold/emit decisions against queued empty chains: fat tail hold,
+/// frontier gap emit, tip+1 emit while filling, and far thin hold.
 #[test]
-fn fat_bq_holds_short_unresolved_tail() {
-    let (_path, q) = tmp_query();
+fn bq_hold_and_emit_frontier_behaviors() {
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    for h in 1..=8u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        q.block_queue_enqueue(h, b.block_hash().to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        prev = b.block_hash();
-    }
+
+    // 1. Fat BQ holds a 1-block unresolved tail without decoding; unknown window allows it.
+    let (_path, q) = tmp_query();
+    let _ = queue_empty_chain(&q, &params, 8);
     for h in 1..=7u32 {
         q.block_queue_mark_resolve_complete(h).unwrap();
     }
-    // win = 0.2 * 60 = 12; ready=8 > 6 → hold the 1-block tail
     let _ = q.block_queue_update_soft_pressure(Some(0.2));
     let st = resolve_wave(&q, &params, Milestone::NONE, &[8]).stats;
-    assert_eq!(st.heights, 0, "fat BQ must not mint a 1-block layer");
-    assert_eq!(
-        st.decode_ns, 0,
-        "hold must not consensus_decode; n_inputs is stamped at enqueue"
-    );
-    assert_eq!(
-        st.precompute_ns, 0,
-        "hold must not TxPrecompute::from_tx_wire"
-    );
+    assert_eq!((st.heights, st.decode_ns, st.precompute_ns), (0, 0, 0));
     assert!(!q.block_queue_is_resolve_complete(8));
-    assert!(
-        q.block_queue_has_height(8),
-        "hold leaves raw on BQ until the wave emits"
-    );
+    assert!(q.block_queue_has_height(8));
     assert!(q.block_queue_raw_payload(8).unwrap().is_some());
     assert!(q.block_queue_resolved(8).is_none());
-
     let _ = q.block_queue_update_soft_pressure(None);
-    let st = resolve_and_take(&q, &params, &[8]);
-    assert_eq!(st.heights, 1, "unknown window must allow a short wave");
+    assert_eq!(resolve_and_take(&q, &params, &[8]).heights, 1);
     assert!(!q.block_queue_has_height(8));
-}
 
-#[test]
-fn fat_bq_emits_short_wave_when_gap_is_at_load_frontier() {
+    // 2. Fat BQ still emits a short wave when the gap is at the load frontier (path_lo).
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    for h in 1..=20u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        q.block_queue_enqueue(h, b.block_hash().to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        prev = b.block_hash();
-    }
+    let _ = queue_empty_chain(&q, &params, 20);
     for h in 2..=20u32 {
         q.block_queue_mark_resolve_complete(h).unwrap();
     }
-    // win=12; ready=20 > 6 (fat) but height 1 is path_lo — load is waiting on it.
     let _ = q.block_queue_update_soft_pressure(Some(0.2));
-    let st = resolve_and_take(&q, &params, &[1]);
-    assert_eq!(
-        st.heights, 1,
-        "unresolved height in the first half of the soft window must emit"
-    );
+    assert_eq!(resolve_and_take(&q, &params, &[1]).heights, 1);
     assert!(!q.block_queue_has_height(1));
-}
 
-#[test]
-fn tip_block_emits_under_min_inputs_while_bq_filling() {
+    // 3. Tip+1 emits even under min_inputs while the BQ is still filling.
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    for h in 1..=10u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        q.block_queue_enqueue(h, b.block_hash().to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        prev = b.block_hash();
-    }
-    // IBD-sized window, BQ still filling (10 < 180). Height 1 is tip+1.
+    let all = queue_empty_chain(&q, &params, 10);
     let _ = q.block_queue_update_soft_pressure(Some(3.0));
-    let all: Vec<u32> = (1..=10).collect();
-    let st = resolve_and_take(&q, &params, &all);
-    assert_eq!(
-        st.heights, 10,
-        "tip+1 must emit even under 8000 inputs while the BQ is filling"
-    );
-    assert!(!q.block_queue_has_height(1));
-    assert!(!q.block_queue_has_height(10));
-}
+    assert_eq!(resolve_and_take(&q, &params, &all).heights, 10);
+    assert!(!q.block_queue_has_height(1) && !q.block_queue_has_height(10));
 
-#[test]
-fn far_thin_wave_holds_under_min_inputs_when_more_remain() {
+    // 4. Far thin 1-block wave holds under min_inputs without bumping started_hi.
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    for h in 1..=20u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        q.block_queue_enqueue(h, b.block_hash().to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-        prev = b.block_hash();
-    }
+    let _ = queue_empty_chain(&q, &params, 20);
     for h in 1..=10u32 {
         q.block_queue_mark_resolve_complete(h).unwrap();
     }
     let _ = q.block_queue_update_soft_pressure(Some(3.0));
     let st = resolve_wave(&q, &params, Milestone::NONE, &[15]).stats;
-    assert_eq!(
-        st.heights, 0,
-        "a far 1-block layer must hold under 8000 inputs while more remain"
-    );
-    assert_eq!(st.decode_ns, 0);
-    assert_eq!(st.precompute_ns, 0);
+    assert_eq!((st.heights, st.decode_ns, st.precompute_ns), (0, 0, 0));
     assert!(q.block_queue_has_height(15));
-    assert!(
-        q.lookup_started_hi().is_none(),
-        "hold_partial must not bump started_hi; got {:?}",
-        q.lookup_started_hi()
-    );
+    assert!(q.lookup_started_hi().is_none());
 }
 
-#[test]
-fn resolve_wave_emits_a_promoted_height() {
-    use rbitcoin_query::{ResolvedWire, TxPrecompute};
-    use std::sync::Arc;
-
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
-    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
-        .unwrap();
-    let pres: Arc<[TxPrecompute]> = b1
-        .txdata
-        .iter()
-        .map(TxPrecompute::from_tx)
-        .collect::<Vec<_>>()
-        .into();
-    let wire = ResolvedWire::new(Arc::new(b1), pres);
-    q.block_queue_promote_wave(vec![(1, wire, 64)]).unwrap();
-    let wave = resolve_wave(&q, &params, Milestone::NONE, &[1]);
-    assert_eq!(
-        wave.stats.heights, 1,
-        "a promoted row is still part of the wave"
-    );
-}
-
-#[test]
-fn bq_resolve_wave_skips_claimed_height() {
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = super::mine(
-        genesis.block_hash(),
-        genesis.header.time + 600,
-        1,
-        vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
-    );
-    let b2 = super::mine(
-        b1.block_hash(),
-        b1.header.time + 600,
-        2,
-        vec![spend_op_true(g_cb, 0, Amount::from_sat(48_0000_0000))],
-    );
-    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
-        .unwrap();
-    q.block_queue_enqueue(2, b2.block_hash().to_byte_array(), 2, &serialize(&b2))
-        .unwrap();
-    // Caller skipped height 2 (claimed / inflight) — only resolve 1.
-    let st = resolve_and_take(&q, &params, &[1]);
-    assert_eq!(st.heights, 1);
-    assert!(!q.block_queue_has_height(1), "emitted height is dequeued");
-    assert!(q.block_queue_has_height(2));
-}
-
-/// Head occupied may already cover the parent fk; prune until the parent
-/// height is confirmed so stamp does not MissingPrevout (931147 / 933474).
-#[test]
-fn stamp_uses_inflight_until_tip_covers_parent_height() {
-    use rbitcoin_query::InFlight;
-    use rbitcoin_store::{OutputRecord, TxRecord};
-    let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let parent_txid = [0x22u8; 32];
-    let parent_fk = rbitcoin_primitives::Fk(99);
-    let pin = rbitcoin_query::CreatePinInner::records(
-        TxRecord {
-            txid: parent_txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
-    let mut log = InFlight::new();
-    log.note_pins([(parent_fk, &pin)], Some(1));
-    // Production: a wave that snapshotted drain+fence at genesis keeps height 1.
-    log.prune_below_height(Some(0));
-    assert!(
-        log.get_create_fk(&parent_txid).is_some(),
-        "in-flight must survive drain while parent height is unconfirmed"
-    );
+fn assert_inflight_stamps_parent(
+    q: &Query,
+    params: &ChainParams,
+    genesis: &Block,
+    parent_txid: [u8; 32],
+    parent_fk: rbitcoin_primitives::Fk,
+    log: &rbitcoin_query::InFlight,
+) {
     let b1 = super::mine(
         genesis.block_hash(),
         genesis.header.time + 600,
@@ -1251,22 +1117,22 @@ fn stamp_uses_inflight_until_tip_covers_parent_height() {
             Amount::from_sat(49_0000_0000),
         )],
     );
-    let stamped = {
-        let pipe = rbitcoin_query::WireLoadPipeline {
-            path_lo: 1,
-            parent_hash: None,
-            next_tx_start: q.tx_body_count().saturating_add(1).max(1),
-            in_flight: &log,
-            skeleton: None,
-            carried_need: Vec::new(),
-            carried_header_fks: Vec::new(),
-            carried_header_hashes: Vec::new(),
-        };
-        let items = [(Height(1), std::sync::Arc::new(b1), None)];
-        rbitcoin_query::confirm_wire_lookup_stamp(&q, &params, Milestone::NONE, &items, Some(&pipe))
-            .expect("in-flight parent must stamp until tip covers the parent height")
+    let pipe = rbitcoin_query::WireLoadPipeline {
+        path_lo: 1,
+        parent_hash: None,
+        next_tx_start: q.tx_body_count().saturating_add(1).max(1),
+        in_flight: log,
+        skeleton: None,
+        carried_need: Vec::new(),
+        carried_header_fks: Vec::new(),
+        carried_header_hashes: Vec::new(),
     };
-    let plan = stamped.plan.expect("plan");
+    let items = [(Height(1), std::sync::Arc::new(b1), None)];
+    let plan =
+        rbitcoin_query::confirm_wire_lookup_stamp(q, params, Milestone::NONE, &items, Some(&pipe))
+            .expect("in-flight parent must stamp")
+            .plan
+            .expect("plan");
     let inp = plan
         .edges
         .values()
@@ -1274,25 +1140,46 @@ fn stamp_uses_inflight_until_tip_covers_parent_height() {
         .find(|e| e.vout != u32::MAX)
         .expect("spend");
     assert_eq!(inp.create_fk, parent_fk);
-    log.prune_below_height(Some(2));
-    assert!(
-        log.get_create_fk(&parent_txid).is_none(),
-        "after a later wave snapshots drain+fence past the pack, TipOnly owns it"
-    );
 }
 
-/// Simulated torn publish (`confirmed.set` ahead of the fence). Confirm now
-/// extends before `set_many`; this still pins that prune-on-confirmed-tip
-/// would drop the parent (mainnet 945952 leftover_n=3546 hit=2811).
+/// In-flight pins stay live for stamping while the parent height is unconfirmed
+/// OR while confirmed tip leads the fence (torn publish), and retire once
+/// drain+fence passes the pack height.
 #[test]
-fn stamp_uses_inflight_when_confirmed_tip_leads_fence() {
+fn stamp_uses_inflight_across_unconfirmed_and_torn_fence() {
     use rbitcoin_query::InFlight;
     use rbitcoin_store::{OutputRecord, TxRecord};
-    let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let make_pin = |txid| {
+        rbitcoin_query::CreatePinInner::records(
+            TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            vec![OutputRecord::unspent(1, vec![0x51])],
+        )
+    };
 
+    // 1. Unconfirmed height 1 stays in-flight across drain+fence at 0, then prunes at 2.
+    let (_path, q) = tmp_query();
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    let (txid1, fk) = ([0x22u8; 32], rbitcoin_primitives::Fk(99));
+    let pin1 = make_pin(txid1);
+    let mut log = InFlight::new();
+    log.note_pins([(fk, &pin1)], Some(1));
+    log.prune_below_height(Some(0));
+    assert!(log.get_create_fk(&txid1).is_some());
+    assert_inflight_stamps_parent(&q, &params, &genesis, txid1, fk, &log);
+    log.prune_below_height(Some(2));
+    assert!(log.get_create_fk(&txid1).is_none());
+
+    // 2. Torn publish (`confirmed.set` ahead of fence): pruning on drain+fence keeps the pin.
+    let (_path, q) = tmp_query();
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     q.store()
         .confirmed
         .set(
@@ -1301,84 +1188,37 @@ fn stamp_uses_inflight_when_confirmed_tip_leads_fence() {
             rbitcoin_primitives::Fk(2),
         )
         .unwrap();
-    assert_eq!(q.tip_height(), Some(Height(1)));
     assert_eq!(
-        q.fence_tip_height(),
-        Some(0),
-        "production torn publish: tip leads fence"
+        (q.tip_height(), q.fence_tip_height()),
+        (Some(Height(1)), Some(0))
     );
-
-    let parent_txid = [0x33u8; 32];
-    let parent_fk = rbitcoin_primitives::Fk(99);
-    let pin = rbitcoin_query::CreatePinInner::records(
-        TxRecord {
-            txid: parent_txid,
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
+    let txid2 = [0x33u8; 32];
+    let pin2 = make_pin(txid2);
     let mut log = InFlight::new();
-    log.note_pins([(parent_fk, &pin)], Some(1));
+    log.note_pins([(fk, &pin2)], Some(1));
     log.prune_below_height(q.drain_and_fence_hi());
-    assert!(
-        log.get_create_fk(&parent_txid).is_some(),
-        "in-flight stays until a wave snapshots drain+fence covering the pack, not confirmed HWM"
-    );
-    // Dummy height-1 confirmed row was only to tear tip vs fence; stamp
-    // still connects at tip+1 from genesis.
+    assert!(log.get_create_fk(&txid2).is_some());
     q.store()
         .confirmed
         .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(1))
         .unwrap();
     assert_eq!(q.tip_height(), Some(Height(0)));
-
-    let b1 = super::mine(
-        genesis.block_hash(),
-        genesis.header.time + 600,
-        1,
-        vec![spend_op_true(
-            Txid::from_byte_array(parent_txid),
-            0,
-            Amount::from_sat(49_0000_0000),
-        )],
-    );
-    let stamped = {
-        let pipe = rbitcoin_query::WireLoadPipeline {
-            path_lo: 1,
-            parent_hash: None,
-            next_tx_start: q.tx_body_count().saturating_add(1).max(1),
-            in_flight: &log,
-            skeleton: None,
-            carried_need: Vec::new(),
-            carried_header_fks: Vec::new(),
-            carried_header_hashes: Vec::new(),
-        };
-        let items = [(Height(1), std::sync::Arc::new(b1), None)];
-        rbitcoin_query::confirm_wire_lookup_stamp(&q, &params, Milestone::NONE, &items, Some(&pipe))
-            .expect("in-flight parent must stamp while confirmed tip leads the fence")
-    };
-    let plan = stamped.plan.expect("plan");
-    let inp = plan
-        .edges
-        .values()
-        .flatten()
-        .find(|e| e.vout != u32::MAX)
-        .expect("spend");
-    assert_eq!(inp.create_fk, parent_fk);
+    assert_inflight_stamps_parent(&q, &params, &genesis, txid2, fk, &log);
 }
 
+/// Generation and cursor guards across disconnect rewind, unsent wave parking,
+/// and re-arm losing an in-flight take.
 #[test]
-fn wave_selected_before_a_disconnect_keeps_the_started_rewind() {
-    let (_path, q) = tmp_query();
+fn wave_disconnect_taken_hi_and_rearm_generation_guards() {
     let params = ChainParams::regtest();
+
+    // 1. Wave selected before a disconnect loses take and preserves started_hi rewind.
+    let (_path, q) = tmp_query();
     let heights = queue_empty_chain(&q, &params, 4);
     let gen = q.lookup_taken_gen();
     q.note_disconnect_height(2);
     assert_eq!(q.lookup_started_hi(), Some(1));
-    let wave = resolve_wave_selected_at(
+    let stale = resolve_wave_selected_at(
         &q,
         &params,
         Milestone::NONE,
@@ -1386,77 +1226,33 @@ fn wave_selected_before_a_disconnect_keeps_the_started_rewind() {
         gen,
         &mut UndrainedCreates::default(),
     );
-    assert!(!take_wave_items_for_load(&q, &wave.items, gen).unwrap());
-    assert_eq!(
-        q.lookup_started_hi(),
-        Some(1),
-        "a wave selected before the disconnect must not undo its rewind"
-    );
-    let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
-    assert_eq!(wave.items.len(), 4);
-    assert_eq!(q.lookup_started_hi(), Some(4));
-}
+    assert!(!take_wave_items_for_load(&q, &stale.items, gen).unwrap());
+    assert_eq!(q.lookup_started_hi(), Some(1));
+    let fresh = resolve_wave(&q, &params, Milestone::NONE, &heights);
+    assert_eq!((fresh.items.len(), q.lookup_started_hi()), (4, Some(4)));
 
-#[test]
-fn taken_hi_tracks_sent_load_batches_not_unsent_wave() {
+    // 2. Resolve bumps started_hi and parks decoded rows without moving taken_hi.
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
     let heights = queue_empty_chain(&q, &params, 4);
     let df_before = q.drain_and_fence_hi();
     let wave = resolve_wave(&q, &params, Milestone::NONE, &heights);
-    assert_eq!(wave.items.len(), 4);
+    assert_eq!((wave.items.len(), wave.drain_fence_hi), (4, df_before));
     assert_eq!(
-        wave.drain_fence_hi, df_before,
-        "wave must snapshot drain+fence before TipOnly"
+        (q.lookup_taken_hi(), q.lookup_started_hi()),
+        (None, Some(4))
     );
-    assert!(
-        q.lookup_taken_hi().is_none(),
-        "resolve must not bump taken_hi before load-batch send; got {:?}",
-        q.lookup_taken_hi()
-    );
-    assert_eq!(
-        q.lookup_started_hi(),
-        Some(4),
-        "resolve wave must bump started_hi at start of TipOnly"
-    );
-    assert!(
-        q.block_queue_has_height(4),
-        "unsent wave tail must stay on the BQ"
-    );
-    assert!(
-        q.block_queue_resolved(4).is_some(),
-        "unsent tail is parked decoded (no re-decode)"
-    );
+    assert!(q.block_queue_has_height(4) && q.block_queue_resolved(4).is_some());
     q.block_queue_dequeue_height(1).unwrap();
     q.set_lookup_taken_hi(Some(1));
-    assert_eq!(q.lookup_taken_hi(), Some(1));
     assert_eq!(
-        q.lookup_started_hi(),
-        Some(4),
-        "take must not rewind started_hi"
+        (q.lookup_taken_hi(), q.lookup_started_hi()),
+        (Some(1), Some(4))
     );
-    assert!(!q.block_queue_has_height(1));
-    assert!(q.block_queue_has_height(4));
-}
+    assert!(!q.block_queue_has_height(1) && q.block_queue_has_height(4));
 
-/// A re-arm between selection and take wins: the take reports it lost,
-/// leaves its rows on the queue for lookup to select again, and does not
-/// move the mark. A take at the live generation consumes the rows.
-#[test]
-fn take_after_a_rearm_leaves_its_rows_queued() {
+    // 3. Re-arm between selection and take leaves rows queued until retaken at live gen.
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    for h in 1..=2u32 {
-        time += 600;
-        let b = mine_empty_regtest(prev, time, h);
-        prev = b.block_hash();
-        q.block_queue_enqueue(h, prev.to_byte_array(), 1, &serialize(&b))
-            .unwrap();
-    }
+    let _ = queue_empty_chain(&q, &params, 2);
     let wave = resolve_wave(&q, &params, Milestone::NONE, &[1, 2]);
     assert_eq!(wave.items.len(), 2);
     let gen = q.lookup_taken_gen();
@@ -1464,31 +1260,20 @@ fn take_after_a_rearm_leaves_its_rows_queued() {
     assert!(!take_wave_items_for_load(&q, &wave.items, gen).unwrap());
     assert_eq!(q.lookup_taken_hi(), Some(0));
     assert!(q.block_queue_has_height(1) && q.block_queue_has_height(2));
-
     assert!(take_wave_items_for_load(&q, &wave.items, q.lookup_taken_gen()).unwrap());
     assert_eq!(q.lookup_taken_hi(), Some(2));
     assert!(!q.block_queue_has_height(1) && !q.block_queue_has_height(2));
 }
 
-/// IBD teardown sets the confirm cancel, then joins the lookup thread. A wave
-/// under that flag returns cancelled instead of resolving its TipOnly need: a
-/// full wave is up to 64k cold reads, most of an hour on a busy HDD. Each
-/// height is promoted as it decodes, so its raw bytes never wait on that read.
+/// Confirm-cancel aborts TipOnly while preserving decoded BQ rows, and the
+/// cancellable txid batch checks cancel before any identity shot.
 #[test]
-fn wave_under_confirm_cancel_returns_cancelled_and_keeps_the_decode() {
-    let (_path, q) = tmp_query();
+fn wave_and_txid_batch_cancellation_contracts() {
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let g_cb = genesis.txdata[0].compute_txid();
-    let b1 = super::mine(
-        genesis.block_hash(),
-        genesis.header.time + 600,
-        1,
-        vec![spend_op_true(g_cb, 0, Amount::from_sat(49_0000_0000))],
-    );
-    q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
-        .unwrap();
+
+    // 1. Wave under confirm_cancel returns Cancelled and keeps the promoted decode.
+    let (_path, q) = tmp_query();
+    let (_genesis, _blocks) = queue_genesis_spends(&q, &params, 1);
     q.request_confirm_cancel();
     let err = match confirm_bq_resolve_wave_capped(
         &q,
@@ -1504,32 +1289,15 @@ fn wave_under_confirm_cancel_returns_cancelled_and_keeps_the_decode() {
         Err(e) => e,
     };
     assert!(err.is_cancelled(), "want cancelled, got {err:?}");
-    // Dequeue sits after the `?`, so a cancelled wave leaves the height
-    // queued for the next session. Promote runs at decode, so the row holds
-    // only the decoded block and the next wave does not decode it again.
     assert!(q.block_queue_has_height(1));
-    assert!(
-        q.block_queue_raw_payload(1).unwrap().is_none(),
-        "a decoded height drops its raw row before TipOnly"
-    );
+    assert!(q.block_queue_raw_payload(1).unwrap().is_none());
     assert!(q.block_queue_resolved(1).is_some());
     q.clear_confirm_cancel();
     let wave = resolve_wave(&q, &params, Milestone::NONE, &[1]);
-    assert_eq!(wave.items.len(), 1);
-    assert_eq!(
-        wave.stats.decode_ns, 0,
-        "the promoted row is not decoded again"
-    );
-}
+    assert_eq!((wave.items.len(), wave.stats.decode_ns), (1, 0));
 
-/// The cancellable batch is one resolve of the whole need. Uncancelled it
-/// returns the rows the one-shot batch does. The cancel is asked before the
-/// resolve and before each identity shot, so a flag set on the first ask
-/// returns cancelled and never resolves.
-#[test]
-fn txid_batch_asks_cancel_before_the_identity_shot() {
+    // 2. Cancellable txid batch matches one-shot when uncancelled and checks cancel once before shot.
     let (_path, q) = tmp_query();
-    let params = ChainParams::regtest();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let mut txids = vec![genesis.txdata[0].compute_txid().to_byte_array()];
@@ -1543,16 +1311,13 @@ fn txid_batch_asks_cancel_before_the_identity_shot() {
         prev = b.block_hash();
     }
     let whole = q.store().get_fk_by_txid_batch(&txids).unwrap();
-    assert!(
-        whole.iter().all(|(_, row)| row.is_some()),
-        "connected coinbases resolve"
+    assert!(whole.iter().all(|(_, row)| row.is_some()));
+    assert_eq!(
+        q.store()
+            .get_fk_by_txid_batch_cancellable(&txids, &|| false)
+            .unwrap(),
+        whole
     );
-    let once = q
-        .store()
-        .get_fk_by_txid_batch_cancellable(&txids, &|| false)
-        .unwrap();
-    assert_eq!(once, whole, "one resolve returns the one-shot rows");
-
     let asked = std::cell::Cell::new(0u32);
     let err = q
         .store()

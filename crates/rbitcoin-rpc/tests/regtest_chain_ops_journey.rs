@@ -1213,7 +1213,7 @@ fn chain_ops_mempoolinfo_constants(ctx: &RpcContext) {
     assert_eq!(serde_json::to_string(&mem["mempoolminfee"]).unwrap(), "0.00000100");
     assert_eq!(serde_json::to_string(&mem["minrelaytxfee"]).unwrap(), "0.00000100");
     assert_eq!(serde_json::to_string(&mem["total_fee"]).unwrap(), "0.00000000");
-    let mp = ctx.mempool.as_ref().unwrap();
+    let mp = &ctx.mempool;
     let prior = mp.min_relay_sat_kvb();
     mp.set_min_relay_sat_kvb(2_500);
     let raised = dispatch(ctx, "getmempoolinfo", vec![]).unwrap();
@@ -1498,7 +1498,50 @@ fn chain_ops_at_genesis(
     assert_eq!(buried_deployments(&over, 100)["csv"]["height"], 102);
     assert_eq!(buried_deployments(&over, 100)["csv"]["active"], false);
     assert_eq!(buried_deployments(&over, 101)["csv"]["active"], true);
+    p2mr_deployment_rows(d);
+    p521_deployment_rows(d);
     reported
+}
+
+/// P2MR (draft) is buried at regtest height 1; `p2mr@H` moves it, and where
+/// it has no height Core leaves the row out, as for any disabled deployment.
+fn p2mr_deployment_rows(d: &Value) {
+    assert_eq!(
+        d["p2mr"],
+        json!({"type": "buried", "height": 1, "active": true}),
+        "next block 1 enforces P2MR and OP_CHECKSHRINCS"
+    );
+    let mut over = rbitcoin_consensus::ChainParams::regtest();
+    over.apply_test_activation_height("p2mr", 200).unwrap();
+    assert_eq!(buried_deployments(&over, 198)["p2mr"]["height"], 200);
+    assert_eq!(buried_deployments(&over, 198)["p2mr"]["active"], false);
+    assert_eq!(buried_deployments(&over, 199)["p2mr"]["active"], true);
+    for p in [
+        rbitcoin_consensus::ChainParams::mainnet(),
+        rbitcoin_consensus::ChainParams::signet(),
+    ] {
+        assert!(buried_deployments(&p, 0).get("p2mr").is_none());
+    }
+}
+
+/// P-521 keys (draft) are always active on regtest, so the row is buried at 0;
+/// `p521@H` moves it, and with no height the row is left out.
+fn p521_deployment_rows(d: &Value) {
+    assert_eq!(
+        d["p521"],
+        json!({"type": "buried", "height": 0, "active": true})
+    );
+    let mut over = rbitcoin_consensus::ChainParams::signet();
+    over.apply_test_activation_height("p521", 200).unwrap();
+    assert_eq!(buried_deployments(&over, 198)["p521"]["height"], 200);
+    assert_eq!(buried_deployments(&over, 198)["p521"]["active"], false);
+    assert_eq!(buried_deployments(&over, 199)["p521"]["active"], true);
+    for p in [
+        rbitcoin_consensus::ChainParams::mainnet(),
+        rbitcoin_consensus::ChainParams::signet(),
+    ] {
+        assert!(buried_deployments(&p, 0).get("p521").is_none());
+    }
 }
 
 /// `prioritisetransaction` and `getprioritisedtransactions` argument shapes
@@ -1705,15 +1748,12 @@ fn chain_ops_first_block_info(
         "size_on_disk is the 30s sample ({size_at_genesis}) or a new walk ({fresh}), got {reported}"
     );
     // `feature_maxtipage`: Core computes IsInitialBlockDownload on the call.
-    // A stale node-loop copy must not win or resurrect a dummy 0.5 progress.
-    ctx.initial_block_download.store(true, Ordering::Relaxed);
     let info = dispatch(ctx, "getblockchaininfo", vec![]).unwrap();
     assert_eq!(info["verificationprogress"], 1.0);
     assert_eq!(
         info["initialblockdownload"], false,
-        "fresh generated tip has left IBD; stale RPC atomic must not win"
+        "fresh generated tip has left IBD"
     );
-    ctx.initial_block_download.store(false, Ordering::Relaxed);
 
     let info = dispatch(ctx, "getdeploymentinfo", vec![]).unwrap();
     assert_eq!(info["height"], 1);
@@ -2694,11 +2734,8 @@ fn sigop_heavy_spend(ctx: &RpcContext, height: u32, fee: u64) -> Transaction {
 
 fn chain_ops_restore_sigop_mining_knobs(ctx: &RpcContext) {
     // Hub opened at graph default 20 B/sigop and blockmintxfee 1 sat/kvB.
-    ctx.mempool.as_ref().unwrap().set_bytes_per_sigop(20);
-    ctx.chain
-        .as_ref()
-        .unwrap()
-        .set_block_min_tx_fee_sat_kvb(1);
+    ctx.mempool.set_bytes_per_sigop(20);
+    ctx.chain.set_block_min_tx_fee_sat_kvb(1);
 }
 
 fn chain_ops_mine_pool_empty(ctx: &RpcContext) {
@@ -2785,21 +2822,18 @@ fn chain_ops_sigop_adjusted_entry_and_min_fee(ctx: &RpcContext, cbs: &mut TrueCo
         "0.00002000"
     );
     // Newest accept: the journey already admitted earlier spends into this ring.
-    let recent = ctx.mempool.as_ref().unwrap().recent_accepts();
+    let recent = ctx.mempool.recent_accepts();
     assert_eq!(
         recent.first().map(|r| (r.txid, r.weight)),
         Some((tid, raw_w))
     );
-    let mp = ctx.mempool.as_ref().unwrap();
+    let mp = &ctx.mempool;
     let raw_vb = raw_w.div_ceil(4);
     assert_eq!(mp.fee_histogram(), vec![(500, raw_vb)]);
     assert_eq!(mp.mempool_live_totals(), (1, raw_vb, 2_000));
 
     let keep = |min| {
-        ctx.chain
-            .as_ref()
-            .unwrap()
-            .set_block_min_tx_fee_sat_kvb(min);
+        ctx.chain.set_block_min_tx_fee_sat_kvb(min);
         rbitcoin_rpc::methods::mine::mempool_block_txs(ctx)
             .into_iter()
             .map(|(tx, _)| Transaction::clone(&tx))
@@ -2808,7 +2842,7 @@ fn chain_ops_sigop_adjusted_entry_and_min_fee(ctx: &RpcContext, cbs: &mut TrueCo
     // 2_000 sat is 0.5 sat/vB at 4_000 vB.
     assert_eq!(keep(500), vec![tx.clone()]);
     assert_eq!(keep(501), Vec::<Transaction>::new());
-    ctx.mempool.as_ref().unwrap().set_bytes_per_sigop(0);
+    ctx.mempool.set_bytes_per_sigop(0);
     let unadjusted = dispatch(ctx, "getmempoolentry", vec![json!(tid_hex)]).unwrap();
     assert_rpc_vsizes(&unadjusted, &tx, tx.vsize() as u64);
     assert_eq!(keep(501), vec![tx]);
@@ -3569,10 +3603,7 @@ fn chain_ops_deprioritised_parent_rides_child(ctx: &RpcContext, cbs: &mut TrueCo
         "{entry}"
     );
 
-    ctx.chain
-        .as_ref()
-        .unwrap()
-        .set_block_min_tx_fee_sat_kvb(100_000);
+    ctx.chain.set_block_min_tx_fee_sat_kvb(100_000);
     let ids = gbt_txids(ctx);
     assert_template_before(&ids, &root_id, &pid);
     assert_template_before(&ids, &pid, &cid);
@@ -3647,7 +3678,7 @@ fn chain_ops_save_and_import_mempool(ctx: &RpcContext, cbs: &mut TrueCoinbases) 
 }
 
 fn mempool_dat_save(ctx: &RpcContext, cbs: &mut TrueCoinbases) -> (std::path::PathBuf, Vec<u8>) {
-    let mp = ctx.mempool.as_ref().unwrap();
+    let mp = &ctx.mempool;
     let h = cbs.take();
     let (parent_hex, parent) =
         spend_generated_coinbase(ctx, h, generated_coinbase_value(ctx, h) - 1_000, true_spk());
@@ -3731,7 +3762,7 @@ fn mempool_dat_import_defaults(ctx: &RpcContext, cbs: &mut TrueCoinbases, path: 
     let a_time = entry_time(ctx, &a.compute_txid().to_string());
     assert!((before..=after).contains(&a_time), "{a_time} in {before}..={after}");
     assert_eq!(dispatch(ctx, "getprioritisedtransactions", vec![]).unwrap(), json!({}));
-    assert!(!ctx.mempool.as_ref().unwrap().is_unbroadcast(&a.compute_txid()));
+    assert!(!ctx.mempool.is_unbroadcast(&a.compute_txid()));
     chain_ops_mine_pool_empty(ctx);
 }
 
@@ -4151,8 +4182,6 @@ fn chain_ops_maxfeerate(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     let tma0 = dispatch(ctx, "testmempoolaccept", vec![json!([hex.clone()]), json!(0)]).unwrap();
     assert_eq!(tma0[0]["allowed"], true, "{tma0}");
     ctx.mempool
-        .as_ref()
-        .unwrap()
         .admit(&spend)
         .expect("P2P/admit path is not capped by RPC maxfeerate");
     let ok = dispatch(ctx, "sendrawtransaction", vec![json!(hex.clone()), json!(0)]).unwrap();
@@ -4335,7 +4364,7 @@ fn pin_maxfeerate_size_and_fee_basis(ctx: &RpcContext, height: u32) {
     )
     .unwrap();
     assert_eq!(pkg["package_msg"], "success", "{pkg}");
-    assert!(ctx.mempool.as_ref().unwrap().contains(&child.compute_txid()), "{pkg}");
+    assert!(ctx.mempool.contains(&child.compute_txid()), "{pkg}");
 }
 
 fn chain_ops_invalidate_and_precious(
@@ -4832,7 +4861,7 @@ fn testdummy_reorg_keeps_stale_state(
     let stale = dispatch(ctx, "getdeploymentinfo", vec![old_tip.clone()]).unwrap();
     assert_eq!(stale["height"], 15, "{stale}");
     let old_tip = rbitcoin_rpc::methods::parse_hash32_display(old_tip.as_str().unwrap()).unwrap();
-    let params = &ctx.chain.as_ref().unwrap().params;
+    let params = &ctx.chain.params;
     let on_old_tip = ctx
         .query
         .deployment_states(params, Height(15), &old_tip)

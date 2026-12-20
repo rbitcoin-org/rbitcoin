@@ -1,0 +1,1 @@
+- Consolidate small unit and contract tests in `rbitcoin-ibd` (`state`, `peer_chain`, `peer_io`, `dial`, and `header_walk` suites) into thematic journey tests while keeping all assertions and edge cases intact.

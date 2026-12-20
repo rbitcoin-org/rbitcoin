@@ -1,20 +1,15 @@
 use super::*;
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 
 pub fn getnettotals(ctx: &RpcContext) -> Value {
-    let (recv, sent) = ctx
-        .peers
-        .as_ref()
-        .map(|h| h.byte_totals())
-        .unwrap_or((0, 0));
+    let bytes = ctx.peers.byte_totals();
     let timemillis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     json!({
-        "totalbytesrecv": recv,
-        "totalbytessent": sent,
+        "totalbytesrecv": bytes.recv,
+        "totalbytessent": bytes.sent,
         "timemillis": timemillis,
         "uploadtarget": {
             "timeframe": 86400,
@@ -30,11 +25,7 @@ pub fn getnettotals(ctx: &RpcContext) -> Value {
 /// Refill and stale-tip pass counts. Not an operator method: `help` omits it.
 #[doc(hidden)]
 pub fn outbound_pass(ctx: &RpcContext) -> Value {
-    let counts = ctx
-        .peers
-        .as_ref()
-        .map(|hub| hub.outbound_pass_counts())
-        .unwrap_or_default();
+    let counts = ctx.peers.outbound_pass_counts();
     json!({
         "skipped_pinned": counts.skipped_pinned,
         "not_stagnant": counts.not_stagnant,
@@ -44,12 +35,12 @@ pub fn outbound_pass(ctx: &RpcContext) -> Value {
     })
 }
 
-pub fn getpeerinfo(ctx: &RpcContext, hub: &rbitcoin_net::PeerHub) -> Value {
-    let chain = ctx.chain.as_deref();
-    let rows: Vec<Value> = hub
+pub fn getpeerinfo(ctx: &RpcContext) -> Value {
+    let rows: Vec<Value> = ctx
+        .peers
         .snapshot()
         .into_iter()
-        .map(|p| peerinfo_json(chain, p))
+        .map(|p| peerinfo_json(&ctx.chain, p))
         .collect();
     json!(rows)
 }
@@ -72,7 +63,7 @@ pub fn outbound_median_time_offset(rows: &[rbitcoin_net::PeerInfo]) -> i64 {
     rbitcoin_net::outbound_time_offset(rows)
 }
 
-pub fn peerinfo_json(chain: Option<&rbitcoin_net::ChainHub>, p: rbitcoin_net::PeerInfo) -> Value {
+pub fn peerinfo_json(chain: &rbitcoin_net::ChainHub, p: rbitcoin_net::PeerInfo) -> Value {
     let mut recv = serde_json::Map::new();
     for (k, v) in p.bytesrecv_per_msg {
         recv.insert(k, json!(v));
@@ -81,8 +72,8 @@ pub fn peerinfo_json(chain: Option<&rbitcoin_net::ChainHub>, p: rbitcoin_net::Pe
     for (k, v) in p.bytessent_per_msg {
         sent.insert(k, json!(v));
     }
-    let (synced_headers, synced_blocks) = match (p.best_known, chain) {
-        (Some(h), Some(chain)) => {
+    let (synced_headers, synced_blocks) = match p.best_known {
+        Some(h) => {
             let height = peer_header_height(chain, &h).unwrap_or(-1);
             let blocks = if peer_block_connected(chain, &h) {
                 height
@@ -91,7 +82,7 @@ pub fn peerinfo_json(chain: Option<&rbitcoin_net::ChainHub>, p: rbitcoin_net::Pe
             };
             (height, blocks)
         }
-        _ => (-1, -1),
+        None => (-1, -1),
     };
     let mut row = json!({
         "id": p.id,
@@ -146,9 +137,7 @@ pub fn peerinfo_json(chain: Option<&rbitcoin_net::ChainHub>, p: rbitcoin_net::Pe
 }
 
 pub fn ping(ctx: &RpcContext) -> Result<Value, Value> {
-    if let Some(hub) = ctx.peers.as_ref() {
-        hub.queue_pings();
-    }
+    ctx.peers.queue_pings();
     Ok(Value::Null)
 }
 
@@ -172,21 +161,11 @@ pub fn services_names(bits: u64) -> Vec<&'static str> {
     n
 }
 
-pub fn require_peers(ctx: &RpcContext) -> Result<&rbitcoin_net::PeerHub, Value> {
-    ctx.peers
-        .as_deref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "P2P session table not attached"))
-}
-
-pub fn addnode(
-    ctx: &RpcContext,
-    hub: &rbitcoin_net::PeerHub,
-    params: &RpcParams,
-) -> Result<Value, Value> {
+pub fn addnode(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     let node = params.req_str(0, "node")?;
     let cmd = params.req_str(1, "command")?;
     let _v2 = params.opt_bool(2, "v2transport")?;
-    let ready = hub.dial_ready().map_err(|e| rpc_error(ERR_MISC, e))?;
+    let ready = ctx.peers.dial_ready().map_err(|e| rpc_error(ERR_MISC, e))?;
     if node.trim().is_empty() {
         return Err(rpc_error(
             ERR_INVALID_PARAMETER,
@@ -201,7 +180,7 @@ pub fn addnode(
 
 pub fn disconnectnode(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["address", "nodeid"])?;
-    let hub = require_peers(ctx)?;
+    let hub = &ctx.peers;
     // A peer already leaving keeps its row until its session returns, but
     // getpeerinfo no longer lists it. Miss it here too.
     let listed = hub.snapshot();
@@ -271,7 +250,7 @@ fn ban_update_error(e: rbitcoin_net::ban::BanUpdateError) -> Value {
 
 pub fn setban(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["subnet", "command", "bantime", "absolute"])?;
-    let hub = require_peers(ctx)?;
+    let hub = &ctx.peers;
     let subnet = params.req_str(0, "subnet")?;
     let command = params.req_str(1, "command")?;
     let target = rbitcoin_net::parse_ban_target(subnet).map_err(|e| match e {
@@ -362,9 +341,7 @@ pub fn setban(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
 }
 
 pub fn listbanned(ctx: &RpcContext) -> Value {
-    let Some(hub) = ctx.peers.as_ref() else {
-        return json!([]);
-    };
+    let hub = &ctx.peers;
     // `time_remaining` is computed against the same clock sample the
     // list itself was swept with, not a second read.
     let (now, entries) = hub.ban_list();
@@ -385,14 +362,13 @@ pub fn listbanned(ctx: &RpcContext) -> Value {
 }
 
 pub fn clearbanned(ctx: &RpcContext) -> Result<Value, Value> {
-    let hub = require_peers(ctx)?;
-    hub.ban_clear().map_err(ban_update_error)?;
+    ctx.peers.ban_clear().map_err(ban_update_error)?;
     Ok(Value::Null)
 }
 
 pub fn addconnection(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["address", "connection_type", "v2transport"])?;
-    let hub = require_peers(ctx)?;
+    let hub = &ctx.peers;
     let address = params.req_str(0, "address")?;
     let typ_s = params.req_str(1, "connection_type")?;
     let _v2 = params.opt_bool(2, "v2transport")?.unwrap_or(true);
@@ -408,16 +384,8 @@ pub fn addconnection(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
     }))
 }
 
-/// Node clock seconds: the live hub's (mock-aware) clock when attached, else
-/// the wall clock.
 fn node_now_secs(ctx: &RpcContext) -> u64 {
-    if let Some(hub) = ctx.peers.as_ref() {
-        return hub.now_secs();
-    }
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    ctx.peers.now_secs()
 }
 
 /// Core `addpeeraddress` (hidden): insert into addrman + durable peers file.
@@ -433,9 +401,7 @@ pub fn addpeeraddress(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
         .parse()
         .map_err(|_| rpc_error(ERR_INVALID_PARAMETER, "Invalid IP address"))?;
     let addr = std::net::SocketAddr::new(ip, port as u16);
-    let Some(am) = ctx.addrman.as_ref() else {
-        return Err(rpc_error(ERR_MISC, "addrman not available"));
-    };
+    let am = &ctx.addrman;
     // RAM-only: do not rewrite peers on every call (p2p_getaddr_caching fills
     // via this RPC). The node still persists addrman on shutdown / catch-up.
     // The address is its own source, as in Core, and carries the call time.
@@ -476,11 +442,8 @@ pub fn getnodeaddresses(ctx: &RpcContext, params: &RpcParams) -> Result<Value, V
             ));
         }
     }
-    let Some(am) = ctx.addrman.as_ref() else {
-        return Ok(json!([]));
-    };
     let now = node_now_secs(ctx);
-    let mut g = am.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = ctx.addrman.lock().unwrap_or_else(|e| e.into_inner());
     let mut rows = Vec::new();
     for e in g.entries() {
         let net = e.addr.network_label();
@@ -497,7 +460,7 @@ pub fn getnodeaddresses(ctx: &RpcContext, params: &RpcParams) -> Result<Value, V
     let returned: Vec<rbitcoin_net::NetAddr> = rows.iter().map(|e| e.addr).collect();
     g.stamp_missing_seen_for(&returned, now);
     let services =
-        rbitcoin_net::local_service_flags(ctx.query.prune_seqsigwit(), ctx.peers.as_deref())
+        rbitcoin_net::local_service_flags(ctx.query.prune_seqsigwit(), Some(ctx.peers.as_ref()))
             .to_u64();
     let mut out = Vec::with_capacity(rows.len());
     for e in rows {
@@ -515,20 +478,13 @@ pub fn getnodeaddresses(ctx: &RpcContext, params: &RpcParams) -> Result<Value, V
 }
 
 /// Live P2P sessions (Core `getconnectioncount`). Inbound + outbound.
-/// Falls back to the outbound-follow counter when no PeerHub is attached.
 pub fn connection_count(ctx: &RpcContext) -> u64 {
-    if let Some(hub) = ctx.peers.as_ref() {
-        hub.snapshot().len() as u64
-    } else {
-        ctx.connections.load(Ordering::Relaxed)
-    }
+    ctx.peers.snapshot().len() as u64
 }
 
 pub fn localaddresses_json(ctx: &RpcContext) -> Value {
-    let Some(hub) = ctx.peers.as_ref() else {
-        return json!([]);
-    };
-    json!(hub
+    json!(ctx
+        .peers
         .rpc_local_addresses()
         .into_iter()
         .map(|(address, port, score)| json!({
@@ -562,14 +518,11 @@ pub fn parse_rpc_client_version(val: &str) -> Result<u64, String> {
 
 fn networks_json(ctx: &RpcContext) -> Value {
     let nets = rbitcoin_net::OnlyNet::ALL;
-    let reach = match ctx.addrman.as_ref() {
-        Some(am) => {
-            let book = am.lock().unwrap_or_else(|e| e.into_inner());
-            nets.map(|net| book.reachable(net))
-        }
-        None => nets.map(|net| rbitcoin_net::AddrMan::default().reachable(net)),
+    let reach = {
+        let book = ctx.addrman.lock().unwrap_or_else(|e| e.into_inner());
+        nets.map(|net| book.reachable(net))
     };
-    let proxies = ctx.peers.as_ref().map(|p| p.proxies()).unwrap_or_default();
+    let proxies = ctx.peers.proxies();
     let rows: Vec<Value> = nets
         .into_iter()
         .zip(reach)
@@ -588,15 +541,11 @@ fn networks_json(ctx: &RpcContext) -> Value {
 }
 
 pub fn getnetworkinfo(ctx: &RpcContext) -> Value {
-    let (cin, cout, timeoffset) = if let Some(hub) = ctx.peers.as_ref() {
-        let rows = hub.snapshot();
-        let (cin, cout) = rbitcoin_net::connection_counts(&rows);
-        (cin, cout, outbound_median_time_offset(&rows))
-    } else {
-        (0, ctx.connections.load(Ordering::Relaxed), 0)
-    };
+    let rows = ctx.peers.snapshot();
+    let (cin, cout) = rbitcoin_net::connection_counts(&rows);
+    let timeoffset = outbound_median_time_offset(&rows);
     let flags =
-        rbitcoin_net::local_service_flags(ctx.query.prune_seqsigwit(), ctx.peers.as_deref());
+        rbitcoin_net::local_service_flags(ctx.query.prune_seqsigwit(), Some(ctx.peers.as_ref()));
     let svc_bits = flags.to_u64();
     json!({
         "version": ctx.client_version,
@@ -604,7 +553,7 @@ pub fn getnetworkinfo(ctx: &RpcContext) -> Value {
         "protocolversion": 70016,
         "localservices": format!("{svc_bits:016x}"),
         "localservicesnames": services_names(svc_bits),
-        "localrelay": ctx.mempool.as_ref().is_none_or(|m| m.relay_enabled()),
+        "localrelay": ctx.mempool.relay_enabled(),
         "timeoffset": timeoffset,
         "networkactive": true,
         "connections": cin + cout,

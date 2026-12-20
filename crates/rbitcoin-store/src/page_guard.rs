@@ -949,30 +949,40 @@ fn run_commit_hook() -> Result<(), StoreError> {
     }
 }
 
-/// Write probe: `path` has an arm whose pages cover the whole write.
+/// Write probe: a snapshot of the live arm's pages for one file. One lock
+/// covers every page question the probe asks about a write.
 #[cfg(feature = "write-probe")]
-pub(crate) fn probe_armed_covers(path: &Path, offset: u64, len: u64) -> bool {
-    let map = armed_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.get(path)
-        .is_some_and(|pages| pages_cover(pages, offset, len))
+pub(crate) struct ArmedView<'a>(Option<&'a HashSet<u64>>);
+
+#[cfg(feature = "write-probe")]
+impl ArmedView<'_> {
+    /// The arm images every page of the write.
+    pub(crate) fn covers(&self, offset: u64, len: u64) -> bool {
+        self.0.is_some_and(|pages| pages_cover(pages, offset, len))
+    }
+
+    /// The arm images at least one page of the write.
+    pub(crate) fn touches(&self, offset: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(pages) = self.0 else {
+            return false;
+        };
+        let mut page = offset & !(PAGE - 1);
+        while page < offset + len {
+            if pages.contains(&page) {
+                return true;
+            }
+            page += PAGE;
+        }
+        false
+    }
 }
 
-/// Write probe: `path` has an arm that images at least one page of the range.
+/// Run `f` with one snapshot of `path`'s live arm pages.
 #[cfg(feature = "write-probe")]
-pub(crate) fn probe_armed_touches(path: &Path, offset: u64, len: u64) -> bool {
-    if len == 0 {
-        return false;
-    }
+pub(crate) fn with_armed_view<R>(path: &Path, f: impl FnOnce(ArmedView<'_>) -> R) -> R {
     let map = armed_map().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pages) = map.get(path) else {
-        return false;
-    };
-    let mut page = offset & !(PAGE - 1);
-    while page < offset + len {
-        if pages.contains(&page) {
-            return true;
-        }
-        page += PAGE;
-    }
-    false
+    f(ArmedView(map.get(path)))
 }

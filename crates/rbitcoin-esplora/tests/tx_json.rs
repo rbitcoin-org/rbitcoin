@@ -328,8 +328,22 @@ fn block_hash_hex_reverses_bytes() {
     assert!(s.ends_with("ab"));
 }
 
+/// The `/utxo` body of `list` as JSON, after checking its bytes are the
+/// ones the sorted-key `Value` of the same JSON encodes to.
+fn utxo_json(q: &Query, list: Vec<rbitcoin_query::ScriptHashUtxo>) -> serde_json::Value {
+    let body = rbitcoin_esplora::tx_json::utxo_list_body(q, list).unwrap();
+    let bytes = serde_json::to_vec(&body).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        serde_json::to_string(&v).unwrap(),
+        "the body keeps the key order of the Value encoding"
+    );
+    v
+}
+
 #[test]
-fn utxo_list_json_status_from_join_height_without_tx_head() {
+fn utxo_list_body_status_from_join_height_without_tx_head() {
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{script_hash, HeaderRecord, InputRecord, OutputRecord, TxRecord};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -410,7 +424,7 @@ fn utxo_list_json_status_from_join_height_without_tx_head() {
     assert_eq!(at0, 1);
     assert_eq!(at1, 2);
 
-    let arr = utxo_list_json(&q, &list).unwrap();
+    let arr = utxo_json(&q, list.clone());
     let rows = arr.as_array().unwrap();
     assert_eq!(rows.len(), 3);
     for u in &list {
@@ -441,7 +455,7 @@ fn utxo_list_json_status_from_join_height_without_tx_head() {
         value: 42,
         create_tx_fk: Fk(1),
     };
-    let miss = utxo_list_json(&q, &[orphan]).unwrap();
+    let miss = utxo_json(&q, vec![orphan]);
     let row = &miss.as_array().unwrap()[0];
     let (_fk, rec1) = q.header_at_height(Height(1)).unwrap().unwrap();
     assert_eq!(row["status"]["confirmed"], true);
@@ -458,7 +472,7 @@ fn utxo_list_json_status_from_join_height_without_tx_head() {
         value: 99,
         create_tx_fk: Fk::NULL,
     };
-    let mem = utxo_list_json(&q, &[mempool_row]).unwrap();
+    let mem = utxo_json(&q, vec![mempool_row]);
     let mrow = &mem.as_array().unwrap()[0];
     assert_eq!(mrow["status"]["confirmed"], false);
     assert!(mrow["status"].get("block_height").is_none());
@@ -820,5 +834,513 @@ fn tx_version_prints_unsigned() {
     let fk = q.block_tx_fks(Height(0)).unwrap()[0];
     let pruned = build_tx_json_pruned(&q, fk, Network::Regtest, None).unwrap();
     assert_eq!(pruned["version"], 4294967295u32, "{pruned}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tx spending three outputs of one parent (one of them twice), one of a
+/// second parent and a vout past the first parent's outputs. Its prevouts
+/// read each parent body once, by stored create fk and by txid alike, and
+/// every input gets what [`prevout_json`] gives it alone.
+#[cfg(debug_assertions)]
+#[test]
+fn tx_json_reads_each_parent_body_once() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputParent, InputRecord, OutputRecord, TxRecord};
+
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("esplora-prevout-parents");
+    let header = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [1u8; 32],
+        hash: [1u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let parent = |tag: u8, outs: Vec<OutputRecord>| {
+        let mut txid = [0u8; 32];
+        txid[0] = tag;
+        txid[31] = 0xcb;
+        TxApply {
+            tx: TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: outs.len() as u32,
+            },
+            inputs: vec![InputRecord::coinbase(u32::MAX, vec![tag], vec![])],
+            outputs: outs,
+        }
+    };
+    let p1_outs: Vec<OutputRecord> = (0..4u8)
+        .map(|v| OutputRecord::unspent(1_000 + u64::from(v), vec![0x01, v, 0x75, 0x51]))
+        .collect();
+    let p1 = parent(1, p1_outs.clone());
+    let p2 = parent(2, vec![OutputRecord::unspent(7_000, vec![0x52])]);
+    let (id1, id2) = (p1.tx.txid, p2.tx.txid);
+    q.connect_block(Height(0), &header, &[p1, p2]).unwrap();
+    let fk1 = q.tx_fk_by_txid(&id1).unwrap().unwrap();
+    let fk2 = q.tx_fk_by_txid(&id2).unwrap().unwrap();
+    let spent = [
+        (id1, fk1, 0),
+        (id1, fk1, 2),
+        (id1, fk1, 2),
+        (id2, fk2, 0),
+        (id1, fk1, 9),
+    ];
+    let wire = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: spent
+            .iter()
+            .map(|(txid, _, vout)| TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array(*txid),
+                    vout: *vout,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            })
+            .collect(),
+        output: vec![TxOut {
+            value: bitcoin::Amount::from_sat(500),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let stored: Vec<InputParent> = spent
+        .iter()
+        .map(|(_, fk, vout)| InputParent::Prevout {
+            create_fk: *fk,
+            vout: *vout,
+        })
+        .collect();
+    let txid = wire.compute_txid().to_byte_array();
+    for (path, inputs) in [("stored fk", &stored[..]), ("txid", &[][..])] {
+        let _ = q.store().txs.sample_reset_body_decodes();
+        let obj = tx_json_from_wire(
+            &q,
+            &wire,
+            Network::Regtest,
+            serde_json::json!({"confirmed": false}),
+            inputs,
+            txid,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            q.store().txs.sample_reset_body_decodes(),
+            2,
+            "body reads by {path}"
+        );
+        let vin = obj["vin"].as_array().unwrap();
+        for (i, tin) in wire.input.iter().enumerate() {
+            let alone = prevout_json(&q, inputs, i, tin, Network::Regtest, None).unwrap();
+            assert_eq!(
+                vin[i].get("prevout"),
+                Some(
+                    alone
+                        .as_ref()
+                        .map_or(&serde_json::Value::Null, |(prev, _, _)| prev)
+                ),
+                "input {i} by {path}"
+            );
+        }
+        let values: Vec<Option<u64>> = vin.iter().map(|v| v["prevout"]["value"].as_u64()).collect();
+        assert_eq!(
+            values,
+            vec![Some(1_000), Some(1_002), Some(1_002), Some(7_000), None],
+            "by {path}"
+        );
+        assert_eq!(
+            vin[1]["prevout"]["scriptpubkey"],
+            serde_json::json!(rbitcoin_primitives::hex_encode(&p1_outs[2].script)),
+            "by {path}"
+        );
+        assert!(
+            obj.get("fee").is_none(),
+            "an input without prevout leaves the fee out"
+        );
+    }
+}
+
+/// A store whose block 0 holds one parent per entry of `outs`, each paying
+/// those (value, script) outputs. Returns the parent txids.
+#[cfg(debug_assertions)]
+fn parents_store(
+    label: &str,
+    outs: &[Vec<(u64, Vec<u8>)>],
+) -> (rbitcoin_query::testutil::TempDir, Query, Vec<[u8; 32]>) {
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    let header = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: [1u8; 32],
+        hash: [1u8; 32],
+        size: 0,
+        weight: 0,
+    };
+    let parents: Vec<TxApply> = outs
+        .iter()
+        .enumerate()
+        .map(|(p, outs)| {
+            let mut txid = [0u8; 32];
+            txid[..2].copy_from_slice(&(p as u16).to_le_bytes());
+            txid[31] = 0xcb;
+            TxApply {
+                tx: TxRecord {
+                    txid,
+                    version: 1,
+                    locktime: 0,
+                    input_count: 1,
+                    output_count: outs.len() as u32,
+                },
+                inputs: vec![InputRecord::coinbase(
+                    u32::MAX,
+                    (p as u16).to_le_bytes().to_vec(),
+                    vec![],
+                )],
+                outputs: outs
+                    .iter()
+                    .map(|(v, s)| OutputRecord::unspent(*v, s.clone()))
+                    .collect(),
+            }
+        })
+        .collect();
+    let ids = parents.iter().map(|p| p.tx.txid).collect();
+    q.connect_block(Height(0), &header, &parents).unwrap();
+    (dir, q, ids)
+}
+
+/// A wire tx spending `spent` (txid, vout), paying one output.
+#[cfg(debug_assertions)]
+fn wire_spending(spent: &[([u8; 32], u32)]) -> bitcoin::Transaction {
+    use bitcoin::hashes::Hash;
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: spent
+            .iter()
+            .map(|(txid, vout)| bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(*txid),
+                    vout: *vout,
+                },
+                script_sig: bitcoin::ScriptBuf::new(),
+                sequence: bitcoin::Sequence::MAX,
+                witness: bitcoin::Witness::new(),
+            })
+            .collect(),
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(500),
+            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    }
+}
+
+/// The JSON of `wire` with `stored` inputs, the parent reads it took (calls
+/// and body decodes), and a check that every input's prevout equals
+/// [`prevout_json`]'s for that input alone.
+#[cfg(debug_assertions)]
+fn json_and_reads(
+    q: &Query,
+    wire: &bitcoin::Transaction,
+    stored: &[rbitcoin_store::InputParent],
+) -> (serde_json::Value, u64, u64) {
+    use bitcoin::hashes::Hash;
+    let _ = q.store().txs.sample_reset_outputs_at_calls();
+    let _ = q.store().txs.sample_reset_body_decodes();
+    let obj = tx_json_from_wire(
+        q,
+        wire,
+        Network::Regtest,
+        serde_json::json!({"confirmed": false}),
+        stored,
+        wire.compute_txid().to_byte_array(),
+        None,
+        None,
+    )
+    .unwrap();
+    let calls = q.store().txs.sample_reset_outputs_at_calls();
+    let decodes = q.store().txs.sample_reset_body_decodes();
+    let vin = obj["vin"].as_array().unwrap();
+    for (i, tin) in wire.input.iter().enumerate() {
+        let alone = prevout_json(q, stored, i, tin, Network::Regtest, None).unwrap();
+        assert_eq!(
+            vin[i].get("prevout"),
+            Some(
+                alone
+                    .as_ref()
+                    .map_or(&serde_json::Value::Null, |(prev, _, _)| prev)
+            ),
+            "input {i}"
+        );
+    }
+    (obj, calls, decodes)
+}
+
+/// A tx spending two outputs each of 40 parents reads each parent once, by
+/// stored create fk and by txid, and every input gets its own prevout.
+#[cfg(debug_assertions)]
+#[test]
+fn tx_json_reads_many_parents_once_each() {
+    const PARENTS: u32 = 40;
+    let outs: Vec<Vec<(u64, Vec<u8>)>> = (0..PARENTS)
+        .map(|p| {
+            (0..2u32)
+                .map(|v| {
+                    (
+                        10_000 + u64::from(p * 2 + v),
+                        vec![0x01, p as u8, 0x75, 0x51],
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let (_dir, q, ids) = parents_store("esplora-prevout-many", &outs);
+    let spent: Vec<([u8; 32], u32)> = ids.iter().flat_map(|id| [(*id, 1), (*id, 0)]).collect();
+    let wire = wire_spending(&spent);
+    let stored: Vec<rbitcoin_store::InputParent> = spent
+        .iter()
+        .map(|(id, vout)| rbitcoin_store::InputParent::Prevout {
+            create_fk: q.tx_fk_by_txid(id).unwrap().unwrap(),
+            vout: *vout,
+        })
+        .collect();
+    for (path, inputs) in [("stored fk", &stored[..]), ("txid", &[][..])] {
+        let (obj, calls, decodes) = json_and_reads(&q, &wire, inputs);
+        assert_eq!((calls, decodes), (40, 40), "parent reads by {path}");
+        let values: Vec<u64> = obj["vin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["prevout"]["value"].as_u64().unwrap())
+            .collect();
+        let want: Vec<u64> = (0..PARENTS)
+            .flat_map(|p| [10_000 + u64::from(p * 2 + 1), 10_000 + u64::from(p * 2)])
+            .collect();
+        assert_eq!(values, want, "by {path}");
+    }
+}
+
+/// A parent whose read fails is read once, not once more per vout: its
+/// inputs get no prevout (as a read of each vout alone gives) and the fee
+/// is left out, while the other parent's input keeps its prevout. Shown
+/// with a stored create fk the store does not hold, and with a held parent
+/// whose read the store refuses.
+#[cfg(debug_assertions)]
+#[test]
+fn tx_json_failed_parent_read_is_read_once() {
+    use rbitcoin_store::InputParent;
+    let outs = vec![
+        vec![
+            (5_000, vec![0x51]),
+            (5_001, vec![0x52]),
+            (5_002, vec![0x53]),
+        ],
+        vec![(9_000, vec![0x54])],
+    ];
+    let (_dir, q, ids) = parents_store("esplora-prevout-failed-read", &outs);
+    let fk0 = q.tx_fk_by_txid(&ids[0]).unwrap().unwrap();
+    let fk1 = q.tx_fk_by_txid(&ids[1]).unwrap().unwrap();
+
+    // Stored fks the store does not hold, of a txid it does not hold.
+    let unknown_txid = [0xee; 32];
+    let unknown_fk = Fk(fk1.0 + 1_000);
+    let wire = wire_spending(&[
+        (unknown_txid, 0),
+        (unknown_txid, 1),
+        (unknown_txid, 2),
+        (ids[1], 0),
+    ]);
+    let stored: Vec<InputParent> = [(unknown_fk, 0), (unknown_fk, 1), (unknown_fk, 2), (fk1, 0)]
+        .iter()
+        .map(|(fk, vout)| InputParent::Prevout {
+            create_fk: *fk,
+            vout: *vout,
+        })
+        .collect();
+    let (obj, calls, decodes) = json_and_reads(&q, &wire, &stored);
+    assert_eq!((calls, decodes), (2, 1), "unknown fk read once");
+    let has_prevout: Vec<bool> = obj["vin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| !v["prevout"].is_null())
+        .collect();
+    assert_eq!(has_prevout, vec![false, false, false, true]);
+    assert!(obj.get("fee").is_none());
+
+    // A held parent whose read fails, reached by stored fk and then by txid.
+    let wire = wire_spending(&[(ids[0], 0), (ids[0], 1), (ids[0], 2), (ids[1], 0)]);
+    let stored: Vec<InputParent> = [(fk0, 0), (fk0, 1), (fk0, 2), (fk1, 0)]
+        .iter()
+        .map(|(fk, vout)| InputParent::Prevout {
+            create_fk: *fk,
+            vout: *vout,
+        })
+        .collect();
+    let refuse = &q.store().txs.refuse_outputs_at_fk;
+    refuse.store(fk0.0, std::sync::atomic::Ordering::Relaxed);
+    for (path, inputs) in [("stored fk", &stored[..]), ("txid", &[][..])] {
+        let (obj, calls, decodes) = json_and_reads(&q, &wire, inputs);
+        assert_eq!(
+            (calls, decodes),
+            (2, 1),
+            "refused parent read once by {path}"
+        );
+        let values: Vec<Option<u64>> = obj["vin"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["prevout"]["value"].as_u64())
+            .collect();
+        assert_eq!(values, vec![None, None, None, Some(9_000)], "by {path}");
+        assert!(obj.get("fee").is_none());
+    }
+    refuse.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `vin[].prevout` is always present and `null` when there is no spent output
+/// to show: a coinbase input and a parent the node does not know. electrs serializes
+/// `TxInValue.prevout` as `Option<TxOutValue>` without `skip_serializing_if`
+/// (mempool/electrs e55bd2a `src/rest.rs:272`, Blockstream/electrs a5e1bd6
+/// `src/rest.rs:227`), and `extract_tx_prevouts` skips coinbase inputs, so
+/// every `vin` object carries the key. Covers the wire path (mempool body,
+/// reconstructed block txs) and the pruned partial.
+#[test]
+fn vin_prevout_is_null_for_coinbase_and_unknown_parent() {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version;
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("vin-prevout-null");
+    let input = |previous_output| TxIn {
+        previous_output,
+        script_sig: ScriptBuf::from_bytes(vec![0x51]),
+        sequence: Sequence::MAX,
+        witness: Witness::new(),
+    };
+    let coinbase = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![input(OutPoint::null())],
+        output: vec![TxOut {
+            value: Amount::from_sat(50),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        }],
+    };
+    let v = build_tx_json_from_tx(&q, &coinbase, Network::Regtest, None, None).unwrap();
+    assert_eq!(
+        v["vin"][0].get("prevout"),
+        Some(&serde_json::Value::Null),
+        "coinbase: {v}"
+    );
+
+    let unknown = Transaction {
+        input: vec![input(OutPoint {
+            txid: bitcoin::Txid::from_byte_array([0xee; 32]),
+            vout: 3,
+        })],
+        ..coinbase.clone()
+    };
+    let v = build_tx_json_from_tx(&q, &unknown, Network::Regtest, None, None).unwrap();
+    assert_eq!(
+        v["vin"][0].get("prevout"),
+        Some(&serde_json::Value::Null),
+        "unknown parent: {v}"
+    );
+
+    // Pruned: a stored coinbase, and a spend of its output 0.
+    let mut cb_txid = [0u8; 32];
+    cb_txid[31] = 0xc1;
+    let h0 = HeaderRecord {
+        prev_fk: Fk::NULL,
+        version: 1,
+        timestamp: 1,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: cb_txid,
+        hash: cb_txid,
+        size: 0,
+        weight: 0,
+    };
+    let cb = TxApply {
+        tx: TxRecord {
+            txid: cb_txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![0], vec![])],
+        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+    };
+    let hfk0 = q.connect_block(Height(0), &h0, &[cb]).unwrap();
+    let cb_fk = q.block_tx_fks(Height(0)).unwrap()[0];
+
+    let mut spend_txid = [0u8; 32];
+    spend_txid[31] = 0xc2;
+    let h1 = HeaderRecord {
+        prev_fk: hfk0,
+        version: 1,
+        timestamp: 2,
+        bits: 0x207fffff,
+        nonce: 0,
+        merkle_root: spend_txid,
+        hash: rbitcoin_store::block_header_hash(1, &cb_txid, &spend_txid, 2, 0x207fffff, 0),
+        size: 0,
+        weight: 0,
+    };
+    let spend = TxApply {
+        tx: TxRecord {
+            txid: spend_txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: cb_txid,
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: cb_fk,
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(49_0000_0000, vec![0x51])],
+    };
+    q.connect_block(Height(1), &h1, &[spend]).unwrap();
+    let spend_fk = q.block_tx_fks(Height(1)).unwrap()[0];
+
+    let pruned = build_tx_json_pruned(&q, cb_fk, Network::Regtest, None).unwrap();
+    assert_eq!(pruned["vin"][0]["is_coinbase"], true, "{pruned}");
+    assert_eq!(
+        pruned["vin"][0].get("prevout"),
+        Some(&serde_json::Value::Null),
+        "pruned coinbase: {pruned}"
+    );
+    let pruned = build_tx_json_pruned(&q, spend_fk, Network::Regtest, None).unwrap();
+    assert_eq!(
+        pruned["vin"][0]["prevout"]["value"], 50_0000_0000u64,
+        "pruned stored output: {pruned}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

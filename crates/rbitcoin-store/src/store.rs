@@ -436,6 +436,22 @@ pub fn publish_dir_bytes(
     n
 }
 
+/// Like [`publish_dir_bytes`], discarding the sample if the cache generation
+/// moved while the directory walk was in flight.
+#[doc(hidden)]
+pub fn publish_dir_bytes_for_gen(
+    slot: &mut Option<(std::time::Instant, u64)>,
+    sampled_gen: u64,
+    current_gen: u64,
+    at: std::time::Instant,
+    n: u64,
+) -> u64 {
+    if sampled_gen != current_gen {
+        return n;
+    }
+    publish_dir_bytes(slot, at, n)
+}
+
 #[doc(hidden)]
 pub fn dir_file_bytes(root: &Path) -> u64 {
     fn walk(p: &Path, acc: &mut u64) {
@@ -514,6 +530,9 @@ pub struct Store {
     pub spindle: Spindle,
     /// Last `size_on_disk` walk. Reused for [`DATADIR_BYTES_TTL`].
     pub datadir_bytes_cache: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+    /// Incremented on cache invalidation so an overlapping walk started
+    /// before prealloc trim cannot republish a pre-trim size.
+    datadir_bytes_gen: std::sync::atomic::AtomicU64,
 }
 
 /// `--datadir-hdd` write burst. The holder sets the flag; a reader waits.
@@ -725,6 +744,7 @@ impl Store {
             spend_marker: std::sync::Mutex::new(()),
             spindle: Spindle::new(),
             datadir_bytes_cache: std::sync::Mutex::new(None),
+            datadir_bytes_gen: std::sync::atomic::AtomicU64::new(0),
             path: path.clone(),
             cold_path,
             head_scale: layout.head_scale,
@@ -806,6 +826,7 @@ impl Store {
             spend_marker: std::sync::Mutex::new(()),
             spindle: Spindle::new(),
             datadir_bytes_cache: std::sync::Mutex::new(None),
+            datadir_bytes_gen: std::sync::atomic::AtomicU64::new(0),
             path,
             cold_path,
             head_scale: layout.head_scale,
@@ -881,11 +902,15 @@ impl Store {
     /// cold store. Used by `getblockchaininfo.size_on_disk`. A second call
     /// within [`DATADIR_BYTES_TTL`] returns the previous sum.
     pub fn datadir_bytes(&self) -> u64 {
+        use std::sync::atomic::Ordering;
         let now = std::time::Instant::now();
-        let cached = *self
-            .datadir_bytes_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let (cached, gen) = {
+            let slot = self
+                .datadir_bytes_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (*slot, self.datadir_bytes_gen.load(Ordering::Acquire))
+        };
         let (at, n) = cached_dir_bytes(cached, now, DATADIR_BYTES_TTL, || {
             let mut n = dir_file_bytes(&self.path);
             if let Some(cold) = &self.cold_path {
@@ -897,7 +922,25 @@ impl Store {
             .datadir_bytes_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        publish_dir_bytes(&mut slot, at, n)
+        publish_dir_bytes_for_gen(
+            &mut slot,
+            gen,
+            self.datadir_bytes_gen.load(Ordering::Acquire),
+            at,
+            n,
+        )
+    }
+
+    /// Clear [`Self::datadir_bytes_cache`] and advance its generation so any
+    /// overlapping directory walk started earlier will not repopulate it.
+    pub fn invalidate_datadir_bytes_cache(&self) {
+        let mut slot = self
+            .datadir_bytes_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.datadir_bytes_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        *slot = None;
     }
 
     pub fn tip_height(&self) -> Option<Height> {
@@ -1000,10 +1043,8 @@ impl Store {
             }
             let end = cur.saturating_add(CHUNK - 1).min(last);
             for (fk, txid) in (cur..=end).zip(self.txs.body_txid_range(cur, end)?) {
-                if sorted.binary_search(&txid).is_ok() {
-                    if fence.height_of(Fk(fk)).is_some() {
-                        out.push((txid, Fk(fk)));
-                    }
+                if sorted.binary_search(&txid).is_ok() && fence.height_of(Fk(fk)).is_some() {
+                    out.push((txid, Fk(fk)));
                 }
             }
             cur = end + 1;
@@ -1014,6 +1055,11 @@ impl Store {
     /// Highest create_fk in a connected fence run (`0` if empty).
     pub fn fence_max_connected_fk(&self) -> u64 {
         self.fence().max_connected_fk()
+    }
+
+    /// Lowest connected height with any create_fk strictly greater than `floor`.
+    pub fn fence_min_height_above_fk(&self, floor: u64) -> Option<u32> {
+        self.fence().min_height_above_fk(floor)
     }
 
     /// Clone of the RAM fence (leftover TipOnly / in-flight prune with drain).
@@ -3034,7 +3080,77 @@ impl Store {
         let spenders = self.spenders.flush_async();
         step("Class A writeback", self.txs.flush_async().and(spenders));
         step("tx.head snapshot", self.txs.flush_head());
+        if seal_tip && first.is_none() {
+            match self.trim_prealloc(false) {
+                Ok(0) => {}
+                Ok(bytes) => rbitcoin_log::info!(
+                    "store: shutdown flush — prealloc trim released={} B elapsed={:?}",
+                    bytes,
+                    t0.elapsed()
+                ),
+                Err(e) => {
+                    rbitcoin_log::warn!("store: shutdown flush — prealloc trim skipped: {e}")
+                }
+            }
+        }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Release excess preallocated tail on quiescent append tables.
+    ///
+    /// When `tighten_slab` is set, [`crate::file::GrowPolicy::Slab`] tables
+    /// switch to [`crate::file::GrowPolicy::Tight1MiB`] so tip-follow appends
+    /// do not reserve another slab on the next block. Safe only when no
+    /// concurrent append is active on Class A, Class C, or `spent.ovf`
+    /// (`headers` takes `put_lock`).
+    pub fn trim_prealloc(&self, tighten_slab: bool) -> Result<u64, StoreError> {
+        let mut released = 0u64;
+        let res = self.trim_prealloc_inner(tighten_slab, &mut released);
+        if res.is_err() || released > 0 {
+            self.invalidate_datadir_bytes_cache();
+        }
+        res.map(|()| released)
+    }
+
+    fn trim_prealloc_inner(
+        &self,
+        tighten_slab: bool,
+        released: &mut u64,
+    ) -> Result<(), StoreError> {
+        let mut first_err: Option<StoreError> = None;
+        {
+            let _g = self
+                .headers
+                .put_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match self.headers.body.trim_prealloc_with_policy(tighten_slab) {
+                Ok(n) => *released = released.saturating_add(n),
+                Err(e) => first_err = Some(e),
+            }
+        }
+        if let Err(e) = self.txs.trim_prealloc(tighten_slab, released) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        for file in [
+            &self.spenders.body,
+            &self.confirmed.arr.file,
+            &self.header_txs.first.file,
+            &self.header_txs.count.file,
+            &self.strong_tx.table.file,
+        ] {
+            match file.trim_prealloc_with_policy(tighten_slab) {
+                Ok(n) => *released = released.saturating_add(n),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 }
 

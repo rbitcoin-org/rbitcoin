@@ -87,8 +87,7 @@ pub fn outcome_from(
     }
 }
 
-#[doc(hidden)]
-pub fn apply_script(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
+fn apply_script(job: &ScriptCheckJob) -> Result<(), ConsensusError> {
     verify_one_script_job(job)
 }
 
@@ -261,17 +260,11 @@ impl Inflight {
         let _ = self.idx_asm.set(asm);
     }
 
-    #[doc(hidden)]
-    pub fn is_complete(&self) -> bool {
+    fn is_complete(&self) -> bool {
         self.note_clocks();
         let scripts_done = self.script_wave.as_ref().is_none_or(|w| w.is_complete());
         let index_done = self.index_wave.as_ref().is_none_or(|w| w.is_complete());
-        if scripts_done {
-            if index_done {
-                return true;
-            }
-        }
-        false
+        scripts_done && index_done
     }
 
     /// True when the script wave has no work left. The index wave is not
@@ -323,13 +316,7 @@ impl Inflight {
         let mut script_stop = None;
         for (idx, err) in indexed {
             let height = self.script_heights.get(idx).copied();
-            let mut keep_warn = false;
-            if self.batch.trust_peer {
-                if rbitcoin_consensus::is_warn_and_apply(&err) {
-                    keep_warn = true;
-                }
-            }
-            if keep_warn {
+            if self.batch.trust_peer && rbitcoin_consensus::is_warn_and_apply(&err) {
                 kept.push((height, err));
             } else {
                 script_stop = Some((height, err));
@@ -350,12 +337,10 @@ impl Inflight {
         let _ = self.script_done.set(self.t0.elapsed().as_nanos() as u64);
         // A hard stop drops the kept script faults. Only the stop is logged,
         // and only as not applied. Connect is what logs a kept fault.
-        if script_stop.is_none() {
-            if wave_stop.is_none() {
-                for (height, err) in kept {
-                    let h = fault_height(&self.batch, height);
-                    self.script_warns.push((h, err));
-                }
+        if script_stop.is_none() && wave_stop.is_none() {
+            for (height, err) in kept {
+                let h = fault_height(&self.batch, height);
+                self.script_warns.push((h, err));
             }
         }
         if let Some((height, err)) = script_stop {
@@ -578,10 +563,7 @@ pub fn drive_try_start(
     on_take: &mut impl FnMut(&LoadedBatch, Duration),
     on_err: &mut impl FnMut(ConfirmError, ScriptsBatchMeta, &[ScriptsBatchMeta]) -> bool,
 ) -> DriveStart {
-    if fg_has_unclaimed() {
-        return DriveStart::Idle;
-    }
-    if inflight.len() >= SCRIPT_WAVES_MAX {
+    if fg_has_unclaimed() || inflight.len() >= SCRIPT_WAVES_MAX {
         return DriveStart::Idle;
     }
     let t_recv = Instant::now();

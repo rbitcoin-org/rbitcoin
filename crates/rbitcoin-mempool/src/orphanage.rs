@@ -10,6 +10,7 @@
 
 use bitcoin::{Transaction, Txid, Wtxid};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 
 /// Reserved orphan weight per peer.
 pub const ORPHAN_RESERVED_WEIGHT_PER_PEER: u64 = 404_000;
@@ -90,11 +91,16 @@ pub struct Orphanage {
     peer_weight: HashMap<u64, u64>,
     max_weight: u64,
     max_count: usize,
-    /// Orphans `take_children_of` removed and that are not parked or admitted yet.
+    /// Orphans `take_children_of` removed and that are not parked or admitted
+    /// yet, one record per take, keyed by its generation.
     ///
     /// A disconnect in that gap cannot see `by_wtxid`. It edits this map, and
     /// the repark uses the result instead of the announcer list from the take.
-    taken: HashMap<Wtxid, TakenOrphan>,
+    taken: HashMap<u64, TakenOrphan>,
+    /// Wtxids an admit in progress judges itself, with a count per caller.
+    /// Promotion and 1p1c pairing leave a held orphan parked. A leaf lock
+    /// of its own, so an [`OrphanHold`] releases without the pool lock.
+    held: Arc<Mutex<HashMap<Wtxid, u32>>>,
     /// Next generation for [`Self::taken`]. Zero is never assigned.
     next_taken_gen: u64,
     evicted: EvictionTally,
@@ -104,20 +110,36 @@ pub struct Orphanage {
     summary_at_ms: Option<u64>,
 }
 
+/// One [`Orphanage::hold`] of a wtxid. Dropping it releases the hold.
+#[must_use = "the hold ends when this guard drops"]
+#[derive(Debug)]
+pub struct OrphanHold {
+    held: Arc<Mutex<HashMap<Wtxid, u32>>>,
+    wtxid: Wtxid,
+}
+
+impl Drop for OrphanHold {
+    fn drop(&mut self) {
+        let mut held = lock_held(&self.held);
+        if let Some(n) = held.get_mut(&self.wtxid) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.wtxid);
+            }
+        }
+    }
+}
+
+/// The held set stays usable after a holder panicked under its lock.
+fn lock_held(held: &Mutex<HashMap<Wtxid, u32>>) -> std::sync::MutexGuard<'_, HashMap<Wtxid, u32>> {
+    held.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Announcers copied at take time. `drop` means a disconnect removed the last one.
 #[derive(Debug, Default)]
 struct TakenOrphan {
     announcers: BTreeSet<u64>,
     drop: bool,
-    gen: u64,
-}
-
-/// What the repark should do with an orphan that was taken.
-pub(crate) enum TakenClaim {
-    /// Park under these peers. Empty means the orphan never had an announcer.
-    Keep(Vec<u64>),
-    /// The last announcer disconnected while the orphan was out. Do not park.
-    Drop,
 }
 
 impl Orphanage {
@@ -136,6 +158,7 @@ impl Orphanage {
             max_weight: max_weight.max(MAX_ORPHAN_TX_WEIGHT),
             max_count: max_count.max(1),
             taken: HashMap::new(),
+            held: Arc::new(Mutex::new(HashMap::new())),
             next_taken_gen: 0,
             evicted: EvictionTally::default(),
             evicted_since_ms: None,
@@ -524,6 +547,21 @@ impl Orphanage {
         }
     }
 
+    /// Keep `wtxid` out of promotion and 1p1c pairing until the returned
+    /// guard drops, also when the holder unwinds or its future is dropped.
+    /// Holds nest.
+    pub fn hold(&self, wtxid: Wtxid) -> OrphanHold {
+        *lock_held(&self.held).entry(wtxid).or_default() += 1;
+        OrphanHold {
+            held: Arc::clone(&self.held),
+            wtxid,
+        }
+    }
+
+    pub fn is_held(&self, wtxid: &Wtxid) -> bool {
+        lock_held(&self.held).contains_key(wtxid)
+    }
+
     /// Take all orphans that listed `parent` as missing (for re-accept).
     ///
     /// The announcer list comes with the transaction. A child that still
@@ -544,7 +582,7 @@ impl Orphanage {
         let mut out = Vec::with_capacity(children.len());
         let mut stay = HashSet::new();
         for cid in children {
-            if self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid)) {
+            if self.is_held(&cid) || self.by_wtxid.get(&cid).is_some_and(|e| pooled(&e.txid)) {
                 stay.insert(cid);
                 continue;
             }
@@ -557,11 +595,10 @@ impl Orphanage {
                 let announcers = e.announcers;
                 let gen = self.alloc_taken_gen();
                 self.taken.insert(
-                    cid,
+                    gen,
                     TakenOrphan {
                         announcers: announcers.clone(),
                         drop: false,
-                        gen,
                     },
                 );
                 out.push(OrphanSnapshot {
@@ -610,27 +647,20 @@ impl Orphanage {
         self.next_taken_gen
     }
 
-    /// Consume the in-flight record. `None` when this tx was not taken.
-    pub(crate) fn claim_taken(&mut self, wtxid: &Wtxid) -> Option<TakenClaim> {
-        let taken = self.taken.remove(wtxid)?;
-        if taken.drop {
-            Some(TakenClaim::Drop)
-        } else {
-            Some(TakenClaim::Keep(taken.announcers.into_iter().collect()))
-        }
+    /// Consume take `gen`'s record and return the peers to park under.
+    /// Empty means the orphan never had an announcer.
+    ///
+    /// `None` when the last announcer disconnected while the orphan was out,
+    /// or when `gen` is not an open take.
+    pub(crate) fn claim_taken(&mut self, gen: u64) -> Option<Vec<u64>> {
+        let taken = self.taken.remove(&gen)?;
+        (!taken.drop).then(|| taken.announcers.into_iter().collect())
     }
 
-    /// Drop the in-flight record when it is still the one `gen` inserted.
-    ///
-    /// A newer take of the same wtxid must survive. The repark already consumed
-    /// its own record, so this only clears an admit or a reject that did not park.
-    pub fn forget_taken_gen(&mut self, wtxid: &Wtxid, gen: u64) {
-        if gen == 0 {
-            return;
-        }
-        if self.taken.get(wtxid).is_some_and(|t| t.gen == gen) {
-            self.taken.remove(wtxid);
-        }
+    /// Drop take `gen`'s record: its orphan was admitted, or rejected without
+    /// a repark. Another take of the same orphan keeps its own record.
+    pub fn forget_taken_gen(&mut self, gen: u64) {
+        self.taken.remove(&gen);
     }
 
     pub fn announcers_of(&self, wtxid: &Wtxid) -> Vec<u64> {

@@ -1,0 +1,1 @@
+- Consolidate small unit and contract tests in `rbitcoin-net` (`tx_relay` and `chain` suites) into thematic journey tests with shared RAII fixture helpers while keeping all assertions and edge cases intact.

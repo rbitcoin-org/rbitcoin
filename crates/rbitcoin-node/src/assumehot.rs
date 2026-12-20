@@ -122,10 +122,12 @@ type Nonce = [u8; rbitcoin_store::assumehot::MARKER_NONCE_LEN];
 /// The datadir's nonce, if it has one.
 fn read_nonce(config: &NodeConfig) -> Result<Option<Nonce>, NodeError> {
     let path = nonce_path(config);
-    let raw = match std::fs::read(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(NodeError::Datadir { path, source: e }),
+    let Some(raw) = rbitcoin_store::assumehot::read_own_file(
+        &path,
+        rbitcoin_store::assumehot::MARKER_NONCE_LEN,
+    )?
+    else {
+        return Ok(None);
     };
     let len = raw.len();
     raw.try_into().map(Some).map_err(|_| {

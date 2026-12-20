@@ -156,12 +156,11 @@ pub fn thin_tweak_height_plans(
     let mut elig_total = 0usize;
     for (i, elig) in eligs.into_iter().enumerate() {
         let add = elig.len();
-        if !plans.is_empty() {
-            if limits.max_eligible != usize::MAX {
-                if elig_total.saturating_add(add) > limits.max_eligible {
-                    break;
-                }
-            }
+        if !plans.is_empty()
+            && limits.max_eligible != usize::MAX
+            && elig_total.saturating_add(add) > limits.max_eligible
+        {
+            break;
         }
         elig_total = elig_total.saturating_add(add);
         plans.push(HeightPlan {

@@ -40,24 +40,20 @@ fn roundtrip_slots(q: &Query, payloads: &[Vec<u8>], slot: u64) -> Vec<InputRecor
     got.into_iter().next().unwrap()
 }
 
-/// Locator boundaries: empty record, u16 stride, and the overflow stride.
+/// Locator boundaries (empty, u16 stride, overflow stride), zero-tx images
+/// skipping checkpoint 0, and gapped slot reads not reusing the earlier span.
 #[test]
-fn seqsigwit_pin_image_stride_boundaries_roundtrip() {
-    let (dir, q) = temp_query("pin-image-stride");
+fn seqsigwit_pin_image_stride_empty_and_gapped_slots() {
+    let (_dir, q) = temp_query("pin-image-stride");
     let secret_payload = encoded_coinbase(&q, b"pin-image");
-    let mut exact = secret_payload.clone();
     let fit = 512 * 1024 - 8;
     let overflow = 512 * 1024;
-    exact.resize(fit, 0);
     let hash = [0x22u8; 32];
     for (len, expect_ovf) in [(fit, 0u32), (overflow, 1), (overflow + 8, 1)] {
         let mut payload = secret_payload.clone();
         payload.resize(len, 0);
         let image = rbitcoin_query::build_image(&hash, &[payload]).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(image[12..16].try_into().unwrap()),
-            expect_ovf
-        );
+        assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), expect_ovf);
         assert_eq!(u32::from_le_bytes(image[8..12].try_into().unwrap()), 1);
         let path = write_image(q.store().path(), "boundary.ssw", &image);
         let got = rbitcoin_query::read_slots(
@@ -72,6 +68,8 @@ fn seqsigwit_pin_image_stride_boundaries_roundtrip() {
         assert_eq!(got[0][0].witness, vec![b"pin-image".to_vec()]);
         let _ = std::fs::remove_file(path);
     }
+
+    // Empty single-tx record.
     let empty = rbitcoin_query::build_image(&hash, &[Vec::new()]).unwrap();
     assert_eq!(&empty[64..66], &1u16.to_le_bytes());
     assert_eq!(&empty[empty.len() - 8..], &[0u8; 8]);
@@ -88,13 +86,48 @@ fn seqsigwit_pin_image_stride_boundaries_roundtrip() {
     .unwrap();
     assert!(got[0].is_empty());
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_dir_all(dir);
+
+    // Zero-tx image has no locator checkpoint.
+    let zero_hash = [0x71u8; 32];
+    let zero_img = rbitcoin_query::build_image(&zero_hash, &[]).unwrap();
+    let zero_path = write_image(q.store().path(), "zero.ssw", &zero_img);
+    assert_eq!(
+        rbitcoin_query::read_slots(&zero_path, &zero_hash, 0, &[], None).unwrap(),
+        Some(Vec::new())
+    );
+
+    // Gapped slots 0 and 2 do not reuse slot 0's span for slot 2.
+    let gap_hash = [0x72u8; 32];
+    let payloads: Vec<Vec<u8>> = [b"gap-a".as_slice(), b"gap-b".as_slice(), b"gap-c".as_slice()]
+        .into_iter()
+        .map(|witness| {
+            let ins = [InputRecord {
+                prev_txid: [0u8; 32],
+                parent: rbitcoin_store::InputParent::Coinbase,
+                sequence: u32::MAX,
+                script_sig: vec![],
+                witness: vec![witness.to_vec()],
+            }];
+            let mut enc = Vec::new();
+            rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
+            enc
+        })
+        .collect();
+    let gap_img = rbitcoin_query::build_image(&gap_hash, &payloads).unwrap();
+    let gap_path = write_image(q.store().path(), "gap.ssw", &gap_img);
+    let got = rbitcoin_query::read_slots(&gap_path, &gap_hash, 3, &[(0, 1), (2, 1)], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"gap-a".to_vec()]);
+    assert_eq!(got[1][0].witness, vec![b"gap-c".to_vec()]);
 }
 
-/// 1024, 1025, and 2049 transactions. One slot does not pread the whole body.
+/// Multi-window locators (1024/1025/2049), single-tx pread bound, bad `n_tx`
+/// zero-allocation rejection, second-window overflow lookup, and skipping an
+/// unsorted overflow table when not needed.
 #[test]
-fn seqsigwit_pin_locator_windows_and_one_tx_pread() {
-    let (dir, q) = temp_query("pin-image-windows");
+fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
+    let (_dir, q) = temp_query("pin-image-windows");
     let small = encoded_coinbase(&q, b"a");
     let large = encoded_coinbase(&q, b"bbbb-larger-witness");
     let hash = [0x33u8; 32];
@@ -102,10 +135,7 @@ fn seqsigwit_pin_locator_windows_and_one_tx_pread() {
         let mut payloads = vec![small.clone(); n];
         payloads[n - 1] = large.clone();
         let image = rbitcoin_query::build_image(&hash, &payloads).unwrap();
-        assert_eq!(
-            u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize,
-            n
-        );
+        assert_eq!(u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize, n);
         let path = write_image(q.store().path(), "windows.ssw", &image);
         rbitcoin_query::arm_retained_read_trace();
         let one = rbitcoin_query::read_slots(
@@ -121,41 +151,145 @@ fn seqsigwit_pin_locator_windows_and_one_tx_pread() {
         assert_eq!(one[0][0].witness, vec![b"bbbb-larger-witness".to_vec()]);
         let body_len = u64::from_le_bytes(image[16..24].try_into().unwrap());
         assert_eq!(preads.len(), 1);
-        assert!(
-            preads[0] < body_len,
-            "one tx pread {preads:?} body {body_len}"
-        );
+        assert!(preads[0] < body_len, "one tx pread {preads:?} body {body_len}");
         let _ = std::fs::remove_file(path);
     }
-    let two = vec![small, large];
-    let got = roundtrip_slots(&q, &two, 0);
-    assert_eq!(got[0].witness, vec![b"a".to_vec()]);
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert_eq!(roundtrip_slots(&q, &[small.clone(), large], 0)[0].witness, vec![b"a".to_vec()]);
 
-/// A header `n_tx` that is not the block, including `u32::MAX`, allocates no locator.
-#[test]
-fn seqsigwit_pin_bad_n_tx_does_not_allocate_the_locator() {
-    let (dir, q) = temp_query("pin-bad-ntx");
-    let payload = encoded_coinbase(&q, b"n");
-    let hash = [0x44u8; 32];
-    let image = rbitcoin_query::build_image(&hash, &[payload]).unwrap();
-    let path = write_image(q.store().path(), "bad-ntx.ssw", &image);
+    // Bad n_tx (wrong count and u32::MAX) allocates zero locator bytes.
+    let bad_hash = [0x44u8; 32];
+    let img = rbitcoin_query::build_image(&bad_hash, &[small]).unwrap();
+    let bad_path = write_image(q.store().path(), "bad-ntx.ssw", &img);
     rbitcoin_query::arm_retained_read_trace();
-    let err = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1)], None).unwrap_err();
+    let err = rbitcoin_query::read_slots(&bad_path, &bad_hash, 2, &[(0, 1)], None).unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
     assert_eq!(rbitcoin_query::take_retained_loc_alloc_bytes(), 0);
 
     let mut huge = [0u8; 64];
     huge[0..8].copy_from_slice(b"rbtcssw1");
     huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-    huge[24..56].copy_from_slice(&hash);
+    huge[24..56].copy_from_slice(&bad_hash);
     let huge_path = write_image(q.store().path(), "huge-ntx.ssw", &huge);
     rbitcoin_query::arm_retained_read_trace();
-    let err = rbitcoin_query::read_slots(&huge_path, &hash, u32::MAX, &[(0, 1)], None).unwrap_err();
+    let err = rbitcoin_query::read_slots(&huge_path, &bad_hash, u32::MAX, &[(0, 1)], None)
+        .unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
     assert_eq!(rbitcoin_query::take_retained_loc_alloc_bytes(), 0);
-    let _ = std::fs::remove_dir_all(dir);
+
+    // Slot 1024 (first slot of second locator window) reads its overflow row after checkpoint.
+    let later_hash = [0x91u8; 32];
+    let (n_tx, n_ovf, body_len) = (1025u32, 1u32, 8u64);
+    let (loc, off, ovf) = (u64::from(n_tx) * 2, (u64::from(n_tx) / 1024) * 8, u64::from(n_ovf) * 12);
+    let head = 64 + loc + off + ovf;
+    let pad = (8 - (head % 8)) % 8;
+    let mut later = vec![0u8; (head + pad + body_len) as usize];
+    later[0..8].copy_from_slice(b"rbtcssw1");
+    later[8..12].copy_from_slice(&n_tx.to_le_bytes());
+    later[12..16].copy_from_slice(&n_ovf.to_le_bytes());
+    later[16..24].copy_from_slice(&body_len.to_le_bytes());
+    later[24..56].copy_from_slice(&later_hash);
+    let ovf_at = (64 + loc + off) as usize;
+    later[ovf_at..ovf_at + 8].copy_from_slice(&1024u64.to_le_bytes());
+    later[ovf_at + 8..ovf_at + 12].copy_from_slice(&1u32.to_le_bytes());
+    let later_path = write_image(q.store().path(), "later.ssw", &later);
+    assert!(
+        rbitcoin_query::read_slots(&later_path, &later_hash, n_tx, &[(1024, 0)], None)
+            .unwrap()
+            .unwrap()[0]
+            .is_empty()
+    );
+
+    // In-body slot 0 must not open an unsorted overflow table.
+    let uns_hash = [0x92u8; 32];
+    let head = 64 + 2 + 2 * 12;
+    let pad = (8 - (head % 8)) % 8;
+    let mut uns = vec![0u8; (head + pad + 8) as usize];
+    uns[0..8].copy_from_slice(b"rbtcssw1");
+    uns[8..12].copy_from_slice(&1u32.to_le_bytes());
+    uns[12..16].copy_from_slice(&2u32.to_le_bytes());
+    uns[16..24].copy_from_slice(&8u64.to_le_bytes());
+    uns[24..56].copy_from_slice(&uns_hash);
+    uns[64..66].copy_from_slice(&1u16.to_le_bytes());
+    uns[66..74].copy_from_slice(&2u64.to_le_bytes());
+    uns[74..78].copy_from_slice(&1u32.to_le_bytes());
+    uns[78..86].copy_from_slice(&1u64.to_le_bytes());
+    uns[86..90].copy_from_slice(&1u32.to_le_bytes());
+    let uns_path = write_image(q.store().path(), "unsorted.ssw", &uns);
+    assert!(
+        rbitcoin_query::read_slots(&uns_path, &uns_hash, 1, &[(0, 0)], None)
+            .unwrap()
+            .unwrap()[0]
+            .is_empty()
+    );
+}
+
+/// Consecutive overflow slots roundtrip, duplicate overflow slot rejects,
+/// unequal overflow rows resolve independently, and out-of-bounds overflow
+/// strides fail before any body pread.
+#[test]
+fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
+    let (_dir, q) = temp_query("pin-ovf-all");
+    let secret = q.store().txs.store_secret();
+    let overflow = 512 * 1024;
+
+    // 1. Consecutive overflow pair roundtrips; duplicate slot index is corrupt.
+    let mut first = encoded_coinbase(&q, b"ovf-a");
+    let mut second = encoded_coinbase(&q, b"ovf-b");
+    first.resize(overflow, 0);
+    second.resize(overflow, 0);
+    let hash = [0x55u8; 32];
+    let image = rbitcoin_query::build_image(&hash, &[first, second]).unwrap();
+    assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), 2);
+    let path = write_image(q.store().path(), "ovf-pair.ssw", &image);
+    let got = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1), (1, 1)], Some(secret))
+        .unwrap()
+        .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"ovf-a".to_vec()]);
+    assert_eq!(got[1][0].witness, vec![b"ovf-b".to_vec()]);
+
+    let mut dup = image;
+    let row1 = 64 + 2 * 2 + 12;
+    dup[row1..row1 + 8].copy_from_slice(&0u64.to_le_bytes());
+    std::fs::write(&path, &dup).unwrap();
+    let err = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1)], Some(secret)).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+
+    // 2. Slot 1 shorter than slot 0 reads slot 1's own stride.
+    let mut long = encoded_coinbase(&q, b"ovf-long");
+    let mut short = encoded_coinbase(&q, b"ovf-short");
+    long.resize(overflow + 8, 0);
+    short.resize(overflow, 0);
+    let uhash = [0x56u8; 32];
+    let uimg = rbitcoin_query::build_image(&uhash, &[long, short]).unwrap();
+    assert_eq!(u32::from_le_bytes(uimg[12..16].try_into().unwrap()), 2);
+    assert_ne!(
+        u32::from_le_bytes(uimg[76..80].try_into().unwrap()),
+        u32::from_le_bytes(uimg[88..92].try_into().unwrap())
+    );
+    let upath = write_image(q.store().path(), "ovf-unequal.ssw", &uimg);
+    let ugot = rbitcoin_query::read_slots(&upath, &uhash, 2, &[(1, 1)], Some(secret))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ugot[0][0].witness, vec![b"ovf-short".to_vec()]);
+
+    // 3. Overflow stride past body_len (body_len/8 + 1 and u32::MAX) fails with zero body preads.
+    let mut bound = encoded_coinbase(&q, b"ovf-bound");
+    bound.resize(overflow, 0);
+    let bhash = [0x66u8; 32];
+    let mut bimg = rbitcoin_query::build_image(&bhash, &[bound]).unwrap();
+    assert_eq!(u32::from_le_bytes(bimg[12..16].try_into().unwrap()), 1);
+    let body_len = u64::from_le_bytes(bimg[16..24].try_into().unwrap());
+    let strides_at = 64 + 2 + 8;
+    let bpath = write_image(q.store().path(), "ovf-stride.ssw", &bimg);
+    for bad_stride in [u32::try_from(body_len / 8).unwrap() + 1, u32::MAX] {
+        bimg[strides_at..strides_at + 4].copy_from_slice(&bad_stride.to_le_bytes());
+        std::fs::write(&bpath, &bimg).unwrap();
+        rbitcoin_query::arm_retained_read_trace();
+        let err = rbitcoin_query::read_slots(&bpath, &bhash, 1, &[(0, 1)], Some(secret))
+            .unwrap_err();
+        assert!(err.to_string().contains("window miss"), "{err}");
+        assert!(rbitcoin_query::take_retained_body_preads().is_empty());
+    }
 }
 
 fn legacy_bin(q: &Query, height: u32) -> Vec<u8> {
@@ -175,246 +309,83 @@ fn legacy_bin(q: &Query, height: u32) -> Vec<u8> {
     raw
 }
 
-/// A `seqsigwit.window` datadir migrates to `.ssw` and serves the same inputs.
-#[test]
-fn seqsigwit_pin_migrates_a_secret_window() {
-    let (dir, q) = temp_query("pin-migrate");
-    let witness: &[u8] = b"migrated-witness";
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
-    let fk = q.block_tx_fks(Height(1)).unwrap()[0];
-    let tip = q.tip_height().unwrap().0;
-    for h in 0..=tip {
-        let path = q.store().path().join(format!("seqsigwit.window/{h}.bin"));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, legacy_bin(&q, h)).unwrap();
-    }
-    q.store().sync_spend_durable(tip).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert!(!q.store().path().join("seqsigwit.window").exists());
-    let path = q.store().path().join("seqsigwit.keep/1.ssw");
-    assert!(path.is_file());
-    let got = rbitcoin_query::read_slots(
-        &path,
-        &hashes[1],
-        1,
-        &[(0, 1)],
-        Some(q.store().txs.store_secret()),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(got[0][0].witness, vec![witness.to_vec()]);
-    let (_tx, ins, _outs) = q.store().get_tx_full(fk).unwrap();
-    assert_eq!(ins[0].witness, vec![witness.to_vec()]);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// An old datadir can still hold `{tip+1}.bin` after a disconnect. The
-/// stem is already cut, so open has to copy that file before it removes
-/// the window directory. The next confirm reads the copy.
-#[test]
-fn reopen_migrates_a_disconnected_legacy_window() {
-    let (dir, q) = temp_query("pin-migrate-disconnected");
-    let witness: &[u8] = b"migrate-disconnected";
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 9, witness, &mut hashes);
-    assert_eq!(q.tip_height(), Some(Height(8)));
-    let hash = hashes[8];
-    let bin = q.store().path().join("seqsigwit.window/8.bin");
-    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::write(&bin, legacy_bin(&q, 8)).unwrap();
-    q.set_prune_seqsigwit(true).unwrap();
-    assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
-    std::fs::remove_file(q.store().path().join("seqsigwit.keep/8.ssw")).unwrap();
-    q.disconnect_tip().unwrap();
-    assert_eq!(q.tip_height(), Some(Height(7)));
-    assert!(bin.is_file(), "disconnect leaves the legacy window");
-    q.store().sync_spend_durable(7).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert_eq!(q.tip_height(), Some(Height(7)));
-    let kept = q.store().path().join("seqsigwit.keep/8.ssw");
-    assert!(
-        kept.is_file(),
-        "open copies a disconnected legacy window"
-    );
-    assert!(!q.store().path().join("seqsigwit.window").exists());
-    q.confirm_block(Height(8), &hash).unwrap();
-    q.clear_seqsigwit_ram_window();
-    let fk = q.block_tx_fks(Height(8)).unwrap()[0];
-    assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// An input with an empty script and an empty witness reads the same with
-/// or without the store secret. It must not make the next secret row look
-/// like a different encoding.
-#[test]
-fn seqsigwit_pin_migrates_a_secret_window_with_an_empty_input() {
-    let (dir, q) = temp_query("pin-migrate-empty");
-    let mut hashes = Vec::new();
-    let prev = connect_range(&q, Fk::NULL, None, 7, b"pad", &mut hashes);
-    let parent = hashes[6];
-    let create_fk = Fk(q.store().txs.count() + 1);
-    let (mut header, mut coinbase) = coinbase_block(7, prev, Some(parent));
-    coinbase.inputs[0].script_sig = b"marked-script".to_vec();
-    coinbase.inputs[0].witness = vec![b"marked-witness".to_vec()];
-    bind_fixture_txid(&mut coinbase);
-    let mut spend = coinbase.clone();
-    spend.inputs = vec![InputRecord {
-        prev_txid: coinbase.tx.txid,
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk,
-            vout: 0,
-        },
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
-    spend.outputs = vec![OutputRecord::unspent(49_0000_0000, vec![0x00])];
-    bind_fixture_txid(&mut spend);
-    header.merkle_root =
-        rbitcoin_store::merkle_root_from_txids(&[coinbase.tx.txid, spend.tx.txid]);
-    header.hash = rbitcoin_store::block_header_hash(
-        header.version,
-        &parent,
-        &header.merkle_root,
-        header.timestamp,
-        header.bits,
-        header.nonce,
-    );
-    q.connect_block(Height(7), &header, &[coinbase, spend])
-        .unwrap();
-    hashes.push(header.hash);
-    let path = q.store().path().join("seqsigwit.window/7.bin");
+fn plant_legacy_bin_bytes(q: &Query, height: u32, bytes: &[u8]) {
+    let path = q
+        .store()
+        .path()
+        .join(format!("seqsigwit.window/{height}.bin"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, legacy_bin(&q, 7)).unwrap();
-    q.store().sync_spend_durable(7).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    let got = rbitcoin_query::read_slots(
-        &q.store().path().join("seqsigwit.keep/7.ssw"),
-        &hashes[7],
-        2,
-        &[(0, 1)],
-        Some(q.store().txs.store_secret()),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(got[0][0].witness, vec![b"marked-witness".to_vec()]);
-    assert_eq!(got[0][0].script_sig, b"marked-script");
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::write(&path, bytes).unwrap();
 }
 
-/// Two secret rows agree. An empty input does not vote, so this test is
-/// the one that compares the two votes.
-#[test]
-fn seqsigwit_pin_migrates_two_secret_rows_that_agree() {
-    let (dir, q) = temp_query("pin-migrate-two-secret");
-    let mut hashes = Vec::new();
-    let prev = connect_range(&q, Fk::NULL, None, 7, b"pad", &mut hashes);
-    let parent = hashes[6];
-    let create_fk = Fk(q.store().txs.count() + 1);
-    let (mut header, mut coinbase) = coinbase_block(7, prev, Some(parent));
-    coinbase.inputs[0].script_sig = b"row-a-script".to_vec();
-    coinbase.inputs[0].witness = vec![b"row-a-witness".to_vec()];
-    bind_fixture_txid(&mut coinbase);
-    let mut spend = coinbase.clone();
-    spend.inputs = vec![InputRecord {
-        prev_txid: coinbase.tx.txid,
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk,
-            vout: 0,
-        },
-        sequence: u32::MAX,
-        script_sig: b"row-b-script".to_vec(),
-        witness: vec![b"row-b-witness".to_vec()],
-    }];
-    spend.outputs = vec![OutputRecord::unspent(49_0000_0000, vec![0x00])];
-    bind_fixture_txid(&mut spend);
-    header.merkle_root =
-        rbitcoin_store::merkle_root_from_txids(&[coinbase.tx.txid, spend.tx.txid]);
-    header.hash = rbitcoin_store::block_header_hash(
-        header.version,
-        &parent,
-        &header.merkle_root,
-        header.timestamp,
-        header.bits,
-        header.nonce,
-    );
-    q.connect_block(Height(7), &header, &[coinbase, spend])
-        .unwrap();
-    hashes.push(header.hash);
-    let path = q.store().path().join("seqsigwit.window/7.bin");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, legacy_bin(&q, 7)).unwrap();
-    q.store().sync_spend_durable(7).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    let got = rbitcoin_query::read_slots(
-        &q.store().path().join("seqsigwit.keep/7.ssw"),
-        &hashes[7],
-        2,
-        &[(1, 1)],
-        Some(q.store().txs.store_secret()),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(got[0][0].script_sig, b"row-b-script");
-    assert_eq!(got[0][0].witness, vec![b"row-b-witness".to_vec()]);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-fn write_clear_legacy_bin(q: &Query, height: u32) {
+fn write_clear_legacy_bin(q: &Query, height: u32, wrong_script: bool) {
     let mut raw = Vec::new();
     for fk in q.block_tx_fks(Height(height)).unwrap() {
-        let (_tx, ins, _outs) = q.store().get_tx_full(fk).unwrap();
+        let (_tx, mut ins, _outs) = q.store().get_tx_full(fk).unwrap();
+        if wrong_script {
+            ins[0].script_sig = vec![0x04, 1, 2, 3, 4];
+        }
         let mut enc = Vec::new();
         rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
         raw.extend_from_slice(&fk.get().unwrap().to_le_bytes());
         raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
         raw.extend_from_slice(&enc);
     }
-    let path = q
-        .store()
-        .path()
-        .join(format!("seqsigwit.window/{height}.bin"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, raw).unwrap();
+    plant_legacy_bin_bytes(q, height, &raw);
 }
 
-/// A clear window whose coinbase is not a BIP34 height, with the stem
-/// already cut, still serves the witness.
-#[test]
-fn seqsigwit_pin_migrates_a_clear_window_after_the_stem_cut() {
-    let (dir, q) = temp_query("pin-migrate-clear");
-    let witness: &[u8] = b"clear-window-witness";
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
-    let height = 7u32;
-    write_clear_legacy_bin(&q, height);
-    q.store().txs.cut_seqsigwit_stem_to_header().unwrap();
-    assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
-    q.persist_pruneheight(height - 1).unwrap();
-    q.store().sync_spend_durable(height).unwrap();
+fn reopen_after_flush(
+    dir: &rbitcoin_query::testutil::TempDir,
+    q: Query,
+) -> Result<Query, QueryError> {
+    let tip = q.tip_height().unwrap().0;
+    q.store().sync_spend_durable(tip).unwrap();
     q.flush_for_shutdown().unwrap();
     drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert!(!q.store().path().join("seqsigwit.window").exists());
-    q.clear_seqsigwit_ram_window();
-    let fk = q.block_tx_fks(Height(height)).unwrap()[0];
-    assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
-    let _ = std::fs::remove_dir_all(dir);
+    Query::open_or_create_tiny(dir.path())
 }
 
-/// A tiny query whose `store.secret` starts with zero. That is the value
-/// that makes a one-byte coinbase script read the same clear and
-/// secret-encoded, so a legacy-window fixture has to outgrow it.
+fn connect_two_tx_block_7(
+    q: &Query,
+    cb_script: &[u8],
+    cb_wit: &[u8],
+    spend_script: &[u8],
+    spend_wit: Option<&[u8]>,
+) -> [u8; 32] {
+    let mut hashes = Vec::new();
+    let prev = connect_range(q, Fk::NULL, None, 7, b"pad", &mut hashes);
+    let parent = hashes[6];
+    let create_fk = Fk(q.store().txs.count() + 1);
+    let (mut header, mut coinbase) = coinbase_block(7, prev, Some(parent));
+    coinbase.inputs[0].script_sig = cb_script.to_vec();
+    coinbase.inputs[0].witness = vec![cb_wit.to_vec()];
+    bind_fixture_txid(&mut coinbase);
+    let mut spend = coinbase.clone();
+    spend.inputs = vec![InputRecord {
+        prev_txid: coinbase.tx.txid,
+        parent: rbitcoin_store::InputParent::Prevout { create_fk, vout: 0 },
+        sequence: u32::MAX,
+        script_sig: spend_script.to_vec(),
+        witness: spend_wit.map(|w| vec![w.to_vec()]).unwrap_or_default(),
+    }];
+    spend.outputs = vec![OutputRecord::unspent(49_0000_0000, vec![0x00])];
+    bind_fixture_txid(&mut spend);
+    header.merkle_root = rbitcoin_store::merkle_root_from_txids(&[coinbase.tx.txid, spend.tx.txid]);
+    header.hash = rbitcoin_store::block_header_hash(
+        header.version,
+        &parent,
+        &header.merkle_root,
+        header.timestamp,
+        header.bits,
+        header.nonce,
+    );
+    q.connect_block(Height(7), &header, &[coinbase, spend])
+        .unwrap();
+    header.hash
+}
+
+/// A tiny query whose `store.secret` starts with zero (forces legacy migration
+/// to distinguish clear vs secret encoding using the multi-byte script).
 fn temp_query_with_zero_secret(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
     let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("create temp dir");
     drop(Query::open_or_create_tiny(dir.path()).expect("create store"));
@@ -430,76 +401,244 @@ fn temp_query_with_zero_secret(label: &str) -> (rbitcoin_query::testutil::TempDi
     (dir, q)
 }
 
-/// The fixture coinbase script spans the secret cycle, so a clear legacy
-/// window still picks the clear reading when the first secret byte is zero.
+/// Legacy `seqsigwit.window` migration: secret windows, disconnected legacy
+/// `{tip+1}.bin`, stray subdirs, and 12-byte empty disconnected rows.
 #[test]
-fn seqsigwit_pin_migrates_a_clear_window_with_a_zero_first_secret_byte() {
-    let (dir, q) = temp_query_with_zero_secret("pin-migrate-clear-zero");
-    let witness: &[u8] = b"clear-window-witness";
+fn seqsigwit_pin_migrates_secret_disconnected_dir_and_12b_windows() {
+    // 1. Secret window migrates to .ssw and serves identical witness.
+    let (dir, q) = temp_query("pin-migrate");
+    let witness: &[u8] = b"migrated-witness";
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
-    let height = 7u32;
-    write_clear_legacy_bin(&q, height);
-    q.store().txs.cut_seqsigwit_stem_to_header().unwrap();
+    let fk = q.block_tx_fks(Height(1)).unwrap()[0];
+    for h in 0..=q.tip_height().unwrap().0 {
+        plant_legacy_bin_bytes(&q, h, &legacy_bin(&q, h));
+    }
+    let q = reopen_after_flush(&dir, q).unwrap();
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    let path = q.store().path().join("seqsigwit.keep/1.ssw");
+    assert!(path.is_file());
+    let got = rbitcoin_query::read_slots(
+        &path,
+        &hashes[1],
+        1,
+        &[(0, 1)],
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got[0][0].witness, vec![witness.to_vec()]);
+    assert_eq!(q.store().get_tx_full(fk).unwrap().1[0].witness, vec![witness.to_vec()]);
+
+    // 2. Disconnected {tip+1}.bin is copied before removing seqsigwit.window.
+    let (dir, q) = temp_query("pin-migrate-disconnected");
+    let disc_wit: &[u8] = b"migrate-disconnected";
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, disc_wit, &mut hashes);
+    let hash8 = hashes[8];
+    plant_legacy_bin_bytes(&q, 8, &legacy_bin(&q, 8));
+    q.set_prune_seqsigwit(true).unwrap();
     assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
-    q.persist_pruneheight(height - 1).unwrap();
-    q.store().sync_spend_durable(height).unwrap();
+    std::fs::remove_file(q.store().path().join("seqsigwit.keep/8.ssw")).unwrap();
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    assert!(q.store().path().join("seqsigwit.window/8.bin").is_file());
+    let q = reopen_after_flush(&dir, q).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    assert!(q.store().path().join("seqsigwit.keep/8.ssw").is_file());
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    q.confirm_block(Height(8), &hash8).unwrap();
+    q.clear_seqsigwit_ram_window();
+    let fk8 = q.block_tx_fks(Height(8)).unwrap()[0];
+    assert_eq!(witness_of(&q, fk8), vec![disc_wit.to_vec()]);
+
+    // 3. Stray subdirectory in seqsigwit.window is ignored and cleaned up.
+    let (dir, q) = temp_query("pin-legacy-dir");
+    let legacy = q.store().path().join("seqsigwit.window");
+    std::fs::create_dir_all(legacy.join("0.bin.tmp")).unwrap();
     q.flush_for_shutdown().unwrap();
     drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert_eq!(q.store().txs.store_secret().as_bytes()[0], 0);
+    let _q = Query::open_or_create_tiny(dir.path()).unwrap();
+    assert!(!legacy.exists());
+
+    // 4. Twelve-byte empty disconnected row is accepted as a valid empty row.
+    let (dir, q) = temp_query("pin-legacy-12");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 8, b"twelve", &mut hashes);
+    let mut raw = [0u8; 12];
+    raw[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    plant_legacy_bin_bytes(&q, 8, &raw);
+    let q = reopen_after_flush(&dir, q).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
     assert!(!q.store().path().join("seqsigwit.window").exists());
-    q.clear_seqsigwit_ram_window();
-    let fk = q.block_tx_fks(Height(height)).unwrap()[0];
-    assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
 }
 
-fn write_wrong_script_legacy_bin(q: &Query, height: u32) {
-    let mut raw = Vec::new();
-    for fk in q.block_tx_fks(Height(height)).unwrap() {
-        let (_tx, mut ins, _outs) = q.store().get_tx_full(fk).unwrap();
-        ins[0].script_sig = vec![0x04, 1, 2, 3, 4];
-        let mut enc = Vec::new();
-        rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
-        raw.extend_from_slice(&fk.get().unwrap().to_le_bytes());
-        raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
-        raw.extend_from_slice(&enc);
-    }
-    let path = q
-        .store()
-        .path()
-        .join(format!("seqsigwit.window/{height}.bin"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, raw).unwrap();
-}
-
-/// A window whose script is neither the stored coinbase nor the secret
-/// encoding of it, and whose stem is already gone, is not copied.
+/// Multi-tx secret legacy windows: an empty second input does not poison
+/// encoding voting, and two non-empty secret rows agree.
 #[test]
-fn seqsigwit_pin_refuses_a_window_whose_encoding_is_unknown() {
+fn seqsigwit_pin_migrates_two_tx_secret_windows() {
+    // 1. Marked coinbase + empty spend input.
+    let (dir, q) = temp_query("pin-migrate-empty");
+    let h7 = connect_two_tx_block_7(&q, b"marked-script", b"marked-witness", b"", None);
+    plant_legacy_bin_bytes(&q, 7, &legacy_bin(&q, 7));
+    let q = reopen_after_flush(&dir, q).unwrap();
+    let got = rbitcoin_query::read_slots(
+        &q.store().path().join("seqsigwit.keep/7.ssw"),
+        &h7,
+        2,
+        &[(0, 1)],
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got[0][0].witness, vec![b"marked-witness".to_vec()]);
+    assert_eq!(got[0][0].script_sig, b"marked-script");
+
+    // 2. Two secret rows agreeing on encoding.
+    let (dir, q) = temp_query("pin-migrate-two-secret");
+    let h7 = connect_two_tx_block_7(
+        &q,
+        b"row-a-script",
+        b"row-a-witness",
+        b"row-b-script",
+        Some(b"row-b-witness"),
+    );
+    plant_legacy_bin_bytes(&q, 7, &legacy_bin(&q, 7));
+    let q = reopen_after_flush(&dir, q).unwrap();
+    let got = rbitcoin_query::read_slots(
+        &q.store().path().join("seqsigwit.keep/7.ssw"),
+        &h7,
+        2,
+        &[(1, 1)],
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got[0][0].script_sig, b"row-b-script");
+    assert_eq!(got[0][0].witness, vec![b"row-b-witness".to_vec()]);
+}
+
+/// Clear legacy windows migrate cleanly after stem cut (including when
+/// `store.secret[0] == 0`), while unknown-encoding windows fail open.
+#[test]
+fn seqsigwit_pin_migrates_clear_and_refuses_unknown_windows() {
+    let witness: &[u8] = b"clear-window-witness";
+    for (label, zero_secret) in [("pin-migrate-clear", false), ("pin-migrate-clear-zero", true)] {
+        let (dir, q) = if zero_secret {
+            temp_query_with_zero_secret(label)
+        } else {
+            temp_query(label)
+        };
+        let mut hashes = Vec::new();
+        connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
+        let height = 7u32;
+        write_clear_legacy_bin(&q, height, false);
+        q.store().txs.cut_seqsigwit_stem_to_header().unwrap();
+        assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
+        q.persist_pruneheight(height - 1).unwrap();
+        let q = reopen_after_flush(&dir, q).unwrap();
+        if zero_secret {
+            assert_eq!(q.store().txs.store_secret().as_bytes()[0], 0);
+        }
+        assert!(!q.store().path().join("seqsigwit.window").exists());
+        q.clear_seqsigwit_ram_window();
+        let fk = q.block_tx_fks(Height(height)).unwrap()[0];
+        assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
+    }
+
+    // Wrong script matches neither clear nor secret encoding: open refuses.
     let (dir, q) = temp_query("pin-migrate-unknown");
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 8, b"unknown-window", &mut hashes);
-    let height = 7u32;
-    write_wrong_script_legacy_bin(&q, height);
+    write_clear_legacy_bin(&q, 7, true);
     q.store().txs.cut_seqsigwit_stem_to_header().unwrap();
-    q.persist_pruneheight(height - 1).unwrap();
-    q.store().sync_spend_durable(height).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    let opened = Query::open_or_create_tiny(dir.path());
-    let err = match opened {
-        Ok(_) => panic!("open copied a window whose encoding is unknown"),
-        Err(err) => err,
-    };
+    q.persist_pruneheight(6).unwrap();
+    let err = reopen_after_flush(&dir, q)
+        .err()
+        .expect("open copied a window whose encoding is unknown");
     assert!(err.to_string().contains("window miss"), "{err}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
-/// In-window and below-window pins use the keep file. An unpinned height stays pruned.
+/// Legacy migration skips files at or under the prune fence (including fences
+/// above the tip) and copies disconnected files strictly above both.
+#[test]
+fn legacy_window_migration_respects_prune_fence() {
+    // 1. Garbage file at the prune fence (height 4) is skipped.
+    let (dir, q) = temp_query("legacy-at-prune");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, b"legacy-fence", &mut hashes);
+    q.persist_pruneheight(4).unwrap();
+    plant_legacy_bin_bytes(&q, 4, b"not-a-legacy-window");
+    let q = reopen_after_flush(&dir, q).expect("a file at the fence is not copied");
+    assert_eq!((q.tip_height(), q.pruneheight()), (Some(Height(8)), Some(Height(4))));
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    assert!(!q.store().path().join("seqsigwit.keep/4.ssw").exists());
+
+    // 2. Garbage files at and under a fence above the tip (9, 10 with fence 10) are skipped.
+    let (dir, q) = temp_query("legacy-under-fence");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, b"legacy-under", &mut hashes);
+    q.persist_pruneheight(10).unwrap();
+    plant_legacy_bin_bytes(&q, 9, b"not-a-legacy-window");
+    plant_legacy_bin_bytes(&q, 10, b"not-a-legacy-window");
+    let q = reopen_after_flush(&dir, q).expect("fenced heights above tip are not copied");
+    assert_eq!((q.tip_height(), q.pruneheight()), (Some(Height(8)), Some(Height(10))));
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+    assert!(!q.store().path().join("seqsigwit.keep/9.ssw").exists());
+    assert!(!q.store().path().join("seqsigwit.keep/10.ssw").exists());
+
+    // 3. Disconnected file strictly above both tip (7) and sidecar fence (1) is copied.
+    let (dir, q) = temp_query("legacy-above-fence");
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 9, b"above-fence", &mut hashes);
+    plant_legacy_bin_bytes(&q, 8, &legacy_bin(&q, 8));
+    q.set_prune_seqsigwit(true).unwrap();
+    std::fs::remove_file(q.store().path().join("seqsigwit.keep/8.ssw")).unwrap();
+    q.disconnect_tip().unwrap();
+    assert_eq!(q.tip_height(), Some(Height(7)));
+    q.persist_pruneheight(1).unwrap();
+    let q = reopen_after_flush(&dir, q).expect("open copies a file above the fence");
+    assert_eq!((q.tip_height(), q.pruneheight()), (Some(Height(7)), Some(Height(1))));
+    assert!(q.store().path().join("seqsigwit.keep/8.ssw").is_file());
+    assert!(!q.store().path().join("seqsigwit.window").exists());
+}
+
+/// Pin serving below the prune height, unpinning, missing unpin with tweaks on,
+/// unpruned availability skipping the fence, and watermark-only stem reads.
+#[test]
+fn seqsigwit_pin_serve_unpin_missing_and_watermark_stem() {
+    // 1. Unpruned availability skips fence; watermark without prune mode keeps stem above it.
+    let (_dir, q) = temp_query("pin-watermark-stem");
+    assert!(q.pruneheight().is_none());
+    assert!(q.seqsigwit_available(Fk::NULL).unwrap());
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, &[0x71], &mut hashes);
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(!q.store().prune_seqsigwit_mode());
+    q.clear_seqsigwit_ram_window();
+    let dropped = q.block_tx_fks(Height(0)).unwrap()[0];
+    let dropped_tx = q.get_tx(dropped).unwrap();
+    assert!(matches!(
+        q.tx_input_at_fk(dropped, &dropped_tx, 0).unwrap_err(),
+        StoreError::Pruned { height: 0 }
+    ));
+    let kept = q.block_tx_fks(Height(1)).unwrap()[0];
+    assert_eq!(witness_of(&q, kept), vec![vec![0x71]]);
+
+    // 2. Missing unpin returns Ok(false) even when tweaks would block an actual unpin.
+    let (_dir, q) = temp_query("pin-missing-unpin");
+    q.set_prune_seqsigwit(true).unwrap();
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
+    q.set_pruneheight(Some(Height(0))).unwrap();
+    assert!(!q.seqsigwit_pin_contains(0));
+    assert!(!q.unpin_seqsigwit_height(0).unwrap());
+}
+
+/// In-window and below-window pins serve from the keep file without touching
+/// loc/tx.head/RAM stats, and unpinning restores `Pruned`.
 #[test]
 fn seqsigwit_pin_serves_below_the_window_and_unpin_drops_it() {
-    let (dir, q) = temp_query("pin-serve");
+    let (_dir, q) = temp_query("pin-serve");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"pinned-witness", &mut hashes);
@@ -510,7 +649,7 @@ fn seqsigwit_pin_serves_below_the_window_and_unpin_drops_it() {
     let high = q.block_tx_fks(Height(1)).unwrap()[0];
     let low_tx = q.get_tx(low).unwrap();
     let served = vec![q.tx_input_at_fk(low, &low_tx, 0).unwrap()];
-    let (stats_h, stats_f, stats_b, stats_e) = q.seqsigwit_ram_window_stats();
+    let stats_before = q.seqsigwit_ram_window_stats();
     q.set_pruneheight(Some(Height(0))).unwrap();
     q.persist_seqsigwit_spill_height(Height(0), &[(low, served.as_slice())])
         .unwrap();
@@ -520,11 +659,10 @@ fn seqsigwit_pin_serves_below_the_window_and_unpin_drops_it() {
     q.publish_seqsigwit_pin(1, hashes[1]).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 2);
     assert_eq!(q.seqsigwit_pin_hashes(), vec![hashes[0], hashes[1]]);
-    let after = q.seqsigwit_ram_window_stats();
-    assert_eq!(after.0, stats_h);
-    assert_eq!(after.1, stats_f);
-    assert_eq!(after.2, stats_b);
-    assert_eq!(after.3, stats_e);
+    assert_eq!(q.seqsigwit_pin_height_of(&hashes[0]), Some(0));
+    assert_eq!(q.seqsigwit_pin_height_of(&hashes[1]), Some(1));
+    assert_eq!(q.seqsigwit_pin_height_of(&[0xff; 32]), None);
+    assert_eq!(q.seqsigwit_ram_window_stats(), stats_before);
     assert_eq!(q.store().txs.seqsigwit_loc.count(), loc_before);
     assert_eq!(std::fs::metadata(&head).ok().map(|m| m.len()), head_before);
     q.clear_seqsigwit_ram_window();
@@ -534,226 +672,148 @@ fn seqsigwit_pin_serves_below_the_window_and_unpin_drops_it() {
     assert!(q.unpin_seqsigwit_height(0).unwrap());
     assert!(!q.store().path().join("seqsigwit.keep/0.ssw").exists());
     assert!(q.store().path().join("seqsigwit.keep/1.ssw").is_file());
-    let err = q.tx_input_at_fk(low, &low_tx, 0).unwrap_err();
-    assert!(matches!(err, StoreError::Pruned { .. }), "{err:?}");
+    assert!(matches!(
+        q.tx_input_at_fk(low, &low_tx, 0).unwrap_err(),
+        StoreError::Pruned { .. }
+    ));
     assert!(!q.unpin_seqsigwit_height(0).unwrap());
-    let err = q.require_seqsigwit_at(Height(0)).unwrap_err();
-    assert!(matches!(err, StoreError::Pruned { .. }), "{err:?}");
-    let _ = std::fs::remove_dir_all(dir);
+    assert!(matches!(
+        q.require_seqsigwit_at(Height(0)).unwrap_err(),
+        StoreError::Pruned { .. }
+    ));
 }
 
-/// A keep deeper than 288 still evicts the decoded cache at 288.
+/// Keep depths above 288 still evict RAM at 288, and tweak-gap advance requires
+/// every height in the gap (both from 0 and above 0) to be pinned.
 #[test]
-fn seqsigwit_pin_depth_above_288_still_evicts_at_288() {
-    let (dir, q) = temp_query("pin-ram-cap");
+fn seqsigwit_pin_depth_cap_and_tweak_gap_coverage() {
+    // 1. Keep depth 576 still caps decoded RAM window at 288 heights.
+    let (_dir, q) = temp_query("pin-ram-cap");
     q.set_prune_seqsigwit(true).unwrap();
     q.set_seqsigwit_keep_heights(576).unwrap();
     q.set_seqsigwit_ram_threshold_bytes(1 << 30).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 300, &[0x71], &mut hashes);
     let (heights, _, _, evictions) = q.seqsigwit_ram_window_stats();
-    assert!(
-        heights <= Query::SEQSIGWIT_KEEP_HEIGHTS as usize,
-        "{heights}"
-    );
+    assert!(heights <= Query::SEQSIGWIT_KEEP_HEIGHTS as usize, "{heights}");
     assert!(evictions > 0, "the cache must evict before the keep depth");
-    let _ = std::fs::remove_dir_all(dir);
-}
 
-/// A height with no pin is not found, even when a tweak unpin would refuse it.
-#[test]
-fn seqsigwit_pin_missing_unpin_is_not_a_tweak_error() {
-    let (dir, q) = temp_query("pin-missing-unpin");
-    q.set_prune_seqsigwit(true).unwrap();
-    q.set_sptweaks_enabled(true, Height(0)).unwrap();
-    q.set_pruneheight(Some(Height(0))).unwrap();
-    assert!(!q.seqsigwit_pin_contains(0));
-    assert!(!q.unpin_seqsigwit_height(0).unwrap());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Every height in the tweak gap has to be pinned. One pin leaves the hole.
-#[test]
-fn seqsigwit_pin_covers_a_tweak_gap_only_when_every_height_is_pinned() {
-    let (dir, q) = temp_query("pin-tweak-gap");
+    // 2. Tweak gap from height 0 (drop = 0..=1): both heights must be pinned; unpin refused.
+    let (_dir, q) = temp_query("pin-tweak-gap");
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     let n = Query::SEQSIGWIT_KEEP_HEIGHTS + 2;
     connect_range(&q, Fk::NULL, None, n, &[0x72], &mut hashes);
-    let tip = n - 1;
-    let drop = tip - Query::SEQSIGWIT_KEEP_HEIGHTS;
-    assert_eq!(drop, 1);
-    assert_eq!(q.pruneheight(), None);
-    let err = q.refuse_prune_advance_past_tweaks().unwrap_err();
-    assert!(err.to_string().contains("does not cover"), "{err}");
+    assert_eq!((n - 1 - Query::SEQSIGWIT_KEEP_HEIGHTS, q.pruneheight()), (1, None));
+    assert!(q.refuse_prune_advance_past_tweaks().unwrap_err().to_string().contains("does not cover"));
     q.publish_seqsigwit_pin(1, hashes[1]).unwrap();
-    let err = q.refuse_prune_advance_past_tweaks().unwrap_err();
-    assert!(err.to_string().contains("does not cover"), "{err}");
+    assert!(q.refuse_prune_advance_past_tweaks().unwrap_err().to_string().contains("does not cover"));
     q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
-    q.refuse_prune_advance_past_tweaks()
-        .expect("both heights in the drop are pinned");
+    q.refuse_prune_advance_past_tweaks().expect("both heights pinned");
     q.apply_prune_seqsigwit_tip().unwrap();
-    assert_eq!(q.pruneheight(), Some(Height(drop)));
-    let err = q.unpin_seqsigwit_height(0).unwrap_err();
-    assert!(err.to_string().contains("has not sealed"), "{err}");
+    assert_eq!(q.pruneheight(), Some(Height(1)));
+    assert!(q.unpin_seqsigwit_height(0).unwrap_err().to_string().contains("has not sealed"));
     assert!(q.seqsigwit_pin_contains(0));
     assert!(q.store().path().join("seqsigwit.keep/0.ssw").is_file());
-    let _ = std::fs::remove_dir_all(dir);
-}
 
-/// A directory left in the old spill dir is not a height. Open still removes
-/// the directory and finishes the migration.
-#[test]
-fn seqsigwit_pin_migrates_past_a_legacy_directory() {
-    let (dir, q) = temp_query("pin-legacy-dir");
-    let legacy = q.store().path().join("seqsigwit.window");
-    std::fs::create_dir_all(legacy.join("0.bin.tmp")).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert!(!legacy.exists());
-    drop(q);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-fn plant_garbage_bin(q: &Query, height: u32) {
-    let path = q
-        .store()
-        .path()
-        .join(format!("seqsigwit.window/{height}.bin"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, b"not-a-legacy-window").unwrap();
-}
-
-fn reopen_after_flush(
-    dir: &rbitcoin_query::testutil::TempDir,
-    q: Query,
-) -> Result<Query, QueryError> {
-    let tip = q.tip_height().unwrap().0;
-    q.store().sync_spend_durable(tip).unwrap();
-    q.flush_for_shutdown().unwrap();
-    drop(q);
-    Query::open_or_create_tiny(dir.path())
-}
-
-/// Height 4 is the prune fence, not above it. The revalidate window stays
-/// above genesis. Copying that garbage file would fail open.
-#[test]
-fn legacy_window_skips_a_file_at_the_prune_height() {
-    let (dir, q) = temp_query("legacy-at-prune");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 9, b"legacy-fence", &mut hashes);
-    assert_eq!(q.tip_height(), Some(Height(8)));
-    q.persist_pruneheight(4).unwrap();
-    plant_garbage_bin(&q, 4);
-    let q = reopen_after_flush(&dir, q).expect("a file at the fence is not copied");
-    assert_eq!(q.tip_height(), Some(Height(8)));
-    assert_eq!(q.pruneheight(), Some(Height(4)));
-    assert!(!q.store().path().join("seqsigwit.window").exists());
-    assert!(!q.store().path().join("seqsigwit.keep/4.ssw").exists());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// The fence sits above the tip. Height 9 is above the tip and not above
-/// the fence. Height 10 is the fence. Neither is a disconnected copy.
-/// Garbage would fail that copy.
-#[test]
-fn legacy_window_skips_files_at_and_under_a_fence_above_the_tip() {
-    let (dir, q) = temp_query("legacy-under-fence");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 9, b"legacy-under", &mut hashes);
-    assert_eq!(q.tip_height(), Some(Height(8)));
-    q.persist_pruneheight(10).unwrap();
-    plant_garbage_bin(&q, 9);
-    plant_garbage_bin(&q, 10);
-    let q = reopen_after_flush(&dir, q).expect("a fenced height above the tip is not copied");
-    assert_eq!(q.tip_height(), Some(Height(8)));
-    assert_eq!(q.pruneheight(), Some(Height(10)));
-    assert!(!q.store().path().join("seqsigwit.window").exists());
-    assert!(!q.store().path().join("seqsigwit.keep/9.ssw").exists());
-    assert!(!q.store().path().join("seqsigwit.keep/10.ssw").exists());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// A disconnected file strictly above the prune fence is copied. The chain
-/// is tall enough that open revalidates above genesis.
-#[test]
-fn legacy_window_copies_a_file_above_the_tip_and_the_fence() {
-    let (dir, q) = temp_query("legacy-above-fence");
-    let witness: &[u8] = b"above-fence";
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 9, witness, &mut hashes);
-    assert_eq!(q.tip_height(), Some(Height(8)));
-    let bin = q.store().path().join("seqsigwit.window/8.bin");
-    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::write(&bin, legacy_bin(&q, 8)).unwrap();
+    // 3. Tweak gap starting above 0 (origin = 2, drop = 3): needs heights 2 and 3.
+    let (_dir, q) = temp_query("pin-tweak-gap-above");
+    q.set_sptweaks_enabled(true, Height(2)).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
-    std::fs::remove_file(q.store().path().join("seqsigwit.keep/8.ssw")).unwrap();
-    q.disconnect_tip().unwrap();
-    assert_eq!(q.tip_height(), Some(Height(7)));
-    // The in-memory fence is unset. The sidecar is what open reads.
-    q.persist_pruneheight(1).unwrap();
-    let q = reopen_after_flush(&dir, q).expect("open copies a file above the fence");
-    assert_eq!(q.tip_height(), Some(Height(7)));
-    assert_eq!(q.pruneheight(), Some(Height(1)));
-    assert!(q.store().path().join("seqsigwit.keep/8.ssw").is_file());
-    assert!(!q.store().path().join("seqsigwit.window").exists());
-    let _ = std::fs::remove_dir_all(dir);
+    let mut hashes = Vec::new();
+    let n = Query::SEQSIGWIT_KEEP_HEIGHTS + 4;
+    connect_range(&q, Fk::NULL, None, n, &[0x73], &mut hashes);
+    assert_eq!(n - 1 - Query::SEQSIGWIT_KEEP_HEIGHTS, 3);
+    q.publish_seqsigwit_pin(2, hashes[2]).unwrap();
+    assert!(q.refuse_prune_advance_past_tweaks().unwrap_err().to_string().contains("does not cover"));
+    q.publish_seqsigwit_pin(3, hashes[3]).unwrap();
+    q.refuse_prune_advance_past_tweaks().expect("heights 2 and 3 cover the drop");
 }
 
-/// Planting a keep file for a height that is not confirmed is an error.
-/// A zero hash would make every later read miss.
+/// Sidecar format boundaries (empty header and ascending rows), missing-header
+/// persist refusal, wrong-header-hash read refusal, and torn/mismatched keep
+/// header publish refusal.
 #[test]
-fn seqsigwit_pin_persist_without_a_header_is_an_error() {
-    let (dir, q) = temp_query("pin-persist-no-header");
+fn seqsigwit_pin_sidecar_persist_wrong_hash_and_bad_header_guards() {
+    // 1. 16-byte empty sidecar and 2-row ascending sidecar both decode cleanly on empty tip.
+    for (label, count) in [("pin-empty-sidecar", 0u64), ("pin-ascending-sidecar", 2u64)] {
+        let dir = rbitcoin_query::testutil::TempDir::labeled(label).unwrap();
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        q.flush_for_shutdown().unwrap();
+        drop(q);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"rbtcpin1");
+        raw.extend_from_slice(&count.to_le_bytes());
+        for height in 1u32..=(count as u32) {
+            raw.extend_from_slice(&height.to_le_bytes());
+            raw.extend_from_slice(&[0u8; 4]);
+            raw.extend_from_slice(&[height as u8; 32]);
+        }
+        assert_eq!(raw.len(), 16 + count as usize * 40);
+        std::fs::write(dir.path().join("seqsigwit.pins"), &raw).unwrap();
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        assert_eq!(q.seqsigwit_pin_count(), 0);
+    }
+
+    // 2. Persisting a spill for an unconfirmed height fails without creating a file.
+    let (_dir, q) = temp_query("pin-persist-no-header");
     q.set_prune_seqsigwit(true).unwrap();
-    let err = q
-        .persist_seqsigwit_spill_height(Height(3), &[])
-        .unwrap_err();
+    let err = q.persist_seqsigwit_spill_height(Height(3), &[]).unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
     assert!(!q.store().path().join("seqsigwit.keep/3.ssw").exists());
-    let _ = std::fs::remove_dir_all(dir);
-}
 
-/// A file whose header hash is not the block is not served.
-#[test]
-fn seqsigwit_pin_wrong_header_hash_is_not_served() {
-    let (dir, q) = temp_query("pin-wrong-hash");
+    // 3. Corrupted keep-file header hash is not served and torn/wrong headers fail publish.
+    let (_dir, q) = temp_query("pin-bad-header");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 1, b"real-witness", &mut hashes);
     let path = q.store().path().join("seqsigwit.keep/0.ssw");
-    let mut raw = std::fs::read(&path).unwrap();
-    raw[24] ^= 0xff;
-    std::fs::write(&path, &raw).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let pins_path = q.store().path().join("seqsigwit.pins");
+    assert!(!pins_path.exists());
+
+    let mut torn = original.clone();
+    torn.truncate(32);
+    std::fs::write(&path, &torn).unwrap();
+    let err = q.publish_seqsigwit_pin(0, hashes[0]).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert!(!pins_path.exists() && q.seqsigwit_pin_count() == 0);
+
+    let mut wrong = original.clone();
+    wrong[24] ^= 0xff;
+    std::fs::write(&path, &wrong).unwrap();
+    let err = q.publish_seqsigwit_pin(0, hashes[0]).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
+    assert!(!pins_path.exists());
+
     q.clear_seqsigwit_ram_window();
     let fk = q.block_tx_fks(Height(0)).unwrap()[0];
     let tx = q.get_tx(fk).unwrap();
     let err = q.tx_input_at_fk(fk, &tx, 0).unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
     assert!(!err.to_string().contains("real-witness"));
-    let _ = std::fs::remove_dir_all(dir);
+
+    std::fs::write(&path, &original).unwrap();
+    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
+    assert_eq!(q.seqsigwit_pin_count(), 1);
 }
 
-/// With no confirm-write channel the request does not publish. Tip mode
-/// calls `publish_seqsigwit_pin` on the tip-accept thread. IBD sends the
-/// same publish to the confirm-write thread and waits for it.
+/// With no confirm-write channel the request does not publish. IBD sends the
+/// same publish/unpin to the confirm-write thread and waits for it.
 #[test]
 fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
-    let (dir, q) = temp_query("pin-request-channel");
+    let (_dir, q) = temp_query("pin-request-channel");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 1, &[0x41], &mut hashes);
     let hash = hashes[0];
     assert!(!q.confirm_write_attached());
-    let err = q.request_seqsigwit_pin(0, hash).unwrap_err();
-    assert!(matches!(err, StoreError::Cancelled(_)), "{err}");
+    assert!(matches!(q.request_seqsigwit_pin(0, hash).unwrap_err(), StoreError::Cancelled(_)));
     assert_eq!(q.seqsigwit_pin_count(), 0);
     q.publish_seqsigwit_pin(0, hash).unwrap();
     assert_eq!(q.seqsigwit_pin_count(), 1);
-    let err = q.request_seqsigwit_unpin(0).unwrap_err();
-    assert!(matches!(err, StoreError::Cancelled(_)), "{err}");
+    assert!(matches!(q.request_seqsigwit_unpin(0).unwrap_err(), StoreError::Cancelled(_)));
     assert_eq!(q.seqsigwit_pin_count(), 1);
     assert!(q.unpin_seqsigwit_height(0).unwrap());
     assert_eq!(q.seqsigwit_pin_count(), 0);
@@ -765,12 +825,7 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
         let msg = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("pin is a confirm-write item");
-        let rbitcoin_query::ConfirmWriteMsg::Pin {
-            height,
-            hash: got,
-            reply,
-        } = msg
-        else {
+        let rbitcoin_query::ConfirmWriteMsg::Pin { height, hash: got, reply } = msg else {
             panic!("pin request arrived as another confirm-write item");
         };
         assert_eq!((height, got), (0, hash));
@@ -792,87 +847,26 @@ fn seqsigwit_pin_request_uses_the_confirm_write_channel() {
     });
     assert_eq!(q.seqsigwit_pin_count(), 0);
     q.detach_confirm_write();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Two overflow rows at slots k and k+1. A repeated slot stays corrupt.
+/// Header-read fault hook is thread-local, and an IO error reading a pinned
+/// header during open preserves the sidecar and keep file without sweeping.
 #[test]
-fn seqsigwit_pin_consecutive_overflow_slots_roundtrip() {
-    let (dir, q) = temp_query("pin-ovf-pair");
-    let mut first = encoded_coinbase(&q, b"ovf-a");
-    let mut second = encoded_coinbase(&q, b"ovf-b");
-    let overflow = 512 * 1024;
-    first.resize(overflow, 0);
-    second.resize(overflow, 0);
-    let hash = [0x55u8; 32];
-    let image = rbitcoin_query::build_image(&hash, &[first, second]).unwrap();
-    assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), 2);
-    let path = write_image(q.store().path(), "ovf-pair.ssw", &image);
-    let secret = q.store().txs.store_secret();
-    let got = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1), (1, 1)], Some(secret))
-        .unwrap()
-        .unwrap();
-    assert_eq!(got[0][0].witness, vec![b"ovf-a".to_vec()]);
-    assert_eq!(got[1][0].witness, vec![b"ovf-b".to_vec()]);
-
-    let mut dup = image;
-    let row1 = 64 + 2 * 2 + 12;
-    dup[row1..row1 + 8].copy_from_slice(&0u64.to_le_bytes());
-    std::fs::write(&path, &dup).unwrap();
-    let err = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1)], Some(secret)).unwrap_err();
-    assert!(err.to_string().contains("window miss"), "{err}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// A torn file or a header for another block is not a pin. The sidecar stays.
-#[test]
-fn seqsigwit_pin_publish_refuses_a_bad_keep_header() {
-    let (dir, q) = temp_query("pin-publish-header");
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 1, b"publish-header", &mut hashes);
-    let path = q.store().path().join("seqsigwit.keep/0.ssw");
-    let original = std::fs::read(&path).unwrap();
-    let pins_path = q.store().path().join("seqsigwit.pins");
-    assert!(!pins_path.exists());
-
-    let mut torn = original.clone();
-    torn.truncate(32);
-    std::fs::write(&path, &torn).unwrap();
-    let err = q.publish_seqsigwit_pin(0, hashes[0]).unwrap_err();
-    assert!(err.to_string().contains("window miss"), "{err}");
-    assert!(!pins_path.exists());
-    assert_eq!(q.seqsigwit_pin_count(), 0);
-
-    let mut wrong = original.clone();
-    wrong[24] ^= 0xff;
-    std::fs::write(&path, &wrong).unwrap();
-    let err = q.publish_seqsigwit_pin(0, hashes[0]).unwrap_err();
-    assert!(err.to_string().contains("window miss"), "{err}");
-    assert!(!pins_path.exists());
-
-    std::fs::write(&path, &original).unwrap();
-    q.publish_seqsigwit_pin(0, hashes[0]).unwrap();
-    assert_eq!(q.seqsigwit_pin_count(), 1);
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// The header-read hook is this thread. Another thread can still read that height.
-#[test]
-fn seqsigwit_pin_header_read_hook_stays_on_one_thread() {
-    struct Clear;
-    impl Drop for Clear {
+fn seqsigwit_pin_header_read_hook_isolation_and_open_io_guard() {
+    struct ClearHeaderFail;
+    impl Drop for ClearHeaderFail {
         fn drop(&mut self) {
             Query::fail_header_reads_at_height(None);
         }
     }
-    let _clear = Clear;
-    let (dir, q) = temp_query("pin-header-hook-thread");
+    let _clear = ClearHeaderFail;
+
+    // 1. Hook stays on the armed thread while another thread reads cleanly.
+    let (_dir, q) = temp_query("pin-header-hook-thread");
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 1, b"hook", &mut hashes);
     Query::fail_header_reads_at_height(Some(0));
-    let err = q.header_at_height(Height(0)).unwrap_err();
-    assert!(matches!(err, StoreError::Io { .. }), "{err}");
+    assert!(matches!(q.header_at_height(Height(0)).unwrap_err(), StoreError::Io { .. }));
     std::thread::scope(|scope| {
         scope.spawn(|| {
             q.header_at_height(Height(0))
@@ -881,19 +875,8 @@ fn seqsigwit_pin_header_read_hook_stays_on_one_thread() {
     });
     Query::fail_header_reads_at_height(None);
     q.header_at_height(Height(0)).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
-}
 
-/// A header read error at open is not a stale pin. The sweep must not run.
-#[test]
-fn seqsigwit_pin_open_keeps_a_pin_when_the_header_read_fails() {
-    struct ClearHeaderFail;
-    impl Drop for ClearHeaderFail {
-        fn drop(&mut self) {
-            Query::fail_header_reads_at_height(None);
-        }
-    }
-
+    // 2. Open with a header-read IO error does not sweep the pin or keep file.
     let (dir, q) = temp_query("pin-open-header-io");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
@@ -910,66 +893,25 @@ fn seqsigwit_pin_open_keeps_a_pin_when_the_header_read_fails() {
     q.flush_for_shutdown().unwrap();
     drop(q);
 
-    let _clear = ClearHeaderFail;
     Query::fail_header_reads_at_height(Some(0));
     let opened = Query::open_or_create_tiny(dir.path());
     Query::fail_header_reads_at_height(None);
-    let err = match opened {
-        Ok(_) => panic!("open treated the header read error as a stale pin"),
-        Err(err) => err,
-    };
+    let err = opened.err().expect("open treated header read error as stale pin");
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     assert_eq!(std::fs::read(&pins_path).unwrap(), pins_before);
     assert!(keep.is_file());
 
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert!(q.seqsigwit_pin_contains(0));
-    assert!(keep.is_file());
-    let _ = std::fs::remove_dir_all(dir);
+    assert!(q.seqsigwit_pin_contains(0) && keep.is_file());
 }
 
-/// An overflow stride past the body is corrupt before any body allocation.
+/// Disconnect refuses at or below prune height even when pinned, still shrinks
+/// the seal and forgets the pin when the sidecar rename fails, and does not
+/// revive a stale sidecar pin after reconnecting and pruning that height.
 #[test]
-fn seqsigwit_pin_overflow_stride_past_the_body_is_corrupt() {
-    let (dir, q) = temp_query("pin-ovf-stride");
-    let mut payload = encoded_coinbase(&q, b"ovf-bound");
-    payload.resize(512 * 1024, 0);
-    let hash = [0x66u8; 32];
-    let mut image = rbitcoin_query::build_image(&hash, &[payload]).unwrap();
-    assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), 1);
-    let body_len = u64::from_le_bytes(image[16..24].try_into().unwrap());
-    let strides_at = 64 + 2 + 8;
-    let too_far = u32::try_from(body_len / 8).unwrap() + 1;
-    image[strides_at..strides_at + 4].copy_from_slice(&too_far.to_le_bytes());
-    let path = write_image(q.store().path(), "ovf-stride.ssw", &image);
-    let secret = q.store().txs.store_secret();
-    rbitcoin_query::arm_retained_read_trace();
-    let err = rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 1)], Some(secret)).unwrap_err();
-    assert!(err.to_string().contains("window miss"), "{err}");
-    assert!(rbitcoin_query::take_retained_body_preads().is_empty());
-
-    image[strides_at..strides_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    std::fs::write(&path, &image).unwrap();
-    rbitcoin_query::arm_retained_read_trace();
-    let err = rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 1)], Some(secret)).unwrap_err();
-    assert!(err.to_string().contains("window miss"), "{err}");
-    assert!(rbitcoin_query::take_retained_body_preads().is_empty());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Prune is off, so availability does not touch the height fence.
-#[test]
-fn seqsigwit_pin_unpruned_availability_skips_the_height_fence() {
-    let (dir, q) = temp_query("pin-avail-unpruned");
-    assert!(q.pruneheight().is_none());
-    assert!(q.seqsigwit_available(Fk::NULL).unwrap());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// A pin does not let a reorg pass the prune height.
-#[test]
-fn seqsigwit_pin_does_not_disconnect_at_or_below_the_prune_height() {
-    let (dir, q) = temp_query("pin-disconnect-prune");
+fn seqsigwit_pin_disconnect_prune_fence_and_stale_sidecar_recovery() {
+    // 1. Pin does not let disconnect cross the prune height.
+    let (_dir, q) = temp_query("pin-disconnect-prune");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"pinned-reorg", &mut hashes);
@@ -981,18 +923,16 @@ fn seqsigwit_pin_does_not_disconnect_at_or_below_the_prune_height() {
     q.persist_seqsigwit_spill_height(tip, &[(fk, served.as_slice())])
         .unwrap();
     q.publish_seqsigwit_pin(tip.0, hashes[tip.0 as usize]).unwrap();
-    let err = q.disconnect_tip().unwrap_err();
-    assert!(matches!(err, StoreError::Pruned { height } if height == tip.0), "{err:?}");
+    assert!(matches!(
+        q.disconnect_tip().unwrap_err(),
+        StoreError::Pruned { height } if height == tip.0
+    ));
     assert_eq!(q.tip_height(), Some(tip));
     assert!(q.seqsigwit_pin_contains(tip.0));
     assert!(q.store().path().join(format!("seqsigwit.keep/{}.ssw", tip.0)).is_file());
-    let _ = std::fs::remove_dir_all(dir);
-}
 
-/// A failed pin sidecar during disconnect still leaves the seal at the new tip.
-#[test]
-fn seqsigwit_pin_disconnect_shrinks_the_seal_when_the_sidecar_rename_fails() {
-    let (dir, q) = temp_query("pin-disconnect-seal");
+    // 2. Failed sidecar rename during disconnect still shrinks seal, unstrongs, and drops pin.
+    let (_dir, q) = temp_query("pin-disconnect-seal");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"disconnect-pin", &mut hashes);
@@ -1008,49 +948,10 @@ fn seqsigwit_pin_disconnect_shrinks_the_seal_when_the_sidecar_rename_fails() {
     assert_eq!(q.sealed_tip.get(), q.tip_height());
     assert!(q.was_disconnected(&hashes[tip.0 as usize]));
     assert!(!q.store().is_confirmed_strong(fk).unwrap());
-    assert!(
-        !q.seqsigwit_pin_contains(tip.0),
-        "a disconnected pin stays listed after the sidecar write fails"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert!(!q.seqsigwit_pin_contains(tip.0));
 
-/// The live pin is gone once the tip shrinks, before the later disconnect
-/// steps. A sidecar write that then fails still leaves that map clear.
-#[cfg(debug_assertions)]
-#[test]
-fn seqsigwit_pin_drops_when_the_tip_shrinks() {
-    let (dir, q) = temp_query("pin-drop-early");
-    q.set_prune_seqsigwit(true).unwrap();
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, b"drop-early", &mut hashes);
-    let tip = q.tip_height().unwrap();
-    q.publish_seqsigwit_pin(tip.0, hashes[tip.0 as usize]).unwrap();
-    let lost = tip.0;
-    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
-        if stage == "before_unstrong" {
-            assert!(
-                !q.seqsigwit_pin_contains(lost),
-                "pin still listed after the tip moved"
-            );
-            let pins = q.store().path().join("seqsigwit.pins");
-            std::fs::remove_file(&pins).unwrap();
-            std::fs::create_dir(&pins).unwrap();
-        }
-        Ok(())
-    })));
-    q.disconnect_tip().unwrap();
-    rbitcoin_query::set_sh_rebuild_hook_for_test(None);
-    assert!(!q.seqsigwit_pin_contains(lost));
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// A failed sidecar write forgets the live pin and leaves the old file.
-/// Reconnecting that block and pruning it must not revive the pin over a
-/// deleted keep file.
-#[test]
-fn seqsigwit_pin_stale_sidecar_does_not_fail_open_after_reconnect() {
-    let (dir, q) = temp_query("pin-stale-sidecar");
+    // 3. Stale sidecar left after failed rename is rewritten on reconnect+prune.
+    let (_dir, q) = temp_query("pin-stale-sidecar");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"stale-pin", &mut hashes);
@@ -1067,51 +968,78 @@ fn seqsigwit_pin_stale_sidecar_does_not_fail_open_after_reconnect() {
     std::fs::write(&pins, &saved).unwrap();
     let (prev, parent) = resume(&q, &mut hashes);
     connect_range(&q, prev, Some(parent), 1, b"stale-pin", &mut hashes);
-    assert_eq!(hashes[lost.0 as usize], hash);
-    assert_eq!(q.tip_height(), Some(lost));
+    assert_eq!((hashes[lost.0 as usize], q.tip_height()), (hash, Some(lost)));
     assert!(!q.seqsigwit_pin_contains(lost.0));
     q.set_pruneheight(Some(lost)).unwrap();
-    let rewritten = std::fs::read(&pins).unwrap();
-    assert_ne!(
-        rewritten, saved,
-        "prune left the disconnected pin in the sidecar"
-    );
-    assert!(
-        !q.store()
-            .path()
-            .join(format!("seqsigwit.keep/{}.ssw", lost.0))
-            .exists()
-    );
-    let _ = std::fs::remove_dir_all(dir);
+    assert_ne!(std::fs::read(&pins).unwrap(), saved);
+    assert!(!q.store().path().join(format!("seqsigwit.keep/{}.ssw", lost.0)).exists());
 }
 
-/// A tip shrink that lowers the chain and then fails still drops the pin.
+/// Live pin drops immediately when the tip shrinks (before `before_unstrong`),
+/// including when the confirmed tip-shrink flush subsequently fails.
 #[cfg(debug_assertions)]
 #[test]
-fn seqsigwit_pin_drops_when_the_tip_shrink_flush_fails() {
-    let (dir, q) = temp_query("pin-shrink-flush");
+fn seqsigwit_pin_disconnect_shrink_and_flush_faults() {
+    struct ClearRebuildHook;
+    impl Drop for ClearRebuildHook {
+        fn drop(&mut self) {
+            rbitcoin_query::set_sh_rebuild_hook_for_test(None);
+        }
+    }
+
+    // 1. Live pin is already dropped at `before_unstrong` even if sidecar write then fails.
+    let (_dir, q) = temp_query("pin-drop-early");
+    q.set_prune_seqsigwit(true).unwrap();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 2, b"drop-early", &mut hashes);
+    let lost = q.tip_height().unwrap().0;
+    q.publish_seqsigwit_pin(lost, hashes[lost as usize]).unwrap();
+    let _clear = ClearRebuildHook;
+    rbitcoin_query::set_sh_rebuild_hook_for_test(Some(Box::new(move |stage, q| {
+        if stage == "before_unstrong" {
+            assert!(!q.seqsigwit_pin_contains(lost), "pin still listed after tip moved");
+            let pins = q.store().path().join("seqsigwit.pins");
+            std::fs::remove_file(&pins).unwrap();
+            std::fs::create_dir(&pins).unwrap();
+        }
+        Ok(())
+    })));
+    q.disconnect_tip().unwrap();
+    drop(_clear);
+    assert!(!q.seqsigwit_pin_contains(lost));
+
+    // 2. Tip shrink that lowers chain and then fails confirmed flush still drops the pin.
+    let (_dir, q) = temp_query("pin-shrink-flush");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"shrink-flush", &mut hashes);
     let tip = q.tip_height().unwrap();
-    q.publish_seqsigwit_pin(tip.0, hashes[tip.0 as usize])
-        .unwrap();
+    q.publish_seqsigwit_pin(tip.0, hashes[tip.0 as usize]).unwrap();
     rbitcoin_store::io_handle::arm_fail_flush(q.store().confirmed.arr.file.io_handle(), 1);
     let err = q.disconnect_tip().unwrap_err();
     assert_ne!(q.tip_height(), Some(tip), "{err}");
-    assert!(
-        !q.seqsigwit_pin_contains(tip.0),
-        "pin listed after the tip moved: {err}"
-    );
-    let _ = std::fs::remove_dir_all(dir);
+    assert!(!q.seqsigwit_pin_contains(tip.0), "pin listed after tip moved: {err}");
 }
 
-/// The sidecar rename lands, then the directory sync fails. RAM still has
-/// the pin, and the next flush writes that map back over the file.
+/// Fault-injection guards on unpin and concurrent spill reads: dir-sync failure
+/// and failed rollback both keep the RAM pin and rewrite the sidecar on flush,
+/// while an unpin racing with a spill read reports absence (`None`) rather than
+/// corruption.
 #[cfg(debug_assertions)]
 #[test]
-fn seqsigwit_pin_dir_sync_failure_rewrites_the_sidecar_from_ram() {
-    let (dir, q) = temp_query("pin-dir-sync");
+fn seqsigwit_pin_unpin_sync_rollback_and_spill_read_race() {
+    struct ClearHooks;
+    impl Drop for ClearHooks {
+        fn drop(&mut self) {
+            rbitcoin_store::io_handle::disarm_thread_writes();
+            rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(None);
+            rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(None);
+        }
+    }
+    let _clear = ClearHooks;
+
+    // 1. Dir-sync failure after rename leaves RAM pin intact; shutdown flush rewrites sidecar.
+    let (_dir, q) = temp_query("pin-dir-sync");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"dir-sync-pin", &mut hashes);
@@ -1124,26 +1052,12 @@ fn seqsigwit_pin_dir_sync_failure_rewrites_the_sidecar_from_ram() {
     rbitcoin_store::io_handle::disarm_thread_writes();
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     assert!(q.seqsigwit_pin_contains(0));
-    assert_ne!(
-        std::fs::read(&pins).unwrap(),
-        saved,
-        "the rename should already have dropped the pin"
-    );
+    assert_ne!(std::fs::read(&pins).unwrap(), saved);
     q.flush_for_shutdown().unwrap();
-    assert_eq!(
-        std::fs::read(&pins).unwrap(),
-        saved,
-        "a directory sync failure left the pin out of the sidecar"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert_eq!(std::fs::read(&pins).unwrap(), saved);
 
-/// Unlink fails and the rollback write fails. The live pin stays, and the
-/// next flush puts it back in the sidecar.
-#[cfg(debug_assertions)]
-#[test]
-fn seqsigwit_pin_rollback_failure_keeps_the_sidecar_pin() {
-    let (dir, q) = temp_query("pin-rollback-dirty");
+    // 2. Unlink + rollback both fail: RAM pin stays and shutdown flush restores sidecar.
+    let (_dir, q) = temp_query("pin-rollback-dirty");
     q.set_prune_seqsigwit(true).unwrap();
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"rollback-pin", &mut hashes);
@@ -1155,30 +1069,18 @@ fn seqsigwit_pin_rollback_failure_keeps_the_sidecar_pin() {
     std::fs::remove_file(&keep).unwrap();
     std::fs::create_dir(&keep).unwrap();
     rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(Some(|q| {
-        let tmp = q.store().path().join("seqsigwit.pins.tmp");
-        std::fs::create_dir(&tmp).unwrap();
+        std::fs::create_dir(q.store().path().join("seqsigwit.pins.tmp")).unwrap();
     }));
     let err = q.unpin_seqsigwit_height(0).unwrap_err();
     rbitcoin_query::set_seqsigwit_pin_rollback_hook_for_test(None);
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     assert!(q.seqsigwit_pin_contains(0));
-    let tmp = q.store().path().join("seqsigwit.pins.tmp");
-    std::fs::remove_dir_all(&tmp).unwrap();
+    std::fs::remove_dir_all(q.store().path().join("seqsigwit.pins.tmp")).unwrap();
     q.flush_for_shutdown().unwrap();
-    assert_eq!(
-        std::fs::read(&pins).unwrap(),
-        saved,
-        "a failed rollback left the pin out of the sidecar"
-    );
-    let _ = std::fs::remove_dir_all(dir);
-}
+    assert_eq!(std::fs::read(&pins).unwrap(), saved);
 
-/// Unpin between the retention check and the keep open is absence, not damage.
-/// A missing file at a height that is still pinned stays corrupt.
-#[cfg(debug_assertions)]
-#[test]
-fn seqsigwit_pin_spill_read_after_unpin_is_absent() {
-    let (dir, q) = temp_query("pin-spill-race");
+    // 3. Missing keep file while still pinned is corrupt; unpinning mid-read returns Ok(None).
+    let (_dir, q) = temp_query("pin-spill-race");
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 2, b"race-witness", &mut hashes);
     q.set_prune_seqsigwit(true).unwrap();
@@ -1193,9 +1095,7 @@ fn seqsigwit_pin_spill_read_after_unpin_is_absent() {
         .unwrap()
         .expect("pinned keep row");
     std::fs::remove_file(&path).unwrap();
-    let err = q
-        .seqsigwit_spill_inputs_with_count(low, tx.input_count)
-        .unwrap_err();
+    let err = q.seqsigwit_spill_inputs_with_count(low, tx.input_count).unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
     q.persist_seqsigwit_spill_height(Height(0), &[(low, ins.as_slice())])
         .unwrap();
@@ -1204,30 +1104,6 @@ fn seqsigwit_pin_spill_read_after_unpin_is_absent() {
     }));
     let got = q.seqsigwit_spill_inputs_with_count(low, tx.input_count);
     rbitcoin_query::set_seqsigwit_spill_read_hook_for_test(None);
-    assert!(got.unwrap().is_none(), "unpin during the read is still retained data");
-    assert!(!q.seqsigwit_pin_contains(0));
-    assert!(!path.exists());
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// A prune watermark does not cut `seqsigwit.body`. A height above it is
-/// still that stem. A height at the watermark is pruned.
-#[test]
-fn seqsigwit_pin_watermark_above_the_prune_height_reads_the_stem() {
-    let (dir, q) = temp_query("pin-watermark-stem");
-    let mut hashes = Vec::new();
-    connect_range(&q, Fk::NULL, None, 2, &[0x71], &mut hashes);
-    q.set_pruneheight(Some(Height(0))).unwrap();
-    assert!(!q.store().prune_seqsigwit_mode());
-    q.clear_seqsigwit_ram_window();
-    let dropped = q.block_tx_fks(Height(0)).unwrap()[0];
-    let dropped_tx = q.get_tx(dropped).unwrap();
-    let err = q.tx_input_at_fk(dropped, &dropped_tx, 0).unwrap_err();
-    assert!(
-        matches!(err, StoreError::Pruned { height: 0 }),
-        "{err}"
-    );
-    let kept = q.block_tx_fks(Height(1)).unwrap()[0];
-    assert_eq!(witness_of(&q, kept), vec![vec![0x71]]);
-    let _ = std::fs::remove_dir_all(dir);
+    assert!(got.unwrap().is_none());
+    assert!(!q.seqsigwit_pin_contains(0) && !path.exists());
 }

@@ -380,14 +380,14 @@ pub fn operator_usage() -> String {
     [--i2p-sam [HOST:PORT]] [--i2p-accept-incoming] \\\n\
     [--electrum-listen ADDR] [--esplora-listen ADDR] [--electrum-onion[=0|1]] [--esplora-onion[=0|1]] [--electrum-i2p[=0|1]] [--esplora-i2p[=0|1]] [--health-listen [ADDR]] [--metrics] \\\n\
     [--sv2-tp-listen ADDR] [--sv2-tp-authority-sec KEY] [--sv2-tp-authority-sec-file PATH] [--sv2-tp-cert-validity SECS] [--sv2-tp-stale-grace SECS] [--sv2-tp-idle-timeout SECS] [--sv2-tp-fee-delta SATS] [--sv2-tp-template-interval SECS] [--sv2-tp-netgroup-sessions N] \\\n\
-    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-keep-heights N] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--esplora-max-inflight N] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
+    [--sh-index] [--block-filter-index] [--prune-seqsigwit] [--prune-seqsigwit-keep-heights N] [--prune-seqsigwit-ram-threshold-bytes N] [--datadir-hdd] [--store-read-budget N] [--sp-tweaks] [--sp-tweaks-dust SATS] [--max-sh-creates N] [--heavy-sh-creates N] [--electrum-max-subs N] [--electrum-max-sp-subs N] [--electrum-idle-timeout SECS] [--electrum-max-conn-per-source N] [--esplora-max-inflight N] [--esplora-max-conn-per-source N] [--wallet-trusted-proxy ADDR] [--esplora-min-drain-rate BYTES] [--esplora-block-template] \\\n\
     [--rpc] [--rpc-listen [ADDR]] [--rest] [--rpc-socket PATH] [--rpc-token-file PATH] [--rpc-cookie-file PATH] [--rpc-cookie-perms owner|group|all] [--rpc-work-queue N] [--rpc-client-version N] \\\n\
     [--milestone HEIGHT] [--assumehot BLOCKHASH] \\\n\
     [--max-outbound N] [--max-inbound N] \\\n\
     [--mempool-size-mb N] [--mempool-expiry HOURS] \\\n\
     [--test-activation-height name@HEIGHT] [--version-bits-params deployment:start:end[:min_activation_height]] [--test bip94] [--regtest-pow-bits BITS] [--regtest-block-time SECS] [--regtest-retarget-interval N] [--persist-mempool[=0|1]] [--trusted] [--always-relay] [--relay] \\\n\
     [--net-permission SPEC] [--net-permission-bind SPEC] [--net-permission-relay[=0|1]] [--net-permission-force-relay[=0|1]] \\\n\
-    [--blocks-only] [--prefill-compact[=0|1]] [--min-relay-tx-fee BTC] \\\n\
+    [--blocks-only] [--prefill-compact[=0|1]] [--peer-mempool-sync[=0|1]] [--peer-mempool-max-mb N] [--min-relay-tx-fee BTC] \\\n\
     [--limit-cluster-count N] [--limit-cluster-size KVB] [--peer-timeout SECS] \\\n\
     [--external-ip ENDPOINT] [--ua-comment STR] \\\n\
     [--min-chain-work HEX] [--max-tip-age SECS] [--check-blocks N] [--mock-time UNIX] \\\n\
@@ -407,6 +407,10 @@ Milestone: skip script/sig checks at/below HEIGHT.\n\
   Explicit HEIGHT is height-only. Use 0 for full scripts.\n\
 Check-blocks: --check-blocks N revalidates the last N confirmed heights on open (default 6; 0 = all).\n\
 Mempool: --mempool-size-mb (default 300 → 300e6 WU; N × 1_000_000 weight, not MiB).\n\
+Peer mempool sync: --peer-mempool-sync (default off) sends BIP35 `mempool` once to each --connect or\n\
+  --trust-peer peer that relays transactions, after tx relay turns on, and again after a relay pause.\n\
+  Addrman, addnode-only, block-relay-only, feeler and inbound peers are never asked. Core disconnects unless it has whitelist=mempool@<this node>.\n\
+  --peer-mempool-max-mb N is the peer's -maxmempool (default 300); it bounds the reply entries kept per session.\n\
 Peers: --max-outbound (default 16 live download), --max-inbound (default 200; half for tx-relaying peers).\n\
 Trust-peer: --trust-peer ADDR (conf trustpeer=) dials only that address, the same grammar as --connect.\n\
   It turns listening off and sets max-inbound to 0. A second address, a different --connect,\n\
@@ -447,12 +451,15 @@ Block filters: --block-filter-index (default off) builds BIP158 basic filters. I
     pruned start when that cut is allowed.\n\
     The decoded RAM cache stays at most 288 heights.\n\
   --prune-seqsigwit-ram-threshold-bytes N RAM cap for that cache (default 268435456; 0 keeps nothing in RAM).\n\
-  --max-sh-creates N refuses an unpaged Electrum/Esplora join with more than N creates (default 10000; 0 = unlimited). A height-ascending page that closes before reading every create is still served, and so is a newest-first page of a script with no more creates than the page limit. Any other newest-first page, including the first page of a script above the cap, and a from_height window, take the cap: above it, Esplora answers 503.\n\
-  --heavy-sh-creates N runs unpaged Electrum/Esplora joins with more than N creates one at a time across the node (default 10000; 0 = no limit). Lighter joins stay parallel.\n\
+  --max-sh-creates N refuses an unpaged Electrum/Esplora join with more than N creates, or more than N outputs paying the script, or one transaction paying the script with more than N outputs in total (default 10000; 0 = unlimited). A height-ascending page that closes before reading every create is still served, and so is a newest-first page of a script with no more creates than the page limit. Any other newest-first page, including the first page of a script above the cap, and a from_height window, take the cap: above it, Esplora answers 503.\n\
+  --heavy-sh-creates N runs unpaged Electrum/Esplora joins with more than N creates, or more than N outputs paying the script, one at a time across the node (default 10000; 0 = no limit). Lighter joins stay parallel.\n\
   --electrum-max-subs N caps blockchain.scripthash.subscribe per Electrum connection (default 10000; >= 1). Wallets subscribe every address up to their gap limit.\n\
   --electrum-max-sp-subs N caps blockchain.silentpayments.subscribe addresses per Electrum connection (default 16; >= 1). Each address scans every new block.\n\
   --electrum-idle-timeout SECS closes an Electrum connection that sends no request for SECS (default 600; 1 to 86400). Pushes to it do not count.\n\
+  --electrum-max-conn-per-source N caps Electrum connections per source address (IPv4 /32, IPv6 /64; default 16; 0 = off). Loopback peers are exempt.\n\
   --esplora-max-inflight N caps Esplora requests in flight across the whole listener (default 256; >= 1). Accepted TCP is 8× that, and a further socket is closed. A socket that sends no headers is closed at the idle timeout. A request that finds the in-flight cap full waits; the wait counts against the request timeout (408).\n\
+  --esplora-max-conn-per-source N caps Esplora connections per source address (IPv4 /32, IPv6 /64; default 16; 0 = off). Unix listeners are not capped.\n\
+  --wallet-trusted-proxy ADDR (repeatable) exempts a reverse proxy's IP address from both wallet listeners' per-source cap. Loopback is already exempt.\n\
   --esplora-min-drain-rate BYTES is the minimum average rate an Esplora response write must sustain, in bytes per second (default 16384; >= 1). A write may stall for the request timeout; after that, its total stalled time may not exceed the timeout plus bytes-written/rate, so a client that accepts a little before each no-progress deadline is still closed. Lower it for slow clients on large histories, raise it on a busy public listener.\n\
   --store-read-budget N caps concurrent API store reads across RPC, REST, Electrum, Esplora, and BlindBit (N >= 1). Omitted or 0 uses the default: 1 when --datadir-hdd is set, otherwise one less than the core count, minimum 1. An explicit N overrides --datadir-hdd. The surfaces you enable split it evenly, and a busy one borrows idle permits up to one short of N beside another surface (never below 1: at N=1 the surfaces take turns at the one permit). When N is smaller than the number of surfaces on, a surface is not sure of a permit; a freed one goes first to a surface holding none. Waiters do not hold a blocking-pool thread.\n\
   --esplora-block-template enables GET /block-template (GBT template JSON; default off).\n\
@@ -543,6 +550,7 @@ pub fn is_bool_key(key: &str) -> bool {
             | "esplora_i2p"
             | "blocks_only"
             | "prefill_compact"
+            | "peer_mempool_sync"
             | "persist_mempool"
             | "net_permission_relay"
             | "net_permission_force_relay"

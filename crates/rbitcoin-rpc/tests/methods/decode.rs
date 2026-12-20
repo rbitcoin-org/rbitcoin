@@ -32,8 +32,7 @@ fn with_script_sig(tx_hex: &str, script_sig_hex: &str) -> String {
     serialize_hex(&tx)
 }
 
-#[test]
-fn decodescript_asm_matches_core() {
+fn check_decodescript_asm_matches_core(ctx: &RpcContext) {
     let push_sig = format!("48{SIG}");
     let push_key = format!("21{KEY}");
     let cltv = format!("63{push_key}ad670320a107b17568{push_key}ac");
@@ -93,23 +92,19 @@ fn decodescript_asm_matches_core() {
         ("4c".into(), "[error]".into()),
         ("".into(), "".into()),
     ];
-    let (ctx, dir) = ctx_empty();
     for (hex, asm) in &rows {
-        assert_eq!(decode_script(&ctx, hex)["asm"], json!(asm), "{hex}");
+        assert_eq!(decode_script(ctx, hex)["asm"], json!(asm), "{hex}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn decoderawtransaction_script_sig_asm_decodes_sighash_like_core() {
-    let (ctx, dir) = ctx_empty();
-    let p2sh = decode_tx(&ctx, P2SH_INPUT_TX);
+fn check_decoderawtransaction_script_sig_asm(ctx: &RpcContext) {
+    let p2sh = decode_tx(ctx, P2SH_INPUT_TX);
     assert_eq!(
         p2sh["vin"][0]["scriptSig"]["asm"],
         json!("304402207174775824bec6c2700023309a168231ec80b82c6069282f5133e6f11cbb04460220570edc55c7c5da2ca687ebd0372d3546ebc3f810516a002350cac72dfe192dfb[ALL] 04d3f898e6487787910a690410b7a917ef198905c27fb9d3b0a42da12aceae0544fc7088d239d9a48f2828a15a09e84043001f27cc80d162cb95404e1210161536")
     );
 
-    let multisig = decode_tx(&ctx, MULTISIG_INPUT_TX);
+    let multisig = decode_tx(ctx, MULTISIG_INPUT_TX);
     assert_eq!(
         multisig["txid"],
         json!("8e3730608c3b0bb5df54f09076e196bc292a8e39a78e73b44b6ba08c78f5cbb0")
@@ -129,7 +124,7 @@ fn decoderawtransaction_script_sig_asm_decodes_sighash_like_core() {
         json!("OP_HASH160 2a5edea39971049a540474c6a99edf0aa4074c58 OP_EQUAL")
     );
 
-    let imposter = decode_tx(&ctx, DER_IMPOSTER_OUTPUT_TX);
+    let imposter = decode_tx(ctx, DER_IMPOSTER_OUTPUT_TX);
     assert_eq!(
         imposter["vout"][0]["scriptPubKey"]["asm"],
         json!("OP_RETURN 300602010002010001")
@@ -139,7 +134,7 @@ fn decoderawtransaction_script_sig_asm_decodes_sighash_like_core() {
     let der = &sig_all[..sig_all.len() - 2];
     let sig_none_acp = format!("{der}82");
     let script_sig_asm = |script_sig: &str| {
-        decode_tx(&ctx, &with_script_sig(MULTISIG_INPUT_TX, script_sig))["vin"][0]["scriptSig"]
+        decode_tx(ctx, &with_script_sig(MULTISIG_INPUT_TX, script_sig))["vin"][0]["scriptSig"]
             ["asm"]
             .clone()
     };
@@ -164,7 +159,6 @@ fn decoderawtransaction_script_sig_asm_decodes_sighash_like_core() {
         json!(format!("{der}04")),
         "an undefined hashtype stays hex"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -268,18 +262,7 @@ const CORE_DECODESCRIPT: &str = r#"[
      "p2sh-segwit": "2N8ZVEkbDkfzjdiqfmFu8o7rtMUr238CpKg"}}]
 ]"#;
 
-#[test]
-fn decodescript_objects_match_core() {
-    let rows: Vec<(String, Value)> = serde_json::from_str(CORE_DECODESCRIPT).unwrap();
-    let (ctx, dir) = ctx_empty();
-    for (hex, want) in &rows {
-        assert_eq!(&decode_script(&ctx, hex), want, "{hex}");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn decodescript_wraps_only_where_core_does() {
+fn check_decodescript_wraps_only_where_core_does(ctx: &RpcContext) {
     let push_key = format!("21{KEY}");
     let uncompressed = "04b0da749730dc9b4b1f4a14d6902877a92541f5368778853d9c4a0cb7802dcfb25e01fc8fde47c96c98a4f3a8123e33a38a50cf9025cc8c4494a518f991792bb7";
     let rows: Vec<(String, bool, bool)> = vec![
@@ -295,15 +278,14 @@ fn decodescript_wraps_only_where_core_does() {
         (format!("4d0902{}", "ab".repeat(521)), false, false),
         (format!("4d0802{}75", "ab".repeat(520)), true, true),
     ];
-    let (ctx, dir) = ctx_empty();
     for (hex, p2sh, segwit) in &rows {
-        let got = decode_script(&ctx, hex);
+        let got = decode_script(ctx, hex);
         assert_eq!(got.get("p2sh").is_some(), *p2sh, "{hex} {got}");
         assert_eq!(got.get("segwit").is_some(), *segwit, "{hex} {got}");
         assert!(got.get("hex").is_none(), "{got}");
     }
 
-    let p2pkh = decode_script(&ctx, &format!("76a914{KEY_HASH}88ac"));
+    let p2pkh = decode_script(ctx, &format!("76a914{KEY_HASH}88ac"));
     assert_eq!(
         p2pkh["segwit"]["type"],
         json!("witness_v0_keyhash"),
@@ -314,24 +296,23 @@ fn decodescript_wraps_only_where_core_does() {
     let cltv = format!("63{push_key}ad670320a107b17568{push_key}ac");
     let cltv_hash =
         bitcoin::hashes::sha256::Hash::hash(&rbitcoin_primitives::hex_decode(&cltv).unwrap());
-    let got = decode_script(&ctx, &cltv);
+    let got = decode_script(ctx, &cltv);
     assert_eq!(
         got["segwit"]["asm"],
         json!(format!("0 {cltv_hash:x}")),
         "{got}"
     );
 
-    let anchor = decode_script(&ctx, "51024e73");
+    let anchor = decode_script(ctx, "51024e73");
     assert_eq!(anchor["address"], json!("bcrt1pfeesnyr2tx"));
 
     let src = "5b21020e0338c96a8870479f2396c373cc7696ba124e8635d41b0ea581112b678172612102675333a4e4b8fb51d9d4e22fa5a8eaced3fdac8a8cbf9be8c030f75712e6af992102896807d54bc55c24981f24a453c60ad3e8993d693732288068a23df3d9f50d4821029e51a5ef5db3137051de8323b001749932f2ff0d34c82e96a2c2461de96ae56c2102a4e1a9638d46923272c266631d94d36bdb03a64ee0e14c7518e49d2f29bc401021031c41fdbcebe17bec8d49816e00ca1b5ac34766b91c9f2ac37d39c63e5e008afb2103079e252e85abffd3c401a69b087e590a9b86f33f574f08129ccbd3521ecf516b2103111cf405b627e22135b3b3733a4a34aa5723fb0f58379a16d32861bf576b0ec2210318f331b3e5d38156da6633b31929c5b220349859cc9ca3d33fb4e68aa08401742103230dae6b4ac93480aeab26d000841298e3b8f6157028e47b0897c1e025165de121035abff4281ff00660f99ab27bb53e6b33689c2cd8dcd364bc3c90ca5aea0d71a62103bd45cddfacf2083b14310ae4a84e25de61e451637346325222747b157446614c2103cc297026b06c71cbfa52089149157b5ff23de027ac5ab781800a578192d175462103d3bde5d63bdb3a6379b461be64dad45eabff42f758543a9645afd42f6d4248282103ed1e8d5109c9ed66f7941bc53cc71137baa76d50d274bda8d5e8ffbd6e61fe9a5fae736402c00fb269522103aab896d53a8e7d6433137bbba940f9c521e085dd07e60994579b64a6d992cf79210291b7d0b1b692f8f524516ed950872e5da10fb1b808b5a526dedc6fed1cf29807210386aa9372fbab374593466bc5451dc59954e90787f08060964d95c87ef34ca5bb53ae68";
-    let over_520 = decode_script(&ctx, src);
+    let over_520 = decode_script(ctx, src);
     assert_eq!(
         over_520["p2sh"],
         json!("2NEx4dVbLBLFmKHuyXhjbJpFxZm2dqTAPed"),
         "a redeem script over 520 bytes still gets Core's p2sh"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Core 31.3 `decoderawtransaction`: a null tx, a spend, and a coinbase with
@@ -360,10 +341,17 @@ const CORE_DECODERAWTRANSACTION: &str = r#"[
 ]"#;
 
 #[test]
-fn decoderawtransaction_objects_match_core() {
-    let rows: Vec<(String, Value)> = serde_json::from_str(CORE_DECODERAWTRANSACTION).unwrap();
+fn decode_script_and_tx_vectors_match_core() {
     let (ctx, dir) = ctx_empty();
-    for (hex, want) in &rows {
+    check_decodescript_asm_matches_core(&ctx);
+    check_decoderawtransaction_script_sig_asm(&ctx);
+    let script_rows: Vec<(String, Value)> = serde_json::from_str(CORE_DECODESCRIPT).unwrap();
+    for (hex, want) in &script_rows {
+        assert_eq!(&decode_script(&ctx, hex), want, "{hex}");
+    }
+    check_decodescript_wraps_only_where_core_does(&ctx);
+    let tx_rows: Vec<(String, Value)> = serde_json::from_str(CORE_DECODERAWTRANSACTION).unwrap();
+    for (hex, want) in &tx_rows {
         assert_eq!(&decode_tx(&ctx, hex), want, "{hex}");
     }
     let _ = std::fs::remove_dir_all(&dir);

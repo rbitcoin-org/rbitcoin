@@ -434,15 +434,12 @@ pub fn block(
         Ok(Some(blk)) => Arc::new(blk),
         Ok(None) => {
             let typed = bitcoin::BlockHash::from_byte_array(parsed);
-            ctx.chain
-                .as_ref()
-                .and_then(|c| c.held_body(&typed))
-                .ok_or_else(|| {
-                    err(
-                        axum::http::StatusCode::NOT_FOUND,
-                        &format!("{hash} not found"),
-                    )
-                })?
+            ctx.chain.held_body(&typed).ok_or_else(|| {
+                err(
+                    axum::http::StatusCode::NOT_FOUND,
+                    &format!("{hash} not found"),
+                )
+            })?
         }
         Err(rbitcoin_store::StoreError::Pruned { .. }) => {
             return Err(err(

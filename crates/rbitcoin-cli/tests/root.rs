@@ -2,28 +2,99 @@ use rbitcoin_cli::*;
 use rbitcoin_primitives::Network;
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
-
 use std::net::TcpListener;
-
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 type CapturedCall = Arc<Mutex<Option<(String, serde_json::Value)>>>;
+
+struct TmpDir(PathBuf);
+impl TmpDir {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("rbitcoin-cli-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn str(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn exit_ok(c: ExitCode) -> bool {
     format!("{c:?}") == format!("{:?}", ExitCode::SUCCESS)
 }
 
-fn tmp_datadir() -> PathBuf {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("rbitcoin-cli-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&p).unwrap();
-    p
+fn os_args(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+fn call_cfg(args: &[&str]) -> CliConfig {
+    match parse_args(&os_args(args)) {
+        Ok(Action::Call(cfg)) => cfg,
+        Err(e) => panic!("{args:?} must parse, got: {e}"),
+        Ok(_) => panic!("{args:?}: expected Action::Call"),
+    }
+}
+
+fn write_json_rpc_ok(s: &mut impl Write, result_json: &str) {
+    let body =
+        format!("{{\"jsonrpc\":\"1.0\",\"id\":\"1\",\"result\":{result_json},\"error\":null}}\n");
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = s.write_all(resp.as_bytes());
+}
+
+#[cfg(unix)]
+fn read_http_json_request(s: &mut impl Read) -> serde_json::Value {
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 1024];
+    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = s.read(&mut tmp).unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    }
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(raw.len());
+    let content_length = String::from_utf8_lossy(&raw[..header_end])
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while raw.len() < header_end + content_length {
+        let n = s.read(&mut tmp).unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    }
+    serde_json::from_slice(&raw[header_end..header_end + content_length]).unwrap_or_default()
 }
 
 fn spawn_rpc_mock(token: &str, result_json: &str) -> (u16, thread::JoinHandle<()>) {
@@ -49,17 +120,8 @@ fn spawn_rpc_mock(token: &str, result_json: &str) -> (u16, thread::JoinHandle<()
                 .map(|r| r.trim().eq_ignore_ascii_case(&expect))
                 .unwrap_or(false)
         });
-        let body = if authorized {
-            format!("{{\"jsonrpc\":\"1.0\",\"id\":\"1\",\"result\":{result},\"error\":null}}\n")
-        } else {
-            String::new()
-        };
         if authorized {
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            s.write_all(resp.as_bytes()).unwrap();
+            write_json_rpc_ok(&mut s, &result);
         } else {
             s.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"jsonrpc\"\r\nContent-Length: 13\r\nConnection: close\r\n\r\nUnauthorized\n").unwrap();
         }
@@ -67,8 +129,24 @@ fn spawn_rpc_mock(token: &str, result_json: &str) -> (u16, thread::JoinHandle<()
     (port, h)
 }
 
-fn os_args(args: &[&str]) -> Vec<OsString> {
-    args.iter().map(OsString::from).collect()
+#[cfg(unix)]
+fn serve_one_rpc(
+    listener: std::os::unix::net::UnixListener,
+) -> (CapturedCall, thread::JoinHandle<()>) {
+    let captured = Arc::new(Mutex::new(None));
+    let c = captured.clone();
+    let h = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let v = read_http_json_request(&mut s);
+        let method = v
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        *c.lock().unwrap() = Some((method, v.get("params").cloned().unwrap_or_default()));
+        write_json_rpc_ok(&mut s, "7");
+    });
+    (captured, h)
 }
 
 #[cfg(unix)]
@@ -81,34 +159,35 @@ fn reply_rpc_error(mut stream: impl Read + Write) {
     let _ = stream.write_all(resp.as_bytes());
 }
 
+#[cfg(unix)]
+fn run_unix_cli_capture(extra_args: &[&str]) -> (String, serde_json::Value) {
+    use std::os::unix::net::UnixListener;
+    let dir = TmpDir::new();
+    let (captured, h) = serve_one_rpc(UnixListener::bind(dir.join("rpc.sock")).unwrap());
+    let mut args = vec!["rbitcoin-cli", "--datadir", dir.str()];
+    args.extend_from_slice(extra_args);
+    let code = cli_main(args);
+    assert!(exit_ok(code), "{extra_args:?} failed with {code:?}");
+    let _ = h.join();
+    let res = captured.lock().unwrap().take().unwrap();
+    res
+}
+
+/// RPC address parsing, `http_host_value`, default ports, and `usage()` catalog.
 #[test]
-fn rpc_url_is_host_and_port() {
-    assert_eq!(
-        parse_rpc_addr("127.0.0.1:8332").unwrap(),
-        ("127.0.0.1".into(), 8332)
-    );
-    assert_eq!(
-        parse_rpc_addr("rpc.lan:18443").unwrap(),
-        ("rpc.lan".into(), 18443)
-    );
-    assert_eq!(parse_rpc_addr("[::1]:8332").unwrap(), ("::1".into(), 8332));
-    assert_eq!(
-        parse_rpc_addr("[fe80::1%lo]:8332").unwrap(),
-        ("fe80::1%lo".into(), 8332)
-    );
-    assert_eq!(
-        parse_rpc_addr("[fe80::1%a_b-c.d]:8332").unwrap(),
-        ("fe80::1%a_b-c.d".into(), 8332)
-    );
-    assert_eq!(parse_rpc_addr("0x:8332").unwrap(), ("0x".into(), 8332));
-    assert_eq!(
-        parse_rpc_addr("dead.beef:8332").unwrap(),
-        ("dead.beef".into(), 8332)
-    );
-    assert_eq!(
-        parse_rpc_addr("0x10.lan:8332").unwrap(),
-        ("0x10.lan".into(), 8332)
-    );
+fn rpc_addr_default_ports_and_usage_surface() {
+    for (raw, host, port) in [
+        ("127.0.0.1:8332", "127.0.0.1", 8332),
+        ("rpc.lan:18443", "rpc.lan", 18443),
+        ("[::1]:8332", "::1", 8332),
+        ("[fe80::1%lo]:8332", "fe80::1%lo", 8332),
+        ("[fe80::1%a_b-c.d]:8332", "fe80::1%a_b-c.d", 8332),
+        ("0x:8332", "0x", 8332),
+        ("dead.beef:8332", "dead.beef", 8332),
+        ("0x10.lan:8332", "0x10.lan", 8332),
+    ] {
+        assert_eq!(parse_rpc_addr(raw).unwrap(), (host.into(), port), "{raw}");
+    }
     assert_eq!(http_host_value("127.0.0.1", 8332), "127.0.0.1:8332");
     assert_eq!(http_host_value("::1", 8332), "[::1]:8332");
     for bad in [
@@ -128,98 +207,11 @@ fn rpc_url_is_host_and_port() {
         let err = parse_rpc_addr(bad).unwrap_err();
         assert!(err.contains("host:port"), "{bad} -> {err}");
     }
+    assert_eq!(Network::Mainnet.default_rpc_port(), 8332);
+    assert_eq!(Network::Regtest.default_rpc_port(), 18443);
+
     let u = usage();
-    assert!(u.contains("--rpc-url ADDR"), "{u}");
     assert!(!u.contains("http://"), "{u}");
-}
-
-#[test]
-fn param_tokens_json_or_string() {
-    assert_eq!(
-        param_value("getblockhash", 0, "0").unwrap(),
-        serde_json::json!(0)
-    );
-    assert_eq!(
-        param_value("getblock", 0, "0").unwrap(),
-        serde_json::json!("0")
-    );
-    assert_eq!(
-        param_value("getblock", 1, "true").unwrap(),
-        serde_json::json!(true)
-    );
-    assert!(param_value("getblockhash", 0, "abc").is_err());
-    assert_eq!(
-        param_value("getblockstats", 0, "abc").unwrap(),
-        serde_json::json!("abc")
-    );
-    assert_eq!(
-        param_value("gettxoutsetinfo", 2, "false").unwrap(),
-        serde_json::json!(false)
-    );
-    assert_eq!(
-        param_value("gettxoutsetinfo", 2, "true").unwrap(),
-        serde_json::json!(true)
-    );
-    assert_eq!(
-        param_value("gettxoutsetinfo", 1, &"ab".repeat(32)).unwrap(),
-        serde_json::json!("ab".repeat(32))
-    );
-    assert_eq!(
-        param_value("gettxoutsetinfo", 1, "100").unwrap(),
-        serde_json::json!(100)
-    );
-}
-
-#[test]
-fn setban_bantime_and_absolute_convert() {
-    assert_eq!(
-        param_value("setban", 0, "10.0.0.1").unwrap(),
-        serde_json::json!("10.0.0.1")
-    );
-    assert_eq!(
-        param_value("setban", 2, "3600").unwrap(),
-        serde_json::json!(3600)
-    );
-    assert_eq!(
-        param_value("setban", 3, "true").unwrap(),
-        serde_json::json!(true)
-    );
-    assert!(param_value("setban", 2, "abc").is_err());
-}
-
-#[test]
-fn logging_include_and_exclude_are_json_arrays() {
-    assert_eq!(
-        param_value("logging", 0, r#"["mempool","p2p"]"#).unwrap(),
-        serde_json::json!(["mempool", "p2p"])
-    );
-    assert_eq!(
-        param_value("logging", 1, r#"["all"]"#).unwrap(),
-        serde_json::json!(["all"])
-    );
-}
-
-#[test]
-fn equals_form_datadir_is_accepted() {
-    let dir = tmp_datadir();
-    std::fs::write(dir.join("rpc.token"), "s3cret").unwrap();
-    std::fs::write(dir.join("rpc.sock"), b"").unwrap();
-    let (port, h) = spawn_rpc_mock("s3cret", "0");
-    let flag = format!("--datadir={}", dir.display());
-    let code = cli_main([
-        "rbitcoin-cli",
-        flag.as_str(),
-        &format!("--rpc-url=127.0.0.1:{port}"),
-        "getblockcount",
-    ]);
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(exit_ok(code), "--foo=bar form must parse, got {code:?}");
-    let _ = h.join();
-}
-
-#[test]
-fn usage_describes_every_option() {
-    let u = usage();
     for needle in [
         "--datadir PATH",
         "--network NET",
@@ -228,6 +220,7 @@ fn usage_describes_every_option() {
         "--rpc-token-file PATH",
         "-h, --help",
         "-V, --version",
+        "print version",
         "--stdin",
         "--rpcwait",
         "--rpcclienttimeout N",
@@ -241,512 +234,116 @@ fn usage_describes_every_option() {
         !u.contains("--rpcuser") && !u.contains("--rpcport") && !u.contains("--rpcconnect"),
         "dropped Core names must not be advertised: {u}"
     );
-    assert!(
-        u.contains("-V, --version") && u.contains("print version"),
-        "version must have a description"
-    );
 }
 
+/// Positional `param_value` type conversion across RPC methods (JSON, strings,
+/// ints, bools, arrays, and invalid numeric rejections).
 #[test]
-fn getblockcount_token_against_mock() {
-    let dir = tmp_datadir();
+fn param_value_type_conversions_and_rejections() {
+    let hex64 = "ab".repeat(32);
+    for (method, idx, token, want) in [
+        ("getblockhash", 0, "0", serde_json::json!(0)),
+        ("getblock", 0, "0", serde_json::json!("0")),
+        ("getblock", 1, "true", serde_json::json!(true)),
+        ("getblockstats", 0, "abc", serde_json::json!("abc")),
+        ("gettxoutsetinfo", 2, "false", serde_json::json!(false)),
+        ("gettxoutsetinfo", 2, "true", serde_json::json!(true)),
+        (
+            "gettxoutsetinfo",
+            1,
+            hex64.as_str(),
+            serde_json::json!(hex64),
+        ),
+        ("gettxoutsetinfo", 1, "100", serde_json::json!(100)),
+        ("setban", 0, "10.0.0.1", serde_json::json!("10.0.0.1")),
+        ("setban", 2, "3600", serde_json::json!(3600)),
+        ("setban", 3, "true", serde_json::json!(true)),
+        (
+            "logging",
+            0,
+            r#"["mempool","p2p"]"#,
+            serde_json::json!(["mempool", "p2p"]),
+        ),
+        ("logging", 1, r#"["all"]"#, serde_json::json!(["all"])),
+    ] {
+        assert_eq!(
+            param_value(method, idx, token).unwrap(),
+            want,
+            "{method}[{idx}]={token}"
+        );
+    }
+    assert!(param_value("getblockhash", 0, "abc").is_err());
+    assert!(param_value("setban", 2, "abc").is_err());
+}
+
+/// TCP bearer-token auth: `--foo=bar`, spaced flags, and missing-token 401.
+#[test]
+fn tcp_token_auth_equals_spaced_and_unauthorized() {
+    // 1. `--datadir=PATH` and `--rpc-url=HOST:PORT` (even when stale rpc.sock exists).
+    let dir = TmpDir::new();
+    std::fs::write(dir.join("rpc.token"), "s3cret").unwrap();
+    std::fs::write(dir.join("rpc.sock"), b"").unwrap();
+    let (port, h) = spawn_rpc_mock("s3cret", "0");
+    let code = cli_main([
+        "rbitcoin-cli",
+        &format!("--datadir={}", dir.str()),
+        &format!("--rpc-url=127.0.0.1:{port}"),
+        "getblockcount",
+    ]);
+    assert!(exit_ok(code), "--foo=bar form must parse, got {code:?}");
+    let _ = h.join();
+
+    // 2. Spaced `--datadir` / `--rpc-url` with valid token succeeds.
+    let dir = TmpDir::new();
     std::fs::write(dir.join("rpc.token"), "s3cret").unwrap();
     let (port, h) = spawn_rpc_mock("s3cret", "0");
     let code = cli_main([
         "rbitcoin-cli",
         "--datadir",
-        dir.to_str().unwrap(),
+        dir.str(),
         "--rpc-url",
         &format!("127.0.0.1:{port}"),
         "getblockcount",
     ]);
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         exit_ok(code),
-        "token getblockcount must succeed against a live RPC mock, got {code:?}"
+        "token getblockcount must succeed, got {code:?}"
     );
     let _ = h.join();
-}
 
-#[test]
-fn missing_auth_is_unauthorized() {
+    // 3. Missing rpc.token receives 401 Unauthorized.
     let (port, _h) = spawn_rpc_mock("alice", "0");
-    let dir = tmp_datadir();
+    let dir = TmpDir::new();
     let code = cli_main([
         "rbitcoin-cli",
         "--datadir",
-        dir.to_str().unwrap(),
+        dir.str(),
         "--rpc-url",
         &format!("127.0.0.1:{port}"),
         "getblockcount",
     ]);
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(!exit_ok(code));
 }
 
+/// CLI argument parsing: single/double dash options, `--` sentinel, negative
+/// decimal params, `--rpcwait`, timeouts, unknown/bad option errors, and
+/// `parse_args` options, single-dash compatibility, and timeout parsing.
 #[test]
-fn default_rpc_port_follows_network() {
-    assert_eq!(Network::Mainnet.default_rpc_port(), 8332);
-    assert_eq!(Network::Regtest.default_rpc_port(), 18443);
-}
-
-/// Serve one JSON-RPC request on `listener`, reply `"result": 7`, and
-/// capture the request's method and `params` into the returned slot.
-#[cfg(unix)]
-fn serve_one_rpc(
-    listener: std::os::unix::net::UnixListener,
-) -> (CapturedCall, thread::JoinHandle<()>) {
-    let captured = Arc::new(Mutex::new(None));
-    let c = captured.clone();
-    let h = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let mut raw = Vec::new();
-        let mut tmp = [0u8; 1024];
-        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = s.read(&mut tmp).unwrap();
-            if n == 0 {
-                break;
-            }
-            raw.extend_from_slice(&tmp[..n]);
-        }
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4)
-            .unwrap_or(raw.len());
-        let content_length = String::from_utf8_lossy(&raw[..header_end])
-            .lines()
-            .find_map(|l| l.strip_prefix("Content-Length:"))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        while raw.len() < header_end + content_length {
-            let n = s.read(&mut tmp).unwrap();
-            if n == 0 {
-                break;
-            }
-            raw.extend_from_slice(&tmp[..n]);
-        }
-        let body = &raw[header_end..header_end + content_length];
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
-            let method = v
-                .get("method")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            *c.lock().unwrap() = Some((method, v.get("params").cloned().unwrap_or_default()));
-        }
-        let body = "{\"jsonrpc\":\"1.0\",\"id\":\"1\",\"result\":7,\"error\":null}\n".to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        s.write_all(resp.as_bytes()).unwrap();
-    });
-    (captured, h)
-}
-
-#[cfg(unix)]
-#[test]
-fn unix_socket_needs_no_token() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (_, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "getblockcount",
-    ]);
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        exit_ok(code),
-        "unix getblockcount must succeed, got {code:?}"
-    );
-    let _ = h.join();
-}
-
-#[cfg(unix)]
-#[test]
-fn rpc_socket_reaches_a_socket_outside_the_datadir() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc-elsewhere.sock");
-    let (_, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--datadir",
-        dir.join("no-such-datadir").to_str().unwrap(),
-        "--rpc-socket",
-        sock.to_str().unwrap(),
-        "getblockcount",
-    ]);
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(
-        exit_ok(code),
-        "--rpc-socket getblockcount must succeed, got {code:?}"
-    );
-    let _ = h.join();
-}
-
-/// The decimal neighbor of `getnetworkhashps_negative_nblocks_is_a_number`,
-/// which sends `-1` through `cli_main`.
-#[test]
-fn parse_args_negative_decimal_is_a_param() {
-    match parse_args(&os_args(&["rbitcoin-cli", "getnetworkhashps", "-0.5"])) {
-        Ok(Action::Call(cfg)) => {
-            assert_eq!(cfg.params, vec!["-0.5".to_string()]);
-        }
-        Err(e) => panic!("unexpected error: {e}"),
-        Ok(_) => panic!("expected Action::Call, got Help or Version"),
-    }
-}
-
-#[test]
-fn parse_args_dash_alpha_is_still_rejected() {
-    for bad in ["-bogus", "-x"] {
-        let err = match parse_args(&os_args(&["rbitcoin-cli", bad])) {
-            Ok(_) => panic!("{bad} should have been rejected"),
-            Err(e) => e,
-        };
-        assert!(err.contains("unknown argument"), "{bad} -> {err}");
-    }
-}
-
-#[test]
-fn parse_args_double_dash_ends_option_parsing() {
-    match parse_args(&os_args(&[
-        "rbitcoin-cli",
-        "getblock",
-        "--",
-        "--datadir",
-        "x",
-    ])) {
-        Ok(Action::Call(cfg)) => {
-            assert_eq!(cfg.command.as_deref(), Some("getblock"));
-            assert_eq!(cfg.datadir, PathBuf::from(".").join("datadir"));
-            assert_eq!(cfg.params, vec!["--datadir".to_string(), "x".to_string()]);
-        }
-        Err(e) => panic!("unexpected error: {e}"),
-        Ok(_) => panic!("expected Action::Call"),
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn getblock_keeps_a_digit_only_hash_a_string() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "getblock",
-        "123456789",
-        "2",
-    ]);
-    assert!(exit_ok(code), "getblock must succeed, got {code:?}");
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(params, serde_json::json!(["123456789", 2]));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-#[cfg(unix)]
-#[test]
-fn getnetworkhashps_negative_nblocks_is_a_number() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "getnetworkhashps",
-        "-1",
-    ]);
-    assert!(exit_ok(code), "getnetworkhashps must succeed, got {code:?}");
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(params, serde_json::json!([-1]));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-/// Help and version are requested output: stdout, exit 0, nothing on stderr.
-#[test]
-fn help_and_version_print_to_stdout() {
-    for (flag, want) in [
-        ("--help", "rbitcoin-cli"),
-        ("-h", "rbitcoin-cli"),
-        ("--version", env!("CARGO_PKG_VERSION")),
-        ("-V", env!("CARGO_PKG_VERSION")),
-    ] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-cli"))
-            .arg(flag)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{flag} must exit 0");
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.contains(want), "{flag} stdout: {stdout:?}");
-        assert!(out.stderr.is_empty(), "{flag} wrote to stderr");
-    }
-}
-
-/// A reader that already closed stdout is not an error: exit 0, no panic.
-#[test]
-fn help_and_version_to_a_closed_stdout_exit_zero() {
-    for args in [&["--help"][..], &["-h"], &["--version"], &["-V"], &["help"]] {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-cli"))
-            .args(args)
-            .stdout(writer)
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{args:?}: {:?} {stderr}", out.status);
-        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
-    }
-}
-
-#[test]
-fn read_stdin_args_reads_one_per_line_until_eof() {
-    assert_eq!(
-        read_stdin_args(std::io::Cursor::new(b"pass\nphrase\n")).unwrap(),
-        vec!["pass".to_string(), "phrase".to_string()]
-    );
-    assert!(read_stdin_args(std::io::Cursor::new(b""))
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        read_stdin_args(std::io::Cursor::new(b"a\r\nb\r\n")).unwrap(),
-        vec!["a".to_string(), "b".to_string()]
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn stdin_flag_appends_args_from_stdin() {
-    use std::os::unix::net::UnixListener;
-    use std::process::{Command, Stdio};
-
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rbitcoin-cli"))
-        .arg("--rpc-socket")
-        .arg(&sock)
-        .arg("--stdin")
-        .arg("getblock")
-        .arg("123456789")
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(b"2\n").unwrap();
-    }
-    let status = child.wait().unwrap();
-    assert!(
-        status.success(),
-        "rbitcoin-cli --stdin must exit 0, got {status:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(params, serde_json::json!(["123456789", 2]));
-}
-
-#[cfg(unix)]
-#[test]
-fn stdin_flag_takes_the_method_from_stdin_when_argv_has_none() {
-    use std::os::unix::net::UnixListener;
-    use std::process::{Command, Stdio};
-
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rbitcoin-cli"))
-        .arg("--rpc-socket")
-        .arg(&sock)
-        .arg("--stdin")
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(b"getblockcount\n").unwrap();
-    }
-    let status = child.wait().unwrap();
-    assert!(
-        status.success(),
-        "echo getblockcount | rbitcoin-cli --stdin must exit 0, got {status:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-
-    let (method, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(method, "getblockcount");
-    assert_eq!(params, serde_json::json!([]));
-}
-
-#[test]
-fn apply_stdin_args_takes_the_method_from_stdin_only_when_argv_has_none() {
-    let mut cfg = call_cfg(&["rbitcoin-cli", "--stdin"]);
-    apply_stdin_args(&mut cfg, vec!["getblockcount".to_string()]);
-    assert_eq!(cfg.command.as_deref(), Some("getblockcount"));
-    assert!(cfg.params.is_empty());
-
-    let mut cfg = call_cfg(&["rbitcoin-cli", "--stdin"]);
-    apply_stdin_args(
-        &mut cfg,
-        vec![
-            "getblock".to_string(),
-            "123456789".to_string(),
-            "2".to_string(),
-        ],
-    );
-    assert_eq!(cfg.command.as_deref(), Some("getblock"));
-    assert_eq!(cfg.params, vec!["123456789".to_string(), "2".to_string()]);
-
-    let mut cfg = call_cfg(&["rbitcoin-cli", "--stdin", "getblock", "123456789"]);
-    apply_stdin_args(&mut cfg, vec!["2".to_string()]);
-    assert_eq!(cfg.command.as_deref(), Some("getblock"));
-    assert_eq!(cfg.params, vec!["123456789".to_string(), "2".to_string()]);
-
-    let mut cfg = call_cfg(&["rbitcoin-cli", "--stdin"]);
-    apply_stdin_args(&mut cfg, Vec::new());
-    assert_eq!(cfg.command, None);
-    assert!(cfg.params.is_empty());
-}
-
-#[test]
-fn retry_connect_retries_until_success() {
-    let mut calls = 0;
-    let start = Instant::now();
-    let out = retry_connect(
-        |left: Option<Duration>| {
-            assert_eq!(left, None);
-            calls += 1;
-            if calls < 3 {
-                Err(ConnectError::transient("connection refused"))
-            } else {
-                Ok(42)
-            }
-        },
-        None,
-        Duration::from_millis(10),
-    );
-    assert_eq!(out, Ok(42));
-    assert_eq!(calls, 3);
-    assert!(
-        start.elapsed() >= Duration::from_millis(20),
-        "no pause between attempts"
-    );
-}
-
-#[test]
-fn retry_connect_gives_up_at_the_wait_limit() {
-    let mut calls = 0;
-    let mut lefts = Vec::new();
-    let start = Instant::now();
-    let out = retry_connect(
-        |left: Option<Duration>| {
-            calls += 1;
-            lefts.push(left.expect("a wait limit gives each attempt the time left"));
-            Err::<i32, ConnectError>(ConnectError::transient("connection refused"))
-        },
-        Some(Duration::from_millis(300)),
-        Duration::from_millis(50),
-    );
-    let waited = start.elapsed();
-    assert_eq!(out, Err("connection refused".to_string()));
-    assert!(calls >= 2, "a transient error must be retried, got {calls}");
-    assert!(lefts[0] <= Duration::from_millis(300), "{lefts:?}");
-    assert!(lefts.windows(2).all(|w| w[1] < w[0]), "{lefts:?}");
-    assert!(
-        waited >= Duration::from_millis(300),
-        "gave up before the limit: {waited:?}"
-    );
-    assert!(waited < SLOW, "wait not capped: {waited:?}");
-}
-
-/// A bad address or socket path must not be retried: one attempt, then out.
-#[test]
-fn retry_connect_does_not_retry_a_permanent_error() {
-    let mut calls = 0;
-    let out = retry_connect(
-        |left: Option<Duration>| {
-            assert_eq!(left, None);
-            calls += 1;
-            Err::<i32, ConnectError>(ConnectError::permanent("bad rpc url"))
-        },
-        None,
-        Duration::ZERO,
-    );
-    assert_eq!(out, Err("bad rpc url".to_string()));
-    assert_eq!(calls, 1, "a permanent error must not be retried");
-}
-
-fn call_cfg(args: &[&str]) -> CliConfig {
-    match parse_args(&os_args(args)) {
-        Ok(Action::Call(cfg)) => cfg,
-        Err(e) => panic!("{args:?} must parse, got: {e}"),
-        Ok(_) => panic!("{args:?}: expected Action::Call"),
-    }
-}
-
-#[test]
-fn parse_args_reads_client_and_wait_timeouts() {
+fn parse_args_options_and_timeouts() {
     use TimeoutArg::{After, Omitted, Unlimited};
-    let secs = |n| After(Duration::from_secs(n));
-    let cases: [(&[&str], TimeoutArg, TimeoutArg); 6] = [
-        (&["--rpcclienttimeout=0"], Unlimited, Omitted),
-        (&["-rpcclienttimeout=0"], Unlimited, Omitted),
-        (&["--rpcclienttimeout", "5"], secs(5), Omitted),
-        (&["--rpcwaittimeout=7"], Omitted, secs(7)),
-        (&["-rpcwaittimeout=0", "--rpcwait"], Omitted, Unlimited),
-        (&[], Omitted, Omitted),
-    ];
-    for (flags, client, wait) in cases {
-        let mut args = vec!["rbitcoin-cli"];
-        args.extend_from_slice(flags);
-        args.extend_from_slice(&["importmempool", "mempool.dat"]);
-        let cfg = call_cfg(&args);
-        assert_eq!(cfg.rpcclienttimeout, client, "{flags:?}");
-        assert_eq!(cfg.rpcwaittimeout, wait, "{flags:?}");
-        assert_eq!(cfg.command.as_deref(), Some("importmempool"), "{flags:?}");
-        assert_eq!(cfg.params, vec!["mempool.dat".to_string()], "{flags:?}");
-    }
-}
 
-#[test]
-fn parse_args_refuses_a_bad_timeout() {
-    for (flag, want) in [
-        ("--rpcclienttimeout", "--rpcclienttimeout requires a value"),
-        ("-rpcwaittimeout=", "--rpcwaittimeout requires a value"),
-        ("--rpcwaittimeout=-1", "invalid --rpcwaittimeout"),
-        ("--rpcclienttimeout=1.5", "invalid --rpcclienttimeout"),
-        (
-            "-rpcclienttimeouts=1",
-            "unknown argument `-rpcclienttimeouts=1`",
-        ),
-    ] {
-        let err = match parse_args(&os_args(&["rbitcoin-cli", flag])) {
-            Ok(_) => panic!("{flag} should have been rejected"),
-            Err(e) => e,
-        };
-        assert!(err.contains(want), "{flag} -> {err}");
-    }
-}
+    // 1. Negative decimal param, `--` sentinel, and `--rpcwait`.
+    let cfg = call_cfg(&["rbitcoin-cli", "getnetworkhashps", "-0.5"]);
+    assert_eq!(cfg.params, vec!["-0.5".to_string()]);
+    let cfg = call_cfg(&["rbitcoin-cli", "getblock", "--", "--datadir", "x"]);
+    assert_eq!(cfg.command.as_deref(), Some("getblock"));
+    assert_eq!(cfg.datadir, PathBuf::from(".").join("datadir"));
+    assert_eq!(cfg.params, vec!["--datadir".to_string(), "x".to_string()]);
+    let cfg = call_cfg(&["rbitcoin-cli", "--rpcwait", "getblockcount"]);
+    assert_eq!(cfg.command.as_deref(), Some("getblockcount"));
+    assert!(cfg.rpcwait);
 
-#[test]
-fn parse_args_takes_core_single_dash_for_any_option() {
+    // 2. Single-dash Core compatibility for flags, values, help, and version.
     let cfg = call_cfg(&[
         "rbitcoin-cli",
         "-rpcwait",
@@ -767,21 +364,99 @@ fn parse_args_takes_core_single_dash_for_any_option() {
     assert_eq!(cfg.command.as_deref(), Some("getnetworkhashps"));
     assert_eq!(cfg.params, vec!["-1".to_string()]);
     let cfg = call_cfg(&["rbitcoin-cli", "-datadir", "/e", "getblockcount"]);
-    assert_eq!(cfg.datadir, PathBuf::from("/e"));
-    assert_eq!(cfg.command.as_deref(), Some("getblockcount"));
-    for (flag, help) in [
+    assert_eq!(
+        (cfg.datadir, cfg.command.as_deref()),
+        (PathBuf::from("/e"), Some("getblockcount"))
+    );
+    for (flag, is_help) in [
         ("-h", true),
         ("-help", true),
         ("-V", false),
         ("-version", false),
     ] {
         match parse_args(&os_args(&["rbitcoin-cli", flag, "getblockcount"])) {
-            Ok(Action::Help) => assert!(help, "{flag}"),
-            Ok(Action::Version) => assert!(!help, "{flag}"),
-            Ok(Action::Call(_)) => panic!("{flag}: expected Help or Version"),
-            Err(e) => panic!("{flag}: {e}"),
+            Ok(Action::Help) => assert!(is_help, "{flag}"),
+            Ok(Action::Version) => assert!(!is_help, "{flag}"),
+            Ok(Action::Call(_)) => panic!("{flag}: unexpected Call"),
+            Err(e) => panic!("{flag}: unexpected Err({e})"),
         }
     }
+
+    // 3. Client & wait timeout parsing.
+    let secs = |n| After(Duration::from_secs(n));
+    let cases: [(&[&str], TimeoutArg, TimeoutArg); 6] = [
+        (&["--rpcclienttimeout=0"], Unlimited, Omitted),
+        (&["-rpcclienttimeout=0"], Unlimited, Omitted),
+        (&["--rpcclienttimeout", "5"], secs(5), Omitted),
+        (&["--rpcwaittimeout=7"], Omitted, secs(7)),
+        (&["-rpcwaittimeout=0", "--rpcwait"], Omitted, Unlimited),
+        (&[], Omitted, Omitted),
+    ];
+    for (flags, client, wait) in cases {
+        let mut args = vec!["rbitcoin-cli"];
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["importmempool", "mempool.dat"]);
+        let cfg = call_cfg(&args);
+        assert_eq!(
+            (cfg.rpcclienttimeout, cfg.rpcwaittimeout),
+            (client, wait),
+            "{flags:?}"
+        );
+        assert_eq!(cfg.command.as_deref(), Some("importmempool"));
+        assert_eq!(cfg.params, vec!["mempool.dat".to_string()]);
+    }
+}
+
+/// `parse_args` rejection table and `--getinfo` argument rejection.
+#[test]
+fn parse_args_error_table_and_getinfo_rejection() {
+    // 1. Unknown, misspelled, bad-timeout, and bad-flag rejections.
+    for (flag, want) in [
+        ("-bogus", "unknown argument"),
+        ("-x", "unknown argument"),
+        ("-rpcport=8332", "unknown argument `-rpcport=8332`"),
+        ("-rpcuser", "unknown argument `-rpcuser`"),
+        ("-", "unknown argument `-`"),
+        ("-hV", "unknown argument `-hV`"),
+        ("--bogus=1", "unknown argument `--bogus`"),
+        ("-rpcwait=1", "--rpcwait takes no value"),
+        ("--named=0", "--named takes no value"),
+        ("-help=1", "--help takes no value"),
+        ("-datadir", "--datadir requires a value"),
+        ("-network=nonet", "invalid --network"),
+        ("--rpcclienttimeout", "--rpcclienttimeout requires a value"),
+        ("-rpcwaittimeout=", "--rpcwaittimeout requires a value"),
+        ("--rpcwaittimeout=-1", "invalid --rpcwaittimeout"),
+        ("--rpcclienttimeout=1.5", "invalid --rpcclienttimeout"),
+        (
+            "-rpcclienttimeouts=1",
+            "unknown argument `-rpcclienttimeouts=1`",
+        ),
+    ] {
+        let err = match parse_args(&os_args(&["rbitcoin-cli", flag])) {
+            Ok(_) => panic!("{flag} should have been rejected"),
+            Err(e) => e,
+        };
+        assert!(err.contains(want), "{flag} -> {err}");
+    }
+
+    // 2. `--getinfo` rejects both direct commands and stdin-supplied commands/params.
+    let cfg = call_cfg(&["rbitcoin-cli", "--getinfo", "getblockcount"]);
+    assert_eq!(
+        dispatch_call(&cfg).unwrap_err(),
+        "--getinfo takes no arguments"
+    );
+    let mut cfg = call_cfg(&["rbitcoin-cli", "--getinfo", "--stdin"]);
+    apply_stdin_args(
+        &mut cfg,
+        vec!["getblockcount".to_string(), "extra".to_string()],
+    );
+    assert_eq!(cfg.command.as_deref(), Some("getblockcount"));
+    assert_eq!(cfg.params, vec!["extra".to_string()]);
+    assert_eq!(
+        dispatch_call(&cfg).unwrap_err(),
+        "--getinfo takes no arguments"
+    );
 }
 
 /// Every option in the parser's table parses with one dash and with two, and
@@ -809,8 +484,7 @@ fn every_long_option_parses_with_either_dash() {
                 }
                 _ => bare.clone(),
             };
-            let parsed = parse_args(&os_args(&["rbitcoin-cli", &flag, "getblockcount"]));
-            match parsed {
+            match parse_args(&os_args(&["rbitcoin-cli", &flag, "getblockcount"])) {
                 Ok(Action::Call(cfg)) => {
                     assert_eq!(cfg.command.as_deref(), Some("getblockcount"), "{bare}");
                     assert!(cfg.params.is_empty(), "{bare}: {:?}", cfg.params);
@@ -822,25 +496,195 @@ fn every_long_option_parses_with_either_dash() {
     }
 }
 
+/// Help/version binary output (stdout, exit 0, empty stderr) and broken-pipe safety.
 #[test]
-fn parse_args_refuses_unknown_or_misspelled_options() {
+fn help_and_version_stdout_and_closed_pipe_exit_zero() {
     for (flag, want) in [
-        ("-rpcport=8332", "unknown argument `-rpcport=8332`"),
-        ("-rpcuser", "unknown argument `-rpcuser`"),
-        ("-", "unknown argument `-`"),
-        ("-hV", "unknown argument `-hV`"),
-        ("--bogus=1", "unknown argument `--bogus`"),
-        ("-rpcwait=1", "--rpcwait takes no value"),
-        ("--named=0", "--named takes no value"),
-        ("-help=1", "--help takes no value"),
-        ("-datadir", "--datadir requires a value"),
-        ("-network=nonet", "invalid --network"),
+        ("--help", "rbitcoin-cli"),
+        ("-h", "rbitcoin-cli"),
+        ("--version", env!("CARGO_PKG_VERSION")),
+        ("-V", env!("CARGO_PKG_VERSION")),
     ] {
-        let err = match parse_args(&os_args(&["rbitcoin-cli", flag])) {
-            Ok(_) => panic!("{flag} should have been rejected"),
-            Err(e) => e,
-        };
-        assert!(err.contains(want), "{flag} -> {err}");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-cli"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag} must exit 0");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains(want), "{flag} stdout: {stdout:?}");
+        assert!(out.stderr.is_empty(), "{flag} wrote to stderr");
+    }
+    for args in [&["--help"][..], &["-h"], &["--version"], &["-V"], &["help"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-cli"))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {:?} {stderr}", out.status);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
+
+/// `read_stdin_args` line splitting (LF, empty, CRLF) and `apply_stdin_args`
+/// method/param placement.
+#[test]
+fn stdin_args_reader_and_apply_contracts() {
+    assert_eq!(
+        read_stdin_args(std::io::Cursor::new(b"pass\nphrase\n")).unwrap(),
+        vec!["pass".to_string(), "phrase".to_string()]
+    );
+    assert!(read_stdin_args(std::io::Cursor::new(b""))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        read_stdin_args(std::io::Cursor::new(b"a\r\nb\r\n")).unwrap(),
+        vec!["a".to_string(), "b".to_string()]
+    );
+
+    let mut cfg = call_cfg(&["rbitcoin-cli", "--stdin"]);
+    apply_stdin_args(&mut cfg, vec!["getblockcount".to_string()]);
+    assert_eq!(
+        (cfg.command.as_deref(), cfg.params.is_empty()),
+        (Some("getblockcount"), true)
+    );
+
+    let mut cfg = call_cfg(&["rbitcoin-cli", "--stdin"]);
+    apply_stdin_args(
+        &mut cfg,
+        vec![
+            "getblock".to_string(),
+            "123456789".to_string(),
+            "2".to_string(),
+        ],
+    );
+    assert_eq!(cfg.command.as_deref(), Some("getblock"));
+    assert_eq!(cfg.params, vec!["123456789".to_string(), "2".to_string()]);
+
+    let mut cfg = call_cfg(&["rbitcoin-cli", "--stdin", "getblock", "123456789"]);
+    apply_stdin_args(&mut cfg, vec!["2".to_string()]);
+    assert_eq!(cfg.command.as_deref(), Some("getblock"));
+    assert_eq!(cfg.params, vec!["123456789".to_string(), "2".to_string()]);
+
+    let mut cfg = call_cfg(&["rbitcoin-cli", "--stdin"]);
+    apply_stdin_args(&mut cfg, Vec::new());
+    assert_eq!((cfg.command, cfg.params.is_empty()), (None, true));
+}
+
+/// Unix-socket transport, `--rpc-socket` outside datadir, positional/named
+/// wire parameter encoding, and `--stdin` binary invocation.
+#[cfg(unix)]
+#[test]
+fn unix_socket_auth_free_named_and_positional_wire_params() {
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    // 1. Default rpc.sock needs no token; `--rpc-socket` works outside datadir.
+    let (m, _) = run_unix_cli_capture(&["getblockcount"]);
+    assert_eq!(m, "getblockcount");
+
+    let dir = TmpDir::new();
+    let sock = dir.join("rpc-elsewhere.sock");
+    let (_, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
+    let code = cli_main([
+        "rbitcoin-cli",
+        "--datadir",
+        dir.join("no-such-datadir").to_str().unwrap(),
+        "--rpc-socket",
+        sock.to_str().unwrap(),
+        "getblockcount",
+    ]);
+    assert!(exit_ok(code), "--rpc-socket getblockcount failed: {code:?}");
+    let _ = h.join();
+
+    // 2. Positional and `--named` wire parameter table.
+    let cases: [(&[&str], serde_json::Value); 10] = [
+        (
+            &["getblock", "123456789", "2"],
+            serde_json::json!(["123456789", 2]),
+        ),
+        (&["getnetworkhashps", "-1"], serde_json::json!([-1])),
+        (
+            &["importmempool", "file.dat", "{}", "leftover"],
+            serde_json::json!(["file.dat", {}, "leftover"]),
+        ),
+        (
+            &["--named", "getblockhash", "100"],
+            serde_json::json!({"args": [100]}),
+        ),
+        (
+            &["--named", "submitpackage", r#"["tx","a=b"]"#],
+            serde_json::json!({"args": [["tx", "a=b"]]}),
+        ),
+        (
+            &["--named", "echojson", "args=[1,2]", r#"["a=b"]"#],
+            serde_json::json!({"args": [1, 2]}),
+        ),
+        (
+            &[
+                "--named",
+                "importmempool",
+                "filepath=file.dat",
+                "use_current_time=true",
+            ],
+            serde_json::json!({"filepath": "file.dat", "use_current_time": true}),
+        ),
+        (
+            &["--named", "getblockhash", "height=1", "height=2"],
+            serde_json::json!({"height": 2}),
+        ),
+        (
+            &["--named", "getblockhash", "height=1"],
+            serde_json::json!({"height": 1}),
+        ),
+        (
+            &[
+                "--named",
+                "getrawtransaction",
+                "txid=deadbeef",
+                "verbose=true",
+            ],
+            serde_json::json!({"txid": "deadbeef", "verbose": true}),
+        ),
+    ];
+    for (args, expect) in cases {
+        let (_, params) = run_unix_cli_capture(args);
+        assert_eq!(params, expect, "{args:?}");
+    }
+
+    // 3. `--stdin` appends params to argv or supplies the method when argv has none.
+    for (argv, stdin_bytes, expect_method, expect_params) in [
+        (
+            &["getblock", "123456789"][..],
+            &b"2\n"[..],
+            "getblock",
+            serde_json::json!(["123456789", 2]),
+        ),
+        (
+            &[][..],
+            &b"getblockcount\n"[..],
+            "getblockcount",
+            serde_json::json!([]),
+        ),
+    ] {
+        let dir = TmpDir::new();
+        let sock = dir.join("rpc.sock");
+        let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rbitcoin-cli"))
+            .arg("--rpc-socket")
+            .arg(&sock)
+            .arg("--stdin")
+            .args(argv)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+        assert!(child.wait().unwrap().success(), "{argv:?}");
+        let _ = h.join();
+        let (method, params) = captured.lock().unwrap().take().unwrap();
+        assert_eq!((method.as_str(), params), (expect_method, expect_params));
     }
 }
 
@@ -850,9 +694,11 @@ const SHORT: Duration = Duration::from_millis(50);
 const HOLD: Duration = Duration::from_millis(150);
 /// Upper bound for a call that must return on its own timeout.
 const SLOW: Duration = Duration::from_secs(5);
+/// Twice the 4 MiB TCP send buffer cap.
+const TCP_STALL: usize = 8 << 20;
+#[cfg(unix)]
+const UNIX_STALL: usize = 1 << 20;
 
-/// Answer one RPC after `hold`. With no `hold` the reply never comes: the
-/// mock reads until the client hangs up (or 30 s pass).
 fn serve_held_rpc(mut s: impl Read + Write, hold: Option<Duration>) {
     let mut tmp = [0u8; 1024];
     let Some(hold) = hold else {
@@ -867,12 +713,7 @@ fn serve_held_rpc(mut s: impl Read + Write, hold: Option<Duration>) {
         }
     }
     thread::sleep(hold);
-    let body = "{\"jsonrpc\":\"1.0\",\"id\":\"1\",\"result\":7,\"error\":null}\n";
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = s.write_all(resp.as_bytes());
+    write_json_rpc_ok(&mut s, "7");
 }
 
 fn spawn_held_tcp_rpc(hold: Option<Duration>) -> (u16, thread::JoinHandle<()>) {
@@ -886,8 +727,6 @@ fn spawn_held_tcp_rpc(hold: Option<Duration>) -> (u16, thread::JoinHandle<()>) {
     (port, h)
 }
 
-/// Accept one connection and never read it, so a large request cannot
-/// drain. The socket is held until `release` is dropped.
 fn spawn_unread_tcp() -> (u16, std::sync::mpsc::Sender<()>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -899,13 +738,7 @@ fn spawn_unread_tcp() -> (u16, std::sync::mpsc::Sender<()>, thread::JoinHandle<(
     (port, release, h)
 }
 
-/// Twice the 4 MiB TCP send buffer cap (Linux `tcp_wmem`, macOS
-/// `autosndbufmax`). A peer that never reads takes about 2 MiB on Linux.
-const TCP_STALL: usize = 8 << 20;
-/// A unix socket stalls after a few hundred KiB.
-const UNIX_STALL: usize = 1 << 20;
-
-fn tcp_call_cfg(dir: &std::path::Path, host_port: &str, flags: &[&str]) -> CliConfig {
+fn tcp_call_cfg(dir: &Path, host_port: &str, flags: &[&str]) -> CliConfig {
     std::fs::write(dir.join("rpc.token"), "s3cret").unwrap();
     let mut args = vec![
         "rbitcoin-cli",
@@ -923,8 +756,6 @@ fn local(port: u16) -> String {
     format!("127.0.0.1:{port}")
 }
 
-/// `dispatch_call` with a deadline, so a call that never returns fails
-/// the test instead of hanging the job.
 fn dispatch_within(cfg: CliConfig, limit: Duration) -> (Result<String, String>, Duration) {
     let (tx, rx) = std::sync::mpsc::channel();
     let start = Instant::now();
@@ -952,24 +783,19 @@ fn assert_timed_out(
     assert!(waited >= floor, "gave up early: {waited:?}");
 }
 
+/// Pure timeout algebra (`client_timeout`, `connect_bound`) and `retry_connect`
+/// transient retries, deadline cap, and permanent-error fast fail.
 #[test]
-fn client_timeout_lifts_or_keeps_the_default() {
+fn timeout_helpers_and_retry_connect_contracts() {
     use TimeoutArg::{After, Omitted, Unlimited};
-    let five = Duration::from_secs(5);
-    assert_eq!(
-        client_timeout(Omitted, true),
-        Some(Duration::from_secs(900))
-    );
+    let s = Duration::from_secs;
+    assert_eq!(client_timeout(Omitted, true), Some(s(900)));
     assert_eq!(client_timeout(Omitted, false), None);
     assert_eq!(client_timeout(Unlimited, true), None);
     assert_eq!(client_timeout(Unlimited, false), None);
-    assert_eq!(client_timeout(After(five), true), Some(five));
-    assert_eq!(client_timeout(After(five), false), Some(five));
-}
+    assert_eq!(client_timeout(After(s(5)), true), Some(s(5)));
+    assert_eq!(client_timeout(After(s(5)), false), Some(s(5)));
 
-#[test]
-fn connect_bound_takes_the_shorter_limit() {
-    let s = Duration::from_secs;
     assert_eq!(connect_bound(None, None), None);
     assert_eq!(
         connect_bound(Some(s(9)), None),
@@ -987,10 +813,61 @@ fn connect_bound_takes_the_shorter_limit() {
         connect_bound(Some(s(2)), Some(s(9))),
         Some((s(2), "--rpcclienttimeout"))
     );
+
+    // Retry transient until success.
+    let mut calls = 0;
+    let start = Instant::now();
+    let out = retry_connect(
+        |left| {
+            assert_eq!(left, None);
+            calls += 1;
+            if calls < 3 {
+                Err(ConnectError::transient("connection refused"))
+            } else {
+                Ok(42)
+            }
+        },
+        None,
+        Duration::from_millis(10),
+    );
+    assert_eq!((out, calls), (Ok(42), 3));
+    assert!(start.elapsed() >= Duration::from_millis(20));
+
+    // Give up at wait limit with strictly shrinking remaining time.
+    let mut calls = 0;
+    let mut lefts = Vec::new();
+    let start = Instant::now();
+    let out = retry_connect(
+        |left| {
+            calls += 1;
+            lefts.push(left.expect("wait limit gives remaining time"));
+            Err::<i32, ConnectError>(ConnectError::transient("connection refused"))
+        },
+        Some(Duration::from_millis(300)),
+        Duration::from_millis(50),
+    );
+    let waited = start.elapsed();
+    assert_eq!(out, Err("connection refused".to_string()));
+    assert!(calls >= 2 && lefts[0] <= Duration::from_millis(300));
+    assert!(lefts.windows(2).all(|w| w[1] < w[0]), "{lefts:?}");
+    assert!(waited >= Duration::from_millis(300) && waited < SLOW);
+
+    // Permanent error does not retry.
+    let mut calls = 0;
+    let out = retry_connect(
+        |left| {
+            assert_eq!(left, None);
+            calls += 1;
+            Err::<i32, ConnectError>(ConnectError::permanent("bad rpc url"))
+        },
+        None,
+        Duration::ZERO,
+    );
+    assert_eq!((out, calls), (Err("bad rpc url".to_string()), 1));
 }
 
-/// A lookup past its bound is kept: the next wait takes it over and starts
-/// no second lookup.
+/// A lookup past its bound is kept: the next wait takes it over and starts no
+/// second lookup.
 #[test]
 fn host_lookup_keeps_one_lookup_in_flight() {
     use std::sync::atomic::AtomicUsize;
@@ -1006,87 +883,68 @@ fn host_lookup_keeps_one_lookup_in_flight() {
         Ok(vec![addr])
     });
     assert_eq!(first.unwrap(), None);
-    assert!(start.elapsed() < SLOW, "{:?}", start.elapsed());
+    assert!(start.elapsed() < SLOW);
     let c = calls.clone();
-    let second = lookups.wait(Some(SHORT), move || {
-        c.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![])
-    });
-    assert_eq!(second.unwrap(), None);
+    assert_eq!(
+        lookups
+            .wait(Some(SHORT), move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            })
+            .unwrap(),
+        None
+    );
     release.send(()).unwrap();
     let c = calls.clone();
-    let third = lookups.wait(Some(SLOW), move || {
-        c.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![])
-    });
-    assert_eq!(third.unwrap(), Some(vec![addr]));
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "one lookup in flight");
+    assert_eq!(
+        lookups
+            .wait(Some(SLOW), move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            })
+            .unwrap(),
+        Some(vec![addr])
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let fresh = lookups.wait(None, || Err(std::io::Error::other("no such host")));
     assert_eq!(fresh.unwrap_err().to_string(), "no such host");
 }
 
-/// `Instant` cannot hold every `u64` of seconds. Such a bound is refused,
-/// not a panic; the socket timeouts clamp it.
+/// TCP timeout behavior: clock-overflow rejection, held-reply timeout vs `=0`
+/// unlimited wait, stalled-write timeout, and `localhost` DNS resolution.
 #[test]
-fn a_timeout_past_the_clock_is_refused_on_tcp() {
-    let dir = tmp_datadir();
+fn tcp_timeout_overflow_read_write_and_localhost_contracts() {
+    // 1. Timeout past Instant's range is refused cleanly.
+    let dir = TmpDir::new();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let cfg = tcp_call_cfg(
-        &dir,
+        dir.path(),
         &local(port),
         &["--rpcclienttimeout=18446744073709551615"],
     );
     let (out, _) = dispatch_within(cfg, SLOW);
-    let _ = std::fs::remove_dir_all(&dir);
-    let err = out.unwrap_err();
-    assert!(
-        err.contains("--rpcclienttimeout=18446744073709551615 is too large"),
-        "{err}"
-    );
-}
+    assert!(out
+        .unwrap_err()
+        .contains("--rpcclienttimeout=18446744073709551615 is too large"));
 
-#[cfg(unix)]
-#[test]
-fn a_timeout_past_the_clock_still_calls_over_the_unix_socket() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let (_, served) = serve_one_rpc(UnixListener::bind(dir.join("rpc.sock")).unwrap());
-    let cfg = call_cfg(&[
-        "rbitcoin-cli",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "--rpcclienttimeout=18446744073709551615",
-        "getblockcount",
-    ]);
-    let (out, _) = dispatch_within(cfg, SLOW);
-    let _ = served.join();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(out, Ok("7".to_string()));
-}
-
-#[test]
-fn rpcclienttimeout_fails_a_tcp_reply_that_outlasts_it() {
-    let dir = tmp_datadir();
+    // 2. Unanswered reply times out on read.
+    let dir = TmpDir::new();
     let (port, h) = spawn_held_tcp_rpc(None);
-    let mut cfg = tcp_call_cfg(&dir, &local(port), &[]);
+    let mut cfg = tcp_call_cfg(dir.path(), &local(port), &[]);
     cfg.rpcclienttimeout = TimeoutArg::After(SHORT);
     let (out, waited) = dispatch_within(cfg, SLOW);
     let _ = h.join();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_timed_out(out, waited, "read: ", "--rpcclienttimeout", SHORT);
-}
 
-/// The same held reply passes with `0` and fails with a shorter limit.
-#[test]
-fn rpcclienttimeout_zero_waits_for_a_held_tcp_reply() {
+    // 3. Held reply succeeds with `-rpcclienttimeout=0` and fails with shorter limit.
     for (flag, short) in [
         ("-rpcclienttimeout=0", false),
         ("--rpcclienttimeout=0", true),
     ] {
-        let dir = tmp_datadir();
+        let dir = TmpDir::new();
         let (port, h) = spawn_held_tcp_rpc(Some(HOLD));
-        let mut cfg = tcp_call_cfg(&dir, &local(port), &[flag]);
+        let mut cfg = tcp_call_cfg(dir.path(), &local(port), &[flag]);
         if short {
             cfg.rpcclienttimeout = TimeoutArg::After(SHORT);
         } else {
@@ -1094,7 +952,6 @@ fn rpcclienttimeout_zero_waits_for_a_held_tcp_reply() {
         }
         let (out, waited) = dispatch_within(cfg, SLOW);
         let _ = h.join();
-        let _ = std::fs::remove_dir_all(&dir);
         if short {
             assert_timed_out(out, waited, "read: ", "--rpcclienttimeout", SHORT);
         } else {
@@ -1102,39 +959,29 @@ fn rpcclienttimeout_zero_waits_for_a_held_tcp_reply() {
             assert!(waited >= HOLD, "{waited:?}");
         }
     }
-}
 
-#[test]
-fn rpcclienttimeout_fails_a_tcp_request_that_cannot_drain() {
-    let dir = tmp_datadir();
+    // 4. Unread peer stalls write and times out.
+    let dir = TmpDir::new();
     let (port, release, h) = spawn_unread_tcp();
-    let mut cfg = tcp_call_cfg(&dir, &local(port), &[]);
+    let mut cfg = tcp_call_cfg(dir.path(), &local(port), &[]);
     cfg.params = vec!["x".repeat(TCP_STALL)];
     cfg.rpcclienttimeout = TimeoutArg::After(SHORT);
     let (out, waited) = dispatch_within(cfg, SLOW);
     drop(release);
     let _ = h.join();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_timed_out(out, waited, "write: ", "--rpcclienttimeout", SHORT);
-}
 
-/// A name, not an IP: the lookup runs under the connect bound, and with
-/// `0` without one. `localhost` may list `::1` first, which refuses.
-#[test]
-fn rpc_url_host_name_connects_with_and_without_a_bound() {
+    // 5. `localhost` resolves with and without a connect bound.
     for flags in [&[][..], &["--rpcclienttimeout=0"][..]] {
-        let dir = tmp_datadir();
+        let dir = TmpDir::new();
         let (port, h) = spawn_held_tcp_rpc(Some(Duration::ZERO));
-        let cfg = tcp_call_cfg(&dir, &format!("localhost:{port}"), flags);
+        let cfg = tcp_call_cfg(dir.path(), &format!("localhost:{port}"), flags);
         let (out, _) = dispatch_within(cfg, SLOW);
         let _ = h.join();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(out, Ok("7".to_string()), "{flags:?}");
     }
 }
 
-/// A listener with backlog 0 and one queued connection: Linux drops the
-/// next SYN, so a connect hangs like one to a filtered port.
 #[cfg(target_os = "linux")]
 fn full_tcp_listener() -> (socket2::Socket, std::net::TcpStream, u16) {
     use socket2::{Domain, Socket, Type};
@@ -1147,106 +994,102 @@ fn full_tcp_listener() -> (socket2::Socket, std::net::TcpStream, u16) {
     (l, queued, port)
 }
 
+/// Linux backlog-0 connect timeout bounds for TCP (`--rpcclienttimeout` and
+/// `--rpcwaittimeout`) and Unix sockets.
 #[cfg(target_os = "linux")]
 #[test]
-fn rpcclienttimeout_bounds_a_tcp_connect() {
-    let dir = tmp_datadir();
+fn linux_connect_timeout_bounds_tcp_and_unix() {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let dir = TmpDir::new();
     let (_l, _queued, port) = full_tcp_listener();
-    let mut cfg = tcp_call_cfg(&dir, &local(port), &[]);
+    let mut cfg = tcp_call_cfg(dir.path(), &local(port), &[]);
     cfg.rpcclienttimeout = TimeoutArg::After(SHORT);
     let (out, waited) = dispatch_within(cfg, SLOW);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_timed_out(out, waited, "connect ", "--rpcclienttimeout", SHORT);
-}
 
-#[cfg(target_os = "linux")]
-#[test]
-fn rpcwaittimeout_bounds_a_tcp_connect_under_the_900s_default() {
-    let dir = tmp_datadir();
+    let dir = TmpDir::new();
     let (_l, _queued, port) = full_tcp_listener();
-    let mut cfg = tcp_call_cfg(&dir, &local(port), &["--rpcwait"]);
+    let mut cfg = tcp_call_cfg(dir.path(), &local(port), &["--rpcwait"]);
     cfg.rpcwaittimeout = TimeoutArg::After(HOLD);
     let (out, waited) = dispatch_within(cfg, SLOW);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_timed_out(out, waited, "connect ", "--rpcwaittimeout", HOLD);
-}
 
-/// Backlog 0 and one queued connection: a unix connect waits for room.
-#[cfg(target_os = "linux")]
-#[test]
-fn rpcclienttimeout_bounds_a_unix_connect() {
-    use socket2::{Domain, SockAddr, Socket, Type};
-    let dir = tmp_datadir();
+    let dir = TmpDir::new();
     let sock = dir.join("rpc.sock");
     let l = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
     l.bind(&SockAddr::unix(&sock).unwrap()).unwrap();
     l.listen(0).unwrap();
     let _queued = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-    let mut cfg = call_cfg(&[
-        "rbitcoin-cli",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "getblockcount",
-    ]);
+    let mut cfg = call_cfg(&["rbitcoin-cli", "--datadir", dir.str(), "getblockcount"]);
     cfg.rpcclienttimeout = TimeoutArg::After(SHORT);
     let (out, waited) = dispatch_within(cfg, SLOW);
     drop(l);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_timed_out(out, waited, "connect ", "--rpcclienttimeout", SHORT);
 }
 
 #[cfg(unix)]
-fn unix_call_cfg(dir: &std::path::Path, flags: &[&str]) -> CliConfig {
+fn unix_call_cfg(dir: &Path, flags: &[&str]) -> CliConfig {
     let mut args = vec!["rbitcoin-cli", "--datadir", dir.to_str().unwrap()];
     args.extend_from_slice(flags);
     args.extend_from_slice(&["importmempool", "mempool.dat"]);
     call_cfg(&args)
 }
 
+/// Unix socket timeouts: huge timeout clamps cleanly, held reply times out on
+/// read, stalled request times out on write, `--rpcwaittimeout` caps absent
+/// socket wait, and `-rpcwaittimeout=0` reaches the socket.
 #[cfg(unix)]
 #[test]
-fn rpcclienttimeout_also_bounds_a_unix_reply() {
+fn unix_socket_timeout_read_write_wait_and_clamp_contracts() {
     use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
+
+    // 1. Timeout past Instant's range still succeeds on unix socket.
+    let dir = TmpDir::new();
+    let (_, served) = serve_one_rpc(UnixListener::bind(dir.join("rpc.sock")).unwrap());
+    let cfg = call_cfg(&[
+        "rbitcoin-cli",
+        "--datadir",
+        dir.str(),
+        "--rpcclienttimeout=18446744073709551615",
+        "getblockcount",
+    ]);
+    let (out, _) = dispatch_within(cfg, SLOW);
+    let _ = served.join();
+    assert_eq!(out, Ok("7".to_string()));
+
+    // 2. Held unix reply times out on read.
+    let dir = TmpDir::new();
     let listener = UnixListener::bind(dir.join("rpc.sock")).unwrap();
     let h = thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         serve_held_rpc(s, None);
     });
-    let mut cfg = unix_call_cfg(&dir, &[]);
+    let mut cfg = unix_call_cfg(dir.path(), &[]);
     cfg.rpcclienttimeout = TimeoutArg::After(SHORT);
     let (out, waited) = dispatch_within(cfg, SLOW);
     let _ = h.join();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_timed_out(out, waited, "read: ", "--rpcclienttimeout", SHORT);
-}
 
-#[cfg(unix)]
-#[test]
-fn rpcclienttimeout_also_bounds_a_unix_request_that_cannot_drain() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
+    // 3. Unread unix peer stalls write and times out.
+    let dir = TmpDir::new();
     let listener = UnixListener::bind(dir.join("rpc.sock")).unwrap();
     let (release, wait) = std::sync::mpsc::channel::<()>();
     let h = thread::spawn(move || {
         let (_s, _) = listener.accept().unwrap();
         let _ = wait.recv_timeout(Duration::from_secs(30));
     });
-    let mut cfg = unix_call_cfg(&dir, &[]);
+    let mut cfg = unix_call_cfg(dir.path(), &[]);
     cfg.params = vec!["x".repeat(UNIX_STALL)];
     cfg.rpcclienttimeout = TimeoutArg::After(SHORT);
     let (out, waited) = dispatch_within(cfg, SLOW);
     drop(release);
     let _ = h.join();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_timed_out(out, waited, "write: ", "--rpcclienttimeout", SHORT);
-}
 
-#[cfg(unix)]
-#[test]
-fn rpcwaittimeout_caps_the_wait_for_a_socket() {
-    let dir = tmp_datadir();
+    // 4. `--rpcwaittimeout` caps waiting for an absent socket.
+    let dir = TmpDir::new();
     let sock = dir.join("absent.sock");
     let mut cfg = call_cfg(&[
         "rbitcoin-cli",
@@ -1257,19 +1100,11 @@ fn rpcwaittimeout_caps_the_wait_for_a_socket() {
     ]);
     cfg.rpcwaittimeout = TimeoutArg::After(HOLD);
     let (out, waited) = dispatch_within(cfg, SLOW);
-    let _ = std::fs::remove_dir_all(&dir);
-    let err = out.unwrap_err();
-    assert!(err.contains("absent.sock"), "{err}");
+    assert!(out.unwrap_err().contains("absent.sock"));
     assert!(waited >= HOLD, "gave up early: {waited:?}");
-}
 
-/// Unlimited retries are `retry_connect_retries_until_success`; this is
-/// the parsed `0` reaching a socket through `--rpcwait`.
-#[cfg(unix)]
-#[test]
-fn rpcwait_with_no_wait_limit_reaches_the_socket() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
+    // 5. `-rpcwaittimeout=0` reaches a live socket with unlimited wait.
+    let dir = TmpDir::new();
     let sock = dir.join("rpc.sock");
     let (_, served) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
     let cfg = call_cfg(&[
@@ -1283,20 +1118,7 @@ fn rpcwait_with_no_wait_limit_reaches_the_socket() {
     assert_eq!(cfg.rpcwaittimeout, TimeoutArg::Unlimited);
     let (out, _) = dispatch_within(cfg, SLOW);
     let _ = served.join();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out, Ok("7".to_string()));
-}
-
-#[test]
-fn parse_args_rpcwait_is_a_flag() {
-    match parse_args(&os_args(&["rbitcoin-cli", "--rpcwait", "getblockcount"])) {
-        Ok(Action::Call(cfg)) => {
-            assert_eq!(cfg.command.as_deref(), Some("getblockcount"));
-            assert!(cfg.rpcwait, "--rpcwait must set the rpcwait flag");
-        }
-        Err(e) => panic!("--rpcwait must parse, got: {e}"),
-        Ok(_) => panic!("expected Action::Call"),
-    }
 }
 
 #[cfg(unix)]
@@ -1306,7 +1128,7 @@ fn rpcwait_does_not_repeat_the_call() {
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let dir = tmp_datadir();
+    let dir = TmpDir::new();
     let sock = dir.join("rpc.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1321,7 +1143,7 @@ fn rpcwait_does_not_repeat_the_call() {
                     reply_rpc_error(s);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(std::time::Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => break,
             }
@@ -1336,7 +1158,7 @@ fn rpcwait_does_not_repeat_the_call() {
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(3);
     let mut exited = false;
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
@@ -1347,10 +1169,9 @@ fn rpcwait_does_not_repeat_the_call() {
             let _ = child.kill();
             break child.wait().unwrap();
         }
-        thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     };
     stop.store(true, Ordering::SeqCst);
-    let _ = std::fs::remove_dir_all(&dir);
     let _ = h.join();
 
     assert!(
@@ -1367,260 +1188,22 @@ fn rpcwait_does_not_repeat_the_call() {
 
 #[cfg(unix)]
 #[test]
-fn named_sends_positionals_in_args_array() {
+fn getinfo_prints_a_core_style_summary() {
     use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
+    let dir = TmpDir::new();
     let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--named",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "getblockhash",
-        "100",
-    ]);
-    assert!(
-        exit_ok(code),
-        "--named getblockhash 100 must succeed, got {code:?}"
-    );
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(params, serde_json::json!({"args": [100]}));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-/// A positional whose value contains `=` is not a named argument: a JSON array
-/// such as `["tx","a=b"]` would otherwise split at that `=` into a bogus name.
-#[cfg(unix)]
-#[test]
-fn named_keeps_a_value_containing_eq_positional() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--named",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "submitpackage",
-        r#"["tx","a=b"]"#,
-    ]);
-    assert!(
-        exit_ok(code),
-        "--named submitpackage with an = inside a value must succeed, got {code:?}"
-    );
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(params, serde_json::json!({"args": [["tx", "a=b"]]}));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-#[cfg(unix)]
-#[test]
-fn named_keeps_an_explicit_args_over_the_positional_list() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--named",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "echojson",
-        "args=[1,2]",
-        r#"["a=b"]"#,
-    ]);
-    assert!(exit_ok(code), "--named echojson must succeed, got {code:?}");
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(params, serde_json::json!({"args": [1, 2]}));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-#[cfg(unix)]
-#[test]
-fn importmempool_positional_past_options_stays_a_string() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "importmempool",
-        "file.dat",
-        "{}",
-        "leftover",
-    ]);
-    assert!(exit_ok(code), "importmempool must succeed, got {code:?}");
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(
-        params,
-        serde_json::json!(["file.dat", {}, "leftover"]),
-        "a positional past `options` must ship as a string, not be JSON-parsed"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-#[cfg(unix)]
-#[test]
-fn importmempool_named_bools_convert() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--named",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "importmempool",
-        "filepath=file.dat",
-        "use_current_time=true",
-    ]);
-    assert!(
-        exit_ok(code),
-        "--named importmempool must succeed, got {code:?}"
-    );
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(
-        params,
-        serde_json::json!({"filepath": "file.dat", "use_current_time": true})
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-#[cfg(unix)]
-#[test]
-fn named_duplicate_name_last_wins() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--named",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "getblockhash",
-        "height=1",
-        "height=2",
-    ]);
-    assert!(
-        exit_ok(code),
-        "--named getblockhash height=1 height=2 must succeed, got {code:?}"
-    );
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(params, serde_json::json!({"height": 2}));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-#[cfg(unix)]
-#[test]
-fn named_params_reach_server_as_object() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--named",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "getblockhash",
-        "height=1",
-    ]);
-    assert!(
-        exit_ok(code),
-        "--named getblockhash height=1 must succeed, got {code:?}"
-    );
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(params, serde_json::json!({"height": 1}));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-#[cfg(unix)]
-#[test]
-fn named_string_and_bool_params_keep_their_types() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let (captured, h) = serve_one_rpc(UnixListener::bind(&sock).unwrap());
-    let code = cli_main([
-        "rbitcoin-cli",
-        "--named",
-        "--datadir",
-        dir.to_str().unwrap(),
-        "getrawtransaction",
-        "txid=deadbeef",
-        "verbose=true",
-    ]);
-    assert!(
-        exit_ok(code),
-        "--named getrawtransaction must succeed, got {code:?}"
-    );
-    let (_, params) = captured.lock().unwrap().take().unwrap();
-    assert_eq!(
-        params,
-        serde_json::json!({"txid": "deadbeef", "verbose": true})
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = h.join();
-}
-
-/// Serve two JSON-RPC requests, replying per-method, and record the methods.
-#[cfg(unix)]
-fn serve_getinfo_mock(
-    listener: std::os::unix::net::UnixListener,
-) -> (Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+    let cfg = call_cfg(&["rbitcoin-cli", "--getinfo", "--datadir", dir.str()]);
+    let listener = UnixListener::bind(&sock).unwrap();
     let methods = Arc::new(Mutex::new(Vec::new()));
     let seen = methods.clone();
     let h = thread::spawn(move || {
         for _ in 0..2 {
             let (mut s, _) = listener.accept().unwrap();
-            let mut raw = Vec::new();
-            let mut tmp = [0u8; 1024];
-            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = s.read(&mut tmp).unwrap();
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&tmp[..n]);
-            }
-            let header_end = raw
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| p + 4)
-                .unwrap_or(raw.len());
-            let content_length = String::from_utf8_lossy(&raw[..header_end])
-                .lines()
-                .find_map(|l| l.strip_prefix("Content-Length:"))
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            while raw.len() < header_end + content_length {
-                let n = s.read(&mut tmp).unwrap();
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&tmp[..n]);
-            }
-            let body = &raw[header_end..header_end + content_length];
-            let method = serde_json::from_slice::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| {
-                    v.get("method")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_default();
+            let method = read_http_json_request(&mut s)
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             seen.lock().unwrap().push(method.clone());
             let result = match method.as_str() {
                 "getblockchaininfo" => {
@@ -1631,36 +1214,9 @@ fn serve_getinfo_mock(
                 }
                 _ => "null",
             };
-            let resp_body = format!(
-                "{{\"jsonrpc\":\"1.0\",\"id\":\"1\",\"result\":{result},\"error\":null}}\n"
-            );
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                resp_body.len()
-            );
-            s.write_all(resp.as_bytes()).unwrap();
+            write_json_rpc_ok(&mut s, result);
         }
     });
-    (methods, h)
-}
-
-#[cfg(unix)]
-#[test]
-fn getinfo_prints_a_core_style_summary() {
-    use std::os::unix::net::UnixListener;
-    let dir = tmp_datadir();
-    let sock = dir.join("rpc.sock");
-    let cfg = match parse_args(&os_args(&[
-        "rbitcoin-cli",
-        "--getinfo",
-        "--datadir",
-        dir.to_str().unwrap(),
-    ])) {
-        Ok(Action::Call(cfg)) => cfg,
-        Ok(_) => panic!("expected Action::Call"),
-        Err(e) => panic!("--getinfo must parse, got: {e}"),
-    };
-    let (methods, h) = serve_getinfo_mock(UnixListener::bind(&sock).unwrap());
     let out = dispatch_call(&cfg).unwrap();
     assert_eq!(
         out,
@@ -1675,40 +1231,5 @@ fn getinfo_prints_a_core_style_summary() {
             "getnetworkinfo".to_string()
         ]
     );
-    let _ = std::fs::remove_dir_all(&dir);
     let _ = h.join();
-}
-
-#[test]
-fn getinfo_rejects_a_command() {
-    let cfg = match parse_args(&os_args(&["rbitcoin-cli", "--getinfo", "getblockcount"])) {
-        Ok(Action::Call(cfg)) => cfg,
-        Ok(_) => panic!("expected Action::Call"),
-        Err(e) => panic!("--getinfo must parse, got: {e}"),
-    };
-    assert_eq!(
-        dispatch_call(&cfg).unwrap_err(),
-        "--getinfo takes no arguments"
-    );
-}
-
-/// `--stdin` takes its first line as the command when argv has none and
-/// appends the rest to `params`, so the guard has to look at both.
-#[test]
-fn getinfo_rejects_stray_parameters() {
-    let mut cfg = match parse_args(&os_args(&["rbitcoin-cli", "--getinfo", "--stdin"])) {
-        Ok(Action::Call(cfg)) => cfg,
-        Ok(_) => panic!("expected Action::Call"),
-        Err(e) => panic!("--getinfo must parse, got: {e}"),
-    };
-    apply_stdin_args(
-        &mut cfg,
-        vec!["getblockcount".to_string(), "extra".to_string()],
-    );
-    assert_eq!(cfg.command.as_deref(), Some("getblockcount"));
-    assert_eq!(cfg.params, vec!["extra".to_string()]);
-    assert_eq!(
-        dispatch_call(&cfg).unwrap_err(),
-        "--getinfo takes no arguments"
-    );
 }

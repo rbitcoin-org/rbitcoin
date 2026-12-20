@@ -363,6 +363,15 @@ impl SpTweaksTable {
         Ok(())
     }
 
+    pub fn trim_prealloc(&self, tighten_slab: bool) -> Result<u64, StoreError> {
+        let inner = self.lock();
+        Self::refuse_after_failed_put(&inner)?;
+        let mut released = 0u64;
+        self.dirs
+            .trim_prealloc(&inner.segs, tighten_slab, &mut released)?;
+        Ok(released)
+    }
+
     #[doc(hidden)]
     pub fn read_off(seg: &Seg, local: u64) -> Result<u32, StoreError> {
         let mut buf = [0u8; SLOT as usize];
@@ -826,13 +835,7 @@ impl SpTweaksTable {
         }
         let last_keep = keep - 1;
         let Some(si) = inner.segs.iter().position(|s| {
-            let mut in_seg = false;
-            if last_keep >= s.first_slot {
-                if last_keep < s.first_slot.saturating_add(s.n_slots) {
-                    in_seg = true;
-                }
-            }
-            in_seg
+            last_keep >= s.first_slot && last_keep < s.first_slot.saturating_add(s.n_slots)
         }) else {
             return Err(StoreError::Corrupt("sp_tweaks truncate locate"));
         };

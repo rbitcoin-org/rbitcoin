@@ -99,32 +99,51 @@ fn filter_at_height_reads_only_its_record_and_survives_reopen() {
     assert!(matches!(gap, Err(StoreError::Corrupt(m)) if m.contains("next height")));
 }
 
-/// A same-length body for a slot that is no longer the row must not land.
+/// Stretch record 0 in segment 0 so its body ends at `end` (with optional
+/// sparse tail bytes past `end` so writes near `u32::MAX` do not fallocate).
+fn stretch_seg0_to(dir: &Path, end: u64, spare_bytes: u64) {
+    let dirs = BlockFilterTable::seg_dirs(dir);
+    let len = (end - FILE_HEADER_LEN as u64) as u32;
+    let mut raw = fs::read(dirs.idx_path(0)).unwrap();
+    raw[FILE_HEADER_LEN + 4..FILE_HEADER_LEN + 8].copy_from_slice(&len.to_le_bytes());
+    fs::write(dirs.idx_path(0), &raw).unwrap();
+    let body = dirs.body_path(0);
+    set_file_hwm(&body, end);
+    if spare_bytes > 0 {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_len(end + spare_bytes)
+            .unwrap();
+    }
+}
+
+/// Slot roundtrip, repair_body (replaced slot unchanged + multi-sector in-place
+/// rewrite), and verifying puts arm no guard mark.
 #[test]
-fn repair_body_leaves_a_replaced_slot_unchanged() {
+fn repair_body_slot_roundtrip_and_no_guard_mark() {
+    let row = decode_slot(&encode_slot(9, 40, &slot(3)));
+    assert_eq!((row.off, row.len, row.slot), (9, 40, slot(3)));
+
+    // Same-length body for a replaced slot leaves the live row unchanged.
     let dir = tmp_dir();
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 1);
+    put_range(&t, 0, 3);
+    assert!(!dir.join("guard").exists(), "a put armed a mark");
+    assert_eq!(t.next_height(), Height(4));
     let (before, live) = t.filter(Height(1)).unwrap().unwrap();
     let other = BlockFilterSlot {
         header_fk: Fk(999),
         ..live
     };
     assert_ne!(other, live);
-    let wrote = t
+    assert!(!t
         .repair_body(Height(1), &other, &vec![0xab; before.len()])
-        .unwrap();
-    assert!(!wrote, "repair_body wrote a body for a slot that is gone");
-    let (after, slot_now) = t.filter(Height(1)).unwrap().unwrap();
-    assert_eq!(after, before);
-    assert_eq!(slot_now, live);
-}
+        .unwrap());
+    assert_eq!(t.filter(Height(1)).unwrap().unwrap(), (before, live));
 
-/// A repair rewrites a whole filter in place, across sectors at real sizes.
-/// It writes only the live slot's length, and the reader gets the new bytes.
-/// The write probe sees this one as the multi-sector repair it is.
-#[test]
-fn repair_body_rewrites_a_filter_across_sectors() {
+    // Multi-sector repair rewrites a whole filter in place.
     let dir = tmp_dir();
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
     let big = vec![0x31u8; 1_500];
@@ -188,46 +207,79 @@ fn open_keeps_the_committed_prefix_after_torn_commits() {
     assert_eq!(t.filter(Height(4)).unwrap().unwrap().0, vec![4u8; 7]);
 }
 
+/// Segment-rolling boundaries at `u32::MAX` (stays in open segment),
+/// `u32::MAX + 1` (rolls immediately + cross-segment read + truncate drops seg 1),
+/// and mid-batch roll when the second record passes `u32::MAX`.
 #[test]
-fn rolls_a_segment_when_the_next_start_passes_u32() {
+fn segment_roll_u32_max_boundary_and_mid_batch() {
+    // 1. Start at u32::MAX exactly still fits in segment 0.
     let dir = tmp_dir();
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
     put_range(&t, 0, 0);
     drop(t);
-    // Record 0 now ends one past u32::MAX (sparse body, slot len widened).
-    let big = u32::MAX - FILE_HEADER_LEN as u32 + 1;
-    let idx = BlockFilterTable::seg_dirs(&dir).idx_path(0);
-    let mut raw = fs::read(&idx).unwrap();
-    raw[FILE_HEADER_LEN + 4..FILE_HEADER_LEN + 8].copy_from_slice(&big.to_le_bytes());
-    fs::write(&idx, &raw).unwrap();
-    set_file_hwm(
-        &BlockFilterTable::seg_dirs(&dir).body_path(0),
-        u64::from(u32::MAX) + 1,
-    );
+    stretch_seg0_to(&dir, u64::from(u32::MAX), 1 << 20);
+    let dirs = BlockFilterTable::seg_dirs(&dir);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    put_range(&t, 1, 1);
+    assert!(!dirs.body_path(1).exists());
+    assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
 
+    // 2. Start at u32::MAX + 1 rolls to segment 1, supports cross-segment slots,
+    // and truncate_through(Some(Height(0))) removes segment 1.
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 0);
+    drop(t);
+    stretch_seg0_to(&dir, u64::from(u32::MAX) + 1, 0);
+    let dirs = BlockFilterTable::seg_dirs(&dir);
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
     assert_eq!(t.next_height(), Height(1));
     put_range(&t, 1, 2);
-    assert!(BlockFilterTable::seg_dirs(&dir).body_path(1).is_file());
+    assert!(dirs.body_path(1).is_file());
     assert_eq!(
         t.filters(Height(1), Height(2)).unwrap().unwrap(),
         vec![(vec![1u8; 4], slot(1)), (vec![2u8; 5], slot(2))]
     );
     assert_eq!(
         t.slots(Height(0), Height(2)).unwrap().unwrap(),
-        (0..=2).map(slot).collect::<Vec<_>>(),
-        "range read crosses the segment roll"
+        (0..=2).map(slot).collect::<Vec<_>>()
     );
     t.truncate_through(Some(Height(0))).unwrap();
-    assert!(!BlockFilterTable::seg_dirs(&dir).body_path(1).exists());
+    assert!(!dirs.body_path(1).exists());
     assert_eq!(t.next_height(), Height(1));
+
+    // 3. Record ending 3 bytes before u32::MAX rolls mid-batch after height 1.
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 0);
+    drop(t);
+    stretch_seg0_to(&dir, u64::from(u32::MAX - 3), 1 << 20);
+    let dirs = BlockFilterTable::seg_dirs(&dir);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    put_range(&t, 1, 3);
+    assert!(dirs.body_path(1).is_file());
+    assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
+    assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
+    assert_eq!(t.filter(Height(3)).unwrap().unwrap().0, vec![3u8; 6]);
+    assert_eq!(t.next_height(), Height(4));
+    assert_eq!(
+        t.filters(Height(1), Height(2)).unwrap().unwrap(),
+        vec![(vec![1u8; 4], slot(1)), (vec![2u8; 5], slot(2))]
+    );
+    t.truncate_through(Some(Height(2))).unwrap();
+    assert_eq!(t.next_height(), Height(3));
+    assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
+    assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
+    assert!(dirs.body_path(1).is_file());
 }
 
-/// A crash inside a segment-pair create can keep one name of the newest
-/// pair and lose the other. That pair holds no row, so open removes it and
-/// keeps the pairs before it.
+/// Recovery from empty half-created/headerless newest pairs and failed pair or
+/// first-table creates.
 #[test]
-fn open_drops_a_half_created_newest_pair() {
+fn open_recovers_empty_newest_pair_and_failed_create() {
+    // 1. Half-created newest pair (missing body) is dropped on open.
     let dir = tmp_dir();
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
     put_range(&t, 0, 2);
@@ -235,135 +287,70 @@ fn open_drops_a_half_created_newest_pair() {
     let dirs = BlockFilterTable::seg_dirs(&dir);
     drop(dirs.create(1, 3).unwrap());
     fs::remove_file(dirs.body_path(1)).unwrap();
-    let t = BlockFilterTable::open_or_create(&dir).expect("a half-created newest pair");
+    let t = BlockFilterTable::open_or_create(&dir).expect("half-created newest pair");
     assert_eq!(t.next_height(), Height(3));
-    assert!(!dirs.idx_path(1).exists(), "the orphan idx stayed");
+    assert!(!dirs.idx_path(1).exists());
     assert_eq!(
         t.filters(Height(2), Height(2)).unwrap().unwrap(),
         vec![(vec![2u8; 5], slot(2))]
     );
-}
 
-/// One missing file in a pair before the newest is still corruption.
-#[test]
-fn open_refuses_a_missing_file_below_the_newest_pair() {
-    let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 0);
+    // 2. Newest pair with zeroed body header or 0-byte idx is dropped and recreatable.
     drop(t);
-    let dirs = BlockFilterTable::seg_dirs(&dir);
-    drop(dirs.create(1, 1).unwrap());
-    drop(dirs.create(2, 1).unwrap());
-    fs::remove_file(dirs.body_path(1)).unwrap();
-    assert!(matches!(
-        BlockFilterTable::open_or_create(&dir),
-        Err(StoreError::Corrupt(m)) if m.contains("incomplete")
-    ));
-}
+    drop(dirs.create(1, 3).unwrap());
+    zero_header(&dirs.body_path(1));
+    let t = BlockFilterTable::open(&dir).expect("newest pair with zeroed body header");
+    assert_eq!(t.next_height(), Height(3));
+    assert!(!dirs.idx_path(1).exists());
+    drop(dirs.create(1, 3).expect("recreate pair 1"));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dirs.idx_path(1))
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    drop(t);
+    let t = BlockFilterTable::open(&dir).expect("newest pair with 0-byte idx");
+    assert_eq!(t.next_height(), Height(3));
+    assert!(!dirs.body_path(1).exists());
+    drop(t);
 
-/// A pair create that fails leaves neither file, so the next roll can make
-/// the same pair again.
-#[test]
-fn a_failed_pair_create_leaves_no_file() {
+    // 3. Failed pair create leaves no idx file, so a subsequent create succeeds.
     let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    drop(t);
+    drop(BlockFilterTable::open_or_create(&dir).unwrap());
     let dirs = BlockFilterTable::seg_dirs(&dir);
-    // A directory where the body file goes: the idx is made, the body is not.
     fs::create_dir_all(dirs.body_path(1)).unwrap();
     assert!(dirs.create(1, 0).is_err());
-    assert!(!dirs.idx_path(1).exists(), "the failed create left its idx");
+    assert!(!dirs.idx_path(1).exists());
     fs::remove_dir(dirs.body_path(1)).unwrap();
-    drop(dirs.create(1, 0).expect("the next create of the same pair"));
-}
+    drop(dirs.create(1, 0).expect("retry pair create"));
 
-#[test]
-fn put_rolls_mid_batch_when_the_next_start_passes_u32() {
+    // 4. Failed first create leaves no meta, so open_or_create retries cleanly.
     let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 0);
+    let dirs = BlockFilterTable::seg_dirs(&dir);
+    fs::create_dir_all(dirs.body_path(0)).unwrap();
+    assert!(BlockFilterTable::create(&dir).is_err());
+    assert!(!BlockFilterTable::meta_path(&dir).exists());
+    let t = BlockFilterTable::open_or_create(&dir).expect("retried create");
+    put_range(&t, 0, 1);
     drop(t);
-    // Height 0 now ends 3 bytes before the u32 offset limit, so the next
-    // put's first record still fits and the one after it must roll.
-    let end = u32::MAX - 3;
-    let len = end - FILE_HEADER_LEN as u32;
-    let idx = BlockFilterTable::seg_dirs(&dir).idx_path(0);
-    let mut raw = fs::read(&idx).unwrap();
-    raw[FILE_HEADER_LEN + 4..FILE_HEADER_LEN + 8].copy_from_slice(&len.to_le_bytes());
-    fs::write(&idx, &raw).unwrap();
-    let body = BlockFilterTable::seg_dirs(&dir).body_path(0);
-    set_file_hwm(&body, u64::from(end));
-    // Sparse room past the logical end: a write near u32::MAX must not
-    // fallocate the hole from offset 0.
-    let f = fs::OpenOptions::new().write(true).open(&body).unwrap();
-    f.set_len(u64::from(end) + (1 << 20)).unwrap();
-    drop(f);
-
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    assert_eq!(t.next_height(), Height(1));
-    put_range(&t, 1, 3);
-    assert!(BlockFilterTable::seg_dirs(&dir).body_path(1).is_file());
-    assert_eq!(t.filter(Height(1)).unwrap().unwrap().0, vec![1u8; 4]);
-    assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
-    assert_eq!(t.filter(Height(3)).unwrap().unwrap().0, vec![3u8; 6]);
-    assert_eq!(t.next_height(), Height(4));
+    assert_eq!(
+        BlockFilterTable::open_or_create(&dir)
+            .unwrap()
+            .next_height(),
+        Height(2)
+    );
 }
 
-#[test]
-fn block_filter_slot_roundtrip_keeps_the_row() {
-    let row = decode_slot(&encode_slot(9, 40, &slot(3)));
-    assert_eq!(row.off, 9);
-    assert_eq!(row.len, 40);
-    assert_eq!(row.slot, slot(3));
-}
-
-/// A put that fails partway may leave one length durable and not the other.
-/// The next put waits for reopen, which fits the files.
+/// Failed put or truncate poisons further puts/repairs until reopen and keeps
+/// the failed height out of the read watermark.
 #[test]
 #[cfg(debug_assertions)]
-fn a_later_put_waits_for_reopen_after_a_failed_put() {
+fn failed_put_and_truncate_poison_writes_and_hold_watermark() {
     let dir = tmp_dir();
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
     put_range(&t, 0, 0);
-    fail_next_idx_sync(&t);
-    let err = t.put(&[BlockFilterRecord {
-        height: Height(1),
-        slot: slot(1),
-        filter: &[1, 1, 1, 1],
-    }]);
-    assert!(err.is_err());
-    let err = t.put(&[BlockFilterRecord {
-        height: Height(1),
-        slot: slot(1),
-        filter: &[9, 9, 9, 9],
-    }]);
-    match err {
-        Err(StoreError::Rejected(msg)) => {
-            assert!(msg.contains("reopen"), "{msg}");
-        }
-        other => panic!("a failed put must refuse the next put, got {other:?}"),
-    }
-    assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3]);
-    drop(t);
-    let t = BlockFilterTable::open(&dir).unwrap();
-    assert_eq!(t.next_height(), Height(1));
-}
-
-#[cfg(debug_assertions)]
-fn fail_next_idx_sync(t: &BlockFilterTable) {
-    let inner = t.inner.read().unwrap();
-    let idx = &inner.segs.last().unwrap().idx;
-    rbitcoin_store::io_handle::arm_fail_sync(idx.io_handle(), 1);
-}
-
-/// A failed put publishes nothing to readers: the failed height is not
-/// readable, and the old prefix is.
-#[test]
-#[cfg(debug_assertions)]
-fn a_failed_put_stays_out_of_the_read_watermark() {
-    let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 0);
+    let (bytes0, slot0) = t.filter(Height(0)).unwrap().unwrap();
     fail_next_idx_sync(&t);
     assert!(t
         .put(&[BlockFilterRecord {
@@ -375,6 +362,54 @@ fn a_failed_put_stays_out_of_the_read_watermark() {
     assert_eq!(t.next_height(), Height(1));
     assert!(t.slot(Height(1)).unwrap().is_none());
     assert_eq!(t.slot(Height(0)).unwrap(), Some(slot(0)));
+    assert!(matches!(
+        t.put(&[BlockFilterRecord {
+            height: Height(1),
+            slot: slot(1),
+            filter: &[9, 9, 9, 9],
+        }]),
+        Err(StoreError::Rejected(msg)) if msg.contains("reopen")
+    ));
+    assert!(matches!(
+        t.repair_body(Height(0), &slot0, &bytes0),
+        Err(StoreError::Rejected(_))
+    ));
+    assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3]);
+    drop(t);
+    assert_eq!(
+        BlockFilterTable::open(&dir).unwrap().next_height(),
+        Height(1)
+    );
+
+    // Failed truncate body cut poisons puts until reopen fits the two lengths.
+    let dir = tmp_dir();
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    put_range(&t, 0, 3);
+    {
+        let inner = t.inner.read().unwrap();
+        rbitcoin_store::io_handle::arm_fail_flush(inner.segs.last().unwrap().body.io_handle(), 1);
+    }
+    assert!(t.truncate_through(Some(Height(0))).is_err());
+    let next = t.next_height();
+    assert!(matches!(
+        t.put(&[BlockFilterRecord {
+            height: next,
+            slot: slot(next.0),
+            filter: &[1, 1, 1, 1],
+        }]),
+        Err(StoreError::Rejected(_))
+    ));
+    drop(t);
+    let t = BlockFilterTable::open(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3]);
+}
+
+#[cfg(debug_assertions)]
+fn fail_next_idx_sync(t: &BlockFilterTable) {
+    let inner = t.inner.read().unwrap();
+    let idx = &inner.segs.last().unwrap().idx;
+    rbitcoin_store::io_handle::arm_fail_sync(idx.io_handle(), 1);
 }
 
 /// A crash can leave the body length durable and the idx length old. Open
@@ -500,35 +535,11 @@ fn a_failed_put_into_a_rolled_pair_refuses_the_next_put() {
     }
 }
 
-/// A repair of a committed filter waits for reopen after a failed put, like
-/// the next put does.
-#[test]
-#[cfg(debug_assertions)]
-fn repair_refuses_after_a_failed_put() {
-    let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 0);
-    let (bytes, got) = t.filter(Height(0)).unwrap().unwrap();
-    fail_next_idx_sync(&t);
-    assert!(t
-        .put(&[BlockFilterRecord {
-            height: Height(1),
-            slot: slot(1),
-            filter: &[1, 1, 1, 1],
-        }])
-        .is_err());
-    assert!(matches!(
-        t.repair_body(Height(0), &got, &bytes),
-        Err(StoreError::Rejected(_))
-    ));
-}
-
-/// A new table's `meta` and its two directories are durable before the
-/// first put can return. A put syncs only the segment files and their own
-/// directories.
+/// Table creation syncs meta/idx/body directories, and rolling a segment pair
+/// syncs each header before its containing directory.
 #[cfg(all(unix, debug_assertions))]
 #[test]
-fn create_syncs_the_new_table_directories() {
+fn create_and_pair_roll_sync_their_directories() {
     let dir = tmp_dir();
     rbitcoin_store::file::arm_fsync_dir_trace();
     let _t = BlockFilterTable::create(&dir).unwrap();
@@ -540,73 +551,28 @@ fn create_syncs_the_new_table_directories() {
     ] {
         assert!(
             synced.contains(&want),
-            "{} was not synced, got {synced:?}",
+            "{} not synced: {synced:?}",
             want.display()
         );
     }
-}
 
-/// A put is an append under the sector rule: bytes past the committed end,
-/// synced, then the length. It arms no mark.
-#[test]
-fn a_put_arms_no_mark() {
-    let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 3);
-    assert!(!dir.join("guard").exists(), "a put armed a mark");
-    assert_eq!(t.next_height(), Height(4));
-}
-
-/// A rolled segment pair is named by its directories before any put lands
-/// in it: create syncs both directory entries.
-#[cfg(all(unix, debug_assertions))]
-#[test]
-fn a_new_segment_pair_syncs_its_directories() {
-    let dir = tmp_dir();
-    let _t = BlockFilterTable::open_or_create(&dir).unwrap();
     let dirs = BlockFilterTable::seg_dirs(&dir);
     rbitcoin_store::file::arm_fsync_dir_trace();
     let _pair = dirs.create(1, 0).unwrap();
     let synced = rbitcoin_store::file::take_fsynced_dirs();
-    assert!(synced.contains(&dirs.idx), "idx dir not synced: {synced:?}");
-    // Each header is synced before its name, so a surviving name opens.
-    for (file, dir) in [
+    assert!(synced.contains(&dirs.idx) && synced.contains(&dirs.body));
+    for (file, parent) in [
         (dirs.idx_path(1), &dirs.idx),
         (dirs.body_path(1), &dirs.body),
     ] {
         let file_at = synced.iter().position(|p| p == &file);
-        let dir_at = synced.iter().position(|p| p == dir);
+        let dir_at = synced.iter().position(|p| p == parent);
         assert!(
             matches!((file_at, dir_at), (Some(f), Some(d)) if f < d),
-            "{} was not synced before its directory: {synced:?}",
+            "{} not synced before dir: {synced:?}",
             file.display()
         );
     }
-    assert!(
-        synced.contains(&dirs.body),
-        "body dir not synced: {synced:?}"
-    );
-}
-
-/// A first create that fails after its directories exist leaves no `meta`,
-/// so the next `open_or_create` starts the table again instead of refusing a
-/// table with no pairs.
-#[test]
-fn a_failed_first_create_is_retried_by_open_or_create() {
-    let dir = tmp_dir();
-    let dirs = BlockFilterTable::seg_dirs(&dir);
-    // A directory where body 000000 goes: pair 000000 cannot be made.
-    fs::create_dir_all(dirs.body_path(0)).unwrap();
-    assert!(BlockFilterTable::create(&dir).is_err());
-    assert!(
-        !BlockFilterTable::meta_path(&dir).exists(),
-        "a failed create left meta"
-    );
-    let t = BlockFilterTable::open_or_create(&dir).expect("the retried create");
-    put_range(&t, 0, 1);
-    drop(t);
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    assert_eq!(t.next_height(), Height(2));
 }
 
 /// A put that extends pair 0 and rolls pair 1 publishes pair 0's body length
@@ -650,83 +616,58 @@ fn zero_header(path: &Path) {
     f.write_all(&[0u8; FILE_HEADER_LEN]).unwrap();
 }
 
-/// A crash inside a pair create can keep both names of the newest pair while
-/// a header did not persist. That pair holds no row: open drops it.
+/// Open refuses missing files below the newest pair, bad headers in pairs with
+/// rows or a successor, and missing files beside published rows — deleting nothing.
 #[test]
-fn open_drops_a_newest_pair_whose_header_never_landed() {
+fn open_refuses_corrupt_or_missing_segment_files() {
+    // 1. Missing body in pair 1 below newest pair 2 is Corrupt("incomplete").
     let dir = tmp_dir();
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 2);
+    put_range(&t, 0, 0);
     drop(t);
     let dirs = BlockFilterTable::seg_dirs(&dir);
-    drop(dirs.create(1, 3).unwrap());
-    zero_header(&dirs.body_path(1));
-    let t = BlockFilterTable::open(&dir).expect("a newest pair with no header");
-    assert_eq!(t.next_height(), Height(3));
-    assert!(!dirs.idx_path(1).exists(), "the headerless pair stayed");
-    drop(
-        dirs.create(1, 3)
-            .expect("the next roll makes the pair again"),
-    );
+    drop(dirs.create(1, 1).unwrap());
+    drop(dirs.create(2, 1).unwrap());
+    fs::remove_file(dirs.body_path(1)).unwrap();
+    assert!(matches!(
+        BlockFilterTable::open_or_create(&dir),
+        Err(StoreError::Corrupt(m)) if m.contains("incomplete")
+    ));
 
-    // A file shorter than a header is the same crash.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(dirs.idx_path(1))
-        .unwrap()
-        .set_len(0)
-        .unwrap();
-    drop(t);
-    let t = BlockFilterTable::open(&dir).expect("a newest idx with no header");
-    assert_eq!(t.next_height(), Height(3));
-    assert!(!dirs.body_path(1).exists(), "the headerless pair stayed");
-}
+    // 2. Bad header in pair 0 with rows or with successor pair 1 refuses and keeps both files.
+    for with_rows in [true, false] {
+        let dir = tmp_dir();
+        let t = BlockFilterTable::open_or_create(&dir).unwrap();
+        if with_rows {
+            put_range(&t, 0, 2);
+        }
+        drop(t);
+        let dirs = BlockFilterTable::seg_dirs(&dir);
+        if !with_rows {
+            drop(dirs.create(1, 0).unwrap());
+        }
+        zero_header(&dirs.body_path(0));
+        assert!(BlockFilterTable::open(&dir).is_err());
+        assert!(dirs.idx_path(0).exists() && dirs.body_path(0).exists());
+    }
 
-/// A bad header is still corruption when the pair has rows or a later pair
-/// exists. Open refuses and deletes nothing.
-#[test]
-fn open_refuses_a_bad_header_in_a_pair_with_rows_or_a_successor() {
-    let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 2);
-    drop(t);
-    let dirs = BlockFilterTable::seg_dirs(&dir);
-    zero_header(&dirs.body_path(0));
-    assert!(BlockFilterTable::open(&dir).is_err());
-    assert!(dirs.idx_path(0).exists() && dirs.body_path(0).exists());
-
-    let dir = tmp_dir();
-    drop(BlockFilterTable::open_or_create(&dir).unwrap());
-    let dirs = BlockFilterTable::seg_dirs(&dir);
-    drop(dirs.create(1, 0).unwrap());
-    zero_header(&dirs.body_path(0));
-    assert!(BlockFilterTable::open(&dir).is_err());
-    assert!(dirs.idx_path(0).exists() && dirs.body_path(0).exists());
-}
-
-/// A newest pair that lost one file is dropped only while the survivor shows
-/// no length past its header (`open_drops_a_half_created_newest_pair`). A
-/// survivor with rows means a file was lost after rows were published: open
-/// refuses and deletes nothing, whichever file survived.
-#[test]
-fn open_refuses_a_newest_pair_missing_a_file_beside_published_rows() {
-    let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 2);
-    drop(t);
-    let dirs = BlockFilterTable::seg_dirs(&dir);
-    fs::remove_file(dirs.body_path(0)).unwrap();
-    assert!(BlockFilterTable::open(&dir).is_err());
-    assert!(dirs.idx_path(0).exists(), "open unlinked an idx with rows");
-
-    let dir = tmp_dir();
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    put_range(&t, 0, 2);
-    drop(t);
-    let dirs = BlockFilterTable::seg_dirs(&dir);
-    fs::remove_file(dirs.idx_path(0)).unwrap();
-    assert!(BlockFilterTable::open(&dir).is_err());
-    assert!(dirs.body_path(0).exists(), "open unlinked a body with rows");
+    // 3. Missing either body or idx beside published rows refuses and keeps survivor.
+    for drop_body in [true, false] {
+        let dir = tmp_dir();
+        let t = BlockFilterTable::open_or_create(&dir).unwrap();
+        put_range(&t, 0, 2);
+        drop(t);
+        let dirs = BlockFilterTable::seg_dirs(&dir);
+        if drop_body {
+            fs::remove_file(dirs.body_path(0)).unwrap();
+            assert!(BlockFilterTable::open(&dir).is_err());
+            assert!(dirs.idx_path(0).exists());
+        } else {
+            fs::remove_file(dirs.idx_path(0)).unwrap();
+            assert!(BlockFilterTable::open(&dir).is_err());
+            assert!(dirs.body_path(0).exists());
+        }
+    }
 }
 
 /// A presence check that fails is not a missing file: open returns the error
@@ -998,7 +939,7 @@ fn block_filter_short_meta_and_truncate_keep() {
     fs::write(&meta, &raw).unwrap();
     assert!(matches!(
         BlockFilterTable::open(dir.path()),
-        Err(StoreError::Corrupt(_))
+        Err(StoreError::Corrupt(m)) if m == "blockfilter.idx/meta short"
     ));
 }
 
@@ -1013,10 +954,11 @@ fn poke_slot(dir: &Path, slot_ix: u64, field_at: u64, v: u32) {
 
 const PAST_BODY: u32 = 16 << 20;
 
-/// A damaged `off` below the newest rows is a `Corrupt` read, not a panic
-/// or a span sized from it (issue 2364).
+/// Damaged slot offsets, broken interior lengths, and records over the 32 MiB
+/// cap fail reads as `Corrupt` (issue 2364).
 #[test]
-fn a_damaged_slot_offset_fails_the_read() {
+fn damaged_slot_offsets_and_lengths_fail_reads() {
+    // 1. Offset past body fails range read while unaffected height still reads.
     let dir = tmp_dir();
     put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
     poke_slot(&dir, 0, 0, PAST_BODY);
@@ -1026,16 +968,34 @@ fn a_damaged_slot_offset_fails_the_read() {
         Err(StoreError::Corrupt(_))
     ));
     assert_eq!(t.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
+
+    // 2. Damaged len inside body breaks the run -> Corrupt.
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+    poke_slot(&dir, 1, 4, 5);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert!(matches!(
+        t.filters(Height(0), Height(3)),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    // 3. Record longer than Core's 32 MiB MAX_SIZE is Corrupt even if body holds it.
+    let dir = tmp_dir();
+    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
+    let body = BlockFilterTable::seg_dirs(&dir).body_path(0);
+    set_file_hwm(&body, 64 << 20);
+    poke_slot(&dir, 3, 4, 40 << 20);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert!(matches!(
+        t.filters(Height(3), Height(3)),
+        Err(StoreError::Corrupt(_))
+    ));
 }
 
-/// A truncate whose cut or kept slot is damaged neither grows the body,
-/// moves the next append past it, nor cuts the kept record, and keeps
-/// exactly the slots asked for.
+/// Damaged kept, cut, or earlier slots neither grow the body nor move the
+/// truncate cut below kept records.
 #[test]
-fn a_damaged_slot_does_not_move_the_truncate_cut() {
-    // (slot, field, value): the kept slot's len past the body, then the cut
-    // slot's off past the body, inside the kept record, and between the
-    // kept record's end and the body end.
+fn damaged_slots_do_not_corrupt_truncate_cut() {
     for (ix, at, v) in [
         (0u64, 4u64, PAST_BODY),
         (1, 0, PAST_BODY),
@@ -1057,29 +1017,19 @@ fn a_damaged_slot_does_not_move_the_truncate_cut() {
             assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3], "{v}");
         }
     }
-}
 
-/// A kept slot whose `off` is damaged low does not move the cut below the
-/// records kept before it: they still read after the truncate.
-#[test]
-fn a_damaged_kept_offset_does_not_cut_the_earlier_records() {
+    // Kept slot damaged low does not cut earlier records.
     let dir = tmp_dir();
     put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 9);
     poke_slot(&dir, 7, 0, HDR as u32 + 4);
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
     t.truncate_through(Some(Height(7))).unwrap();
     assert_eq!(t.next_height(), Height(8));
-    let kept = t.filters(Height(0), Height(6)).unwrap().unwrap();
-    assert_eq!(kept.len(), 7);
+    assert_eq!(t.filters(Height(0), Height(6)).unwrap().unwrap().len(), 7);
     put_range(&t, 8, 8);
     assert!(t.filter(Height(8)).unwrap().is_some());
-}
 
-/// A damaged slot below the kept one does not move a cut the kept and cut
-/// slots agree on: the records on both sides of the reorg still read, and
-/// a reopen keeps them.
-#[test]
-fn a_damaged_slot_below_the_kept_one_does_not_move_an_agreed_cut() {
+    // Damaged slot below kept slot does not move an agreed cut.
     let dir = tmp_dir();
     put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 9);
     poke_slot(&dir, 6, 4, 30);
@@ -1089,65 +1039,45 @@ fn a_damaged_slot_below_the_kept_one_does_not_move_an_agreed_cut() {
         put_range(&t, 8, 8);
         assert_eq!(t.filters(Height(7), Height(8)).unwrap().unwrap().len(), 2);
     }
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    assert_eq!(t.next_height(), Height(9));
+    assert_eq!(
+        BlockFilterTable::open_or_create(&dir)
+            .unwrap()
+            .next_height(),
+        Height(9)
+    );
 }
 
-/// A truncate whose body cut fails leaves the idx already cut: the pair is
-/// poisoned, so a put refuses until reopen fits the two lengths.
 #[test]
-#[cfg(debug_assertions)]
-fn a_failed_truncate_refuses_the_next_put() {
+fn trim_prealloc_releases_body_headroom_and_tightens_future_growth() {
     let dir = tmp_dir();
     let t = BlockFilterTable::open_or_create(&dir).unwrap();
     put_range(&t, 0, 3);
+    let body_path = BlockFilterTable::seg_dirs(&dir).body_path(0);
     {
-        let inner = t.inner.read().unwrap();
-        let body = &inner.segs.last().unwrap().body;
-        rbitcoin_store::io_handle::arm_fail_flush(body.io_handle(), 1);
+        let inner = t.read();
+        inner.segs[0]
+            .body
+            .ensure_capacity_grow(8 * 1024 * 1024)
+            .unwrap();
     }
-    assert!(t.truncate_through(Some(Height(0))).is_err());
-    let next = t.next_height();
-    assert!(matches!(
-        t.put(&[BlockFilterRecord {
-            height: next,
-            slot: slot(next.0),
-            filter: &[1, 1, 1, 1],
-        }]),
-        Err(StoreError::Rejected(_))
-    ));
+    assert_eq!(fs::metadata(&body_path).unwrap().len(), 8 * 1024 * 1024);
+
+    let released = t.trim_prealloc(true).unwrap();
+    let trimmed_len = fs::metadata(&body_path).unwrap().len();
+    assert!(released > 7 * 1024 * 1024, "released={released}");
+    assert_eq!(trimmed_len % 4096, 0);
+    assert!(trimmed_len <= 4096);
+
+    let four = 4 * 1024 * 1024u64;
+    {
+        let inner = t.read();
+        inner.segs[0].body.ensure_capacity_grow(four).unwrap();
+    }
+    assert_eq!(fs::metadata(&body_path).unwrap().len(), four + (1 << 20));
+    t.trim_prealloc(true).unwrap();
     drop(t);
-    let t = BlockFilterTable::open(&dir).unwrap();
-    assert_eq!(t.next_height(), Height(1));
-    assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3]);
-}
 
-/// A damaged `len` that stays inside the body breaks the run of records,
-/// so the read is `Corrupt` instead of returning the wrong bytes.
-#[test]
-fn a_damaged_slot_length_inside_the_body_fails_the_read() {
-    let dir = tmp_dir();
-    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
-    poke_slot(&dir, 1, 4, 5);
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    assert!(matches!(
-        t.filters(Height(0), Height(3)),
-        Err(StoreError::Corrupt(_))
-    ));
-}
-
-/// A record longer than Core's 32 MiB `MAX_SIZE` is `Corrupt` before a
-/// buffer is sized from it, even when the body holds it.
-#[test]
-fn a_filter_record_over_the_size_cap_fails_the_read() {
-    let dir = tmp_dir();
-    put_range(&BlockFilterTable::open_or_create(&dir).unwrap(), 0, 3);
-    let body = BlockFilterTable::seg_dirs(&dir).body_path(0);
-    set_file_hwm(&body, 64 << 20);
-    poke_slot(&dir, 3, 4, 40 << 20);
-    let t = BlockFilterTable::open_or_create(&dir).unwrap();
-    assert!(matches!(
-        t.filters(Height(3), Height(3)),
-        Err(StoreError::Corrupt(_))
-    ));
+    let reopened = BlockFilterTable::open(&dir).unwrap();
+    assert_eq!(reopened.next_height(), Height(4));
+    assert_eq!(reopened.filter(Height(2)).unwrap().unwrap().0, vec![2u8; 5]);
 }

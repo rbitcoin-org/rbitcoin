@@ -45,7 +45,7 @@ impl Store {
     }
 }
 
-fn payload(path: &Path, committed: u64, offset: u64, len: usize) -> Landing {
+fn payload(path: &Path, committed: u64, offset: u64, len: usize) -> Landing<'_> {
     classify(
         path,
         committed,
@@ -115,7 +115,7 @@ fn a_sync_begun_before_a_footer_lands_does_not_make_it_durable() {
     assert_eq!((class, durable), (None, 100));
 }
 
-fn footer(path: &Path, durable: u64, new: u64) -> Landing {
+fn footer(path: &Path, durable: u64, new: u64) -> Landing<'_> {
     let footer = TRAILING_FOOTER_LEN as u64;
     classify(
         path,
@@ -310,6 +310,39 @@ fn publish_landed(path: &Path, on_file: u64, new: u64) {
     )
     .2
     .landed();
+}
+
+#[test]
+fn a_table_sync_reads_the_header_from_disk_not_the_cache() {
+    let dir = TempDir::labeled("write-probe-sync-header").unwrap();
+    std::fs::write(dir.path().join("meta"), b"").unwrap();
+    let path = dir.path().join("header.body");
+    let table = TableFile::create(&path, TableKind::TxOut).unwrap();
+    // A header change the door cache has not seen: sync still names the
+    // durable end the file holds.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(8)).unwrap();
+        file.write_all(&8192u64.to_le_bytes()).unwrap();
+    }
+    table.sync_data_only().unwrap();
+    let (class, durable, _landing) =
+        classify(&path, 16, 600, &[0; 1024], false, 16, WriteKind::Payload);
+    assert_eq!((class, durable), (Some("MULTI_SECTOR"), 8192));
+}
+
+#[test]
+fn a_table_created_before_meta_still_gets_its_store_class() {
+    // Store::create_layout_with_head builds tables before write_meta. A
+    // create-time negative cache would hide every later class as FIXTURE.
+    let dir = TempDir::labeled("write-probe-late-meta").unwrap();
+    let path = dir.path().join("header.body");
+    let _table = TableFile::create(&path, TableKind::TxOut).unwrap();
+    std::fs::write(dir.path().join("meta"), b"").unwrap();
+    let (class, _, _landing) =
+        classify(&path, 8192, 600, &[0; 1024], false, 16, WriteKind::Payload);
+    assert_eq!(class, Some("MULTI_SECTOR"));
 }
 
 #[test]

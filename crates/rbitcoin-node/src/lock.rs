@@ -129,12 +129,8 @@ pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            let mut again = false;
-            if err.raw_os_error() == Some(libc::EAGAIN) {
-                again = true;
-            } else if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                again = true;
-            }
+            let again = err.raw_os_error() == Some(libc::EAGAIN)
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK);
             if !again {
                 return Err(LockBusy);
             }

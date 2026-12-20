@@ -929,6 +929,13 @@ pub struct ScriptVerifyFlags {
     pub bip66_active: bool,
     pub bip16_active: bool,
     pub taproot_active: bool,
+    /// BIP 360 P2MR (draft): a 32-byte witness v2 program is a script tree.
+    pub p2mr_active: bool,
+    /// bip-checkshrincs (draft): OP_CHECKSHRINCS* in tapscript.
+    pub checkshrincs_active: bool,
+    /// bip-p521-tapscript (draft): 66-byte tapscript keys are P-521 Schnorr
+    /// keys.
+    pub p521_active: bool,
     pub minimal_if: bool,
     pub nullfail: bool,
     pub low_s: bool,
@@ -959,6 +966,9 @@ impl ScriptVerifyFlags {
             bip66_active,
             bip16_active,
             taproot_active,
+            p2mr_active: false,
+            checkshrincs_active: false,
+            p521_active: false,
             minimal_if: false,
             nullfail: false,
             low_s: false,
@@ -977,9 +987,17 @@ impl ScriptVerifyFlags {
     /// Constant scriptCode is on so a legacy `OP_CODESEPARATOR` cannot force
     /// a new sighash per signature. The interpreter also counts legacy sighash
     /// bytes only while this flag is on.
+    ///
+    /// The P2MR, OP_CHECKSHRINCS and P-521 key drafts are on for every network.
+    /// Unknown witness versions, OP_SUCCESSx and unknown key types are
+    /// admitted anyway, so this only tightens what the mempool takes; where
+    /// blocks enforce the drafts (regtest, or a `name@H` overlay), it must.
     pub const fn unconfirmed() -> Self {
         let mut flags = Self::buried(true, true, true, true, true);
         flags.const_scriptcode = true;
+        flags.p2mr_active = true;
+        flags.checkshrincs_active = true;
+        flags.p521_active = true;
         flags
     }
 
@@ -1002,6 +1020,10 @@ impl ScriptVerifyFlags {
             bip66_active: ctx.params.bip66_active_at(h),
             bip16_active,
             taproot_active,
+            p2mr_active: ctx.params.p2mr_active_at(h),
+            // bip-checkshrincs activates with P2MR (BIP 360).
+            checkshrincs_active: ctx.params.p2mr_active_at(h),
+            p521_active: ctx.params.p521_active_at(h),
             minimal_if: false,
             nullfail: false,
             low_s: false,

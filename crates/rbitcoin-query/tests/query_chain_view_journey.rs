@@ -114,7 +114,7 @@ fn pin_stale_sh_job_after_replace(q: &Query, h1b: &HeaderRecord) {
     let (mut h2b, mut t2b) = coinbase_block(2, prev, Some(h1b.hash));
     h2b.nonce = h2a.nonce.wrapping_add(1);
     rehash_header(&mut h2b, &h1b.hash);
-    t2b.outputs = vec![OutputRecord::unspent(50_0000_0000, vec![0xbb])];
+    t2b.outputs = vec![OutputRecord::unspent(50_0000_0000, vec![0xab])];
     t2b.tx.txid[30] = 0xbb;
     q.commit_class_a_only(&h2b, &[t2b]).unwrap();
     assert!(q.confirm_block(Height(1), &h2b.hash).is_err());
@@ -154,7 +154,7 @@ fn pin_stale_sh_job_after_replace(q: &Query, h1b: &HeaderRecord) {
         "stale branch creates must not seed the durable index"
     );
     assert_eq!(
-        q.scripthash_history(&script_hash(&[0xbb])).unwrap().len(),
+        q.scripthash_history(&script_hash(&[0xab])).unwrap().len(),
         1
     );
     assert_eq!(q.sh_indexed_through_height(), Some(2));
@@ -243,5 +243,26 @@ fn chain_view_pin_asof_reorg() {
     assert!(!view0.still_live(&q).unwrap());
     assert!(q.pin_chain_view_at(&h0.hash).unwrap().is_none());
     assert!(q.pin_chain_view().unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A publish hold makes the stamp odd. The sampled view is then stale even
+/// though the tip and the reorg generation are unchanged.
+#[test]
+fn held_utxo_publish_is_not_the_sampled_stamp() {
+    let (dir, q) = temp_query("utxo-hold-stamp");
+    let (h0, ta0) = funded_op_true_coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[ta0]).unwrap();
+    let view = match q.sample_utxo_view().unwrap() {
+        UtxoViewSample::Ready(v) => v,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(view.still_current(&q).unwrap());
+    let _hold = q.store().hold_utxo_view();
+    assert!(
+        !view.still_current(&q).unwrap(),
+        "a held publish stamp is not the sampled even stamp"
+    );
+    drop(_hold);
     let _ = std::fs::remove_dir_all(&dir);
 }

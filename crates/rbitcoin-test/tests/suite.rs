@@ -1,15 +1,13 @@
 rbitcoin_store::skip_flushes_before_main!();
 
 mod asmap_journey;
+mod bcs_harness;
 mod consensus_rules;
 mod core_analogs;
 mod cross_surface;
 mod electrum_protocol;
 mod end_of_ibd;
-mod i2p_dest;
 mod integration_multinode;
-mod jsonrpc;
-mod mine;
 mod outbound_refill_journey;
 mod scenarios;
 mod trust_peer_waiver_journey;
@@ -34,7 +32,7 @@ impl Admit for rbitcoin_net::MempoolHub {
             &self.utxo_provider(),
             rbitcoin_net::TxOrigin::Relay(None),
             rbitcoin_net::tx_relay::AcceptPath::Relay,
-            &[],
+            0,
         )
     }
 }

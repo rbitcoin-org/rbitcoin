@@ -463,49 +463,37 @@ fn onion_relative_slow_eviction_requires_an_uncooled_replacement() {
     assert_eq!(strikes.get(&slow), Some(&1));
 }
 
+/// Dial errors map to `Incompatible`/`Network`/`Banned`; policy bans set no
+/// cooldown/strike/attempt mark and disqualify the address as a replacement.
 #[test]
-fn classify_dial_err_network_vs_incompatible() {
-    assert_eq!(
-        classify_dial_err(&NetError::V1Peer),
-        DialFailKind::Incompatible
-    );
-    assert_eq!(
-        classify_dial_err(&NetError::Bip324("x".into())),
-        DialFailKind::Incompatible
-    );
-    assert_eq!(
-        classify_dial_err(&NetError::Protocol("no v2 support")),
-        DialFailKind::Incompatible
-    );
-    assert_eq!(
-        classify_dial_err(&NetError::Protocol("missing verack")),
-        DialFailKind::Incompatible
-    );
-    assert_eq!(
-        classify_dial_err(&NetError::Protocol("version too old")),
-        DialFailKind::Incompatible
-    );
-    assert_eq!(classify_dial_err(&NetError::Timeout), DialFailKind::Network);
-    assert_eq!(
-        classify_dial_err(&NetError::Disconnected),
-        DialFailKind::Network
-    );
-    assert_eq!(
-        classify_dial_err(&NetError::Protocol("misbehavior")),
-        DialFailKind::Network
-    );
-    assert_eq!(
-        classify_dial_err(&NetError::Protocol("banned")),
-        DialFailKind::Banned
-    );
-}
+fn dial_error_classification_and_ban_refusal_rules() {
+    for (err, expected) in [
+        (NetError::V1Peer, DialFailKind::Incompatible),
+        (NetError::Bip324("x".into()), DialFailKind::Incompatible),
+        (
+            NetError::Protocol("no v2 support"),
+            DialFailKind::Incompatible,
+        ),
+        (
+            NetError::Protocol("missing verack"),
+            DialFailKind::Incompatible,
+        ),
+        (
+            NetError::Protocol("version too old"),
+            DialFailKind::Incompatible,
+        ),
+        (NetError::Timeout, DialFailKind::Network),
+        (NetError::Disconnected, DialFailKind::Network),
+        (NetError::Protocol("misbehavior"), DialFailKind::Network),
+        (NetError::Protocol("banned"), DialFailKind::Banned),
+    ] {
+        assert_eq!(classify_dial_err(&err), expected, "{err:?}");
+    }
 
-#[test]
-fn banned_dial_refusal_leaves_no_cooldown_strike_or_failure_flag() {
+    let now = Instant::now();
     let mut book = AddrMan::new();
     let mut cooldown = HashMap::new();
     let mut strikes = HashMap::new();
-    let now = Instant::now();
     let target = rbitcoin_net::NetAddr::from_socket(addr(21));
     apply_dial_result(
         &mut book,
@@ -518,25 +506,13 @@ fn banned_dial_refusal_leaves_no_cooldown_strike_or_failure_flag() {
         &mut strikes,
         now,
     );
-    assert!(cooldown.is_empty(), "a policy refusal sets no cooldown");
-    assert!(strikes.is_empty(), "a policy refusal adds no strike");
-    assert!(
-        !book.connect_failed(target),
-        "a policy refusal is not a connect failure"
-    );
-    assert!(
-        book.last_attempt_of(target).is_none(),
-        "a policy refusal leaves no attempt timestamp"
-    );
-}
+    assert!(cooldown.is_empty());
+    assert!(strikes.is_empty());
+    assert!(!book.connect_failed(target));
+    assert!(book.last_attempt_of(target).is_none());
 
-#[test]
-fn a_banned_address_is_not_a_replacement() {
-    let now = Instant::now();
-    let mut book = AddrMan::new();
     let spare = rbitcoin_net::NetAddr::from_socket(addr(33));
     book.add_addr(spare);
-    let cooldown = HashMap::new();
     assert!(replacement_available(&book, &[], None, &cooldown, now));
     let hub = rbitcoin_net::peers::PeerHub::new();
     hub.set_mock_now(1_700_000_000);
@@ -546,10 +522,13 @@ fn a_banned_address_is_not_a_replacement() {
         false,
     )
     .unwrap();
-    assert!(
-        !replacement_available(&book, &[], Some(&hub), &cooldown, now),
-        "the only candidate is banned, so no peer may be dropped for it"
-    );
+    assert!(!replacement_available(
+        &book,
+        &[],
+        Some(&hub),
+        &cooldown,
+        now
+    ));
 }
 
 #[test]
@@ -639,36 +618,38 @@ fn cooldown_fallback_retries_least_recent_only_when_all_cooling() {
     assert_eq!(filt_ex, before);
 }
 
+/// Cooldown blocking expires at `<= now`; dying with 0 block bytes or on
+/// misbehavior demotes and cools the peer, while a peer that sent block bytes
+/// keeps its connected rank.
 #[test]
-fn dial_blocked_and_cooldown_expiry() {
+fn dial_cooldown_expiry_and_death_ranking() {
     let now = Instant::now();
     let s = dummy_slot(1, addr(1), true);
-    let mut cooldown = HashMap::new();
-    cooldown.insert(
-        rbitcoin_net::NetAddr::from_socket(addr(2)),
-        now + Duration::from_secs(60),
-    );
-    cooldown.insert(
-        rbitcoin_net::NetAddr::from_socket(addr(3)),
-        now - Duration::from_secs(1),
-    ); // expired
+    let mut cooldown = HashMap::from([
+        (
+            rbitcoin_net::NetAddr::from_socket(addr(2)),
+            now + Duration::from_secs(60),
+        ),
+        (
+            rbitcoin_net::NetAddr::from_socket(addr(3)),
+            now - Duration::from_secs(1),
+        ),
+    ]);
     let blocked = dial_blocked_addrs(&[s], &cooldown, now);
     assert!(blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(1))));
     assert!(blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(2))));
     assert!(!blocked.contains(&rbitcoin_net::NetAddr::Ip(addr(3))));
-
+    let ended = rbitcoin_net::NetAddr::from_socket(addr(4));
+    cooldown.insert(ended, now);
+    assert!(!dial_blocked_addrs(&[], &cooldown, now).contains(&ended));
     expire_addr_cooldown(&mut cooldown, &mut HashMap::new(), &AddrMan::new(), now);
     assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(addr(2))));
     assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(addr(3))));
-}
 
-#[test]
-fn handshake_then_die_is_failed_and_cooled() {
     let mut book = AddrMan::new();
+    let mut cooldown = HashMap::new();
     let lemon = addr(4);
     book.note_connected_addr(rbitcoin_net::NetAddr::from_socket(lemon));
-    let mut cooldown = HashMap::new();
-    let now = Instant::now();
     note_dead_without_block_bytes(
         &mut book,
         &mut cooldown,
@@ -676,14 +657,10 @@ fn handshake_then_die_is_failed_and_cooled() {
         0,
         now,
     );
-    assert!(
-        book.flags(&lemon).failed_last_connect(),
-        "no block bytes → last-resort"
-    );
+    assert!(book.flags(&lemon).failed_last_connect());
     assert_eq!(book.flags(&lemon).dial_tier(), 2);
     assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(lemon)));
-    let blocked = dial_blocked_addrs(&[], &cooldown, now);
-    assert!(blocked.contains(&rbitcoin_net::NetAddr::Ip(lemon)));
+    assert!(dial_blocked_addrs(&[], &cooldown, now).contains(&rbitcoin_net::NetAddr::Ip(lemon)));
 
     let good = addr(5);
     book.note_connected_addr(rbitcoin_net::NetAddr::from_socket(good));
@@ -694,36 +671,20 @@ fn handshake_then_die_is_failed_and_cooled() {
         42,
         now,
     );
-    assert!(
-        !book.flags(&good).failed_last_connect(),
-        "peer that sent block bytes keeps its connected rank"
-    );
+    assert!(!book.flags(&good).failed_last_connect());
     assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(good)));
-}
 
-#[test]
-fn misbehavior_dead_cools_after_a_block_body() {
-    let mut book = AddrMan::new();
-    let lemon = addr(6);
-    book.note_connected_addr(rbitcoin_net::NetAddr::from_socket(lemon));
-    let mut cooldown = HashMap::new();
-    let now = Instant::now();
+    let misb = addr(6);
+    book.note_connected_addr(rbitcoin_net::NetAddr::from_socket(misb));
     note_misbehavior_dead(
         &mut book,
         &mut cooldown,
-        rbitcoin_net::NetAddr::Ip(lemon),
+        rbitcoin_net::NetAddr::Ip(misb),
         now,
     );
-    assert!(
-        book.flags(&lemon).failed_last_connect(),
-        "a misbehavior death is a failed connect"
-    );
-    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(lemon)));
-    let blocked = dial_blocked_addrs(&[], &cooldown, now);
-    assert!(
-        blocked.contains(&rbitcoin_net::NetAddr::Ip(lemon)),
-        "the dial stays cooled after a body was counted"
-    );
+    assert!(book.flags(&misb).failed_last_connect());
+    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(misb)));
+    assert!(dial_blocked_addrs(&[], &cooldown, now).contains(&rbitcoin_net::NetAddr::Ip(misb)));
 }
 
 fn samp(id: usize, bps: u64, inflight: bool) -> RelativeSlowSample {
@@ -874,23 +835,15 @@ fn relative_slow_hysteresis_is_wall_clock() {
     assert!(sus5.is_none());
 }
 
+/// `apply_dial_result` updates AddrMan flags, escalates network-failure
+/// cooldowns without touching incompatible rows or live row `last_seen`, and
+/// `redial_want` requests at least two peers when short.
 #[test]
-fn relative_slow_min_samples_scales() {
-    assert_eq!(relative_slow_min_samples(16), 8);
-    assert_eq!(relative_slow_min_samples(10), 6); // max(6, 5)=6
-    assert_eq!(relative_slow_min_samples(4), 4); // min(alive)
-    assert_eq!(relative_slow_min_samples(8), 6);
-}
-
-#[test]
-fn apply_dial_result_updates_book() {
+fn apply_dial_result_updates_book_flags_row_time_and_redial_want() {
     let mut book = AddrMan::new();
-    let good = addr(5);
-    let bad = addr(6);
-    let inc = addr(7);
-    let slot = dummy_slot(0, good, true);
+    let (good, bad, inc) = (addr(5), addr(6), addr(7));
     let result = DialBatchResult {
-        slots: vec![slot],
+        slots: vec![dummy_slot(0, good, true)],
         failed: vec![
             (rbitcoin_net::NetAddr::Ip(bad), DialFailKind::Network),
             (rbitcoin_net::NetAddr::Ip(inc), DialFailKind::Incompatible),
@@ -912,13 +865,9 @@ fn apply_dial_result_updates_book() {
         cooldown
             .get(&rbitcoin_net::NetAddr::from_socket(bad))
             .copied(),
-        Some(now + STALL_ADDR_COOLDOWN),
-        "EOF/timeout enters the stall cooldown"
+        Some(now + STALL_ADDR_COOLDOWN)
     );
-    assert!(
-        !cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(inc)),
-        "incompatible is last-resort, not a stall ban"
-    );
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(inc)));
     apply_dial_result(&mut book, &result, &mut cooldown, &mut strikes, now);
     assert_eq!(
         cooldown
@@ -928,95 +877,52 @@ fn apply_dial_result_updates_book() {
     );
     book.add(addr(8));
     let got = book.take_dial_candidates(8, &HashSet::new(), &[]);
-    assert!(
-        !got.contains(&good) && !got.contains(&bad) && !got.contains(&inc),
-        "recently attempted addrs skipped while another remains: {got:?}"
-    );
+    assert!(!got.contains(&good) && !got.contains(&bad) && !got.contains(&inc));
     assert_eq!(got, vec![addr(8)]);
-}
 
-#[test]
-fn apply_dial_result_sets_flags_and_keeps_the_row_time() {
+    // Live outbound keeps its learned row time until disconnect (with 20m throttle).
     let mut book = AddrMan::new();
-    let good = addr(15);
-    let row = rbitcoin_net::NetAddr::from_socket(good);
+    let live = addr(15);
+    let row = rbitcoin_net::NetAddr::from_socket(live);
     assert!(book.add_learned_addr_at(row, row, 1_690_000_000, 0, 1_700_000_000, 8));
-    let result = DialBatchResult {
-        slots: vec![dummy_slot(0, good, true)],
-        failed: vec![],
-        attempted: vec![row],
-    };
-    let now = Instant::now();
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    apply_dial_result(&mut book, &result, &mut cooldown, &mut strikes, now);
-    assert!(book.flags(&good).has_connected());
-    assert_eq!(
-        book.last_seen_of(&row),
-        1_690_000_000,
-        "a live outbound is not advertised as just seen"
+    apply_dial_result(
+        &mut book,
+        &DialBatchResult {
+            slots: vec![dummy_slot(0, live, true)],
+            failed: vec![],
+            attempted: vec![row],
+        },
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        now,
     );
+    assert!(book.flags(&live).has_connected());
+    assert_eq!(book.last_seen_of(&row), 1_690_000_000);
     book.note_disconnected_addr(row, 1_700_000_000);
     assert_eq!(book.last_seen_of(&row), 1_700_000_000);
     book.note_disconnected_addr(row, 1_700_000_600);
-    assert_eq!(
-        book.last_seen_of(&row),
-        1_700_000_000,
-        "twenty minutes is not old enough"
-    );
+    assert_eq!(book.last_seen_of(&row), 1_700_000_000);
     book.note_disconnected_addr(row, 1_700_001_201);
     assert_eq!(book.last_seen_of(&row), 1_700_001_201);
+
+    for ((alive, target), want) in [
+        ((16, 16), 0),
+        ((15, 16), 2),
+        ((14, 16), 2),
+        ((9, 16), 7),
+        ((8, 16), 8),
+        ((0, 16), 8),
+        ((0, 1), 2),
+    ] {
+        assert_eq!(redial_want(alive, target), want);
+    }
 }
 
+/// Releasing a peer's block work clears sole-owned hashes (returning them and
+/// resetting body presence to missing) while keeping hashes still owned by
+/// another peer pending and in-flight.
 #[test]
-fn redial_want_at_least_two_when_short() {
-    assert_eq!(redial_want(16, 16), 0);
-    assert_eq!(redial_want(15, 16), 2);
-    assert_eq!(redial_want(14, 16), 2);
-    assert_eq!(redial_want(9, 16), 7);
-    assert_eq!(redial_want(8, 16), 8);
-    assert_eq!(redial_want(0, 16), 8);
-    assert_eq!(redial_want(0, 1), 2);
-}
-
-#[test]
-fn release_peer_block_work_clears_inflight() {
-    let a = addr(9);
-    let mut slot = dummy_slot(3, a, true);
-    let h = BlockHash::from_byte_array([7u8; 32]);
-    slot.in_flight.insert(h);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(3));
-    let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
-    body.mark_pending(h);
-    release_peer_block_work(&mut [slot], &mut inflight, &mut body, 3);
-    assert!(inflight.is_empty());
-    assert!(!body.is_pending(&h));
-    assert!(body.is_missing(&h));
-}
-
-#[test]
-fn release_peer_block_work_keeps_pending_for_another_owner() {
-    let a = addr(9);
-    let mut slot = dummy_slot(3, a, true);
-    let h = BlockHash::from_byte_array([8u8; 32]);
-    slot.in_flight.insert(h);
-    let mut inflight = HashMap::new();
-    let mut request = rbitcoin_ibd::ibd::state::InflightReq::new(3);
-    request.add_peer(4);
-    inflight.insert(h, request);
-    let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
-    body.mark_pending(h);
-
-    release_peer_block_work(&mut [slot], &mut inflight, &mut body, 3);
-
-    assert!(inflight.contains_key(&h));
-    assert!(body.is_pending(&h));
-    assert!(!body.is_missing(&h));
-}
-
-#[test]
-fn release_peer_block_work_returns_hashes_left_unrequested() {
+fn release_peer_block_work_clears_sole_and_preserves_shared_owners() {
     let mut slot = dummy_slot(3, addr(9), true);
     let sole = BlockHash::from_byte_array([7u8; 32]);
     let shared = BlockHash::from_byte_array([8u8; 32]);
@@ -1028,13 +934,15 @@ fn release_peer_block_work_returns_hashes_left_unrequested() {
     both.add_peer(4);
     inflight.insert(shared, both);
     let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
+    body.mark_pending(sole);
+    body.mark_pending(shared);
+
     let freed = release_peer_block_work(&mut [slot], &mut inflight, &mut body, 3);
-    assert_eq!(
-        freed,
-        vec![sole],
-        "a hash another peer still holds stays requested"
-    );
+    assert_eq!(freed, vec![sole]);
+    assert!(!inflight.contains_key(&sole));
+    assert!(!body.is_pending(&sole) && body.is_missing(&sole));
     assert!(inflight.contains_key(&shared));
+    assert!(body.is_pending(&shared) && !body.is_missing(&shared));
 }
 
 fn routable(a: u8, b: u8, host: u8) -> rbitcoin_net::NetAddr {
@@ -1141,10 +1049,10 @@ fn dial_batch_skips_banned_book_rows_at_selection() {
     assert_eq!(r.attempted, vec![eligible]);
 }
 
-/// A relative-slow kick needs a replacement the redial will dial: a free
-/// address in a /16 a live peer holds is not one.
+/// Both `replacement_available` and `admit_cooldown_fallback` require an
+/// address in a /16 netgroup not already held by a live peer.
 #[test]
-fn replacement_must_sit_in_a_free_group() {
+fn replacement_and_cooldown_fallback_require_a_free_netgroup() {
     let now = Instant::now();
     let live = routable(45, 1, 1);
     let mut slot = dummy_slot(1, live.socket_addr().unwrap(), true);
@@ -1167,21 +1075,16 @@ fn replacement_must_sit_in_a_free_group() {
         &HashMap::new(),
         now
     ));
-}
 
-/// The cooling fallback admits only an address the redial will dial.
-#[test]
-fn cooldown_fallback_skips_an_occupied_group() {
-    let now = Instant::now();
     let cooling = routable(45, 1, 2);
-    let mut book = AddrMan::new();
-    book.add_addr(cooling);
+    let mut cd_book = AddrMan::new();
+    cd_book.add_addr(cooling);
     let cooldown = HashMap::from([(cooling, now + Duration::from_secs(60))]);
-    let occupied = [routable(45, 1, 1).socket_addr().unwrap()];
+    let occupied = [live.socket_addr().unwrap()];
     let mut exclude = dial_blocked_addrs(&[], &cooldown, now);
     assert_eq!(
         admit_cooldown_fallback(
-            &book,
+            &cd_book,
             &mut exclude,
             &occupied,
             &cooldown,
@@ -1192,7 +1095,7 @@ fn cooldown_fallback_skips_an_occupied_group() {
     );
     assert!(exclude.contains(&cooling));
     assert_eq!(
-        admit_cooldown_fallback(&book, &mut exclude, &[], &cooldown, now, &HashSet::new()),
+        admit_cooldown_fallback(&cd_book, &mut exclude, &[], &cooldown, now, &HashSet::new()),
         Some(cooling)
     );
 }
@@ -1249,72 +1152,94 @@ fn dial_batch_empty_count_or_book() {
     assert!(r2.slots.is_empty() && r2.failed.is_empty());
 }
 
-/// IBD dials do not go through `prepare_outbound_session`.
+/// IBD dials refuse both discouraged and manually banned onion targets across
+/// ports before opening a socket.
 #[tokio::test]
-async fn ibd_dial_refuses_a_discouraged_net() {
+async fn ibd_dial_refuses_discouraged_and_banned_onion_on_any_port() {
     let peers = rbitcoin_net::peers::PeerHub::new();
     peers.set_mock_now(1_700_000_000);
-    let onion = rbitcoin_net::NetAddr::Onion {
+    let disc = rbitcoin_net::NetAddr::Onion {
         pk: [4; 32],
         port: 8333,
     };
-    peers.note_misbehavior_key(rbitcoin_net::peers::DiscourageKey::from_net(onion).unwrap());
-    let other_port = rbitcoin_net::NetAddr::Onion {
-        pk: [4; 32],
-        port: 9735,
-    };
-    let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
-    let sinks = PeerEventSinks {
-        rpc_id: None,
-        body: body_tx,
-        ctrl: ctrl_tx,
-    };
-    let result = tokio::time::timeout(
-        Duration::from_millis(200),
-        rbitcoin_ibd::ibd::peer_io::spawn_peer(
-            1,
-            other_port,
-            Magic::REGTEST,
-            addr(1),
-            Some(0),
-            sinks,
-            rbitcoin_net::socks::Dialer::Direct,
-            Some(peers),
-            rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
-        ),
-    )
-    .await;
-    let err = match result.expect("a refused IBD dial returns before the connect") {
-        Err(e) => e,
-        Ok(_) => panic!("IBD dial connected to a discouraged onion"),
-    };
-    assert!(
-        matches!(err, NetError::Protocol("discouraged")),
-        "IBD dialed a discouraged onion on another port, got {err}"
-    );
-}
-
-/// Manual bans apply to IBD dials too, not just the generic connect path.
-#[tokio::test]
-async fn ibd_dial_refuses_a_banned_net() {
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    peers.set_mock_now(1_700_000_000);
-    let name = format!(
+    peers.note_misbehavior_key(rbitcoin_net::peers::DiscourageKey::from_net(disc).unwrap());
+    let banned_name = format!(
         "{}.onion",
         rbitcoin_net::netaddr::encode_onion_name(&[5; 32])
     );
     peers
         .ban_add(
-            rbitcoin_net::parse_ban_target(&name).unwrap(),
+            rbitcoin_net::parse_ban_target(&banned_name).unwrap(),
             1_700_100_000,
             false,
         )
         .unwrap();
-    let other_port = rbitcoin_net::NetAddr::Onion {
-        pk: [5; 32],
-        port: 9735,
-    };
+
+    for (pk, expected) in [([4; 32], "discouraged"), ([5; 32], "banned")] {
+        let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sinks = PeerEventSinks {
+            rpc_id: None,
+            body: body_tx,
+            ctrl: ctrl_tx,
+        };
+        let target = rbitcoin_net::NetAddr::Onion { pk, port: 9735 };
+        let res = tokio::time::timeout(
+            Duration::from_millis(200),
+            rbitcoin_ibd::ibd::peer_io::spawn_peer(
+                1,
+                target,
+                Magic::REGTEST,
+                addr(1),
+                Some(0),
+                sinks,
+                rbitcoin_net::socks::Dialer::Direct,
+                Some(Arc::clone(&peers)),
+                rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+            ),
+        )
+        .await
+        .expect("a refused IBD dial returns before the connect");
+        assert!(
+            matches!(res, Err(NetError::Protocol(msg)) if msg == expected),
+            "expected {expected} refusal"
+        );
+    }
+}
+
+/// IBD over IP has no peer row, but its bytes must still count in the
+/// totals.
+#[tokio::test]
+async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
+    use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = listener.local_addr().unwrap();
+    let peer_counters_handle = rbitcoin_net::CountersHandle::detached();
+    let peer_counters = peer_counters_handle.counters();
+    let responder = tokio::spawn(async move {
+        let (stream, from) = listener.accept().await.unwrap();
+        let (_ver, mut reader, _writer, _counters, _tcp) = connect_and_handshake_timed(
+            Duration::from_secs(5),
+            stream,
+            Magic::REGTEST,
+            peer_addr,
+            from,
+            0,
+            true,
+            "/rbitcoin:test/",
+            HandshakePolicy::plain(),
+            peer_counters_handle,
+        )
+        .await
+        .unwrap();
+        while rbitcoin_net::v2::read_v2_frame(&mut reader, Magic::REGTEST)
+            .await
+            .is_ok()
+        {}
+    });
+
+    let peers = PeerHub::new();
     let (body_tx, _body_rx) = tokio::sync::mpsc::unbounded_channel();
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
     let sinks = PeerEventSinks {
@@ -1322,53 +1247,50 @@ async fn ibd_dial_refuses_a_banned_net() {
         body: body_tx,
         ctrl: ctrl_tx,
     };
-    let result = tokio::time::timeout(
-        Duration::from_millis(200),
-        rbitcoin_ibd::ibd::peer_io::spawn_peer(
-            1,
-            other_port,
-            Magic::REGTEST,
-            addr(1),
-            Some(0),
-            sinks,
-            rbitcoin_net::socks::Dialer::Direct,
-            Some(peers),
-            rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
-        ),
+    let slot = rbitcoin_ibd::ibd::peer_io::spawn_peer(
+        1,
+        rbitcoin_net::NetAddr::Ip(peer_addr),
+        Magic::REGTEST,
+        addr(1),
+        Some(0),
+        sinks,
+        rbitcoin_net::socks::Dialer::Direct,
+        Some(Arc::clone(&peers)),
+        PeerConnType::OutboundFullRelay,
     )
-    .await;
-    let err = match result.expect("a refused IBD dial returns before the connect") {
-        Err(e) => e,
-        Ok(_) => panic!("IBD dial connected to a banned onion"),
-    };
-    assert!(
-        matches!(err, NetError::Protocol("banned")),
-        "IBD dialed a banned onion on another port, got {err}"
+    .await
+    .expect("IBD handshake");
+    slot.task.abort();
+    drop(slot);
+    tokio::time::timeout(Duration::from_secs(5), responder)
+        .await
+        .expect("IBD hangs up")
+        .unwrap();
+
+    assert!(peer_counters.recv() > 0 && peer_counters.sent() > 0);
+    assert_eq!(
+        peers.byte_totals(),
+        rbitcoin_net::net_totals::NetBytes {
+            recv: peer_counters.sent(),
+            sent: peer_counters.recv(),
+        }
     );
 }
 
+/// `alive_dial_addrs` skips dead IBD slots and includes outbound/manual
+/// PeerHub sessions (holding their /16) while ignoring inbound sessions.
 #[test]
-fn alive_dial_addrs_skips_dead() {
+fn alive_dial_addrs_skips_dead_and_counts_hub_outbound_sessions() {
     let a = addr(1);
-    let b = addr(2);
-    let slots = vec![dummy_slot(1, a, true), dummy_slot(2, b, false)];
+    let slots = vec![dummy_slot(1, a, true), dummy_slot(2, addr(2), false)];
     assert_eq!(alive_dial_addrs(&slots, None), vec![a]);
-}
 
-/// Core counts manual peers before it picks automatic ones. An `addnode`
-/// session made during IBD lives in the PeerHub, not in IBD's slots, and
-/// still holds its /16, so the redial does not pick 45.1.0.2. An inbound
-/// session holds no group.
-#[test]
-fn alive_dial_addrs_counts_hub_outbound_sessions() {
     let hub = PeerHub::new();
     let manual = SocketAddr::from(([45, 1, 0, 1], 8333));
     let _manual = hub_peer(&hub, [45, 1, 0, 1], false, PeerConnType::Manual);
     let _inbound = hub_peer(&hub, [46, 1, 0, 1], true, PeerConnType::Inbound);
-    let slot = addr(1);
-    let slots = vec![dummy_slot(1, slot, true)];
     let occupied = alive_dial_addrs(&slots, Some(&hub));
-    assert_eq!(occupied, vec![slot, manual]);
+    assert_eq!(occupied, vec![a, manual]);
 
     let mut book = AddrMan::new();
     book.add_addr(routable(45, 1, 2));
@@ -1483,61 +1405,6 @@ fn relative_slow_pack(h: BlockHash) -> Vec<PeerSlot> {
         .collect()
 }
 
-#[test]
-fn disconnect_stalled_after_30s_without_rx() {
-    let a = addr(11);
-    let mut slot = dummy_slot(5, a, true);
-    let h = BlockHash::from_byte_array([0xee; 32]);
-    slot.in_flight.insert(h);
-    slot.rate.note_work_started(0);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(5));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        30_001,
-        0,
-        &Default::default(),
-    );
-    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
-    assert!(inflight.is_empty());
-}
-
-#[test]
-fn disconnect_stalled_not_when_rx_recent() {
-    let a = addr(12);
-    let mut slot = dummy_slot(6, a, true);
-    let h = BlockHash::from_byte_array([0xee; 32]);
-    slot.in_flight.insert(h);
-    slot.rate.note_work_started(0);
-    slot.rate.note_rx(25_000);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(6));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        45_000,
-        0,
-        &Default::default(),
-    );
-    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
-    assert!(inflight.contains_key(&h));
-}
-
 fn hash_byte(b: u8) -> BlockHash {
     BlockHash::from_byte_array([b; 32])
 }
@@ -1549,447 +1416,92 @@ fn put_on_wire(slot: &mut PeerSlot, hash: BlockHash, written_ms: u64) {
     slot.getdata_wire.wrote(1, written_ms);
 }
 
-/// Idle time before a window does not count. The opening write starts
-/// 30s. A later write while that hash is still out does not.
-#[test]
-fn disconnect_stalled_opening_write_starts_a_fresh_window() {
-    let a = addr(14);
-    let mut slot = dummy_slot(8, a, true);
-    let h = hash_byte(0x14);
-    put_on_wire(&mut slot, h, 40_000);
-    slot.rate.note_rx(0);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(8));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
+fn run_stall_pass(
+    slots: &mut [PeerSlot],
+    inflight: &mut HashMap<BlockHash, rbitcoin_ibd::ibd::state::InflightReq>,
+    cooldown: &mut HashMap<rbitcoin_net::NetAddr, Instant>,
+    strikes: &mut HashMap<rbitcoin_net::NetAddr, u8>,
+    now_ms: u64,
+) -> Vec<BlockHash> {
     disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
+        slots,
+        inflight,
         &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
+        cooldown,
+        strikes,
         Instant::now(),
         Duration::from_secs(30),
-        50_000,
+        now_ms,
         0,
         &Default::default(),
-    );
-    assert!(
-        !cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)),
-        "10s after the opening write is inside the new window"
-    );
-    assert!(inflight.contains_key(&h));
-
-    let later = hash_byte(0x15);
-    put_on_wire(&mut slot, later, 55_000);
-    inflight.insert(later, rbitcoin_ibd::ibd::state::InflightReq::new(8));
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        70_001,
-        0,
-        &Default::default(),
-    );
-    assert!(
-        cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)),
-        "the second write must not move the window off t=40s"
-    );
-    assert!(inflight.is_empty());
+    )
 }
 
-/// Draining the last outstanding hash disarms the clock. The next write
-/// starts 30s even when the last block is ancient.
+/// Stall disconnection drops live peers silent past 30s, while skipping dead
+/// slots, peers with recent rx, and idle slots with no work.
 #[test]
-fn disconnect_stalled_rearms_after_the_window_drains() {
-    let a = addr(28);
-    let mut slot = dummy_slot(21, a, true);
-    let h = hash_byte(0x28);
-    put_on_wire(&mut slot, h, 0);
-    slot.rate.note_rx(0);
-    assert!(slot.track_remove(&h));
-    assert!(slot.in_flight.is_empty());
+fn disconnect_stalled_basic_timeout_dead_recent_rx_and_idle() {
+    let h = hash_byte(0xee);
 
-    let next = hash_byte(0x29);
-    put_on_wire(&mut slot, next, 100_000);
-    slot.rate.note_rx(0);
-    let mut inflight = HashMap::new();
-    inflight.insert(next, rbitcoin_ibd::ibd::state::InflightReq::new(21));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        110_000,
-        0,
-        &Default::default(),
-    );
-    assert!(
-        !cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)),
-        "a drained window does not keep the old deadline"
-    );
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        130_001,
-        0,
-        &Default::default(),
-    );
-    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
-    assert!(inflight.is_empty());
-}
-
-#[test]
-fn disconnect_stalled_skips_getdata_still_in_the_writer() {
-    let a = addr(15);
-    let mut slot = dummy_slot(9, a, true);
-    let h = hash_byte(0x15);
+    // Live peer with no rx for >30s is cooled and its inflight released.
+    let a = addr(11);
+    let mut slot = dummy_slot(5, a, true);
     slot.in_flight.insert(h);
-    slot.getdata_wire.queue(1);
-    slot.rate.note_rx(0);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(9));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
+    slot.rate.note_work_started(0);
+    let mut inflight = HashMap::from([(h, rbitcoin_ibd::ibd::state::InflightReq::new(5))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
         std::slice::from_mut(&mut slot),
         &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
         &mut cooldown,
         &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        90_000,
-        0,
-        &Default::default(),
-    );
-    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
-    assert!(inflight.contains_key(&h));
-}
-
-#[test]
-fn disconnect_stalled_drops_one_when_every_peer_is_quiet() {
-    let a = addr(16);
-    let b = addr(17);
-    let mut sa = dummy_slot(10, a, true);
-    let mut sb = dummy_slot(11, b, true);
-    let ha = hash_byte(0x16);
-    let hb = hash_byte(0x17);
-    put_on_wire(&mut sa, ha, 0);
-    put_on_wire(&mut sb, hb, 0);
-    sa.rate.note_rx(0);
-    sb.rate.note_rx(0);
-    let mut inflight = HashMap::new();
-    inflight.insert(ha, rbitcoin_ibd::ibd::state::InflightReq::new(10));
-    inflight.insert(hb, rbitcoin_ibd::ibd::state::InflightReq::new(11));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        &mut [sa, sb],
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        60_000,
-        0,
-        &Default::default(),
-    );
-    assert_eq!(
-        cooldown.len(),
-        1,
-        "one quiet peer per pass, so give-up stays reachable"
-    );
-    assert_eq!(inflight.len(), 1);
-    assert!(
-        cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a))
-            ^ cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(b))
-    );
-}
-
-#[test]
-fn disconnect_stalled_ignores_silence_without_getdata() {
-    let idle_addr = addr(21);
-    let quiet_addr = addr(22);
-    let mut idle = dummy_slot(14, idle_addr, true);
-    let mut quiet = dummy_slot(15, quiet_addr, true);
-    let hq = hash_byte(0x22);
-    put_on_wire(&mut quiet, hq, 0);
-    idle.rate.note_rx(0);
-    quiet.rate.note_rx(0);
-    let mut inflight = HashMap::new();
-    inflight.insert(hq, rbitcoin_ibd::ibd::state::InflightReq::new(15));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        &mut [idle, quiet],
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        60_000,
-        0,
-        &Default::default(),
-    );
-    assert!(
-        !cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(idle_addr)),
-        "no assigned getdata is not a quiet peer"
-    );
-    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(quiet_addr)));
-    assert!(inflight.is_empty());
-}
-
-#[test]
-fn disconnect_stalled_drops_only_the_quiet_peer() {
-    let quiet_addr = addr(18);
-    let live_addr = addr(19);
-    let mut quiet = dummy_slot(12, quiet_addr, true);
-    let mut live = dummy_slot(13, live_addr, true);
-    let hq = hash_byte(0x18);
-    let hl = hash_byte(0x19);
-    put_on_wire(&mut quiet, hq, 0);
-    put_on_wire(&mut live, hl, 0);
-    quiet.rate.note_rx(0);
-    live.rate.note_rx(50_000);
-    let mut inflight = HashMap::new();
-    inflight.insert(hq, rbitcoin_ibd::ibd::state::InflightReq::new(12));
-    inflight.insert(hl, rbitcoin_ibd::ibd::state::InflightReq::new(13));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        &mut [quiet, live],
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        60_000,
-        0,
-        &Default::default(),
-    );
-    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(quiet_addr)));
-    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(live_addr)));
-    assert!(!inflight.contains_key(&hq));
-    assert!(inflight.contains_key(&hl));
-}
-
-#[test]
-fn disconnect_stalled_drops_one_when_every_peer_chats_without_blocks() {
-    let a = addr(23);
-    let b = addr(24);
-    let mut sa = dummy_slot(16, a, true);
-    let mut sb = dummy_slot(17, b, true);
-    let ha = hash_byte(0x23);
-    let hb = hash_byte(0x24);
-    put_on_wire(&mut sa, ha, 0);
-    put_on_wire(&mut sb, hb, 0);
-    sa.rate.note_rx(0);
-    sb.rate.note_rx(0);
-    sa.rate.note_any_rx(50_000);
-    sb.rate.note_any_rx(50_000);
-    sa.bytes_rx_total.store(100, Ordering::Relaxed);
-    sb.bytes_rx_total.store(100, Ordering::Relaxed);
-    let mut inflight = HashMap::new();
-    inflight.insert(ha, rbitcoin_ibd::ibd::state::InflightReq::new(16));
-    inflight.insert(hb, rbitcoin_ibd::ibd::state::InflightReq::new(17));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        &mut [sa, sb],
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        60_000,
-        0,
-        &Default::default(),
-    );
-    assert_eq!(cooldown.len(), 1);
-    assert_eq!(inflight.len(), 1);
-}
-
-#[test]
-fn disconnect_stalled_keeps_a_chatter_beside_a_block_sender() {
-    let chat_addr = addr(25);
-    let live_addr = addr(26);
-    let mut chat = dummy_slot(18, chat_addr, true);
-    let mut live = dummy_slot(19, live_addr, true);
-    let hc = hash_byte(0x25);
-    let hl = hash_byte(0x26);
-    put_on_wire(&mut chat, hc, 0);
-    put_on_wire(&mut live, hl, 0);
-    chat.rate.note_rx(0);
-    chat.rate.note_any_rx(50_000);
-    chat.bytes_rx_total.store(80, Ordering::Relaxed);
-    live.rate.note_rx(50_000);
-    let mut inflight = HashMap::new();
-    inflight.insert(hc, rbitcoin_ibd::ibd::state::InflightReq::new(18));
-    inflight.insert(hl, rbitcoin_ibd::ibd::state::InflightReq::new(19));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        &mut [chat, live],
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        60_000,
-        0,
-        &Default::default(),
-    );
-    assert!(cooldown.is_empty());
-    assert_eq!(inflight.len(), 2);
-}
-
-#[test]
-fn disconnect_stalled_keeps_a_peer_still_sending_a_block() {
-    let a = addr(27);
-    let mut slot = dummy_slot(20, a, true);
-    let h = hash_byte(0x27);
-    put_on_wire(&mut slot, h, 0);
-    slot.rate.note_rx(0);
-    slot.rate.note_any_rx(50_000);
-    slot.rate.note_bytes_at_progress(0);
-    slot.solicited_bytes
-        .store(rbitcoin_ibd::ibd::rate::PROGRESS_STEP, Ordering::Relaxed);
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(20));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    assert!(
-        !withholding_blocks(&slot, 60_000, 30_000),
-        "a solicited body of one progress step is still arriving"
-    );
-    slot.solicited_bytes.store(0, Ordering::Relaxed);
-    slot.open_block_bytes
-        .store(rbitcoin_ibd::ibd::rate::PROGRESS_STEP, Ordering::Relaxed);
-    assert!(
-        !withholding_blocks(&slot, 60_000, 30_000),
-        "an unfinished block frame of one progress step is still arriving"
-    );
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        60_000,
-        0,
-        &Default::default(),
-    );
-    assert!(
-        cooldown.is_empty(),
-        "an unfinished block frame is not a stall disconnect"
-    );
-    assert!(inflight.contains_key(&h));
-    slot.open_block_bytes.store(0, Ordering::Relaxed);
-    assert!(
-        withholding_blocks(&slot, 60_000, 30_000),
-        "clearing the open frame with no finished block is withholding"
-    );
-    slot.solicited_bytes
-        .store(rbitcoin_ibd::ibd::rate::PROGRESS_STEP, Ordering::Relaxed);
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        60_000,
-        0,
-        &Default::default(),
-    );
-    assert!(cooldown.is_empty());
-    assert!(inflight.contains_key(&h));
-}
-
-/// Pings and headers move the socket counter and the quiet clock. They do
-/// not count as the block this peer was asked for.
-#[test]
-fn disconnect_stalled_drops_a_peer_sending_only_unsolicited_bytes() {
-    let a = addr(72);
-    let mut slot = dummy_slot(72, a, true);
-    let h = hash_byte(0x72);
-    put_on_wire(&mut slot, h, 0);
-    slot.rate.note_rx(0);
-    slot.rate.note_bytes_at_progress(0);
-    let step = rbitcoin_ibd::ibd::rate::PROGRESS_STEP;
-    slot.bytes_rx_total
-        .store(step.saturating_mul(8), Ordering::Relaxed);
-    slot.solicited_bytes.store(0, Ordering::Relaxed);
-
-    assert!(
-        rbitcoin_ibd::ibd::peer_io::getdata_on_wire_quiet(&slot, 60_000, 30_000),
-        "no socket bytes at all is the quiet case"
-    );
-    slot.rate.note_any_rx(50_000);
-    assert!(
-        !rbitcoin_ibd::ibd::peer_io::getdata_on_wire_quiet(&slot, 60_000, 30_000),
-        "a recent ping is not silence"
-    );
-    assert!(
-        withholding_blocks(&slot, 60_000, 30_000),
-        "socket bytes that are not a requested block are withholding"
-    );
-
-    let mut inflight = HashMap::new();
-    inflight.insert(h, rbitcoin_ibd::ibd::state::InflightReq::new(72));
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
-    disconnect_stalled_block_peers_at(
-        std::slice::from_mut(&mut slot),
-        &mut inflight,
-        &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
-        &mut cooldown,
-        &mut strikes,
-        Instant::now(),
-        Duration::from_secs(30),
-        60_000,
-        0,
-        &Default::default(),
+        30_001,
     );
     assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
     assert!(inflight.is_empty());
-}
 
-#[test]
-fn disconnect_stalled_releases_and_cools_addr() {
-    let now = Instant::now();
-    let mut cooldown = HashMap::new();
-    let mut strikes = HashMap::new();
+    // Dead slot holding inflight hashes is never stalled again.
+    let mut dead = dummy_slot(5, a, false);
+    dead.in_flight.insert(h);
+    dead.rate.note_work_started(0);
+    let mut inflight = HashMap::from([(h, rbitcoin_ibd::ibd::state::InflightReq::new(5))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    let freed = run_stall_pass(
+        std::slice::from_mut(&mut dead),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        30_001,
+    );
+    assert!(freed.is_empty() && cooldown.is_empty() && inflight.contains_key(&h));
+
+    // Recent rx keeps the peer alive and its inflight intact.
+    let b = addr(12);
+    let mut recent = dummy_slot(6, b, true);
+    recent.in_flight.insert(h);
+    recent.rate.note_work_started(0);
+    recent.rate.note_rx(25_000);
+    let mut inflight = HashMap::from([(h, rbitcoin_ibd::ibd::state::InflightReq::new(6))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        std::slice::from_mut(&mut recent),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        45_000,
+    );
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(b)));
+    assert!(inflight.contains_key(&h));
+
+    // Idle peer via wall-clock wrapper stays uncooled.
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
     disconnect_stalled_block_peers(
         &mut [dummy_slot(7, addr(13), true)],
         &mut HashMap::new(),
         &mut rbitcoin_ibd::ibd::body::BodyPresence::new(),
         &mut cooldown,
         &mut strikes,
-        now,
+        Instant::now(),
         Duration::from_secs(30),
         &rbitcoin_consensus::NodeClock::new(),
         &Default::default(),
@@ -1997,57 +1509,320 @@ fn disconnect_stalled_releases_and_cools_addr() {
     assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(addr(13))));
 }
 
+/// An opening wire write starts a fresh 30s window that later overlapping
+/// writes do not push out; draining the window disarms and rearms the clock;
+/// a queued getdata not yet written to the wire is skipped.
 #[test]
-fn request_headers_no_alive_returns_false() {
+fn disconnect_stalled_wire_window_opening_rearm_and_queued_in_writer() {
+    // Opening write starts 30s; overlapping second write does not extend t=40s.
+    let a = addr(14);
+    let mut slot = dummy_slot(8, a, true);
+    let h = hash_byte(0x14);
+    put_on_wire(&mut slot, h, 40_000);
+    slot.rate.note_rx(0);
+    let mut inflight = HashMap::from([(h, rbitcoin_ibd::ibd::state::InflightReq::new(8))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        50_000,
+    );
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
+    assert!(inflight.contains_key(&h));
+    let later = hash_byte(0x15);
+    put_on_wire(&mut slot, later, 55_000);
+    inflight.insert(later, rbitcoin_ibd::ibd::state::InflightReq::new(8));
+    run_stall_pass(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        70_001,
+    );
+    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
+    assert!(inflight.is_empty());
+
+    // Draining the last hash disarms the clock; next write gets a fresh 30s.
+    let b = addr(28);
+    let mut slot = dummy_slot(21, b, true);
+    let first = hash_byte(0x28);
+    put_on_wire(&mut slot, first, 0);
+    slot.rate.note_rx(0);
+    assert!(slot.track_remove(&first) && slot.in_flight.is_empty());
+    let next = hash_byte(0x29);
+    put_on_wire(&mut slot, next, 100_000);
+    slot.rate.note_rx(0);
+    let mut inflight = HashMap::from([(next, rbitcoin_ibd::ibd::state::InflightReq::new(21))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        110_000,
+    );
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(b)));
+    run_stall_pass(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        130_001,
+    );
+    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(b)));
+    assert!(inflight.is_empty());
+
+    // Queued getdata still waiting in the writer is not on the wire yet.
+    let c = addr(15);
+    let mut slot = dummy_slot(9, c, true);
+    let qh = hash_byte(0x15);
+    slot.in_flight.insert(qh);
+    slot.getdata_wire.queue(1);
+    slot.rate.note_rx(0);
+    let mut inflight = HashMap::from([(qh, rbitcoin_ibd::ibd::state::InflightReq::new(9))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        90_000,
+    );
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(c)));
+    assert!(inflight.contains_key(&qh));
+}
+
+/// Multi-peer stall passes drop at most one peer when all peers are quiet or
+/// chatting without blocks, ignore idle peers without assigned getdata, drop
+/// only the quiet peer beside a live sender, and keep a chatter beside a live
+/// block sender.
+#[test]
+fn disconnect_stalled_multi_peer_quiet_idle_and_chatter_selection() {
+    // All peers quiet -> drop exactly one.
+    let (a, b) = (addr(16), addr(17));
+    let (mut sa, mut sb) = (dummy_slot(10, a, true), dummy_slot(11, b, true));
+    let (ha, hb) = (hash_byte(0x16), hash_byte(0x17));
+    put_on_wire(&mut sa, ha, 0);
+    put_on_wire(&mut sb, hb, 0);
+    sa.rate.note_rx(0);
+    sb.rate.note_rx(0);
+    let mut inflight = HashMap::from([
+        (ha, rbitcoin_ibd::ibd::state::InflightReq::new(10)),
+        (hb, rbitcoin_ibd::ibd::state::InflightReq::new(11)),
+    ]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        &mut [sa, sb],
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        60_000,
+    );
+    assert_eq!((cooldown.len(), inflight.len()), (1, 1));
+    assert!(
+        cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a))
+            ^ cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(b))
+    );
+
+    // Idle peer without assigned getdata is ignored while quiet peer is dropped.
+    let (idle_a, quiet_a) = (addr(21), addr(22));
+    let (mut idle, mut quiet) = (dummy_slot(14, idle_a, true), dummy_slot(15, quiet_a, true));
+    let hq = hash_byte(0x22);
+    put_on_wire(&mut quiet, hq, 0);
+    idle.rate.note_rx(0);
+    quiet.rate.note_rx(0);
+    let mut inflight = HashMap::from([(hq, rbitcoin_ibd::ibd::state::InflightReq::new(15))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        &mut [idle, quiet],
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        60_000,
+    );
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(idle_a)));
+    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(quiet_a)));
+    assert!(inflight.is_empty());
+
+    // Quiet peer beside a live sender -> drop only the quiet peer.
+    let (quiet_a, live_a) = (addr(18), addr(19));
+    let (mut quiet, mut live) = (dummy_slot(12, quiet_a, true), dummy_slot(13, live_a, true));
+    let (hq, hl) = (hash_byte(0x18), hash_byte(0x19));
+    put_on_wire(&mut quiet, hq, 0);
+    put_on_wire(&mut live, hl, 0);
+    quiet.rate.note_rx(0);
+    live.rate.note_rx(50_000);
+    let mut inflight = HashMap::from([
+        (hq, rbitcoin_ibd::ibd::state::InflightReq::new(12)),
+        (hl, rbitcoin_ibd::ibd::state::InflightReq::new(13)),
+    ]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        &mut [quiet, live],
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        60_000,
+    );
+    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(quiet_a)));
+    assert!(!cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(live_a)));
+    assert!(!inflight.contains_key(&hq) && inflight.contains_key(&hl));
+
+    // All peers chatting without blocks -> drop exactly one.
+    let (mut ca, mut cb) = (
+        dummy_slot(16, addr(23), true),
+        dummy_slot(17, addr(24), true),
+    );
+    let (ha, hb) = (hash_byte(0x23), hash_byte(0x24));
+    for (slot, h) in [(&mut ca, ha), (&mut cb, hb)] {
+        put_on_wire(slot, h, 0);
+        slot.rate.note_rx(0);
+        slot.rate.note_any_rx(50_000);
+        slot.bytes_rx_total.store(100, Ordering::Relaxed);
+    }
+    let mut inflight = HashMap::from([
+        (ha, rbitcoin_ibd::ibd::state::InflightReq::new(16)),
+        (hb, rbitcoin_ibd::ibd::state::InflightReq::new(17)),
+    ]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        &mut [ca, cb],
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        60_000,
+    );
+    assert_eq!((cooldown.len(), inflight.len()), (1, 1));
+
+    // Chatter beside a live block sender stays connected.
+    let (mut chat, mut live) = (
+        dummy_slot(18, addr(25), true),
+        dummy_slot(19, addr(26), true),
+    );
+    let (hc, hl) = (hash_byte(0x25), hash_byte(0x26));
+    put_on_wire(&mut chat, hc, 0);
+    put_on_wire(&mut live, hl, 0);
+    chat.rate.note_rx(0);
+    chat.rate.note_any_rx(50_000);
+    chat.bytes_rx_total.store(80, Ordering::Relaxed);
+    live.rate.note_rx(50_000);
+    let mut inflight = HashMap::from([
+        (hc, rbitcoin_ibd::ibd::state::InflightReq::new(18)),
+        (hl, rbitcoin_ibd::ibd::state::InflightReq::new(19)),
+    ]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        &mut [chat, live],
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        60_000,
+    );
+    assert!(cooldown.is_empty() && inflight.len() == 2);
+}
+
+/// Active solicited or open block frames keep a peer from being stalled,
+/// whereas raw unsolicited socket traffic is classified as withholding and dropped.
+#[test]
+fn disconnect_stalled_withholding_vs_active_block_transfer() {
+    let step = rbitcoin_ibd::ibd::rate::PROGRESS_STEP;
+
+    // Peer streaming a solicited body or unfinished open block frame stays alive.
+    let mut slot = dummy_slot(20, addr(27), true);
+    let h = hash_byte(0x27);
+    put_on_wire(&mut slot, h, 0);
+    slot.rate.note_rx(0);
+    slot.rate.note_any_rx(50_000);
+    slot.rate.note_bytes_at_progress(0);
+    slot.solicited_bytes.store(step, Ordering::Relaxed);
+    let mut inflight = HashMap::from([(h, rbitcoin_ibd::ibd::state::InflightReq::new(20))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    assert!(!withholding_blocks(&slot, 60_000, 30_000));
+    slot.solicited_bytes.store(0, Ordering::Relaxed);
+    slot.open_block_bytes.store(step, Ordering::Relaxed);
+    assert!(!withholding_blocks(&slot, 60_000, 30_000));
+    run_stall_pass(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        60_000,
+    );
+    assert!(cooldown.is_empty() && inflight.contains_key(&h));
+    slot.open_block_bytes.store(0, Ordering::Relaxed);
+    assert!(withholding_blocks(&slot, 60_000, 30_000));
+    slot.solicited_bytes.store(step, Ordering::Relaxed);
+    run_stall_pass(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        60_000,
+    );
+    assert!(cooldown.is_empty() && inflight.contains_key(&h));
+
+    // Unsolicited socket bytes move `any_rx` (not quiet) but still count as withholding.
+    let a = addr(72);
+    let mut slot = dummy_slot(72, a, true);
+    let h = hash_byte(0x72);
+    put_on_wire(&mut slot, h, 0);
+    slot.rate.note_rx(0);
+    slot.rate.note_bytes_at_progress(0);
+    slot.bytes_rx_total
+        .store(step.saturating_mul(8), Ordering::Relaxed);
+    slot.solicited_bytes.store(0, Ordering::Relaxed);
+    assert!(rbitcoin_ibd::ibd::peer_io::getdata_on_wire_quiet(
+        &slot, 60_000, 30_000
+    ));
+    slot.rate.note_any_rx(50_000);
+    assert!(!rbitcoin_ibd::ibd::peer_io::getdata_on_wire_quiet(
+        &slot, 60_000, 30_000
+    ));
+    assert!(withholding_blocks(&slot, 60_000, 30_000));
+    let mut inflight = HashMap::from([(h, rbitcoin_ibd::ibd::state::InflightReq::new(72))]);
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    run_stall_pass(
+        std::slice::from_mut(&mut slot),
+        &mut inflight,
+        &mut cooldown,
+        &mut strikes,
+        60_000,
+    );
+    assert!(cooldown.contains_key(&rbitcoin_net::NetAddr::from_socket(a)));
+    assert!(inflight.is_empty());
+}
+
+/// `request_headers_from` requires a live peer with an open command channel
+/// and opens one reply exemption per sent ask; `ibd_header_locator` returns
+/// genesis when empty and caps deduped hashes to `MAX_LOCATOR_SZ`.
+#[test]
+fn request_headers_exemptions_closed_channel_and_locator_cap() {
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-hdr");
     let mut seq = 0u32;
+
     let mut dead = dummy_slot(1, addr(1), false);
     dead.alive = false;
     assert!(!request_headers_from(&[dead], 1, &mut seq, vec![]).unwrap());
-    // Locator alone (empty work tips + no tip) still returns genesis zero.
-    let loc = ibd_header_locator(&hub, &[], &[], &[]);
-    assert!(!loc.is_empty());
-}
+    assert!(!ibd_header_locator(&hub, &[], &[], &[]).is_empty());
 
-/// A sent `getheaders` opens one exemption for the reply that answers it.
-#[test]
-fn request_headers_opens_one_reply_exemption() {
-    let mut seq = 0u32;
+    // Live slot with open channel opens exactly one reply exemption.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut slot = dummy_slot(1, addr(1), true);
-    slot.cmd_tx = tx;
-    assert!(request_headers_from(std::slice::from_ref(&slot), 1, &mut seq, vec![]).unwrap());
+    let mut live = dummy_slot(1, addr(1), true);
+    live.cmd_tx = tx;
+    assert!(request_headers_from(std::slice::from_ref(&live), 1, &mut seq, vec![]).unwrap());
     assert!(matches!(rx.try_recv(), Ok(PeerCmd::GetHeaders { .. })));
     let now = ibd_mono_ms();
-    assert!(
-        slot.headers_asks.take_reply(now),
-        "the send opened one exemption"
-    );
-    assert!(
-        !slot.headers_asks.take_reply(now),
-        "one ask exempts one reply"
-    );
-}
+    assert!(live.headers_asks.take_reply(now));
+    assert!(!live.headers_asks.take_reply(now));
 
-/// A getheaders that never reaches the writer does not open an exemption.
-#[test]
-fn a_closed_command_channel_does_not_open_a_reply_exemption() {
-    let mut seq = 0u32;
-    let slot = dummy_slot(1, addr(1), true);
-    assert!(
-        !request_headers_from(std::slice::from_ref(&slot), 1, &mut seq, vec![]).unwrap(),
-        "the slot's command receiver is gone"
-    );
-    assert!(
-        !slot.headers_asks.take_reply(ibd_mono_ms()),
-        "a failed send records no ask"
-    );
-}
+    // Closed command channel fails the send and records no ask exemption.
+    let closed = dummy_slot(1, addr(1), true);
+    assert!(!request_headers_from(std::slice::from_ref(&closed), 1, &mut seq, vec![]).unwrap());
+    assert!(!closed.headers_asks.take_reply(ibd_mono_ms()));
 
-/// The protocol maximum drops the lowest heights. A hash named twice counts once.
-#[test]
-fn the_locator_cap_keeps_the_refill_and_the_highest_hashes() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("dial-loc-cap");
+    // Locator cap keeps refill + highest deduped hashes up to MAX_LOCATOR_SZ.
     let max = rbitcoin_net::codec::MAX_LOCATOR_SZ as u32;
     let at = |height: u32| {
         let mut bytes = [0u8; 32];
@@ -2073,6 +1848,10 @@ fn relative_slow_pure_edges_and_mature_sample_filters() {
     assert_eq!(median_u64(&[2, 8]), 5);
     assert_eq!(median_u64(&[1, 2, 3]), 2);
     assert_eq!(relative_slow_min_samples(0), RELATIVE_SLOW_MIN_SAMPLES);
+    assert_eq!(relative_slow_min_samples(16), 8);
+    assert_eq!(relative_slow_min_samples(10), 6);
+    assert_eq!(relative_slow_min_samples(4), 4);
+    assert_eq!(relative_slow_min_samples(8), 6);
 
     // All-zero bps → none (the stall pass owns a set with no block bytes).
     let zeros: Vec<_> = (0..8).map(|i| samp(i, 0, true)).collect();
@@ -2585,6 +2364,19 @@ fn relative_slow_pick_keeps_the_quarter_median_boundary() {
         samp(7, 1_000, true),
     ];
     assert_eq!(relative_slow_pick(&faster_lower_id, 8), Some(5));
+
+    // Equal bps: the higher id arrives second. `<=` would replace the lower id.
+    let tie_later_higher_id = [
+        samp(1, 100, true),
+        samp(5, 100, true),
+        samp(0, 1_000, true),
+        samp(2, 1_000, true),
+        samp(3, 1_000, true),
+        samp(4, 1_000, true),
+        samp(6, 1_000, true),
+        samp(7, 1_000, true),
+    ];
+    assert_eq!(relative_slow_pick(&tie_later_higher_id, 8), Some(1));
 }
 
 fn mature_with_cmd(

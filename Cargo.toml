@@ -5,6 +5,7 @@ members = [
     "crates/rbitcoin-log",
     "crates/rbitcoin-store",
     "crates/rbitcoin-query",
+    "crates/rbitcoin-p521",
     "crates/rbitcoin-consensus",
     "crates/rbitcoin-mempool",
     "crates/rbitcoin-net",
@@ -33,6 +34,7 @@ rbitcoin-primitives = { path = "crates/rbitcoin-primitives" }
 rbitcoin-log = { path = "crates/rbitcoin-log" }
 rbitcoin-store = { path = "crates/rbitcoin-store" }
 rbitcoin-query = { path = "crates/rbitcoin-query" }
+rbitcoin-p521 = { path = "crates/rbitcoin-p521" }
 # `default-features = false`: the `corpus` default is only for this
 # package's own suite. A node build does not compile the script assembler.
 rbitcoin-consensus = { path = "crates/rbitcoin-consensus", default-features = false }
@@ -92,14 +94,11 @@ unexpected_cfgs = { level = "deny", check-cfg = ['cfg(coverage)', 'cfg(loom)', '
 
 # Clippy: CI is `clippy --workspace --all-targets -- -D warnings`.
 # A leftover lint is `#[allow(clippy::…)]` on the item with a reason
-# (`docs/code-shape.md`). `collapsible_if` and `if_same_then_else` are
-# off: they only ask to join `if`s back into `&&` / `||`.
+# (`docs/code-shape.md`).
 # Nursery opt-in: Core-faithful loops fail CI unless site-allowed.
 [workspace.lints.clippy]
 cognitive_complexity = "warn"
 undocumented_unsafe_blocks = "deny"
-collapsible_if = "allow"
-if_same_then_else = "allow"
 
 # Workspace crates keep line tables (panic file and line). `*` matches
 # dependencies only and compiles them with no debug info. `test` inherits

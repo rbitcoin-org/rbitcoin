@@ -144,6 +144,12 @@ fn page_without_full_slot_follows_the_create_cap() {
             .unwrap(),
         "three creates over cap 1 skip the join"
     );
+    q.set_max_sh_creates(3);
+    assert!(
+        !q.page_without_full_slot(&sh(), &filter, &None, &view)
+            .unwrap(),
+        "a create count equal to the cap still joins"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -243,6 +249,8 @@ fn newest_page_scan_splits_the_pin_from_the_upper_bound() {
         .unwrap()
         .expect("below to");
     assert_eq!(scan.high, 1);
+    at_pin.to_height = Some(0);
+    assert!(q.newest_page_scan(&at_pin, &view).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -255,5 +263,100 @@ fn newest_create_window_counts_the_high_only_when_open() {
     assert_eq!(strict.bound, Some(0));
     let open = q.newest_create_window(&fks, 1, 1, false, &view).unwrap();
     assert_eq!(open.bound, Some(1));
+    let dropped = q.newest_create_window(&fks, 1, 0, true, &view).unwrap();
+    let heights: Vec<u32> = dropped.creates.iter().map(|(h, _)| *h).collect();
+    assert_eq!(heights, vec![0], "a create above high is not a candidate");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three spent outputs of one script stay one peek group, so a full page
+/// does not stop between them. Closing on a group that still accepts would
+/// drop the later spends.
+#[test]
+fn height_asc_page_keeps_a_spend_group_that_still_accepts() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-spend-page");
+    q.set_spend_index(true);
+    let (h0, ta0) = coinbase(0, Fk::NULL, None);
+    let mut prev = q
+        .connect_block(Height(0), &h0, std::slice::from_ref(&ta0))
+        .unwrap();
+    let mut parent_hash = h0.hash;
+    let mut prev_tx = ta0;
+    let mut prev_fk = q.block_tx_fks(Height(0)).unwrap()[0];
+    let mut fks = vec![prev_fk];
+    for h in 1..3u32 {
+        let (header, cb) = coinbase(h, prev, Some(parent_hash));
+        let mut cb = cb;
+        cb.outputs = vec![OutputRecord::unspent(50_0000_0000, vec![0x52])];
+        let mut spend = cb.clone();
+        spend.tx.txid[31] = 0x5e;
+        spend.outputs = vec![OutputRecord::unspent(1, vec![0x51])];
+        spend.inputs = vec![InputRecord {
+            prev_txid: prev_tx.tx.txid,
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: prev_fk,
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }];
+        prev = q
+            .connect_block(Height(h), &header, &[cb, spend.clone()])
+            .unwrap();
+        parent_hash = header.hash;
+        let block_fks = q.block_tx_fks(Height(h)).unwrap();
+        prev_fk = block_fks[1];
+        fks.push(prev_fk);
+        prev_tx = spend;
+    }
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let mut filter = HistoryFilter::open();
+    filter.limit = Some(1);
+    filter.order = HistoryOrder::HeightAsc;
+    let (out, _, _) = q
+        .join_page_waves(&sh(), &fks, ShJoinNeed::HISTORY, &view, &filter)
+        .unwrap();
+    assert_eq!(out.len(), 3, "an open spend group is one page wave");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Both caps at zero skip the create-count admit. A positive cap with the
+/// heavy gate off still refuses a list past the cap.
+#[test]
+fn unpaged_history_refuses_past_the_cap_when_heavy_is_off() {
+    let (dir, q, _, _) = chain(3);
+    q.set_max_sh_creates(0);
+    q.set_heavy_sh_creates(0);
+    assert!(q.scripthash_history(&sh()).unwrap().len() >= 3);
+    q.set_max_sh_creates(1);
+    let err = q.scripthash_history(&sh()).unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::ShCreatesCap { .. }),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `to_height` 0 is an empty newest page. A list as long as the limit, under
+/// a lower create cap, is still served: the cap applies only past the limit.
+#[test]
+fn newest_summary_empty_at_zero_and_served_when_the_list_matches_the_limit() {
+    let (dir, q, _, _) = chain(2);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let mut filter = HistoryFilter::open();
+    filter.limit = Some(2);
+    filter.order = HistoryOrder::NewestFirst;
+    filter.to_height = Some(0);
+    let empty = q
+        .scripthash_history_summary_filtered_in(&sh(), &filter, &view)
+        .unwrap();
+    assert!(empty.rows.is_empty());
+    filter.to_height = None;
+    q.set_max_sh_creates(1);
+    let rows = q
+        .scripthash_history_summary_filtered_in(&sh(), &filter, &view)
+        .unwrap();
+    assert_eq!(rows.rows.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }

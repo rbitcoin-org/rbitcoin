@@ -10,11 +10,6 @@ use bitcoin::{
     TxOut, Witness,
 };
 
-/// BIP34 height encoding in coinbase scriptSig (Core `CScript << height`).
-pub fn bip34_script(height: u32) -> ScriptBuf {
-    ScriptBuf::from_bytes(rbitcoin_consensus::bip34_height_script(height))
-}
-
 pub fn coinbase_tx(height: u32, value: Amount) -> Transaction {
     rbitcoin_consensus::regtest_coinbase(
         height,

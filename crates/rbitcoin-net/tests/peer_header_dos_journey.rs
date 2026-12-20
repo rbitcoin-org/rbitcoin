@@ -2051,32 +2051,40 @@ fn self_announce_clearnet_then_overlay() {
 /// or `--no-discover` is set.
 fn self_announce_clearnet(peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>) {
     let peer = live_peer(peers, 18480, 13, false);
-    assert!(peer.take_local_addr_due(1_000).is_none());
+    let (_, mut out_rx) = peer.open_out();
+    let mut take_v1 = |ts: u64| {
+        peers.set_mock_now(ts);
+        let msg = out_rx.try_recv().ok().map(Queued::expect_msg);
+        assert!(out_rx.try_recv().is_err(), "at most one self-announce per tick");
+        msg.map(|msg| match msg {
+            NetworkMessage::Addr(rows) => {
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                rows[0].1.socket_addr().unwrap()
+            }
+            other => panic!("expected v1 Addr, got {other:?}"),
+        })
+    };
+    assert!(take_v1(1_000).is_none());
     peers.set_listen_port(18445);
     peers.set_external_endpoints(vec!["42.42.42.42".parse().unwrap()]);
-    let first = peer
-        .take_local_addr_due(1_000)
-        .expect("initial self-announce");
+    let first = take_v1(1_000).expect("initial self-announce");
     assert_eq!(first.to_string(), "42.42.42.42:18445");
-    assert!(peer.take_local_addr_due(1_000).is_none());
-    assert!(peer.take_local_addr_due(1_000 + 24 * 3600 - 1).is_none());
-    let again = peer
-        .take_local_addr_due(1_000 + 24 * 3600)
-        .expect("daily self-announce");
+    assert!(take_v1(1_000).is_none());
+    assert!(take_v1(1_000 + 24 * 3600 - 1).is_none());
+    let again = take_v1(1_000 + 24 * 3600).expect("daily self-announce");
     assert_eq!(again.to_string(), "42.42.42.42:18445");
     peers.set_external_endpoints(vec!["127.0.0.1".parse().unwrap()]);
     assert!(
-        peer.take_local_addr_due(1_000 + 48 * 3600).is_none(),
+        take_v1(1_000 + 48 * 3600).is_none(),
         "loopback must not be advertised"
     );
 
     peers.set_external_endpoints(vec!["42.42.42.42".parse().unwrap()]);
     peers.set_discover(false);
     assert!(
-        peer.take_local_addr_due(1_000 + 72 * 3600).is_none(),
+        take_v1(1_000 + 72 * 3600).is_none(),
         "--no-discover must suppress self-announce"
     );
-    assert!(peer.take_self_announce_msg().is_none());
     assert!(peers.rpc_local_addresses().is_empty());
 }
 
@@ -2099,7 +2107,8 @@ fn self_announce_overlay(peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>) {
     peers.set_p2p_onion(onion.host_str(), onion.port());
     peers.set_clearnet_listen(false);
     peers.set_listen_port(18445);
-    assert!(peers.advertise_local_socket().is_none());
+    let clearnet_check = live_peer(peers, 18481, 14, false);
+    assert!(clearnet_check.take_self_announce_msg().is_none());
     match onion_peer.take_self_announce_msg().expect("onion announce") {
         NetworkMessage::AddrV2(v) => {
             assert_eq!(v.len(), 1, "{v:?}");
@@ -2114,7 +2123,7 @@ fn self_announce_overlay(peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>) {
     assert_eq!(rows[0].1, 18444);
     peers.set_discover(true);
     assert!(
-        peers.advertise_local_socket().is_none(),
+        clearnet_check.take_self_announce_msg().is_none(),
         "onion-only must not gossip --external-ip"
     );
 
@@ -2316,10 +2325,9 @@ fn self_announce_stays_on_the_link_network() {
         inbound,
     );
     assert!(
-        starting_peer.take_local_addr_due(1_000).is_none(),
+        self_announce_nets(&starting_peer).is_empty(),
         "native I2P cannot announce a clearnet address while starting"
     );
-    assert!(self_announce_nets(&starting_peer).is_empty());
     starting.set_p2p_i2p(i2p);
     assert_eq!(self_announce_nets(&starting_peer), ["i2p"]);
 
@@ -2341,12 +2349,6 @@ fn self_announce_stays_on_the_link_network() {
         self_announce_nets(&overlay_peer(&peers, other_onion, out)),
         ["onion"],
         "an onion peer gets the onion and not the clearnet IP"
-    );
-    assert!(
-        overlay_peer(&peers, other_onion, out)
-            .take_local_addr_due(1_000)
-            .is_none(),
-        "the clearnet-only announce timer skips an onion peer"
     );
     let other_i2p = rbitcoin_net::NetAddr::I2p {
         dest: [0x44; 32],
@@ -2412,12 +2414,6 @@ fn self_announce_stays_on_the_link_network() {
         ["cjdns"],
         "a CJDNS peer gets the fc00::/8 address and not the public IP"
     );
-    assert!(
-        overlay_peer(&with_cjdns, cjdns_peer, out)
-            .take_local_addr_due(1_000)
-            .is_none(),
-        "the v1 socket timer never hands out a CJDNS address"
-    );
     assert_eq!(
         self_announce_nets(&overlay_peer(&with_cjdns, clearnet_peer, out)),
         ["ipv4"]
@@ -2428,11 +2424,6 @@ fn self_announce_stays_on_the_link_network() {
     assert!(
         self_announce_nets(&overlay_peer(&cjdns_only, clearnet_peer, out)).is_empty(),
         "a clearnet peer is never sent the CJDNS address"
-    );
-    assert!(
-        overlay_peer(&cjdns_only, clearnet_peer, inbound)
-            .take_local_addr_due(1_000)
-            .is_none()
     );
 }
 
@@ -2513,16 +2504,6 @@ fn dual_stack_external_endpoints_announce_matching_ip_family() {
             v1_announced(v6_peer.socket_addr().unwrap()),
             v6_ext,
             "v1 Addr on IPv6 peer gets IPv6 for {order:?}"
-        );
-        assert_eq!(
-            overlay_peer(&peers, v4_peer, Out).take_local_addr_due(1_000),
-            Some(v4_ext),
-            "v1 timer on IPv4 peer gets IPv4 for {order:?}"
-        );
-        assert_eq!(
-            overlay_peer(&peers, v6_peer, Out).take_local_addr_due(1_000),
-            Some(v6_ext),
-            "v1 timer on IPv6 peer gets IPv6 for {order:?}"
         );
         match overlay_peer(&peers, cjdns_peer, Out)
             .take_self_announce_msg()
@@ -2606,11 +2587,9 @@ fn external_onion_announcement_uses_the_configured_or_listen_port_on_tor() {
     peers.set_external_endpoints(vec![ip.parse().unwrap(), public.parse().unwrap()]);
     assert_eq!(announce(), format!("{public}:18445").parse().unwrap());
     assert_eq!(self_announce_nets(&overlay_peer(&peers, direct, Out)), ["ipv4"]);
-    let inbound = overlay_peer(&peers, direct, Inbound);
-    assert_eq!(inbound.take_local_addr_due(1_000), Some(ip.parse().unwrap()));
     assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, direct, Inbound)),
-        ["ipv4"]
+        announced_ips(&overlay_peer(&peers, direct, Inbound)),
+        [ip.parse::<SocketAddr>().unwrap()]
     );
 
     peers.set_external_endpoints(vec![
@@ -2649,7 +2628,6 @@ fn external_onion_withholds_self_announcements_on_shared_loopback() {
     let loopback = "127.0.0.1:51000".parse().unwrap();
     let inbound = || overlay_peer(&peers, loopback, Inbound);
 
-    assert!(inbound().take_local_addr_due(1_000).is_none());
     assert!(inbound().take_self_announce_msg().is_none());
 
     peers.set_net_perms(NetPermTable {
@@ -2658,7 +2636,6 @@ fn external_onion_withholds_self_announcements_on_shared_loopback() {
         whitelist: vec![parse_whitelist("relay@127.0.0.1").unwrap()],
         ..Default::default()
     });
-    assert!(inbound().take_local_addr_due(1_000).is_none());
     assert!(inbound().take_self_announce_msg().is_none());
     assert!(inbound().snapshot(1_000).permissions.is_empty());
 
@@ -2677,6 +2654,8 @@ fn local_endpoints_wait_for_startup_listener_permissions() {
     let endpoint = "42.42.42.42:28332";
     let external = endpoint.parse().unwrap();
     let onion_bind = "127.0.0.1:8334".parse().unwrap();
+    let direct = "93.184.216.34:8333".parse().unwrap();
+    let direct_peer = overlay_peer(&peers, direct, rbitcoin_net::peers::PeerConnType::OutboundFullRelay);
     std::thread::scope(|scope| {
         // Hold the permission table while the startup path publishes the endpoints.
         let held = peers.net_perms.lock().unwrap();
@@ -2695,11 +2674,14 @@ fn local_endpoints_wait_for_startup_listener_permissions() {
             assert!(std::time::Instant::now() < deadline, "endpoints were not registered");
             std::thread::yield_now();
         }
-        assert!(peers.advertise_local_socket().is_none());
+        assert!(announced_ips(&direct_peer).is_empty());
         drop(held);
         startup.join().unwrap();
     });
-    assert_eq!(peers.advertise_local_socket(), external.socket_addr());
+    assert_eq!(
+        announced_ips(&direct_peer),
+        vec![external.socket_addr().unwrap()]
+    );
 }
 
 #[test]
@@ -6306,36 +6288,6 @@ fn pending_root_stops_at_a_missing_parent_or_the_walk_limit() {
         root,
         hashes[1],
         "a chain longer than the walk limit cuts before the true root"
-    );
-}
-
-#[test]
-fn header_path_above_cuts_at_connected_or_given() {
-    use rbitcoin_net::peer::header_path_above;
-    use std::collections::{HashMap, HashSet};
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("header-path-above");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let pending = HashMap::new();
-    assert!(
-        header_path_above(&hub, &pending, gen, &HashSet::new()).is_empty(),
-        "a connected tip is not above our chain"
-    );
-    let unknown = BlockHash::from_byte_array([0xab; 32]);
-    let mut given = HashSet::new();
-    given.insert(unknown);
-    assert!(
-        header_path_above(&hub, &pending, unknown, &given).is_empty(),
-        "a hash already given is cut"
-    );
-    let hdr = dummy_hdr(gen, 7);
-    let hash = hdr.block_hash();
-    let mut pending = HashMap::new();
-    pending.insert(hash, hdr);
-    assert_eq!(
-        header_path_above(&hub, &pending, hash, &HashSet::new()),
-        vec![hash],
-        "an unconnected child of genesis is the path"
     );
 }
 

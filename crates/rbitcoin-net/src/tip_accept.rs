@@ -92,7 +92,7 @@ impl Drop for InflightEnd {
 /// Block until no tip-accept job is running. No-op on the lane itself
 /// (nested generate/RPC must not deadlock). A job still sitting in the
 /// queue has not called [`begin_job`]; this wait does not see it.
-/// [`quiet_drain_for_tests`] does.
+/// `LanePermit::take` drains queued jobs privately via `quiet_drain`.
 pub fn wait_idle() {
     if on_tip_accept_thread() {
         return;
@@ -104,6 +104,15 @@ pub fn wait_idle() {
         note_wait_seen();
         g = i.cv.wait(g).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Wait until every job already queued or running on `tip-accept` finishes.
+/// No-op on the lane itself (nested callers must not deadlock).
+pub(crate) fn drain_queued() {
+    if on_tip_accept_thread() {
+        return;
+    }
+    run_on_tip_accept(|| ());
 }
 
 /// Sample a published value while the lane is idle. A job still running
@@ -126,18 +135,13 @@ pub async fn sample_idle<T>(mut sample: impl FnMut() -> T) -> T {
 }
 
 /// Drain every job that has been handed to the lane, including ones that
-/// have not called [`begin_job`]. Does not publish [`note_wait_seen`].
-#[doc(hidden)]
-pub fn quiet_drain_for_tests() {
-    // Release builds count no queued jobs, so there is nothing to wait for.
-    #[cfg(debug_assertions)]
+/// have not called [`begin_job`]. Does not publish `note_wait_seen`.
+#[cfg(debug_assertions)]
+fn quiet_drain() {
     if !on_tip_accept_thread() {
         let q = lane_queued();
         let mut g = q.mu.lock().unwrap_or_else(|e| e.into_inner());
         while q.n.load(Ordering::SeqCst) > 0 {
-            // Before the condvar wait, so a subscriber unblocks only once
-            // this thread has observed a queued job. Not `note_wait_seen`.
-            note_quiet_drain();
             g = q.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -174,7 +178,7 @@ pub fn sender() -> SyncSender<Job> {
                     slot_freed().notify_one();
                     let _ = panic::catch_unwind(AssertUnwindSafe(job));
                     // After the job returns, including fillers that never
-                    // call `begin_job`. `quiet_drain_for_tests` waits on this.
+                    // call `begin_job`. `quiet_drain` waits on this.
                     note_dequeued();
                 }
             })
@@ -505,9 +509,8 @@ impl LanePermit {
             // Clear it before this take adds its own hold.
             let _ = lane_held_after_revoke();
             hold_lane();
-            // Same drain the waiter test calls. It does not publish
-            // `note_wait_seen`.
-            quiet_drain_for_tests();
+            // Drain queued jobs without publishing `note_wait_seen`.
+            quiet_drain();
         }
         Self {
             #[cfg(debug_assertions)]
@@ -652,29 +655,6 @@ pub fn wait_seen_from(
 fn note_wait_seen() {
     let id = thread::current().id();
     let mut subs = wait_seen_subs().lock().unwrap_or_else(|e| e.into_inner());
-    subs.retain(|tx| tx.send(id).is_ok());
-}
-
-fn quiet_drain_subs() -> &'static Mutex<Vec<mpsc::Sender<thread::ThreadId>>> {
-    static S: OnceLock<Mutex<Vec<mpsc::Sender<thread::ThreadId>>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-/// One message when [`quiet_drain_for_tests`] has observed a running job.
-#[doc(hidden)]
-pub fn subscribe_quiet_drain() -> mpsc::Receiver<thread::ThreadId> {
-    let (tx, rx) = mpsc::channel();
-    quiet_drain_subs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(tx);
-    rx
-}
-
-#[cfg(debug_assertions)]
-fn note_quiet_drain() {
-    let id = thread::current().id();
-    let mut subs = quiet_drain_subs().lock().unwrap_or_else(|e| e.into_inner());
     subs.retain(|tx| tx.send(id).is_ok());
 }
 

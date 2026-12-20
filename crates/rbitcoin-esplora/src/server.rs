@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -177,6 +177,64 @@ pub fn json_reply_here(v: impl Serialize) -> Response {
     resp
 }
 
+/// A body that serializes itself and encodes to at least 4 KiB, encoded on
+/// `rbtc-scripts-*` by [`ensure_json`]: no `serde_json::Value` tree is
+/// built, and no blocking-pool thread is held across the encode.
+#[derive(Clone)]
+struct HeavyBody(Arc<std::sync::Mutex<Option<EncodeBody>>>);
+
+/// The encode of a [`HeavyBody`], run once.
+type EncodeBody = Box<dyn FnOnce() -> Vec<u8> + Send>;
+
+/// Collects an encoded body while it stays under
+/// [`rbitcoin_electrum::JSON_CPU_MIN`]; the write that would reach it fails
+/// and sets `full`.
+struct UnderCpuMin {
+    buf: Vec<u8>,
+    full: bool,
+}
+
+impl std::io::Write for UnderCpuMin {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(bytes.len()) >= rbitcoin_electrum::JSON_CPU_MIN {
+            self.full = true;
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A reply whose body `v` serializes itself. A body under 4 KiB encodes on
+/// this thread, as [`json_reply_here`] does for a light value, so it never
+/// queues on `rbtc-scripts-*`; that encode stops at 4 KiB, and a heavier
+/// body serializes on `rbtc-scripts-*` ([`HeavyBody`]).
+#[doc(hidden)]
+pub fn json_body_reply(v: impl Serialize + Send + 'static) -> Response {
+    let mut here = UnderCpuMin {
+        buf: Vec::new(),
+        full: false,
+    };
+    match serde_json::to_writer(&mut here, &v) {
+        Ok(()) => return json_bytes_reply(here.buf),
+        Err(_) if !here.full => return json_bytes_reply(b"{}".to_vec()),
+        Err(_) => {}
+    }
+    let encode: EncodeBody =
+        Box::new(move || serde_json::to_vec(&v).unwrap_or_else(|_| b"{}".to_vec()));
+    let mut resp = Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::empty())
+        .expect("json response");
+    resp.extensions_mut()
+        .insert(HeavyBody(Arc::new(std::sync::Mutex::new(Some(encode)))));
+    resp
+}
+
 /// A JSON body the handler already encoded.
 #[doc(hidden)]
 pub fn json_bytes_reply(body: Vec<u8>) -> Response {
@@ -187,6 +245,16 @@ pub fn json_bytes_reply(body: Vec<u8>) -> Response {
 #[doc(hidden)]
 pub async fn ensure_json(resp: Response) -> Response {
     let (mut parts, body) = resp.into_parts();
+    if let Some(heavy) = parts.extensions.remove::<HeavyBody>() {
+        let encode = heavy.0.lock().ok().and_then(|mut e| e.take());
+        let Some(encode) = encode else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "json body taken").into_response();
+        };
+        return match rbitcoin_consensus::script_pool::run_cpu(encode).await {
+            Some(bytes) => Response::from_parts(parts, axum::body::Body::from(bytes)),
+            None => (StatusCode::INTERNAL_SERVER_ERROR, "json encode join failed").into_response(),
+        };
+    }
     let Some(heavy) = parts.extensions.remove::<HeavyJson>() else {
         return Response::from_parts(parts, body);
     };
@@ -1785,6 +1853,7 @@ trait CappedAccept: Send + 'static {
     fn accept_one(
         &mut self,
     ) -> impl Future<Output = std::io::Result<(Self::Io, Self::Addr)>> + Send;
+    fn source_ip(addr: &Self::Addr) -> Option<IpAddr>;
 }
 
 impl CappedAccept for tokio::net::TcpListener {
@@ -1794,6 +1863,9 @@ impl CappedAccept for tokio::net::TcpListener {
         &mut self,
     ) -> impl Future<Output = std::io::Result<(Self::Io, Self::Addr)>> + Send {
         tokio::net::TcpListener::accept(self)
+    }
+    fn source_ip(addr: &Self::Addr) -> Option<IpAddr> {
+        Some(addr.ip())
     }
 }
 
@@ -1805,6 +1877,9 @@ impl CappedAccept for tokio::net::UnixListener {
         &mut self,
     ) -> impl Future<Output = std::io::Result<(Self::Io, Self::Addr)>> + Send {
         tokio::net::UnixListener::accept(self)
+    }
+    fn source_ip(_addr: &Self::Addr) -> Option<IpAddr> {
+        None
     }
 }
 
@@ -1862,10 +1937,12 @@ pub fn esplora_accept_cap(max_inflight: usize) -> usize {
 
 /// Accept loop for TCP and unix. Caps sockets, closes one that never sends
 /// headers, and leaves the accept task as soon as `shutdown` is stored.
+#[allow(clippy::too_many_arguments)]
 fn spawn_capped<L: CappedAccept>(
     mut listener: L,
     app: Router,
     max_conn: usize,
+    limits: Arc<ServeLimits>,
     header_timeout: Duration,
     write_timeout: Duration,
     min_drain_rate: u64,
@@ -1873,6 +1950,7 @@ fn spawn_capped<L: CappedAccept>(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let sem = Arc::new(Semaphore::new(max_conn.max(1)));
+        let source_shares: Arc<Mutex<HashMap<u128, usize>>> = Arc::new(Mutex::new(HashMap::new()));
         struct StopConns(Vec<JoinHandle<()>>);
         impl Drop for StopConns {
             fn drop(&mut self) {
@@ -1903,11 +1981,37 @@ fn spawn_capped<L: CappedAccept>(
                                 continue;
                             }
                             let Ok(permit) = sem.clone().try_acquire_owned() else {
-                                rbitcoin_log::warn!(
-                                    "esplora: reject {peer:?} (at max connections={max_conn})"
+                                rbitcoin_log::warn_repeated(
+                                    rbitcoin_log::RepeatedInfo::EsploraAtMaxConnections,
+                                    format_args!(
+                                        "esplora: reject {peer:?} (at max connections={max_conn})"
+                                    ),
                                 );
                                 drop(io);
                                 continue;
+                            };
+                            let source_share = match L::source_ip(&peer) {
+                                Some(ip) if limits.source_capped(ip) => {
+                                    let per_source = limits.max_connections_per_source;
+                                    match rbitcoin_net::SourceShare::take(
+                                        &source_shares,
+                                        ip,
+                                        per_source,
+                                    ) {
+                                        Some(share) => Some(share),
+                                        None => {
+                                            rbitcoin_log::warn_repeated(
+                                                rbitcoin_log::RepeatedInfo::EsploraAtMaxConnections,
+                                                format_args!(
+                                                    "esplora: reject {peer:?} (source at {per_source} connections)"
+                                                ),
+                                            );
+                                            drop(io);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => None,
                             };
                             let conn = serve_http_connection(
                                 io,
@@ -1918,6 +2022,7 @@ fn spawn_capped<L: CappedAccept>(
                             );
                             conns.0.push(tokio::spawn(async move {
                                 let _permit = permit;
+                                let _source_share = source_share;
                                 conn.await;
                             }));
                         }
@@ -1958,6 +2063,7 @@ pub async fn run_esplora(
     let max_conn = config.limits.max_connections.max(1);
     let max_body = config.limits.max_request_bytes.max(1);
     let idle = config.limits.idle_timeout;
+    let limits = Arc::new(config.limits.clone());
     // Floor for request timeout: at least 1s so unit tests with short idle still work.
     let timeout = idle.max(Duration::from_secs(1));
 
@@ -2174,6 +2280,7 @@ pub async fn run_esplora(
                 listener,
                 app,
                 esplora_accept_cap(max_conn),
+                Arc::clone(&limits),
                 idle,
                 timeout,
                 config.min_drain_rate,
@@ -2200,6 +2307,7 @@ pub async fn run_esplora(
                 listener,
                 app,
                 esplora_accept_cap(max_conn),
+                Arc::clone(&limits),
                 idle,
                 timeout,
                 config.min_drain_rate,
@@ -2395,7 +2503,9 @@ pub fn store_err(e: rbitcoin_query::QueryError) -> Response {
         StoreError::Pruned { .. } => (StatusCode::NOT_FOUND, "pruned").into_response(),
         StoreError::Stale(m) => (StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
         StoreError::Rejected(m) => (StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
-        e @ StoreError::ShCreatesCap { .. } => {
+        e @ (StoreError::ShCreatesCap { .. }
+        | StoreError::ShOutputsCap { .. }
+        | StoreError::ShTxOutputsCap { .. }) => {
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
         }
         other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()).into_response(),

@@ -47,12 +47,12 @@ use rbitcoin_log::info;
 use rbitcoin_log::warn;
 use rbitcoin_net::{BlockingRegion, MempoolHub};
 use rbitcoin_primitives::Network;
-use rbitcoin_query::{ApiSurface, Query, StorePermit};
+use rbitcoin_query::{ApiSurface, StorePermit};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Semaphore;
@@ -207,8 +207,6 @@ pub struct RpcHandle {
     pub token_path: PathBuf,
     pub auth: RpcAuth,
     pub stop: Arc<crate::methods::StopFlag>,
-    pub connections: Arc<AtomicU64>,
-    pub initial_block_download: Arc<AtomicBool>,
     /// Shared with [`RpcContext::active`] so tip-follow can drain in-flight
     /// handlers before tearing down the RPC server (`feature_shutdown.py`).
     pub active: Arc<std::sync::Mutex<crate::methods::RpcActive>>,
@@ -310,12 +308,11 @@ pub fn work_queue_permits(configured: Option<usize>) -> usize {
 /// Start JSON-RPC on TCP and/or a unix socket (plain HTTP; TLS via reverse proxy).
 pub async fn run_rpc(
     config: RpcConfig,
-    query: Arc<Query>,
-    mempool: Option<Arc<MempoolHub>>,
+    mempool: Arc<MempoolHub>,
     regtest: Option<Arc<dyn RpcRegtest>>,
-    peers: Option<Arc<rbitcoin_net::PeerHub>>,
-    chain: Option<Arc<rbitcoin_net::ChainHub>>,
-    addrman: Option<Arc<std::sync::Mutex<rbitcoin_net::AddrMan>>>,
+    peers: Arc<rbitcoin_net::PeerHub>,
+    chain: Arc<rbitcoin_net::ChainHub>,
+    addrman: Arc<std::sync::Mutex<rbitcoin_net::AddrMan>>,
 ) -> Result<RpcHandle, String> {
     if config.listen.is_none() && config.socket_path.is_none() {
         return Err("rpc: need --rpc (socket) or --rpc-listen (TCP)".into());
@@ -334,17 +331,13 @@ pub async fn run_rpc(
         .transpose()?;
 
     let stop = crate::methods::StopFlag::new(false);
-    let connections = Arc::new(AtomicU64::new(0));
-    let ibd = Arc::new(AtomicBool::new(false));
     let active = Arc::new(std::sync::Mutex::new(crate::methods::RpcActive::default()));
     let ctx = Arc::new(RpcContext {
-        query,
+        query: Arc::clone(&chain.query),
         mempool,
         network: config.network,
         start: Instant::now(),
         stop: Arc::clone(&stop),
-        connections: Arc::clone(&connections),
-        initial_block_download: Arc::clone(&ibd),
         subversion: config.subversion.clone().unwrap_or_else(|| {
             rbitcoin_primitives::rbitcoin_subversion(env!("CARGO_PKG_VERSION"), &[] as &[&str])
                 .unwrap_or_else(|_| format!("/rbitcoin:{}/", env!("CARGO_PKG_VERSION")))
@@ -438,8 +431,6 @@ pub async fn run_rpc(
                     token_path,
                     auth,
                     stop,
-                    connections,
-                    initial_block_download: ibd,
                     active,
                     shutdown,
                     shutdown_tx,
@@ -500,8 +491,6 @@ pub async fn run_rpc(
         token_path,
         auth,
         stop,
-        connections,
-        initial_block_download: ibd,
         active,
         shutdown,
         shutdown_tx,
@@ -686,10 +675,9 @@ impl HttpWaitPrep {
     }
 }
 
-/// `template_prev` on `rbtc-off-pool`, with no store permit. `None` when this
-/// context has no mempool (the same answer as the lock).
+/// `template_prev` on `rbtc-off-pool`, with no store permit.
 async fn sample_template_prev(ctx: &Arc<crate::methods::RpcContext>) -> Option<[u8; 32]> {
-    let mp = ctx.mempool.as_ref().map(Arc::clone)?;
+    let mp = Arc::clone(&ctx.mempool);
     rbitcoin_net::off_pool(move || mp.template_prev()).await
 }
 
@@ -1269,11 +1257,7 @@ impl Drop for ScanCancel {
 }
 
 fn waits_for_received_tip(ctx: &RpcContext, method: &str) -> bool {
-    matches!(method, "getblockcount" | "getbestblockhash")
-        && ctx
-            .chain
-            .as_ref()
-            .is_some_and(|chain| chain.rpc_wait_received_blocks())
+    matches!(method, "getblockcount" | "getbestblockhash") && ctx.chain.rpc_wait_received_blocks()
 }
 
 fn http_body_awaits_tip(ctx: &RpcContext, parsed: &serde_json::Value) -> bool {
@@ -1403,7 +1387,7 @@ async fn park_received_tip(
         return Ok(HttpWaitPrep::Reply(error_reply(&env, err)));
     }
     let ctx = &state.ctx;
-    let chain = ctx.chain.as_ref().expect("received mode requires a chain");
+    let chain = &ctx.chain;
     let failed = |err| HttpWaitPrep::Reply(error_reply(&env, received_tip_error(err)));
     // One budget per batch item. A busy lane or admission queue after the
     // coordinator replies must not keep the listener connection indefinitely.
@@ -1614,10 +1598,9 @@ async fn exec_blocking_method(
                 _ => None,
             };
             let (store, prev) = if method == "getblocktemplate" {
-                let sample = rbitcoin_net::sample_template_prev_for_build(
-                    ctx.mempool.as_ref().map(Arc::clone),
-                )
-                .await;
+                let sample =
+                    rbitcoin_net::sample_template_prev_for_build(Some(Arc::clone(&ctx.mempool)))
+                        .await;
                 (sample.permit, sample.armed)
             } else if !crate::methods::rpc_call_reads_store(method) {
                 (None, None)
@@ -1680,13 +1663,23 @@ fn parse_envelope(req: &serde_json::Value) -> Result<Envelope, OneOut> {
     })
 }
 
+/// Core `JSONRPCRequest::parse`: an absent or null method is missing, any
+/// other non-string method is the wrong type.
+fn parse_method(req: &serde_json::Value) -> Result<&str, &'static str> {
+    match req.get("method") {
+        None | Some(serde_json::Value::Null) => Err("Missing method"),
+        Some(serde_json::Value::String(m)) => Ok(m),
+        Some(_) => Err("Method must be a string"),
+    }
+}
+
 fn parse_params(req: &serde_json::Value) -> Result<crate::methods::RpcParams, serde_json::Value> {
     match req.get("params") {
         None | Some(serde_json::Value::Null) => Ok(crate::methods::RpcParams::empty()),
         Some(v) => crate::methods::RpcParams::from_json(v).ok_or_else(|| {
             serde_json::json!({
-                "code": -32602,
-                "message": "params must be array or object",
+                "code": -32600,
+                "message": "Params must be an array or object",
             })
         }),
     }
@@ -1853,12 +1846,12 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
         Ok(env) => env,
         Err(out) => return out,
     };
-    let method = match req.get("method").and_then(|m| m.as_str()) {
-        Some(m) => m,
-        None => {
+    let method = match parse_method(req) {
+        Ok(m) => m,
+        Err(message) => {
             return invalid_request_reply(
                 &env,
-                serde_json::json!({ "code": -32600, "message": "Missing method" }),
+                serde_json::json!({ "code": -32600, "message": message }),
             );
         }
     };

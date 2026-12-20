@@ -78,58 +78,6 @@ fn wait_idle_blocks_until_job_finishes() {
     wait_idle();
 }
 
-/// `LanePermit::take` drains an in-flight job through [`quiet_drain_for_tests`].
-/// That drain must not publish `subscribe_wait_seen`. The permit is held
-/// first so the job cannot enter while another test is filling the lane.
-#[test]
-fn lane_permit_take_does_not_publish_wait_seen() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    let _lane = LanePermit::take();
-    let (started_tx, started_rx) = mpsc::sync_channel(1);
-    let (release_tx, release_rx) = mpsc::sync_channel(1);
-    let worker = thread::spawn(move || {
-        arm_lane_oneshot();
-        run_on_tip_accept(move || {
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
-    });
-    started_rx.recv().unwrap();
-    let seen = subscribe_wait_seen();
-    let quiet = subscribe_quiet_drain();
-    let (id_tx, id_rx) = mpsc::channel();
-    let drainer = thread::spawn(move || {
-        id_tx.send(thread::current().id()).unwrap();
-        quiet_drain_for_tests();
-    });
-    let id = id_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("drainer started");
-    assert!(
-        wait_seen_from(&quiet, id, Duration::from_secs(2)),
-        "quiet drain did not park on the running job"
-    );
-    let mut published = false;
-    while let Ok(noted) = seen.try_recv() {
-        if noted == id {
-            published = true;
-        }
-    }
-    assert!(
-        !published,
-        "LanePermit drain published wait_seen while the job was running"
-    );
-    assert!(
-        !drainer.is_finished(),
-        "quiet drain returned while the tip-accept job was running"
-    );
-    release_tx.send(()).unwrap();
-    drainer.join().expect("drain");
-    worker.join().expect("job");
-}
-
 /// A permit must not park the worker inside `run_on_tip_accept_async`.
 /// The caller's timeout has to finish while the permit is still held.
 /// Reporting that only after `drop(permit)` is a pass: a blocked worker

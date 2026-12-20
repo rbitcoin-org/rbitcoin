@@ -72,14 +72,6 @@ fn slot(id: usize) -> (PeerSlot, mpsc::UnboundedReceiver<PeerCmd>) {
     )
 }
 
-struct ResetClock;
-
-impl Drop for ResetClock {
-    fn drop(&mut self) {
-        set_walk_unix_for_test(None);
-    }
-}
-
 fn bare(label: &str) -> (rbitcoin_query::testutil::TempDir, ChainHub, Header) {
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
     hub.ensure_genesis().unwrap();
@@ -159,15 +151,14 @@ fn fork_from(prev: BlockHash, n: u32) -> Vec<Header> {
 
 #[test]
 fn a_clock_two_hours_behind_the_median_still_starts_the_walk() {
-    let _clock = ResetClock;
     let (_dir, hub, gen) = bare("clock-two-hours");
     let genesis_time = u64::from(gen.time);
     let mut behind = fresh(&hub);
-    set_walk_unix_for_test(Some(genesis_time - 7_201));
+    hub.clock.set_mock((genesis_time - 7_201) as i64);
     ensure_origin(&mut behind, &hub);
     assert!(behind.header_walk.clock_refused);
     assert!(behind.header_walk.max_headers.is_none());
-    set_walk_unix_for_test(Some(genesis_time - 7_200));
+    hub.clock.set_mock((genesis_time - 7_200) as i64);
     ensure_origin(&mut behind, &hub);
     assert!(!behind.header_walk.clock_refused);
     assert!(behind.header_walk.max_headers.is_some());
@@ -176,17 +167,16 @@ fn a_clock_two_hours_behind_the_median_still_starts_the_walk() {
 
 #[test]
 fn eleven_header_times_use_the_middle_time_as_the_walk_median() {
-    let _clock = ResetClock;
     let (_dir, hub, _gen) = bare("clock-eleven");
     let mut st = fresh(&hub);
-    set_walk_unix_for_test(Some(0));
+    hub.clock.set_mock(1);
     ensure_origin(&mut st, &hub);
     assert!(st.header_walk.clock_refused);
     let mut times = vec![0u32];
     times.extend([10_000; 5]);
     times.extend([50_000; 5]);
     st.header_walk.tip.times = times;
-    set_walk_unix_for_test(Some(10_000 - 7_200));
+    hub.clock.set_mock((10_000 - 7_200) as i64);
     ensure_origin(&mut st, &hub);
     assert!(
         !st.header_walk.clock_refused,

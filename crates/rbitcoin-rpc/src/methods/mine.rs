@@ -30,18 +30,13 @@ pub fn allow_local_miner(ctx: &RpcContext) -> bool {
     if ctx.network == Network::Regtest {
         return true;
     }
-    let mut op_true_signet = false;
-    if ctx.network == Network::Signet {
-        if ctx.chain.as_ref().is_some_and(|c| {
-            c.params
-                .signet_challenge
-                .as_ref()
-                .is_some_and(|s| s.as_bytes() == [rbitcoin_primitives::OP_TRUE])
-        }) {
-            op_true_signet = true;
-        }
-    }
-    op_true_signet
+    ctx.network == Network::Signet
+        && ctx
+            .chain
+            .params
+            .signet_challenge
+            .as_ref()
+            .is_some_and(|s| s.as_bytes() == [rbitcoin_primitives::OP_TRUE])
 }
 
 pub fn require_regtest_miner<'a>(
@@ -182,16 +177,16 @@ pub fn hashes_json(hashes: &[BlockHash]) -> Value {
     json!(hashes.iter().map(|h| h.to_string()).collect::<Vec<_>>())
 }
 
+fn mempool_block_txs_for(
+    chain: &rbitcoin_net::ChainHub,
+    mempool: &rbitcoin_net::MempoolHub,
+) -> Vec<(Arc<Transaction>, Selected)> {
+    let min = chain.block_min_tx_fee_sat_kvb();
+    mempool.select_block_template(mempool.template_budget(min))
+}
+
 pub fn mempool_block_txs(ctx: &RpcContext) -> Vec<(Arc<Transaction>, Selected)> {
-    let min = ctx
-        .chain
-        .as_ref()
-        .map(|c| c.block_min_tx_fee_sat_kvb())
-        .unwrap_or(1);
-    ctx.mempool
-        .as_ref()
-        .map(|mp| mp.select_block_template(mp.template_budget(min)))
-        .unwrap_or_default()
+    mempool_block_txs_for(&ctx.chain, &ctx.mempool)
 }
 
 pub async fn generate_with_mempool_async(
@@ -199,9 +194,7 @@ pub async fn generate_with_mempool_async(
     nblocks: u32,
     script: ScriptBuf,
 ) -> Result<Value, Value> {
-    let Some(chain) = ctx.chain.clone() else {
-        return Err(rpc_error(ERR_MISC, "generate requires a live chain hub"));
-    };
+    let chain = Arc::clone(&ctx.chain);
     if nblocks == 0 {
         return Ok(hashes_json(&[]));
     }
@@ -259,11 +252,8 @@ pub async fn generateblock_async(ctx: &RpcContext, params: &RpcParams) -> Result
     let script = parse_generateblock_output(ctx, &output)?;
     let submit = params.opt_bool(2, "submit")?.unwrap_or(true);
     let tx_params = params.get(1, "transactions").cloned();
-    let mempool = ctx.mempool.clone();
-    let chain = ctx
-        .chain
-        .clone()
-        .ok_or_else(|| rpc_error(ERR_MISC, "generateblock requires a live chain hub"))?;
+    let mempool = Arc::clone(&ctx.mempool);
+    let chain = Arc::clone(&ctx.chain);
     let extra = rbitcoin_net::off_pool(move || -> Result<Vec<Transaction>, Value> {
         let Some(v) = tx_params else {
             return Err(rpc_error(ERR_INVALID_PARAMS, "transactions required"));
@@ -280,11 +270,9 @@ pub async fn generateblock_async(ctx: &RpcContext, params: &RpcParams) -> Result
             if s.len() == 64 {
                 if let Ok(tid) = parse_hash32_display(s) {
                     let txid = Txid::from_byte_array(tid);
-                    if let Some(mp) = mempool.as_ref() {
-                        if let Some(tx) = mp.get_tx(&txid) {
-                            extra.push(tx);
-                            continue;
-                        }
+                    if let Some(tx) = mempool.get_tx(&txid) {
+                        extra.push(tx);
+                        continue;
                     }
                     return Err(rpc_error(
                         ERR_INVALID_ADDRESS_OR_KEY,
@@ -348,7 +336,7 @@ fn generate_count(params: &RpcParams, name: &str) -> Result<u32, Value> {
 /// transaction. Core's `CheckTxInputs` clause is the functional proxy's,
 /// not this message.
 #[doc(hidden)]
-pub fn generateblock_missing_input_error(e: &str, extra: &[Transaction]) -> Value {
+fn generateblock_missing_input_error(e: &str, extra: &[Transaction]) -> Value {
     let s = e.strip_prefix("consensus: ").unwrap_or(e);
     if extra.len() == 1 && s.contains("bad-txns-inputs-missingorspent") {
         let txid = extra[0].compute_txid();
@@ -546,9 +534,7 @@ pub fn mockscheduler(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
     require_regtest(ctx, "mockscheduler")?;
     let delta = params.req_u64(0, "delta_seconds")?;
     if delta > 0 {
-        if let Some(mp) = ctx.mempool.as_ref() {
-            mp.rebroadcast_unbroadcast();
-        }
+        ctx.mempool.rebroadcast_unbroadcast();
     }
     Ok(Value::Null)
 }
@@ -562,12 +548,8 @@ pub fn setmocktime(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value>
     miner
         .set_mock_time(ts)
         .map_err(|e| rpc_error(ERR_MISC, e))?;
-    if let Some(peers) = ctx.peers.as_ref() {
-        peers.set_mock_now(ts as u64);
-    }
-    if let Some(mp) = ctx.mempool.as_ref() {
-        mp.note_mock_now(ts as u64);
-    }
+    ctx.peers.set_mock_now(ts as u64);
+    ctx.mempool.note_mock_now(ts as u64);
     Ok(Value::Null)
 }
 
@@ -639,7 +621,7 @@ pub enum GbtRequest<'a> {
 }
 
 pub fn gbt_request<'a>(ctx: &RpcContext, params: &'a RpcParams) -> Result<GbtRequest<'a>, Value> {
-    refuse_unmaintained_template(ctx)?;
+    refuse_unmaintained_template(ctx.blocksonly, &ctx.mempool)?;
     params.reject_unknown(&["template_request"])?;
     let req = params.get(0, "template_request").and_then(Value::as_object);
     let invalid_mode = || rpc_error(ERR_INVALID_PARAMETER, "Invalid mode");
@@ -740,12 +722,8 @@ impl LongpollWant {
     }
 
     pub fn current(ctx: &RpcContext) -> Self {
-        let updates = ctx
-            .mempool
-            .as_ref()
-            .map(|m| m.template_updates() as u32)
-            .unwrap_or(0);
-        let tip = match gbt_tip(ctx) {
+        let updates = ctx.mempool.template_updates() as u32;
+        let tip = match gbt_tip_for(&ctx.query, &ctx.mempool) {
             Ok(GbtTip::Ready(_, hex, _)) => Some(hex),
             _ => None,
         };
@@ -817,17 +795,18 @@ fn anchor_of(height: u32, hash: [u8; 32], bits: u32) -> GbtTip {
     GbtTip::Ready(height, hash_hex_display(&hash), bits)
 }
 
-fn gbt_tip(ctx: &RpcContext) -> Result<GbtTip, Value> {
-    if let Some(hash) = ctx.mempool.as_ref().and_then(|m| m.template_prev()) {
-        let Some(height) = ctx
-            .query
+fn gbt_tip_for(
+    query: &rbitcoin_query::Query,
+    mempool: &rbitcoin_net::MempoolHub,
+) -> Result<GbtTip, Value> {
+    if let Some(hash) = mempool.template_prev() {
+        let Some(height) = query
             .height_of_hash(&hash)
             .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
         else {
             return Ok(GbtTip::Stale);
         };
-        let Some((_, rec)) = ctx
-            .query
+        let Some((_, rec)) = query
             .header_at_height(height)
             .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
         else {
@@ -838,11 +817,10 @@ fn gbt_tip(ctx: &RpcContext) -> Result<GbtTip, Value> {
         }
         return Ok(anchor_of(height.0, rec.hash, rec.bits));
     }
-    let Some(h) = ctx.query.tip_height() else {
+    let Some(h) = query.tip_height() else {
         return Err(rpc_error(ERR_MISC, "no tip"));
     };
-    let (_, rec) = ctx
-        .query
+    let (_, rec) = query
         .header_at_height(h)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
         .ok_or_else(|| rpc_error(ERR_MISC, "tip header missing"))?;
@@ -859,27 +837,19 @@ struct NextBlock {
     too_new: bool,
 }
 
-fn next_block(
-    ctx: &RpcContext,
+fn next_block_for(
+    query: &rbitcoin_query::Query,
+    chain: &rbitcoin_net::ChainHub,
     params: &rbitcoin_consensus::ChainParams,
     tip_h: u32,
     tip_bits: u32,
 ) -> Result<NextBlock, Value> {
-    let now = ctx
-        .chain
-        .as_ref()
-        .map(|c| c.clock.now_secs())
-        .unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        });
-    let mintime = rbitcoin_query::next_block_mintime(ctx.query.as_ref(), params, Height(tip_h))
+    let now = chain.clock.now_secs();
+    let mintime = rbitcoin_query::next_block_mintime(query, params, Height(tip_h))
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
     let curtime = mintime.max(now as u32);
     let next_h = Height(tip_h.saturating_add(1));
-    let bits = rbitcoin_query::expected_next_bits(ctx.query.as_ref(), params, next_h, curtime)
+    let bits = rbitcoin_query::expected_next_bits(query, params, next_h, curtime)
         .map(|c| c.to_consensus())
         .unwrap_or(tip_bits);
     Ok(NextBlock {
@@ -888,6 +858,15 @@ fn next_block(
         bits,
         too_new: rbitcoin_consensus::time_too_new(curtime, now),
     })
+}
+
+fn next_block(
+    ctx: &RpcContext,
+    params: &rbitcoin_consensus::ChainParams,
+    tip_h: u32,
+    tip_bits: u32,
+) -> Result<NextBlock, Value> {
+    next_block_for(&ctx.query, &ctx.chain, params, tip_h, tip_bits)
 }
 
 #[cfg(debug_assertions)]
@@ -992,22 +971,23 @@ struct GbtSketch {
 }
 
 /// Header and version-bit reads. The caller still holds the store permit.
-fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
-    refuse_unmaintained_template(ctx)?;
-    let GbtTip::Ready(tip_h, prev_hex, tip_bits) = gbt_tip(ctx)? else {
+fn gbt_sketch(
+    query: &rbitcoin_query::Query,
+    chain: &rbitcoin_net::ChainHub,
+    mempool: &rbitcoin_net::MempoolHub,
+    blocksonly: bool,
+    warnings: Vec<String>,
+) -> Result<GbtSketch, Value> {
+    refuse_unmaintained_template(blocksonly, mempool)?;
+    let GbtTip::Ready(tip_h, prev_hex, tip_bits) = gbt_tip_for(query, mempool)? else {
         return Err(rpc_error(ERR_MISC, "template tip is not on the best chain"));
     };
-    let updates = ctx
-        .mempool
-        .as_ref()
-        .map(|m| m.template_updates() as u32)
-        .unwrap_or(0);
+    let updates = mempool.template_updates() as u32;
     let next_h = tip_h.saturating_add(1);
-    let params = super::ctx_params(ctx);
+    let params = chain.params.clone();
     let pre_segwit = next_h < params.segwit_height();
     let legacy_scale = if pre_segwit { 4 } else { 1 };
-    let deployments = ctx
-        .query
+    let deployments = query
         .deployment_states(&params, Height(tip_h), &parse_hash32_display(&prev_hex)?)
         .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
     let NextBlock {
@@ -1015,7 +995,7 @@ fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
         curtime,
         bits,
         too_new,
-    } = next_block(ctx, &params, tip_h, tip_bits)?;
+    } = next_block_for(query, chain, &params, tip_h, tip_bits)?;
     // Core bitcoin/bitcoin#36192: `CreateNewBlock`'s `TestBlockValidity`
     // refuses a template the node itself would reject.
     if too_new {
@@ -1032,20 +1012,55 @@ fn gbt_sketch(ctx: &RpcContext) -> Result<GbtSketch, Value> {
         mintime,
         curtime,
         bits,
-        warnings: rpc_warnings(ctx),
+        warnings,
     })
 }
 
-pub fn gbt_template(ctx: &RpcContext) -> Result<Value, Value> {
-    let sketch = gbt_sketch(ctx)?;
+fn gbt_template_inner(
+    query: &rbitcoin_query::Query,
+    chain: &rbitcoin_net::ChainHub,
+    mempool: &rbitcoin_net::MempoolHub,
+    blocksonly: bool,
+    warnings: Vec<String>,
+) -> Result<Value, Value> {
+    let sketch = gbt_sketch(query, chain, mempool, blocksonly, warnings)?;
     // Selection and the transaction JSON do not read the store.
     rbitcoin_net::release_store_permit();
     #[cfg(debug_assertions)]
     wait_gbt_render_gate();
-    gbt_render(ctx, sketch)
+    gbt_render(chain, mempool, sketch)
 }
 
-fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
+pub fn gbt_template(ctx: &RpcContext) -> Result<Value, Value> {
+    gbt_template_inner(
+        &ctx.query,
+        &ctx.chain,
+        &ctx.mempool,
+        ctx.blocksonly,
+        rpc_warnings(ctx),
+    )
+}
+
+/// Build a block template directly from the node's chain and mempool hubs
+/// (Esplora internal block-template route without constructing an `RpcContext`).
+pub fn gbt_template_from_hub(
+    chain: &rbitcoin_net::ChainHub,
+    mempool: &rbitcoin_net::MempoolHub,
+    network: Network,
+    blocksonly: bool,
+) -> Result<Value, Value> {
+    let warnings =
+        rbitcoin_net::versionbit_warning_strings(chain.query.as_ref(), network, &chain.params);
+    gbt_template_inner(&chain.query, chain, mempool, blocksonly, warnings)
+}
+
+/// A per-template position index trades one hash table entry per selected
+/// transaction for a single lookup per input when rendering `depends`.
+fn gbt_render(
+    chain: &rbitcoin_net::ChainHub,
+    mempool: &rbitcoin_net::MempoolHub,
+    sketch: GbtSketch,
+) -> Result<Value, Value> {
     let GbtSketch {
         prev_hex,
         updates,
@@ -1059,16 +1074,19 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
         bits,
         warnings,
     } = sketch;
-    let selected = mempool_block_txs(ctx);
+    let selected = mempool_block_txs_for(chain, mempool);
     let mut fees = 0u64;
     let mut tx_json = Vec::with_capacity(selected.len());
-    let ids: Vec<Txid> = selected.iter().map(|(_, s)| s.txid).collect();
+    let mut positions = std::collections::HashMap::with_capacity(selected.len());
+    for (i, (_, sel)) in selected.iter().enumerate() {
+        positions.entry(sel.txid).or_insert(i as u64 + 1);
+    }
     for (tx, sel) in &selected {
         fees = fees.saturating_add(sel.fee_sat);
         let mut depends = Vec::new();
         for inp in &tx.input {
-            if let Some(pos) = ids.iter().position(|t| *t == inp.previous_output.txid) {
-                depends.push(pos as u64 + 1);
+            if let Some(&pos) = positions.get(&inp.previous_output.txid) {
+                depends.push(pos);
             }
         }
         tx_json.push(json!({
@@ -1084,10 +1102,8 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
     let subsidy = rbitcoin_consensus::block_subsidy(next_h, &params) as u64;
     let longpollid = format!("{prev_hex}{updates}");
     let target = bitcoin::Target::from_compact(bitcoin::CompactTarget::from_consensus(bits));
-    if let Some(c) = ctx.chain.as_ref() {
-        let weight = selected.iter().map(|(tx, _)| tx.weight().to_wu()).sum();
-        c.note_block_assembled(weight, selected.len());
-    }
+    let weight = selected.iter().map(|(tx, _)| tx.weight().to_wu()).sum();
+    chain.note_block_assembled(weight, selected.len());
     let wtxids = selected
         .iter()
         .map(|(tx, _)| tx.compute_wtxid().to_byte_array());
@@ -1103,11 +1119,7 @@ fn gbt_render(ctx: &RpcContext, sketch: GbtSketch) -> Result<Value, Value> {
         rules.push("!consensuscleanup");
     }
     let mut vbavailable = serde_json::Map::new();
-    let mut version = ctx
-        .chain
-        .as_ref()
-        .map(|c| c.gbt_block_version(&deployments))
-        .unwrap_or_else(|| rbitcoin_query::compute_block_version(&deployments));
+    let mut version = chain.gbt_block_version(&deployments);
     for d in &deployments {
         match d.state {
             ThresholdState::Started => {
@@ -1187,38 +1199,20 @@ fn proposal_duplicate(ctx: &RpcContext, hash: &BlockHash) -> Result<Option<&'sta
     if connected {
         return Ok(Some("duplicate"));
     }
-    let Some(chain) = ctx.chain.as_ref() else {
-        return Ok(None);
-    };
-    if chain.is_block_invalid(hash) {
+    if ctx.chain.is_block_invalid(hash) {
         return Ok(Some("duplicate-invalid"));
     }
     if ctx.query.was_disconnected(&bytes) {
         return Ok(Some("duplicate"));
     }
-    let known = chain.stored_header_height(hash).is_some() || chain.held_body(hash).is_some();
+    let known =
+        ctx.chain.stored_header_height(hash).is_some() || ctx.chain.held_body(hash).is_some();
     Ok(known.then_some("duplicate-inconclusive"))
 }
 
 /// Core `TestBlockValidity` for GBT proposal: no PoW, no UTXO write.
 pub fn gbt_check_proposal(ctx: &RpcContext, block: &Block) -> Result<(), String> {
-    let priced = match ctx.chain.as_ref() {
-        Some(chain) => chain.check_block_proposal(block),
-        None => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as u32)
-                .unwrap_or(0);
-            rbitcoin_net::check_block_proposal_with(
-                ctx.query.as_ref(),
-                &rbitcoin_consensus::ChainParams::for_network(ctx.network),
-                rbitcoin_consensus::Milestone::NONE,
-                now,
-                block,
-            )
-        }
-    };
-    priced.map(|_fees| ())
+    ctx.chain.check_block_proposal(block).map(|_fees| ())
 }
 
 /// Where a [`during_next_mininginfo`] hook runs in each sample.
@@ -1315,11 +1309,7 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
         // idle lane means nothing is reorging, and the next sample can start.
         wait_chain_tip(ctx);
     };
-    let pooledtx = ctx
-        .mempool
-        .as_ref()
-        .map(|m| m.list_live_meta().len())
-        .unwrap_or(0);
+    let pooledtx = ctx.mempool.live_count();
     let work = |bits: u32| {
         let target = bitcoin::Target::from_compact(bitcoin::CompactTarget::from_consensus(bits));
         (
@@ -1333,18 +1323,14 @@ pub fn getmininginfo(ctx: &RpcContext) -> Result<Value, Value> {
     let mut m = serde_json::Map::new();
     m.insert("blocks".into(), json!(tip.0));
     m.insert("bestblockhash".into(), json!(hash_hex_display(&rec.hash)));
-    if let Some((weight, txs)) = ctx.chain.as_ref().and_then(|c| c.last_block_assembled()) {
+    if let Some((weight, txs)) = ctx.chain.last_block_assembled() {
         m.insert("currentblockweight".into(), json!(weight));
         m.insert("currentblocktx".into(), json!(txs));
     }
     m.insert("difficulty".into(), difficulty);
     m.insert("networkhashps".into(), core_f64_json(hashps));
     m.insert("pooledtx".into(), json!(pooledtx));
-    let min_sat = ctx
-        .chain
-        .as_ref()
-        .map(|c| c.block_min_tx_fee_sat_kvb())
-        .unwrap_or(1);
+    let min_sat = ctx.chain.block_min_tx_fee_sat_kvb();
     m.insert("blockmintxfee".into(), sat_btc_json(min_sat as i64));
     m.insert("chain".into(), json!(chain_name(ctx.network)));
     if let Some(challenge) = super::chain::signet_challenge_hex(ctx) {
@@ -1386,21 +1372,7 @@ pub fn work_to_f64(w: bitcoin::Work) -> f64 {
 
 #[doc(hidden)]
 pub fn work_through(ctx: &RpcContext, height: u32) -> bitcoin::Work {
-    if let Some(hub) = ctx.chain.as_ref() {
-        if let Ok(w) = hub.work_through_height(height) {
-            return w;
-        }
-    }
-    let mut works = Vec::new();
-    for h in 0..=height {
-        if let Ok(hdr) = ctx
-            .query
-            .wire_header_at_height(rbitcoin_primitives::Height(h))
-        {
-            works.push(hdr.work());
-        }
-    }
-    rbitcoin_net::sum_work(works.into_iter()).unwrap_or(bitcoin::Work::from_be_bytes([0xff; 32]))
+    super::chain::work_through_height(ctx, Height(height))
 }
 
 pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f64, Value> {
@@ -1408,9 +1380,7 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
     if tip == 0 {
         return Ok(0.0);
     }
-    let end = if height < 0 {
-        tip
-    } else if (height as u32) > tip {
+    let end = if height < 0 || (height as u32) > tip {
         tip
     } else {
         height as u32
@@ -1418,14 +1388,7 @@ pub fn network_hash_ps(ctx: &RpcContext, nblocks: i64, height: i64) -> Result<f6
     if end == 0 {
         return Ok(0.0);
     }
-    let interval = ctx
-        .chain
-        .as_ref()
-        .map(|c| c.params.difficulty_adjustment_interval())
-        .unwrap_or_else(|| {
-            rbitcoin_consensus::ChainParams::for_network(ctx.network)
-                .difficulty_adjustment_interval()
-        });
+    let interval = ctx.chain.params.difficulty_adjustment_interval();
     let mut lookup = if nblocks <= 0 {
         end % interval + 1
     } else {
@@ -1493,11 +1456,20 @@ pub fn fill_witness_reserved_value(hub: &rbitcoin_net::ChainHub, block: &mut Blo
 #[doc(hidden)]
 pub enum SubmitPrep {
     Done(SubmitBlockOutcome),
-    Ready { block: Block, already_held: bool },
+    /// Core `AcceptBlock` checks passed. The input reads are next.
+    Ready {
+        block: Block,
+        already_held: bool,
+        /// False when the parent was not found, so no body rule ran (not
+        /// even the merkle root). Only the connect checks such a body: it is
+        /// not relayed and its inputs are not read early.
+        body_checked: bool,
+    },
 }
 
-/// Cheap `submitblock` checks. The connect itself is separate so HTTP can await
-/// it off the blocking pool.
+/// Cheap `submitblock` checks, up to Core `AcceptBlock`. The input reads
+/// ([`submit_input_reads`]) and the connect are separate so HTTP can relay
+/// the block first and await the connect off the blocking pool.
 #[doc(hidden)]
 pub fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitPrep {
     use bitcoin::Target;
@@ -1533,35 +1505,51 @@ pub fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitP
         return SubmitPrep::Done(SubmitBlockOutcome::Rejected("bad-prevblk".into()));
     }
     fill_witness_reserved_value(hub, &mut block);
-    // Core `AcceptBlock` rules first, then the cheap input reads.
-    let early = match hub.check_block_on_parent(&block) {
-        Err(e) if e.is_local_fault() => {
-            return SubmitPrep::Done(SubmitBlockOutcome::Error(e.to_string()));
-        }
-        Err(e) => Ok(Some(submit_reject_reason(&e))),
-        Ok(()) => {
-            cheap_submit_tx_reject(hub.query.as_ref(), &block, hub.params.coinbase_maturity())
-        }
-    };
-    match early {
-        Err(e) => SubmitPrep::Done(SubmitBlockOutcome::Error(format!("store: {e}"))),
-        Ok(Some(reason)) => {
-            // Merkle and witness bytes are not the block hash. A coinbase-less
-            // 64-byte body can be the header's inner nodes. Those reasons must
-            // not stick, so a second submit of the honest body is not
-            // `duplicate-invalid`. A warn-and-apply fault stays retryable for
-            // the trusted session. Every other cheap consensus reason sticks.
-            if submit_reason_sticks(hub, &block, &reason) {
-                hub.note_invalid_block(hash);
-                let _ = hub.ensure_header(&block.header);
+    match hub.check_block_on_parent(&block) {
+        Err(e) if e.is_local_fault() => SubmitPrep::Done(SubmitBlockOutcome::Error(e.to_string())),
+        Err(e) => SubmitPrep::Done(reject_submit(hub, &block, submit_reject_reason(&e))),
+        Ok(body_checked) => {
+            #[cfg(debug_assertions)]
+            run_submit_hook(SubmitInputsPoint::AfterBlockChecks);
+            SubmitPrep::Ready {
+                block,
+                already_held,
+                body_checked,
             }
-            SubmitPrep::Done(SubmitBlockOutcome::Rejected(reason))
         }
-        Ok(None) => SubmitPrep::Ready {
-            block,
-            already_held,
-        },
     }
+}
+
+/// Cheap input reads for a block [`prepare_submit`] passed. `None` goes on
+/// to connect. Core reads inputs only in `ConnectBlock`, after
+/// `NewPoWValidBlock`.
+#[doc(hidden)]
+pub fn submit_input_reads(
+    hub: &rbitcoin_net::ChainHub,
+    block: &Block,
+) -> Option<SubmitBlockOutcome> {
+    match cheap_submit_tx_reject(hub.query.as_ref(), block, hub.params.coinbase_maturity()) {
+        Err(e) => Some(SubmitBlockOutcome::Error(format!("store: {e}"))),
+        Ok(Some(reason)) => Some(reject_submit(hub, block, reason)),
+        Ok(None) => None,
+    }
+}
+
+fn reject_submit(
+    hub: &rbitcoin_net::ChainHub,
+    block: &Block,
+    reason: String,
+) -> SubmitBlockOutcome {
+    // Merkle and witness bytes are not the block hash. A coinbase-less
+    // 64-byte body can be the header's inner nodes. Those reasons must
+    // not stick, so a second submit of the honest body is not
+    // `duplicate-invalid`. A warn-and-apply fault stays retryable for
+    // the trusted session. Every other cheap consensus reason sticks.
+    if submit_reason_sticks(hub, block, &reason) {
+        hub.note_invalid_block(block.block_hash());
+        let _ = hub.ensure_header(&block.header);
+    }
+    SubmitBlockOutcome::Rejected(reason)
 }
 
 #[doc(hidden)]
@@ -1579,20 +1567,16 @@ pub fn finish_submit(
         Ok(AcceptOutcome::IgnoredWeaker) if already_held => SubmitBlockOutcome::Duplicate,
         Ok(AcceptOutcome::IgnoredWeaker) => SubmitBlockOutcome::IgnoredWeaker,
         Err(rbitcoin_net::NetError::Cancelled) => SubmitBlockOutcome::IgnoredWeaker,
+        Err(rbitcoin_net::NetError::CatchUpOwnsChain) => SubmitBlockOutcome::Warmup,
         Err(e) if e.is_local_fault() => SubmitBlockOutcome::Error(e.to_string()),
         Err(e) => {
             let reason = submit_reject_reason(&e);
-            if submit_reason_sticks(hub, block, &reason) {
-                let mut apply = true;
-                if hub.query.trust_peer() {
-                    if rbitcoin_net::chain::accept_err_is_warn_and_apply(&e) {
-                        apply = false;
-                    }
-                }
-                if apply {
-                    hub.note_invalid_block(hash);
-                    let _ = hub.ensure_header(&block.header);
-                }
+            if submit_reason_sticks(hub, block, &reason)
+                && !(hub.query.trust_peer()
+                    && rbitcoin_net::chain::accept_err_is_warn_and_apply(&e))
+            {
+                hub.note_invalid_block(hash);
+                let _ = hub.ensure_header(&block.header);
             }
             SubmitBlockOutcome::Rejected(reason)
         }
@@ -1606,6 +1590,10 @@ fn submit_outcome_json(outcome: SubmitBlockOutcome) -> Result<Value, Value> {
         SubmitBlockOutcome::IgnoredWeaker => Ok(json!("inconclusive")),
         SubmitBlockOutcome::Rejected(reason) => Ok(json!(reason)),
         SubmitBlockOutcome::Error(msg) => Err(rpc_error(ERR_VERIFY_ERROR, msg)),
+        SubmitBlockOutcome::Warmup => Err(rpc_error(
+            ERR_IN_WARMUP,
+            rbitcoin_net::NetError::CatchUpOwnsChain.to_string(),
+        )),
     }
 }
 
@@ -1726,10 +1714,8 @@ fn submit_reason_sticks(hub: &rbitcoin_net::ChainHub, block: &Block, reason: &st
         && reason != "time-too-new"
         && reason != "time-too-old";
     if prefix {
-        if hub.query.trust_peer() {
-            if rbitcoin_consensus::reason_is_warn_and_apply(reason) {
-                return false;
-            }
+        if hub.query.trust_peer() && rbitcoin_consensus::reason_is_warn_and_apply(reason) {
+            return false;
         }
         return true;
     }
@@ -1751,6 +1737,8 @@ pub fn submit_reason_is_mutated(block: &Block, reason: &str) -> bool {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitInputsPoint {
+    /// After the block checks, before the relay pick.
+    AfterBlockChecks,
     /// After the tip read, before the input reads.
     BeforeInputs,
     /// After the input reads, before the tip is read again.
@@ -1758,7 +1746,7 @@ pub enum SubmitInputsPoint {
 }
 
 #[cfg(debug_assertions)]
-type SubmitInputsHook = Box<dyn FnMut(SubmitInputsPoint)>;
+type SubmitInputsHook = Box<dyn FnMut(SubmitInputsPoint) + Send>;
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -1766,16 +1754,52 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` at each [`SubmitInputsPoint`] of the next `submitblock` input
-/// pre-check on this thread.
+/// Run `f` at each [`SubmitInputsPoint`] of the next `submitblock` on this
+/// thread. `submitblock_async` takes it before its first await and carries
+/// it to each off-pool job that reaches a point, so a call that stops early
+/// drops it.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
-pub fn during_next_submit_inputs(f: impl FnMut(SubmitInputsPoint) + 'static) {
+pub fn during_next_submit_inputs(f: impl FnMut(SubmitInputsPoint) + Send + 'static) {
     SUBMIT_INPUTS_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
 }
 
-/// Input reads for a block that already passed
-/// `ChainHub::check_block_on_parent`, so its merkle root and structure hold.
+/// Run this thread's hook at `point` and keep it for the next point.
+#[cfg(debug_assertions)]
+fn run_submit_hook(point: SubmitInputsPoint) {
+    let mut hook = take_submit_hook();
+    if let Some(f) = hook.as_mut() {
+        f(point);
+    }
+    put_submit_hook(hook);
+}
+
+/// The hook a submit carries across its awaits. Release builds carry nothing.
+#[cfg(debug_assertions)]
+type SubmitHookCarry = Option<SubmitInputsHook>;
+#[cfg(not(debug_assertions))]
+struct SubmitHookCarry;
+
+#[cfg(debug_assertions)]
+fn take_submit_hook() -> SubmitHookCarry {
+    SUBMIT_INPUTS_HOOK.with(|h| h.borrow_mut().take())
+}
+
+#[cfg(not(debug_assertions))]
+fn take_submit_hook() -> SubmitHookCarry {
+    SubmitHookCarry
+}
+
+#[cfg(debug_assertions)]
+fn put_submit_hook(hook: SubmitHookCarry) {
+    SUBMIT_INPUTS_HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
+#[cfg(not(debug_assertions))]
+fn put_submit_hook(_: SubmitHookCarry) {}
+
+/// Input reads for a block that `ChainHub::check_block_on_parent` checked
+/// (`Ok(true)`), so its merkle root and structure hold.
 #[doc(hidden)]
 pub fn cheap_submit_tx_reject(
     query: &rbitcoin_query::Query,
@@ -1858,10 +1882,8 @@ fn tx_reject_on_tip(
             }
             // Same-block coinbase is immature. Core reports that before
             // `bad-txns-in-belowout`.
-            if op.txid == txids[0] {
-                if created.contains_key(&op) {
-                    return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
-                }
+            if op.txid == txids[0] && created.contains_key(&op) {
+                return Ok(Some("bad-txns-premature-spend-of-coinbase".into()));
             }
             let txout = if let Some(o) = created.get(&op) {
                 o.clone()
@@ -1959,13 +1981,28 @@ pub fn submit_reject_reason(e: &rbitcoin_net::NetError) -> String {
 pub async fn submitblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["hexdata", "dummy"])?;
     let hex = params.req_str(0, "hexdata")?.to_string();
-    let Some(chain) = ctx.chain.clone() else {
-        return Err(rpc_error(ERR_MISC, "submitblock requires a live chain hub"));
-    };
+    let chain = Arc::clone(&ctx.chain);
+    // The task can resume on another thread after an await.
+    let hook = take_submit_hook();
     let chain_prep = std::sync::Arc::clone(&chain);
-    let prepared = rbitcoin_net::off_pool_budgeted(move || -> Result<SubmitPrep, Value> {
+    let peers = Some(Arc::clone(&ctx.peers));
+    let (prepared, relay, hook) = rbitcoin_net::off_pool_budgeted(move || -> Result<_, Value> {
         let block = decode_block_hex(&hex)?;
-        Ok(prepare_submit(&chain_prep, block))
+        put_submit_hook(hook);
+        let prep = prepare_submit(&chain_prep, block);
+        // The peer pick can walk headers in the store, so it runs here.
+        let relay = match (&prep, &peers) {
+            (
+                SubmitPrep::Ready {
+                    block,
+                    body_checked: true,
+                    ..
+                },
+                Some(peers),
+            ) => rbitcoin_net::peer::hb_relay_targets(&chain_prep, peers, block, None),
+            _ => None,
+        };
+        Ok((prep, relay, take_submit_hook()))
     })
     .await?;
     let outcome = match prepared {
@@ -1973,13 +2010,62 @@ pub async fn submitblock_async(ctx: &RpcContext, params: &RpcParams) -> Result<V
         SubmitPrep::Ready {
             block,
             already_held,
+            body_checked,
         } => {
-            let result = chain.accept_received_block_async(block.clone()).await;
-            let chain_fin = std::sync::Arc::clone(&chain);
-            rbitcoin_net::off_pool_budgeted(move || {
-                finish_submit(&chain_fin, already_held, &block, result)
+            // Core `AcceptBlock` fires `NewPoWValidBlock` here, before
+            // `ConnectBlock` reads the inputs.
+            let staged = match relay {
+                Some((targets, height)) => {
+                    rbitcoin_net::peer::hb_relay_send(&chain, &block, height, targets).await
+                }
+                None => None,
+            };
+            let chain_reads = std::sync::Arc::clone(&chain);
+            let (block, early, staged) = rbitcoin_net::off_pool_budgeted(move || {
+                // The reads trust the merkle root, so an unchecked body
+                // waits for the connect.
+                let early = if body_checked {
+                    put_submit_hook(hook);
+                    submit_input_reads(&chain_reads, &block)
+                } else {
+                    None
+                };
+                // No accept runs, so this submit's owner goes with the answer.
+                let staged = match (&early, staged) {
+                    (Some(_), Some(staged)) => {
+                        staged.release();
+                        None
+                    }
+                    (_, staged) => staged,
+                };
+                (block, early, staged)
             })
-            .await
+            .await;
+            match early {
+                Some(outcome) => outcome,
+                None => {
+                    let result = chain.accept_received_block_async(block.clone()).await;
+                    let chain_fin = std::sync::Arc::clone(&chain);
+                    rbitcoin_net::off_pool_budgeted(move || {
+                        if let Some(staged) = staged {
+                            // The P2P rule decides for every owner of this
+                            // staging. Nothing retries a submit, so its own
+                            // owner goes either way.
+                            if rbitcoin_net::peer::drop_servable_after_accept(
+                                &chain_fin,
+                                staged.hash(),
+                                &result,
+                            ) {
+                                staged.drop_staging();
+                            } else {
+                                staged.release();
+                            }
+                        }
+                        finish_submit(&chain_fin, already_held, &block, result)
+                    })
+                    .await
+                }
+            }
         }
     };
     submit_outcome_json(outcome)

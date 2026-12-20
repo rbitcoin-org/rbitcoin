@@ -13,10 +13,7 @@ use serde_json::{json, Value};
 
 #[doc(hidden)]
 pub fn mempool_info_limits(ctx: &RpcContext) -> (u32, u64) {
-    ctx.mempool
-        .as_ref()
-        .map(|mp| mp.cluster_limits())
-        .unwrap_or_else(MempoolHub::default_cluster_limits)
+    ctx.mempool.cluster_limits()
 }
 
 #[doc(hidden)]
@@ -26,27 +23,7 @@ pub fn relay_fee_json() -> Value {
 
 pub fn getmempoolinfo(ctx: &RpcContext) -> Result<Value, Value> {
     let (limit_count, limit_vsize) = mempool_info_limits(ctx);
-    let Some(mp) = ctx.mempool.as_ref() else {
-        return Ok(json!({
-            "loaded": true,
-            "size": 0,
-            "bytes": 0,
-            "usage": 0,
-            "total_fee": sat_btc_json(0),
-            "maxmempool": 0,
-            "mempoolminfee": relay_fee_json(),
-            "minrelaytxfee": relay_fee_json(),
-            "incrementalrelayfee": relay_fee_json(),
-            "unbroadcastcount": 0,
-            "fullrbf": true,
-            "maxdatacarriersize": rbitcoin_consensus::policy::MAX_DATACARRIER_REPORTED_BYTES,
-            "limitclustercount": limit_count,
-            "limitclustersize": limit_vsize,
-            "permitbaremultisig": true,
-            "optimal": true,
-            "orphanage": { "size": 0, "bytes": 0 },
-        }));
-    };
+    let mp = &ctx.mempool;
     let (size, bytes, total_fee) = mp.live_adjusted_totals();
     let (orphan_size, orphan_wu) = mp.orphan_stats();
     Ok(json!({
@@ -115,15 +92,13 @@ pub fn submit_fees_json(
             };
             inc.push(hash_hex_display(&wt.to_byte_array()));
         }
-        if inc.len() == ids.len() {
-            if vsize_sum > 0 {
-                return accept_fees_parts(
-                    base_fee,
-                    eff.clamp(0, i128::from(u64::MAX)) as u64,
-                    vsize_sum.saturating_mul(4),
-                    &inc,
-                );
-            }
+        if inc.len() == ids.len() && vsize_sum > 0 {
+            return accept_fees_parts(
+                base_fee,
+                eff.clamp(0, i128::from(u64::MAX)) as u64,
+                vsize_sum.saturating_mul(4),
+                &inc,
+            );
         }
     }
     let modified = rbitcoin_consensus::policy::modified_fee_sat(base_fee, mp.fee_delta(txid));
@@ -217,7 +192,8 @@ pub(crate) fn getrawmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
     // Core lists this during catch-up. A nonempty catch-up pool may still
     // hold confirmed transactions, so that case stays refused. `-blocksonly`
     // lists what RPC admitted.
-    let stale_catch_up = matches!(listing, PoolListing::Downloading) && !catch_up_pool_empty(ctx);
+    let stale_catch_up =
+        matches!(listing, PoolListing::Downloading) && ctx.mempool.live_count() != 0;
     if stale_catch_up {
         return Err(pool_listing_unavailable(listing));
     }
@@ -230,9 +206,7 @@ pub(crate) fn getrawmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
             "Verbose results cannot contain mempool sequence number.",
         ));
     }
-    let Some(mp) = ctx.mempool.as_ref() else {
-        return Ok(if verbose { json!({}) } else { json!([]) });
-    };
+    let mp = &ctx.mempool;
     if !verbose {
         let (live, sequence) = mp.live_txids_and_sequence();
         let mut ids: Vec<String> = live
@@ -262,10 +236,7 @@ pub fn getmempoolentry(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Va
     params.reject_unknown(&["txid"])?;
     let hex = params.req_str(0, "txid")?;
     let want = parse_hash32_display(hex)?;
-    let mp = ctx
-        .mempool
-        .as_ref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
+    let mp = &ctx.mempool;
     let tid = Txid::from_byte_array(want);
     if let Some((fee, weight)) = mp.get_live_meta(&tid) {
         return Ok(mempool_graph_json(mp, &tid, fee, weight));
@@ -616,11 +587,9 @@ impl RawTxHit {
 /// Mempool hit, otherwise the chain row. No `blockhash`. The caller already
 /// refused the genesis coinbase.
 pub(crate) fn locate_raw_tx(ctx: &RpcContext, want: [u8; 32]) -> Result<Option<RawTxHit>, Value> {
-    if let Some(mp) = ctx.mempool.as_ref() {
-        let tid = Txid::from_byte_array(want);
-        if let Some(tx) = mp.get_tx(&tid) {
-            return Ok(Some(RawTxHit::Mempool(tx)));
-        }
+    let tid = Txid::from_byte_array(want);
+    if let Some(tx) = ctx.mempool.get_tx(&tid) {
+        return Ok(Some(RawTxHit::Mempool(tx)));
     }
     let Some(fk) = ctx
         .query
@@ -664,8 +633,7 @@ pub fn getrawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
             let mut extra = json!({ "in_mempool": true });
             if let Some(weight) = ctx
                 .mempool
-                .as_ref()
-                .and_then(|mp| mp.get_live_adjusted_weight(&Txid::from_byte_array(want)))
+                .get_live_adjusted_weight(&Txid::from_byte_array(want))
             {
                 extra["vsize_adjusted"] = json!(rbitcoin_consensus::policy::vbytes_ceil(weight));
             }
@@ -871,7 +839,7 @@ const PACKAGE_TOPOLOGY_DISALLOWED: &str =
     "package topology disallowed. not child-with-parents or parents depend on each other.";
 
 #[doc(hidden)]
-pub fn submitpackage_topology_disallowed(txs: &[Transaction], dialect: bool) -> bool {
+fn submitpackage_topology_disallowed(txs: &[Transaction], dialect: bool) -> bool {
     dialect && txs.len() > 1 && !MempoolHub::package_is_child_with_parents_tree(txs)
 }
 
@@ -890,7 +858,7 @@ pub fn opt_maxburn_sat(params: &RpcParams, index: usize) -> Result<u64, Value> {
 fn reject_burn_over_max(tx: &Transaction, max_burn_sat: u64) -> Result<(), Value> {
     let over = tx.output.iter().any(|o| {
         let spk = o.script_pubkey.as_script();
-        (crate::blockstats::is_unspendable(spk.as_bytes())
+        (rbitcoin_consensus::policy::is_unspendable(spk.as_bytes())
             || !rbitcoin_consensus::wire::has_valid_ops(spk))
             && o.value.to_sat() > max_burn_sat
     });
@@ -920,10 +888,7 @@ pub async fn sendrawtransaction_async(
     };
     let max_burn = opt_maxburn_sat(params, 2)?;
     let tx = decode_sendraw_tx_hex(hex)?;
-    let mp = ctx
-        .mempool
-        .clone()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
+    let mp = Arc::clone(&ctx.mempool);
     reject_burn_over_max(&tx, max_burn)?;
     // Core checks burn, then CoinsTip, then version and max fee.
     let ctx_coins = Arc::clone(ctx);
@@ -988,10 +953,7 @@ fn sendraw_after_accept(
     tx: &Transaction,
     accepted: Result<rbitcoin_net::LocalBroadcast, rbitcoin_net::AcceptError>,
 ) -> Result<Value, Value> {
-    let mp = ctx
-        .mempool
-        .as_ref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
+    let mp = &ctx.mempool;
     // `-blocksonly` leaves P2P relay off but RPC still accepts
     // (`p2p_blocksonly.py` sendrawtransaction).
     match accepted {
@@ -1004,9 +966,7 @@ fn sendraw_after_accept(
             // (`mempool_reorg` / `mempool_unbroadcast`).
             if !mp.relay_enabled() {
                 mp.notify_inv_flush();
-                if let (Some(peers), Some(chain)) = (ctx.peers.as_ref(), ctx.chain.as_ref()) {
-                    rbitcoin_net::flush_tx_invs(chain, peers);
-                }
+                rbitcoin_net::flush_tx_invs(&ctx.chain, &ctx.peers);
             }
             Ok(json!(hash_hex_display(&tx.compute_txid().to_byte_array())))
         }
@@ -1020,9 +980,7 @@ fn sendraw_after_accept(
         // (`mempool_accept_wtxid.py:82`). Ignores inv_gen_floor / age gate.
         Ok(rbitcoin_net::LocalBroadcast::OtherWitnessInPool) => {
             let tid = tx.compute_txid();
-            if let (Some(peers), Some(chain)) = (ctx.peers.as_ref(), ctx.chain.as_ref()) {
-                rbitcoin_net::force_announce_txid(chain, peers, tid);
-            }
+            rbitcoin_net::force_announce_txid(&ctx.chain, &ctx.peers, tid);
             Ok(json!(hash_hex_display(&tid.to_byte_array())))
         }
         Err(e) => {
@@ -1121,10 +1079,7 @@ pub async fn testmempoolaccept_async(
     params: &RpcParams,
 ) -> Result<Value, Value> {
     let (arr, max_feerate) = testmempoolaccept_args(params)?;
-    let mp = ctx
-        .mempool
-        .clone()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
+    let mp = Arc::clone(&ctx.mempool);
     let decoded = decode_rawtxs(arr)?;
     Ok(test_accept_json(
         mp.test_accept_rows_async(decoded, max_feerate).await,
@@ -1245,11 +1200,7 @@ pub fn estimatesmartfee(ctx: &RpcContext, params: &RpcParams) -> Result<Value, V
 /// published rates are already at least `mempoolminfee`.
 #[doc(hidden)]
 pub fn smart_fee_result(ctx: &RpcContext, conf_target: u32) -> Result<Value, Value> {
-    let Some(mp) = ctx.mempool.as_ref() else {
-        let blocks = rbitcoin_net::tx_relay::smart_fee_target(conf_target, 0.0);
-        return Ok(json!({ "errors": ["mempool unavailable"], "blocks": blocks }));
-    };
-    let (blocks, rate) = mp.estimate_smart_fee_sat_kvb(conf_target);
+    let (blocks, rate) = ctx.mempool.estimate_smart_fee_sat_kvb(conf_target);
     Ok(smart_fee_json(blocks, rate))
 }
 
@@ -1294,13 +1245,7 @@ pub fn estimaterawfee(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Val
 }
 
 pub fn estimate_fee_result(ctx: &RpcContext, conf_target: u32) -> Result<Value, Value> {
-    let Some(mp) = ctx.mempool.as_ref() else {
-        return Ok(json!({
-            "feerate": -1.0,
-            "errors": ["mempool unavailable"],
-            "blocks": conf_target,
-        }));
-    };
+    let mp = &ctx.mempool;
     let Some(rate) = mp.estimate_fee_sat_kvb(conf_target) else {
         return Ok(json!({
             "feerate": -1.0,
@@ -1358,10 +1303,7 @@ pub fn prioritisetransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Val
     }
     let fee_delta = core_json_int::<i64>(params.req(2, "fee_delta")?)?;
     let txid = Txid::from_byte_array(parse_hash32_display(txid_s)?);
-    let mp = ctx
-        .mempool
-        .as_ref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "no mempool"))?;
+    let mp = &ctx.mempool;
     // A dust output enters only on a 0-fee tx whose child spends it. A fee
     // on the parent would let a template take it alone (Core refuses too).
     let dust = mp
@@ -1385,9 +1327,7 @@ pub fn getprioritisedtransactions(ctx: &RpcContext, params: &RpcParams) -> Resul
             method_help("getprioritisedtransactions"),
         ));
     }
-    let Some(mp) = ctx.mempool.as_ref() else {
-        return Ok(json!({}));
-    };
+    let mp = &ctx.mempool;
     let mut out = serde_json::Map::new();
     for (txid, delta) in mp.prioritised_txs() {
         let in_mempool = mp.contains(&txid);
@@ -1409,10 +1349,7 @@ pub fn getprioritisedtransactions(ctx: &RpcContext, params: &RpcParams) -> Resul
 /// Core `savemempool`: `{datadir}/mempool.dat`, version 2 with a fresh key.
 pub fn savemempool(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&[])?;
-    let mp = ctx
-        .mempool
-        .as_ref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
+    let mp = &ctx.mempool;
     let mut key = [0u8; 8];
     getrandom::fill(&mut key).expect("CSPRNG for mempool.dat key");
     let path = mp.save_core_mempool_dat(key).map_err(|e| {
@@ -1464,10 +1401,7 @@ pub fn importmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
         apply_fee_delta_priority: flag(OPTIONS[1], false)?,
         apply_unbroadcast_set: flag(OPTIONS[2], false)?,
     };
-    let mp = ctx
-        .mempool
-        .as_ref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
+    let mp = &ctx.mempool;
     if matches!(ctx.pool_listing(), PoolListing::Downloading) {
         return Err(rpc_error(
             ERR_CLIENT_IN_INITIAL_DOWNLOAD,
@@ -1492,11 +1426,7 @@ pub fn getmempoolcluster(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
     params.reject_unknown(&["txid"])?;
     let hex = params.req_str(0, "txid")?;
     let tid = Txid::from_byte_array(parse_hash32_display(hex)?);
-    let mp = ctx
-        .mempool
-        .as_ref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
-    let Some((weight, count, chunks)) = mp.cluster_rpc(&tid) else {
+    let Some((weight, count, chunks)) = ctx.mempool.cluster_rpc(&tid) else {
         return Err(rpc_error(
             ERR_INVALID_ADDRESS_OR_KEY,
             "Transaction not in mempool",
@@ -1533,6 +1463,19 @@ pub fn getmempooldescendants(ctx: &RpcContext, params: &RpcParams) -> Result<Val
     mempool_relatives(ctx, hex, verbose, false)
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static AFTER_RELATIVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run once after rendering the first verbose relative on this thread.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn after_next_relative(f: impl FnOnce() + 'static) {
+    AFTER_RELATIVE.set(Some(Box::new(f)));
+}
+
 pub fn mempool_relatives(
     ctx: &RpcContext,
     hex: &str,
@@ -1540,10 +1483,7 @@ pub fn mempool_relatives(
     ancestors: bool,
 ) -> Result<Value, Value> {
     let tid = Txid::from_byte_array(parse_hash32_display(hex)?);
-    let mp = ctx
-        .mempool
-        .as_ref()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
+    let mp = &ctx.mempool;
     let ids = if ancestors {
         mp.ancestor_txids(&tid)
     } else {
@@ -1562,14 +1502,15 @@ pub fn mempool_relatives(
             .collect();
         return Ok(json!(hexes));
     }
-    let live = mp.list_live_meta();
     let mut map = serde_json::Map::new();
-    for id in ids {
-        if let Some((_, fee, weight)) = live.iter().find(|(t, _, _)| *t == id) {
-            map.insert(
-                hash_hex_display(&id.to_byte_array()),
-                mempool_graph_json(mp, &id, *fee, *weight),
-            );
+    for (id, fee, weight) in mp.live_meta_for(&ids) {
+        map.insert(
+            hash_hex_display(&id.to_byte_array()),
+            mempool_graph_json(mp, &id, fee, weight),
+        );
+        #[cfg(debug_assertions)]
+        if let Some(f) = AFTER_RELATIVE.take() {
+            f();
         }
     }
     Ok(Value::Object(map))
@@ -1577,10 +1518,8 @@ pub fn mempool_relatives(
 
 pub fn getmempoolfeeratediagram(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&[])?;
-    let Some(mp) = ctx.mempool.as_ref() else {
-        return Ok(json!([]));
-    };
-    let pts: Vec<Value> = mp
+    let pts: Vec<Value> = ctx
+        .mempool
         .feerate_diagram()
         .into_iter()
         .map(|(weight, fee)| {
@@ -1604,11 +1543,14 @@ pub async fn submitpackage_async(
     let arr = params
         .get_array(0, "package")
         .ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "package array required"))?;
-    let mp = ctx
-        .mempool
-        .clone()
-        .ok_or_else(|| rpc_error(ERR_MISC, "mempool not available"))?;
-    submitpackage_hex_async(&mp, arr, max_feerate, max_burn, ctx.package_dialect).await
+    submitpackage_hex_async(
+        &ctx.mempool,
+        arr,
+        max_feerate,
+        max_burn,
+        ctx.package_dialect,
+    )
+    .await
 }
 
 /// Core `submitpackage` on hex members, after its parameters are parsed.
@@ -1930,7 +1872,6 @@ pub fn gettxspendingprevout(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
     let arr = params
         .get_array(0, "outputs")
         .ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "outputs array required"))?;
-    let mp = ctx.mempool.as_ref();
     let mut out = Vec::new();
     for v in arr {
         let obj = v
@@ -1968,10 +1909,8 @@ pub fn gettxspendingprevout(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
             "txid": txid,
             "vout": vout,
         });
-        if let Some(mp) = mp {
-            if let Some(sp) = mp.spending_txid(&op) {
-                row["spendingtxid"] = json!(hash_hex_display(&sp.to_byte_array()));
-            }
+        if let Some(sp) = ctx.mempool.spending_txid(&op) {
+            row["spendingtxid"] = json!(hash_hex_display(&sp.to_byte_array()));
         }
         out.push(row);
     }
@@ -1997,10 +1936,7 @@ pub fn getorphantxs(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value
             format!("Invalid verbosity value {verbosity}"),
         ));
     }
-    let Some(mp) = ctx.mempool.as_ref() else {
-        return Ok(json!([]));
-    };
-    let snaps = mp.orphan_snapshot();
+    let snaps = ctx.mempool.orphan_snapshot();
     if verbosity == 0 {
         let ids: Vec<String> = snaps
             .iter()

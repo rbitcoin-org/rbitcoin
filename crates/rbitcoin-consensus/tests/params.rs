@@ -229,6 +229,48 @@ fn testactivationheight_csv_overlay() {
     assert!(main.apply_test_activation_height("csv", 102).is_err());
 }
 
+/// Core `-testactivationheight` takes heights from 0 to `i32::MAX - 1`. Larger
+/// ones would reach the `u32::MAX` that marks a deployment that never
+/// activates, and `getdeploymentinfo` hides.
+#[test]
+fn testactivationheight_rejects_heights_core_rejects() {
+    let max = i32::MAX as u32 - 1;
+    let mut p = ChainParams::regtest();
+    p.apply_test_activation_height("p521", max).unwrap();
+    assert_eq!(p.p521_height(), max);
+    for h in [i32::MAX as u32, u32::MAX] {
+        for name in ["p521", "p2mr", "csv", "bip34"] {
+            let mut p = ChainParams::regtest();
+            assert!(
+                p.apply_test_activation_height(name, h).is_err(),
+                "{name}@{h}"
+            );
+        }
+    }
+}
+
+/// `-testactivationheight` moves a buried deployment on every network but
+/// mainnet, so a custom signet such as SHRINCSnet can set its own heights.
+#[test]
+fn testactivationheight_off_regtest_refuses_mainnet_only() {
+    let custom =
+        ChainParams::custom_signet(rbitcoin_consensus::default_signet_challenge(), 150).unwrap();
+    for mut p in [
+        ChainParams::signet(),
+        custom,
+        ChainParams::testnet(),
+        ChainParams::testnet4(),
+    ] {
+        p.apply_test_activation_height("p2mr", 1850).unwrap();
+        assert!(!p.p2mr_active_at(1849));
+        assert!(p.p2mr_active_at(1850));
+    }
+    let err = ChainParams::mainnet()
+        .apply_test_activation_height("p2mr", 1850)
+        .unwrap_err();
+    assert!(err.contains("mainnet"), "{err}");
+}
+
 #[test]
 fn regtest_pow_bits_overlay_is_regtest_only_and_bounded() {
     let limit = 0x207f_ffff;
@@ -455,4 +497,83 @@ fn testnet4_defaults_full_scripts_with_core_min_chain_work() {
         TESTNET4_MIN_CHAIN_WORK,
         "000000000000000000000000000000000000000000000e346a558455ade8eca9"
     );
+}
+
+/// The BIP 360 draft is deployed on regtest only, from height 1 as in the
+/// reference branch of Core, and `-testactivationheight=p2mr@H` moves it.
+/// Confirm's script flags follow it, OP_CHECKSHRINCS with P2MR.
+#[test]
+fn p2mr_regtest_only_and_overlay_moves_it() {
+    use rbitcoin_consensus::block::ScriptVerifyFlags;
+    use rbitcoin_consensus::{Milestone, ValidationContext};
+    use rbitcoin_primitives::Height;
+
+    let flags_at = |p: &ChainParams, h: u32| {
+        let f = ScriptVerifyFlags::consensus_at(
+            &ValidationContext::at(p, Height(h), Milestone::NONE),
+            &[0; 32],
+            true,
+        );
+        (f.p2mr_active, f.checkshrincs_active)
+    };
+    for p in [
+        ChainParams::mainnet(),
+        ChainParams::testnet(),
+        ChainParams::signet(),
+        ChainParams::testnet4(),
+    ] {
+        assert_eq!(p.p2mr_height(), u32::MAX);
+        assert_eq!(flags_at(&p, u32::MAX - 1), (false, false));
+    }
+    let mut p = ChainParams::regtest();
+    assert_eq!(p.p2mr_height(), 1);
+    assert_eq!(flags_at(&p, 0), (false, false));
+    assert_eq!(flags_at(&p, 1), (true, true));
+    p.apply_test_activation_height("p2mr", 200).unwrap();
+    assert!(!p.p2mr_active_at(199));
+    assert_eq!(flags_at(&p, 199), (false, false));
+    assert_eq!(flags_at(&p, 200), (true, true));
+}
+
+/// bip-p521-tapscript (draft) is always active on regtest, as the reference
+/// branch of Core has it, and nowhere else until `p521@H` gives it a
+/// height. Confirm's script flags follow it.
+#[test]
+fn p521_regtest_only_and_overlay_moves_it() {
+    use rbitcoin_consensus::block::ScriptVerifyFlags;
+    use rbitcoin_consensus::{Milestone, ValidationContext};
+    use rbitcoin_primitives::Height;
+
+    let flag_at = |p: &ChainParams, h: u32| {
+        ScriptVerifyFlags::consensus_at(
+            &ValidationContext::at(p, Height(h), Milestone::NONE),
+            &[0; 32],
+            true,
+        )
+        .p521_active
+    };
+    for p in [
+        ChainParams::mainnet(),
+        ChainParams::testnet(),
+        ChainParams::signet(),
+        ChainParams::testnet4(),
+    ] {
+        assert_eq!(p.p521_height(), u32::MAX);
+        assert!(!flag_at(&p, u32::MAX - 1));
+    }
+    let mut p = ChainParams::regtest();
+    assert_eq!(p.p521_height(), 0);
+    assert!(flag_at(&p, 0));
+    p.apply_test_activation_height("p521", 200).unwrap();
+    assert!(!p.p521_active_at(199));
+    assert!(!flag_at(&p, 199));
+    assert!(flag_at(&p, 200));
+
+    let mut s = ChainParams::signet();
+    s.apply_test_activation_height("p521", 1850).unwrap();
+    assert!(!flag_at(&s, 1849));
+    assert!(flag_at(&s, 1850));
+    assert!(ChainParams::mainnet()
+        .apply_test_activation_height("p521", 1850)
+        .is_err());
 }

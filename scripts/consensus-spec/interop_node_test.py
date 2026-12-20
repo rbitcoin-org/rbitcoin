@@ -61,6 +61,51 @@ class RpcTest(unittest.TestCase):
                 conn.request.assert_called_once()
 
 
+class ActivationHeightsTest(unittest.TestCase):
+    # 2147483646: the highest height the node's --test-activation-height takes.
+    def test_regtest_runs_with_drafts_off(self):
+        for node in (interop_node, sync_node):
+            with self.subTest(node=node):
+                self.assertEqual(
+                    node.activation_heights("regtest", {}),
+                    {"p2mr": 2147483646, "p521": 2147483646},
+                )
+                self.assertEqual(
+                    node.activation_heights("regtest", {"testactivationheight": {"segwit": 120}}),
+                    {"segwit": 120, "p2mr": 2147483646, "p521": 2147483646},
+                )
+
+    def test_scenario_draft_height_wins(self):
+        for node in (interop_node, sync_node):
+            with self.subTest(node=node):
+                options = {"testactivationheight": {"p2mr": 200, "p521": 300}}
+                self.assertEqual(
+                    node.activation_heights("regtest", options), {"p2mr": 200, "p521": 300}
+                )
+
+    def test_other_networks_unchanged(self):
+        for node in (interop_node, sync_node):
+            with self.subTest(node=node):
+                self.assertEqual(node.activation_heights("signet", {}), {})
+
+    def test_sync_node_passes_drafts_off(self):
+        with tempfile.TemporaryDirectory() as datadir, ExitStack() as stack:
+            argv = ["sync_node.py", "--network", "regtest", "--peer", "test-peer", "--datadir", datadir]
+            stack.enter_context(patch.object(sys, "argv", argv))
+            stack.enter_context(patch.object(sys, "stdin", []))
+            stack.enter_context(patch.object(sync_node.signal, "signal"))
+            stack.enter_context(patch.object(sync_node, "free_port", return_value=1))
+            spawn = stack.enter_context(patch.object(subprocess, "Popen"))
+            # The node "exits at start", so main() stops right after the spawn.
+            spawn.return_value.poll.return_value = 1
+            stack.enter_context(patch.object(sync_node, "emit"))
+            with self.assertRaises(SystemExit):
+                sync_node.main()
+            args = spawn.call_args.args[0]
+            heights = [args[i + 1] for i, arg in enumerate(args) if arg == "--test-activation-height"]
+            self.assertEqual(heights, ["p2mr@2147483646", "p521@2147483646"])
+
+
 class SyncProcessTest(unittest.TestCase):
     def test_peer_sync_requests_received_blocks_and_fails_on_writer_abort(self):
         with tempfile.TemporaryDirectory() as datadir, ExitStack() as stack:

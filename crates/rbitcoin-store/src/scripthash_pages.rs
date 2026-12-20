@@ -431,11 +431,9 @@ pub fn split_last_chunk_for_extent(fks: &[Fk], chunks: &mut Vec<(usize, usize)>)
             } else {
                 uleb128_len(fks[i].0.saturating_sub(fks[i - 1].0))
             };
-            if i > start {
-                if used + add > SH_PAGE_EXTENT_STREAM_MAX {
-                    split = i;
-                    break;
-                }
+            if i > start && used + add > SH_PAGE_EXTENT_STREAM_MAX {
+                split = i;
+                break;
             }
             used += add;
         }

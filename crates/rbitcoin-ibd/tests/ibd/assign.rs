@@ -401,100 +401,74 @@ fn clear_inflight_add_peer_pop_need_and_tip_holes() {
     assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
 }
 
+/// `issue_one` room accounting and on-wire `getdata` stall clock: queueing is
+/// not rx, racing an in-flight hash does not spend unique room, queued asks do
+/// not count pre-write idle time, and writing a new hash on a busy peer does
+/// not reset an existing stall.
 #[test]
-fn issue_batch_does_not_count_as_rx() {
-    let (_dir, _hub) = tmp_hub();
+fn getdata_issue_room_and_on_wire_stall_clock_neighborhood() {
+    use rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled;
+
+    // 1. Opening write starts 30 s stall clock; second peer on in-flight hash spends no unique room.
     let mut st = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
     st.slots[0].rate.progress_ms = 42;
     st.slots[0].rate.work_started_ms = 7;
-    let mut room = 10usize;
-    let mut issued = 0u64;
+    let (mut room, mut issued) = (10usize, 0u64);
     assert!(issue_one(&mut st, 0, h(30), &mut room, &mut issued));
-    assert_eq!(st.slots[0].rate.progress_ms, 42);
     assert_eq!(
-        st.slots[0].rate.work_started_ms, 7,
-        "queueing getdata is not the stall clock"
+        (
+            st.slots[0].rate.progress_ms,
+            st.slots[0].rate.work_started_ms
+        ),
+        (42, 7)
     );
     assert_eq!(st.slots[0].getdata_wire.unwritten(), 1);
-    let mut one = 1usize;
-    let mut issued_one = 0u64;
+    let (mut one, mut issued_one) = (1usize, 0u64);
     assert!(issue_one(&mut st, 0, h(31), &mut one, &mut issued_one));
-    assert_eq!(one, 0, "a new hash spends the one free room");
+    assert_eq!(one, 0);
     st.slots.push(dummy_slot(1));
     let mut again = 1usize;
     assert!(issue_one(&mut st, 1, h(31), &mut again, &mut issued_one));
-    assert_eq!(
-        again, 1,
-        "a second peer on an in-flight hash does not spend unique room"
-    );
+    assert_eq!(again, 1);
     st.slots[0].getdata_wire.wrote(1, 9_000);
-    assert!(
-        !rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled(&st.slots[0], 9_000 + 29_999, 30_000),
-        "the opening write starts 30s; last rx at 42ms does not"
-    );
-    assert!(
-        rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled(&st.slots[0], 9_000 + 30_001, 30_000),
-        "silence after the opening write still stalls"
-    );
-}
+    assert!(!getdata_on_wire_stalled(
+        &st.slots[0],
+        9_000 + 29_999,
+        30_000
+    ));
+    assert!(getdata_on_wire_stalled(
+        &st.slots[0],
+        9_000 + 30_001,
+        30_000
+    ));
 
-/// Silence on an old on-wire request stays a stall after a later hash is
-/// written. A hash already in flight does not move the written timestamp.
-#[test]
-fn new_hash_on_a_busy_peer_does_not_refresh_stall() {
-    use rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled;
-    let (_dir, _hub) = tmp_hub();
-    let mut st = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
-    st.slots[0].in_flight.insert(h(1));
-    st.slots[0].rate.progress_ms = 0;
-    st.slots[0].rate.work_started_ms = 0;
-    assert!(
-        getdata_on_wire_stalled(&st.slots[0], 30_001, 30_000),
-        "an old request already on the wire can stall"
-    );
-    let mut room = 10usize;
-    let mut issued = 0u64;
-    assert!(issue_one(&mut st, 0, h(2), &mut room, &mut issued));
-    assert_eq!(st.slots[0].getdata_wire.unwritten(), 1);
-    assert!(
-        getdata_on_wire_stalled(&st.slots[0], 30_001, 30_000),
-        "the old request is still unanswered"
-    );
-    let now = 100_000;
-    st.slots[0].getdata_wire.wrote(1, now);
-    assert!(
-        getdata_on_wire_stalled(&st.slots[0], now + 1, 30_000),
-        "a new getdata write does not open a fresh stall window"
-    );
-    let again = st.slots[0].getdata_wire.written_ms();
-    assert!(!issue_one(&mut st, 0, h(2), &mut room, &mut issued));
-    assert_eq!(st.slots[0].getdata_wire.unwritten(), 0);
-    assert_eq!(st.slots[0].getdata_wire.written_ms(), again);
-}
+    // 2. New hash written on an already-busy peer does not refresh an existing stall.
+    let mut busy = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
+    busy.slots[0].in_flight.insert(h(1));
+    busy.slots[0].rate.progress_ms = 0;
+    busy.slots[0].rate.work_started_ms = 0;
+    assert!(getdata_on_wire_stalled(&busy.slots[0], 30_001, 30_000));
+    let (mut room, mut issued) = (10usize, 0u64);
+    assert!(issue_one(&mut busy, 0, h(2), &mut room, &mut issued));
+    assert_eq!(busy.slots[0].getdata_wire.unwritten(), 1);
+    assert!(getdata_on_wire_stalled(&busy.slots[0], 30_001, 30_000));
+    busy.slots[0].getdata_wire.wrote(1, 100_000);
+    assert!(getdata_on_wire_stalled(&busy.slots[0], 100_001, 30_000));
+    let prev_ms = busy.slots[0].getdata_wire.written_ms();
+    assert!(!issue_one(&mut busy, 0, h(2), &mut room, &mut issued));
+    assert_eq!(busy.slots[0].getdata_wire.unwritten(), 0);
+    assert_eq!(busy.slots[0].getdata_wire.written_ms(), prev_ms);
 
-/// Idle with nothing outstanding, then a queued ask, does not stall until
-/// that ask is on the socket.
-#[test]
-fn queued_getdata_does_not_count_idle_time_before_the_write() {
-    use rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled;
-    let (_dir, _hub) = tmp_hub();
-    let mut st = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
-    st.slots[0].rate.progress_ms = 0;
-    st.slots[0].rate.work_started_ms = 0;
-    let mut room = 10usize;
-    let mut issued = 0u64;
-    assert!(issue_one(&mut st, 0, h(2), &mut room, &mut issued));
-    assert!(!getdata_on_wire_stalled(&st.slots[0], 1_000_000, 30_000));
-    let now = 50_000;
-    st.slots[0].getdata_wire.wrote(1, now);
-    assert!(
-        !getdata_on_wire_stalled(&st.slots[0], now + 1, 30_000),
-        "the opening write starts a fresh 30s, ignoring idle time before it"
-    );
-    assert!(
-        getdata_on_wire_stalled(&st.slots[0], now + 30_001, 30_000),
-        "silence after the opening write still stalls"
-    );
+    // 3. Idle peer with a newly queued ask does not stall until the ask hits the wire.
+    let mut idle = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
+    idle.slots[0].rate.progress_ms = 0;
+    idle.slots[0].rate.work_started_ms = 0;
+    let (mut room, mut issued) = (10usize, 0u64);
+    assert!(issue_one(&mut idle, 0, h(2), &mut room, &mut issued));
+    assert!(!getdata_on_wire_stalled(&idle.slots[0], 1_000_000, 30_000));
+    idle.slots[0].getdata_wire.wrote(1, 50_000);
+    assert!(!getdata_on_wire_stalled(&idle.slots[0], 50_001, 30_000));
+    assert!(getdata_on_wire_stalled(&idle.slots[0], 80_001, 30_000));
 }
 
 /// Off-path getdata (mainnet 08:16:23: ordered empty, h2h=0, inflight=7)
@@ -540,56 +514,41 @@ fn prune_off_path_inflight_drops_orphans_keeps_path_and_reorg() {
 }
 
 #[test]
-fn scale_and_saturated_helpers() {
-    assert!(!bq_pipeline_saturated(20, false));
-    assert!(!bq_pipeline_saturated(0, false));
-    assert!(!bq_pipeline_saturated(0, false));
-    assert!(bq_pipeline_saturated(0, true));
-    assert!(bq_pipeline_saturated(15, true));
-    assert!(
-        !bq_pipeline_saturated(16, true),
-        "16 inflight hashes are not below the critical cutoff"
-    );
-    assert!(!bq_pipeline_saturated(32, true));
-}
+fn saturation_and_peer_block_room_helpers() {
+    for (inflight, saturated_flag, want) in [
+        (20, false, false),
+        (0, false, false),
+        (0, true, true),
+        (15, true, true),
+        (16, true, false),
+        (32, true, false),
+    ] {
+        assert_eq!(
+            bq_pipeline_saturated(inflight, saturated_flag),
+            want,
+            "inflight={inflight} flag={saturated_flag}"
+        );
+    }
 
-#[test]
-fn peer_block_room_is_count_until_bodies_have_a_size() {
     let mut st = IbdWorkState::new(vec![], None, None);
     let stand_in = block_len_estimate(&st);
     assert_eq!(stand_in, 1024);
-    assert!(
-        peer_has_block_room(16, 64, stand_in),
-        "sixteen small hashes are under both caps"
-    );
-    assert!(
-        peer_has_block_room(15, 64, 1024 * 1024),
-        "fifteen 1 MiB bodies are the 16 MiB cap"
-    );
-    assert!(
-        !peer_has_block_room(64, 64, stand_in),
-        "the count cap is 64 before any size samples"
-    );
+    assert!(peer_has_block_room(16, 64, stand_in));
+    assert!(peer_has_block_room(15, 64, 1024 * 1024));
+    assert!(!peer_has_block_room(64, 64, stand_in));
 
     for _ in 0..8 {
         note_block_len(&mut st, 1024 * 1024);
     }
     let mib = block_len_estimate(&st);
     assert_eq!(mib, 1024 * 1024);
-    assert!(
-        !peer_has_block_room(16, 64, mib),
-        "sixteen 1 MiB bodies are the 16 MiB cap"
-    );
+    assert!(!peer_has_block_room(16, 64, mib));
 
     st.block_lens.clear();
     for len in [100u32, 200, 300, 400, 500, 600, 700, 8_000] {
         note_block_len(&mut st, len as usize);
     }
-    assert_eq!(
-        block_len_estimate(&st),
-        500,
-        "once samples differ the estimate is the median"
-    );
+    assert_eq!(block_len_estimate(&st), 500);
     st.block_lens.clear();
     for _ in 0..8 {
         note_block_len(&mut st, 1024);
@@ -2423,80 +2382,66 @@ fn densify_cursor_resets_only_when_the_tip_shrinks() {
     );
 }
 
-/// Band cap is one hash. An empty height does not advance the cursor.
-/// `lo > hi` is an empty band.
+/// Height-band caps, empty-height scan cursors, rejected/invalid densify
+/// exclusions, and held-pending demotion guards.
 #[test]
-fn collect_band_cap_and_empty_height() {
+fn height_band_rejected_pre_hole_and_held_pending_neighborhood() {
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
+
+    // 1. Reversed band is empty; cap 1 keeps a single hash; empty height stops cursor.
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    assert!(
-        collect_height_band(&mut st, &hub, 5, 4, 1, 8).is_empty(),
-        "a reversed band is empty"
-    );
-    st.record_height(h(5), 5);
-    st.body.mark_missing(h(5));
-    st.record_height(h(6), 6);
-    st.body.mark_missing(h(6));
+    assert!(collect_height_band(&mut st, &hub, 5, 4, 1, 8).is_empty());
+    for ht in [5u32, 6] {
+        st.record_height(h(ht), ht);
+        st.body.mark_missing(h(ht));
+    }
     st.max_ordered_height = 6;
-    let one = collect_height_band(&mut st, &hub, 5, 5, 1, 8);
-    assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![h(5)]);
-    let capped = collect_height_band(&mut st, &hub, 5, 6, 1, 8);
-    assert_eq!(capped.len(), 1, "cap 1 keeps a single hash");
-
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    st.record_height(h(10), 10);
-    mark_heights_ready(&mut st, &hub, 10, 10);
-    st.record_height(h(12), 12);
-    st.body.mark_missing(h(12));
-    st.max_ordered_height = 12;
-    let got = collect_height_band(&mut st, &hub, 10, 12, 5, 8);
     assert_eq!(
-        got.into_iter().collect::<Vec<_>>(),
-        vec![h(12)],
-        "the need after the empty height is still collected"
+        collect_height_band(&mut st, &hub, 5, 5, 1, 8)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![h(5)]
     );
+    assert_eq!(collect_height_band(&mut st, &hub, 5, 6, 1, 8).len(), 1);
+
+    let mut gap = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    gap.record_height(h(10), 10);
+    mark_heights_ready(&mut gap, &hub, 10, 10);
+    gap.record_height(h(12), 12);
+    gap.body.mark_missing(h(12));
+    gap.max_ordered_height = 12;
     assert_eq!(
-        st.densify_scan_lo, 11,
-        "the cursor stops on the height with no header"
+        collect_height_band(&mut gap, &hub, 10, 12, 5, 8)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![h(12)]
     );
-}
+    assert_eq!(gap.densify_scan_lo, 11);
 
-/// A rejected height is not the pre-hole. Consensus-invalid, with the hash
-/// still missing, is not a densify need.
-#[test]
-fn rejected_height_is_not_a_pre_hole_or_densify_need() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    plant_work_path(&mut st, 1, 2);
-    st.body.mark_rejected(h(1));
-    assert_eq!(first_pre_hole(&mut st, &hub, TIP_HOLE_MAX), Some(h(2)));
-    assert!(need_hash_at(&mut st, &hub, 1, 8).is_none());
-    assert_eq!(need_hash_at(&mut st, &hub, 2, 8), Some(h(2)));
-    st.reorg.invalid.mark(h(2).to_byte_array());
-    assert!(
-        need_hash_at(&mut st, &hub, 2, 8).is_none(),
-        "consensus-invalid is not a densify need"
-    );
-}
+    // 2. Rejected height is not a pre-hole; consensus-invalid is not a densify need.
+    let mut rej = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    plant_work_path(&mut rej, 1, 2);
+    rej.body.mark_rejected(h(1));
+    assert_eq!(first_pre_hole(&mut rej, &hub, TIP_HOLE_MAX), Some(h(2)));
+    assert!(need_hash_at(&mut rej, &hub, 1, 8).is_none());
+    assert_eq!(need_hash_at(&mut rej, &hub, 2, 8), Some(h(2)));
+    rej.reorg.invalid.mark(h(2).to_byte_array());
+    assert!(need_hash_at(&mut rej, &hub, 2, 8).is_none());
 
-/// A body the confirm engine still holds is not demoted.
-#[test]
-fn held_pending_is_not_demoted() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
+    // 3. A body still held by the confirm engine is not demoted.
     let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
     let hash = h(7);
     body.mark_pending(hash);
     demote_zombie_pending_for_fetch(&mut body, &hub, hash, Some(1), true);
-    assert!(body.is_pending(&hash));
-    assert!(!body.is_missing(&hash));
+    assert!(body.is_pending(&hash) && !body.is_missing(&hash));
 }
 
-/// Same rate: the peer with the empty queue is asked first.
+/// Tip-hole peer ranking prefers empty queues; dead slow/hung owners neither
+/// trigger extra racers nor get stolen, and a sole streaming owner is kept.
 #[test]
-fn tip_hole_rank_uses_that_peers_queue() {
+fn tip_hole_rank_and_dead_owner_guards() {
+    // 1. Same rate: empty queue ranks ahead of busy queue.
     let mut idle = dummy_slot(0);
     let mut busy = dummy_slot(1);
     seed_ewma(&mut idle, 1_000_000);
@@ -2508,65 +2453,45 @@ fn tip_hole_rank_uses_that_peers_queue() {
         rank_peers_for_tip_hole(&[idle, busy], &[0, 1], &HashSet::new())[0],
         0
     );
-}
 
-/// A dead slow owner does not earn an extra pre-hole racer.
-#[test]
-fn dead_slow_owner_is_not_an_extra_racer() {
-    let (_dir, _hub) = tmp_hub();
+    // 2. Dead slow owner does not open an extra pre-hole racer.
     let mut slow = dummy_slot(0);
     slow.alive = false;
     seed_ewma(&mut slow, 100_000);
     let mut fast = dummy_slot(1);
     seed_ewma(&mut fast, 2_000_000);
-    let mut st = IbdWorkState::new(vec![slow, fast], None, Some(0));
-    let hash = h(4);
-    st.inflight.insert(hash, state::InflightReq::new(0));
-    assert!(
-        !pre_hole_should_extra_racer(&st, hash, &[1]),
-        "a dead owner's rate does not open a second racer"
-    );
-}
+    let mut slow_st = IbdWorkState::new(vec![slow, fast], None, Some(0));
+    slow_st.inflight.insert(h(4), state::InflightReq::new(0));
+    assert!(!pre_hole_should_extra_racer(&slow_st, h(4), &[1]));
 
-/// A dead hung owner is not stolen. A sole streaming owner is not dropped.
-#[test]
-fn dead_hung_owner_stays_and_sole_streamer_is_kept() {
+    // 3. Dead hung owner is not stolen; sole streaming owner is not dropped.
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, _wire) = wired_slots(2);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
     plant_work_path(&mut st, 1, 40);
-    let mut room = 1usize;
-    let mut issued = 0u64;
+    let (mut room, mut issued) = (1usize, 0u64);
     assert!(issue_one(&mut st, 0, h(40), &mut room, &mut issued));
     st.slots[0].alive = false;
+    let ago = Instant::now() - Duration::from_secs(31);
     let req = st.inflight.get_mut(&h(40)).unwrap();
-    req.started_at = Instant::now() - Duration::from_secs(31);
-    req.set_asked_at(0, Instant::now() - Duration::from_secs(31));
+    req.started_at = ago;
+    req.set_asked_at(0, ago);
     seed_ewma(&mut st.slots[1], 5_000_000);
-    let mut caps = HashMap::new();
-    caps.insert(0, 16);
-    caps.insert(1, 16);
-    assert_eq!(
-        steal_hung_densify(&mut st, &hub, &[0, 1], 1, &caps),
-        0,
-        "a dead owner is not hung densify"
-    );
+    let caps = HashMap::from([(0, 16), (1, 16)]);
+    assert_eq!(steal_hung_densify(&mut st, &hub, &[0, 1], 1, &caps), 0);
     assert!(st.inflight[&h(40)].is_racing(0));
 
-    let hash = h(8);
     let mut owner = dummy_slot(0);
     owner
         .rate
         .note_rx(rbitcoin_ibd::ibd::peer_io::ibd_mono_ms().max(1));
-    let mut req = state::InflightReq::new(0);
-    let ago = Instant::now() - Duration::from_secs(31);
-    req.started_at = ago;
-    req.set_asked_at(0, ago);
+    let mut stream_req = state::InflightReq::new(0);
+    stream_req.started_at = ago;
+    stream_req.set_asked_at(0, ago);
     assert_eq!(
-        tip_hole_owner_to_drop(&req, &hash, &[owner], 16, 1024),
-        None,
-        "the only streaming peer is not dropped"
+        tip_hole_owner_to_drop(&stream_req, &h(8), &[owner], 16, 1024),
+        None
     );
 }
 

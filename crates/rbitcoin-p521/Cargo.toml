@@ -1,0 +1,30 @@
+[package]
+name = "rbitcoin-p521"
+autotests = false
+version.workspace = true
+edition.workspace = true
+# The vendored libsecp521r1 is MIT only, so the crate is too.
+license = "MIT"
+rust-version.workspace = true
+repository.workspace = true
+description = "P-521 Schnorr verification (bip-p521-schnorr) from the vendored libsecp521r1 C library"
+links = "secp521r1"
+build = "build.rs"
+
+[lib]
+test = false
+doctest = false
+
+[features]
+mutants = []
+
+[build-dependencies]
+# Compiles the vendored C, as secp256k1-sys does for libsecp256k1.
+cc = "1"
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,1 @@
+- **test**: consolidated redundant micro-tests in `rbitcoin-store` (`tx_table`, `spend_delta`, and `store` suites) into contract-grouped tests without reducing coverage.

@@ -29,51 +29,93 @@ fn put_tx(q: &Query, seed: u8) -> Fk {
         .unwrap()[0]
 }
 
-/// Drive shipped `load_creates_once` (wire pin + SH).
+/// `load_creates_once` full/outs decode paths and on-disk obfuscation roundtrip.
 #[test]
-fn load_creates_once_combined_body_path() {
+fn load_creates_once_full_outs_and_disk_obfuscation() {
     let (_dir, q) = temp_query();
     let fks: Vec<Fk> = (0..4u8).map(|i| put_tx(&q, i + 20)).collect();
     let creates = load_creates_once(q.store(), &fks, IdxBodyMode::Full).unwrap();
     assert_eq!(creates.len(), fks.len());
-    // Schema 13: identity lives in txid.body / plan RAM, not body prefix.
     let c = &creates[0];
     let t = c
         .decoded_full
         .as_ref()
         .map(|(tx, _, _, _)| tx.txid)
         .unwrap_or([0u8; 32]);
-    // Full decode leaves zero unless filled; sidefile holds identity.
     let tid = if t == [0u8; 32] {
         q.store().txs.body_txid(c.fk).unwrap()
     } else {
         t
     };
     assert_ne!(tid, [0u8; 32], "sidefile must supply identity");
-}
 
-/// OutsDenserels parent path returns denserels decode without process pins.
-#[test]
-fn outs_denserels_loads_parent_decode() {
-    let (_dir, q) = temp_query();
-    let fk = put_tx(&q, 7);
-    let creates = load_creates_once(q.store(), &[fk], IdxBodyMode::Outs).unwrap();
-    assert_eq!(creates.len(), 1);
-    assert!(
-        creates[0].decoded_outs.is_some(),
-        "decode must succeed for pin"
+    // Outs mode returns decoded_outs without process pins.
+    let fk_out = put_tx(&q, 7);
+    let outs_c = load_creates_once(q.store(), &[fk_out], IdxBodyMode::Outs).unwrap();
+    assert_eq!(outs_c.len(), 1);
+    assert!(outs_c[0].decoded_outs.is_some());
+
+    // On-disk store obfuscation hides plaintext script and decodes back with secret.
+    let script = vec![0x76, 0xa9, 0x14, 0x11, 0x22, 0x33];
+    let mut txid = [0u8; 32];
+    txid[0] = 0xee;
+    let tx = TxRecord {
+        txid,
+        version: 1,
+        locktime: 0,
+        input_count: 1,
+        output_count: 1,
+    };
+    let inputs = vec![InputRecord::coinbase(
+        u32::MAX,
+        script.clone(),
+        vec![vec![9]],
+    )];
+    let outs = vec![OutputRecord::unspent(1, script.clone())];
+    let mut plain = Vec::new();
+    rbitcoin_store::encode_packed_tx_with_secret(&tx, &inputs, &outs, &mut plain, None);
+    let mut obf = Vec::new();
+    rbitcoin_store::encode_packed_tx_with_secret(
+        &tx,
+        &inputs,
+        &outs,
+        &mut obf,
+        Some(q.store().txs.store_secret()),
     );
+    assert_ne!(plain, obf);
+    let fk_obf = q
+        .store()
+        .txs
+        .put_full_batch_indexed(&[(tx, inputs, outs)], true)
+        .unwrap()[0];
+    let obf_c = load_creates_once(q.store(), &[fk_obf], IdxBodyMode::Full).unwrap();
+    assert_eq!(obf_c.len(), 1);
+    assert!(!obf_c[0]
+        .raw
+        .windows(script.len())
+        .any(|w| w == script.as_slice()));
+    let (_dtx, _ins, douts, _) = decode_packed_tx_with_spender_rels_secret(
+        &obf_c[0].raw,
+        obf_c[0]
+            .decoded_full
+            .as_ref()
+            .map(|(tx, _, _, _)| tx.output_count)
+            .unwrap_or(1),
+        Some(q.store().txs.store_secret()),
+    )
+    .unwrap();
+    assert_eq!(douts[0].script, script);
 }
 
+/// RAM block queue enqueue/reopen-empty, offer, and non-destructive payload peek.
 #[test]
-fn block_queue_via_query_enqueue_reopen_empty() {
+fn block_queue_ram_enqueue_offer_peek_and_reopen_empty() {
     let (dir, q) = temp_query();
     let payload = b"ibd-block-payload-bytes".to_vec();
-    let id = q
+    let _id = q
         .block_queue_enqueue(42, [0xCDu8; 32], 7, &payload)
         .unwrap();
     assert_eq!(q.block_queue_stats().1, 1);
-    let _ = id;
     assert!(q.block_queue_has_height(42));
     assert_eq!(
         q.block_queue_payload(42).unwrap().as_deref(),
@@ -81,49 +123,35 @@ fn block_queue_via_query_enqueue_reopen_empty() {
     );
     assert_eq!(q.block_queue_dequeue_height(42).unwrap(), 1);
     assert_eq!(q.block_queue_stats().1, 0);
-    // Restart: RAM queue is empty (by design — redownload, no double disk write).
     drop(q);
     let q2 = Query::open_or_create_tiny(dir.path()).unwrap();
-    assert!(!q2.block_queue_has_height(42));
-    assert_eq!(q2.block_queue_stats().1, 0);
-}
+    assert!(!q2.block_queue_has_height(42) && q2.block_queue_stats().1 == 0);
 
-/// Offer always lands in the process-local RAM queue.
-#[test]
-fn block_queue_offer_always_ram() {
-    let (_dir, q) = temp_query();
-    let p1 = vec![1u8; 64 * 1024];
-    let p2 = vec![2u8; 64 * 1024];
-    let o1 = q.block_queue_offer(1, [1u8; 32], 1, &p1).unwrap();
-    assert!(o1.queue_id > 0);
-    assert_eq!(q.block_queue_stats().1, 1);
-    let o2 = q.block_queue_offer(2, [2u8; 32], 2, &p2).unwrap();
-    assert!(o2.queue_id > 0);
-    assert_eq!(q.block_queue_stats().1, 2);
-    let n = q.block_queue_dequeue_height(1).unwrap();
-    assert_eq!(n, 1);
-    assert_eq!(q.block_queue_stats().1, 1);
-    assert!(q.block_queue_has_height(2));
-    assert!(!q.block_queue_has_height(1));
+    // Offer always lands in RAM queue and dequeues cleanly.
+    let (_dir_o, qo) = temp_query();
+    let (p1, p2) = (vec![1u8; 64 * 1024], vec![2u8; 64 * 1024]);
+    assert!(qo.block_queue_offer(1, [1u8; 32], 1, &p1).unwrap().queue_id > 0);
+    assert_eq!(qo.block_queue_stats().1, 1);
+    assert!(qo.block_queue_offer(2, [2u8; 32], 2, &p2).unwrap().queue_id > 0);
+    assert_eq!(qo.block_queue_stats().1, 2);
+    assert_eq!(qo.block_queue_dequeue_height(1).unwrap(), 1);
+    assert_eq!(qo.block_queue_stats().1, 1);
+    assert!(qo.block_queue_has_height(2) && !qo.block_queue_has_height(1));
     assert_eq!(
-        q.block_queue_payload(2).unwrap().as_deref(),
+        qo.block_queue_payload(2).unwrap().as_deref(),
         Some(p2.as_slice())
     );
-}
 
-/// Confirm load intake: payload by height from RAM (no dequeue).
-#[test]
-fn block_queue_payload_peek_ram() {
-    let (_dir, q) = temp_query();
+    // Payload peek does not dequeue and returns None for missing heights.
+    let (_dir_p, qp) = temp_query();
     let wire = b"ram-payload".to_vec();
-    q.block_queue_enqueue(10, [0xAAu8; 32], 1, &wire).unwrap();
+    qp.block_queue_enqueue(10, [0xAAu8; 32], 1, &wire).unwrap();
     assert_eq!(
-        q.block_queue_payload(10).unwrap().as_deref(),
+        qp.block_queue_payload(10).unwrap().as_deref(),
         Some(wire.as_slice())
     );
-    assert!(q.block_queue_has_height(10));
-    assert_eq!(q.block_queue_stats().1, 1, "peek does not dequeue");
-    assert!(q.block_queue_payload(999).unwrap().is_none());
+    assert!(qp.block_queue_has_height(10) && qp.block_queue_stats().1 == 1);
+    assert!(qp.block_queue_payload(999).unwrap().is_none());
 }
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many window/byte cases
@@ -237,199 +265,190 @@ fn block_queue_soft_free_bytes_and_confirm_window() {
     assert!(q.block_queue_has_height(5));
 }
 
-#[test]
-fn block_queue_promote_marks_resolve_and_omits_missing() {
-    use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::Hash;
-    use bitcoin::{Block, BlockHash, CompactTarget, TxMerkleNode};
-    use rbitcoin_query::ResolvedWire;
-    use std::sync::Arc;
+fn check_lookup_mark_rearm_and_take_raw() {
+    let (_d3, q3) = temp_query();
+    q3.set_lookup_taken_hi(Some(300));
+    let gen = q3.lookup_taken_gen();
+    q3.set_lookup_taken_hi(Some(100));
+    assert!(!q3.advance_lookup_taken_hi(gen, 400));
+    assert_eq!(q3.lookup_taken_hi(), Some(100));
+    assert!(!q3.lookup_already_taken(101));
+    let gen = q3.lookup_taken_gen();
+    assert!(q3.advance_lookup_taken_hi(gen, 101));
+    assert_eq!(
+        (q3.lookup_taken_hi(), q3.lookup_taken_gen()),
+        (Some(101), gen)
+    );
 
-    let (_dir, q) = temp_query();
-    q.block_queue_enqueue(7, [7u8; 32], 1, b"wire-7").unwrap();
-    q.block_queue_enqueue(8, [8u8; 32], 2, b"wire-8").unwrap();
-    let block = Block {
-        header: Header {
-            version: Version::ONE,
-            prev_blockhash: BlockHash::from_byte_array([0; 32]),
-            merkle_root: TxMerkleNode::from_byte_array([0; 32]),
-            time: 1,
-            bits: CompactTarget::from_consensus(0x207fffff),
-            nonce: 0,
-        },
-        txdata: vec![],
-    };
-    let wire = ResolvedWire::new(Arc::new(block), Arc::from(Vec::new()));
-    q.block_queue_promote_wave(vec![(7, wire, 64)]).unwrap();
-    q.block_queue_mark_resolve_complete(7).unwrap();
-    assert!(q.block_queue_is_resolve_complete(7));
-    assert!(q.block_queue_resolved(7).is_some());
-    assert_eq!(q.block_queue_hash_at_height(7), Some([7u8; 32]));
-    assert!(q.block_queue_has_height(8));
-    assert!(!q.block_queue_is_resolve_complete(8));
-    assert!(q.block_queue_resolved(8).is_none());
-    assert!(!q.block_queue_has_height(9));
+    let (_d4, q4) = temp_query();
+    q4.set_lookup_taken_hi(Some(300));
+    let gen = q4.lookup_taken_gen();
+    q4.lower_lookup_taken_hi(200);
+    assert_eq!(q4.lookup_taken_hi(), Some(200));
+    assert_ne!(q4.lookup_taken_gen(), gen);
+    q4.set_lookup_taken_hi(Some(100));
+    let gen = q4.lookup_taken_gen();
+    q4.lower_lookup_taken_hi(200);
+    assert_eq!(q4.lookup_taken_hi(), Some(100));
+    assert_ne!(q4.lookup_taken_gen(), gen);
+    q4.set_lookup_taken_hi(None);
+    let gen = q4.lookup_taken_gen();
+    q4.lower_lookup_taken_hi(200);
+    assert_eq!(q4.lookup_taken_hi(), None);
+    assert_ne!(q4.lookup_taken_gen(), gen);
+
+    let (_d5, q5) = temp_query();
+    q5.block_queue_enqueue(3, [3u8; 32], 1, b"xyz").unwrap();
+    assert!(q5.block_queue_has_height(3));
+    assert_eq!(q5.block_queue_take_raw(3).expect("take").payload, b"xyz");
+    assert!(
+        !q5.block_queue_has_height(3)
+            && q5.block_queue_take_raw(3).is_none()
+            && !q5.lookup_already_taken(3)
+    );
+    q5.set_lookup_taken_hi(Some(3));
+    assert!(
+        q5.lookup_already_taken(3) && q5.lookup_already_taken(2) && !q5.lookup_already_taken(4)
+    );
+    q5.set_lookup_taken_hi(None);
+    assert!(!q5.lookup_already_taken(3));
 }
 
+/// Unresolved-height walks (skip set, cap, taken-hole walk) and lookup-mark
+/// generation / re-arm / lower / take-raw boundaries.
 #[test]
-fn block_queue_unresolved_heights_via_query() {
+fn block_queue_unresolved_heights_and_lookup_mark_rearm() {
     use std::collections::HashSet;
-    let (_dir, q) = temp_query();
+
+    let (_d1, q1) = temp_query();
     for h in 10..18u32 {
-        q.block_queue_enqueue(h, [h as u8; 32], 1, b"w").unwrap();
+        q1.block_queue_enqueue(h, [h as u8; 32], 1, b"w").unwrap();
     }
-    q.block_queue_mark_resolve_complete(10).unwrap();
-    q.block_queue_mark_resolve_complete(11).unwrap();
+    q1.block_queue_mark_resolve_complete(10).unwrap();
+    q1.block_queue_mark_resolve_complete(11).unwrap();
     let skip: HashSet<u32> = [12].into_iter().collect();
     let mut lens = Vec::new();
-    let got = q.block_queue_unresolved_heights(10, &skip, 8, Some(&mut lens));
-    assert_eq!(got, vec![13, 14, 15, 16, 17]);
+    assert_eq!(
+        q1.block_queue_unresolved_heights(10, &skip, 8, Some(&mut lens)),
+        vec![13, 14, 15, 16, 17]
+    );
     assert_eq!(lens, vec![1, 1, 1, 1, 1]);
     assert_eq!(
-        q.block_queue_unresolved_heights(10, &skip, 2, None),
+        q1.block_queue_unresolved_heights(10, &skip, 2, None),
         vec![13, 14]
     );
-}
 
-#[test]
-fn unresolved_heights_walks_past_taken_bq_hole() {
-    use std::collections::HashSet;
-    let (_dir, q) = temp_query();
+    let (_d2, q2) = temp_query();
     for h in 10..20u32 {
-        q.block_queue_enqueue(h, [h as u8; 32], 1, b"w").unwrap();
+        q2.block_queue_enqueue(h, [h as u8; 32], 1, b"w").unwrap();
     }
     for h in 10..=12u32 {
-        assert!(q.block_queue_take_raw(h).is_some());
+        assert!(q2.block_queue_take_raw(h).is_some());
     }
-    q.set_lookup_taken_hi(Some(12));
+    q2.set_lookup_taken_hi(Some(12));
     let none = HashSet::new();
     assert_eq!(
-        q.block_queue_unresolved_heights(10, &none, 8, None),
+        q2.block_queue_unresolved_heights(10, &none, 8, None),
         vec![13, 14, 15, 16, 17, 18, 19]
     );
-    assert!(q.block_queue_take_raw(15).is_some());
+    assert!(q2.block_queue_take_raw(15).is_some());
     assert_eq!(
-        q.block_queue_unresolved_heights(10, &none, 8, None),
+        q2.block_queue_unresolved_heights(10, &none, 8, None),
         vec![13, 14]
     );
     assert_eq!(
-        q.block_queue_unresolved_heights(16, &none, 8, None),
+        q2.block_queue_unresolved_heights(16, &none, 8, None),
         vec![16, 17, 18, 19]
     );
+
+    check_lookup_mark_rearm_and_take_raw();
 }
 
-/// A re-arm (a reject offering bodies back at the tip) between lookup's
-/// selection and its take wins: the take does not move the mark back
-/// over the offered-back heights.
+/// Wave intake zero-copy raw sharing, promote/mark-resolve, and drop-from /
+/// dequeue-above height bounds.
 #[test]
-fn lookup_take_after_a_rearm_keeps_the_rearm() {
-    let (_dir, q) = temp_query();
-    q.set_lookup_taken_hi(Some(300));
-    let gen = q.lookup_taken_gen();
-    q.set_lookup_taken_hi(Some(100));
-    assert!(!q.advance_lookup_taken_hi(gen, 400), "stale take");
-    assert_eq!(q.lookup_taken_hi(), Some(100));
-    assert!(!q.lookup_already_taken(101));
-
-    let gen = q.lookup_taken_gen();
-    assert!(q.advance_lookup_taken_hi(gen, 101));
-    assert_eq!(q.lookup_taken_hi(), Some(101));
-    assert_eq!(q.lookup_taken_gen(), gen, "a take is not a re-arm");
-}
-
-/// Lowering the mark keeps a lower re-arm another thread made first, and
-/// leaves an unset mark unset. Every call bumps the generation.
-#[test]
-fn lowering_the_lookup_mark_keeps_a_lower_rearm() {
-    let (_dir, q) = temp_query();
-    q.set_lookup_taken_hi(Some(300));
-    let gen = q.lookup_taken_gen();
-    q.lower_lookup_taken_hi(200);
-    assert_eq!(q.lookup_taken_hi(), Some(200));
-    assert_ne!(q.lookup_taken_gen(), gen);
-
-    q.set_lookup_taken_hi(Some(100));
-    let gen = q.lookup_taken_gen();
-    q.lower_lookup_taken_hi(200);
-    assert_eq!(q.lookup_taken_hi(), Some(100), "a lower re-arm is kept");
-    assert_ne!(q.lookup_taken_gen(), gen);
-
-    q.set_lookup_taken_hi(None);
-    let gen = q.lookup_taken_gen();
-    q.lower_lookup_taken_hi(200);
-    assert_eq!(q.lookup_taken_hi(), None, "an unset mark stays unset");
-    assert_ne!(q.lookup_taken_gen(), gen);
-}
-
-#[test]
-fn lookup_take_removes_bq_row_via_query() {
-    let (_dir, q) = temp_query();
-    q.block_queue_enqueue(3, [3u8; 32], 1, b"xyz").unwrap();
-    assert!(q.block_queue_has_height(3));
-    let got = q.block_queue_take_raw(3).expect("take");
-    assert_eq!(got.payload, b"xyz");
-    assert!(!q.block_queue_has_height(3));
-    assert!(q.block_queue_take_raw(3).is_none());
-    assert!(!q.lookup_already_taken(3));
-    q.set_lookup_taken_hi(Some(3));
-    assert!(q.lookup_already_taken(3));
-    assert!(q.lookup_already_taken(2));
-    assert!(!q.lookup_already_taken(4));
-    q.set_lookup_taken_hi(None);
-    assert!(!q.lookup_already_taken(3));
-}
-
-#[test]
-fn wave_intake_does_not_clone_raw_for_asked_set() {
-    let (_dir, q) = temp_query();
+fn block_queue_wave_intake_promote_and_height_bounds() {
+    // 1. Wave intake does not clone raw Arc payloads.
+    let (_d1, q1) = temp_query();
     for h in 0..64u32 {
-        q.block_queue_enqueue(h, [h as u8; 32], 1, &[h as u8; 64])
+        q1.block_queue_enqueue(h, [h as u8; 32], 1, &[h as u8; 64])
             .unwrap();
     }
     let asked: Vec<u32> = (0..64).collect();
-    let intake = q.block_queue_wave_intake(&asked);
-    assert_eq!(intake.raw.len(), 64, "all still-raw heights classified");
-    assert_eq!(intake.raw[0].0, 0);
+    let intake = q1.block_queue_wave_intake(&asked);
     assert_eq!(
-        intake.raw[0].2, 1,
-        "enqueue header_fk rides the intake stamp"
+        (intake.raw.len(), intake.raw[0].0, intake.raw[0].2),
+        (64, 0, 1)
     );
     for &h in asked.iter().take(16) {
-        let a = q.block_queue_raw_payload(h).unwrap().expect("raw");
-        let b = q.block_queue_raw_payload(h).unwrap().expect("raw");
-        assert!(std::sync::Arc::ptr_eq(&a, &b));
-        assert_eq!(a.as_slice(), &[h as u8; 64]);
+        let a = q1.block_queue_raw_payload(h).unwrap().expect("raw");
+        let b = q1.block_queue_raw_payload(h).unwrap().expect("raw");
+        assert!(std::sync::Arc::ptr_eq(&a, &b) && a.as_slice() == [h as u8; 64]);
     }
-}
 
-#[test]
-fn block_queue_promote_wave_keeps_resolved_drops_raw() {
-    let (_dir, q) = temp_query();
-    q.block_queue_enqueue(7, [7u8; 32], 1, b"wire-7").unwrap();
-    q.block_queue_enqueue(8, [8u8; 32], 2, b"wire-8").unwrap();
+    // 2. Promote wave drops raw, keeps resolved, charges byte total, and marks resolve complete.
+    let (_d2, q2) = temp_query();
+    q2.block_queue_enqueue(7, [7u8; 32], 1, b"wire-7").unwrap();
+    q2.block_queue_enqueue(8, [8u8; 32], 2, b"wire-8").unwrap();
     let wire = empty_resolved_wire();
-    let intake = q.block_queue_wave_intake(&[7, 8]);
-    assert_eq!(intake.raw.len(), 2);
-    assert!(intake.resolved.is_empty());
-    q.block_queue_promote_wave(vec![(7, wire.clone(), 64)])
+    let i1 = q2.block_queue_wave_intake(&[7, 8]);
+    assert_eq!(i1.raw.len(), 2);
+    assert!(i1.resolved.is_empty());
+    q2.block_queue_promote_wave(vec![(7, wire.clone(), 64)])
         .unwrap();
-    assert!(q.block_queue_raw_payload(7).unwrap().is_none());
-    assert!(q.block_queue_payload(7).unwrap().unwrap().is_empty());
+    assert!(q2.block_queue_raw_payload(7).unwrap().is_none());
+    assert!(q2.block_queue_payload(7).unwrap().unwrap().is_empty());
+    assert_eq!(q2.block_queue_stats().0, 64 + 6);
     assert_eq!(
-        q.block_queue_stats().0,
-        64 + 6,
-        "charge 64 + leftover raw wire-8"
+        q2.block_queue_resolved(7)
+            .expect("resolved")
+            .block
+            .header
+            .time,
+        1
     );
-    let got = q.block_queue_resolved(7).expect("resolved");
-    assert_eq!(got.block.header.time, 1);
-    let intake2 = q.block_queue_wave_intake(&[7, 8]);
-    assert_eq!(intake2.resolved.len(), 1);
-    assert_eq!(intake2.raw.len(), 1);
-    assert_eq!(intake2.raw[0], (8, 0, 2, None));
-    q.block_queue_drop_resolved_from(7);
-    assert!(q.block_queue_resolved(7).is_none());
-    assert_eq!(q.block_queue_dequeue_height(8).unwrap(), 1);
-    assert!(q.block_queue_resolved(8).is_none());
+    let i2 = q2.block_queue_wave_intake(&[7, 8]);
+    assert_eq!(
+        (i2.resolved.len(), i2.raw.len(), i2.raw[0]),
+        (1, 1, (8, 0, 2, None))
+    );
+    q2.block_queue_mark_resolve_complete(7).unwrap();
+    assert!(
+        q2.block_queue_is_resolve_complete(7)
+            && q2.block_queue_resolved(7).is_some()
+            && q2.block_queue_hash_at_height(7) == Some([7u8; 32])
+    );
+    assert!(
+        q2.block_queue_has_height(8)
+            && !q2.block_queue_is_resolve_complete(8)
+            && q2.block_queue_resolved(8).is_none()
+    );
+    assert!(!q2.block_queue_has_height(9));
+    q2.block_queue_drop_resolved_from(7);
+    assert!(q2.block_queue_resolved(7).is_none());
+    assert_eq!(q2.block_queue_dequeue_height(8).unwrap(), 1);
+    assert!(q2.block_queue_resolved(8).is_none());
+
+    // 3. drop_resolved_from keeps lower height; dequeue_above keeps at and below bound.
+    let (_d3, q3) = temp_query();
+    q3.block_queue_promote_wave(vec![(6, wire.clone(), 64), (8, wire.clone(), 64)])
+        .unwrap();
+    q3.block_queue_drop_resolved_from(8);
+    assert!(q3.block_queue_resolved(6).is_some() && q3.block_queue_resolved(8).is_none());
+
+    let (_d4, q4) = temp_query();
+    q4.block_queue_promote_wave(vec![
+        (6, wire.clone(), 64),
+        (7, wire.clone(), 64),
+        (8, wire, 64),
+    ])
+    .unwrap();
+    q4.block_queue_dequeue_above(7).unwrap();
+    assert!(
+        q4.block_queue_resolved(6).is_some()
+            && q4.block_queue_resolved(7).is_some()
+            && q4.block_queue_resolved(8).is_none()
+    );
 }
 
 fn empty_resolved_wire() -> rbitcoin_query::ResolvedWire {
@@ -451,90 +470,4 @@ fn empty_resolved_wire() -> rbitcoin_query::ResolvedWire {
         txdata: vec![],
     };
     ResolvedWire::new(Arc::new(block), Arc::from(Vec::new()))
-}
-
-/// Dropping from a height keeps the decoded body below it.
-#[test]
-fn block_queue_drop_from_keeps_the_lower_height() {
-    let (_dir, q) = temp_query();
-    let wire = empty_resolved_wire();
-    q.block_queue_promote_wave(vec![(6, wire.clone(), 64), (8, wire, 64)])
-        .unwrap();
-    q.block_queue_drop_resolved_from(8);
-    assert!(q.block_queue_resolved(6).is_some());
-    assert!(q.block_queue_resolved(8).is_none());
-}
-
-/// Dequeue above a height keeps the decoded body at and below it.
-#[test]
-fn block_queue_dequeue_above_keeps_the_height_at_the_bound() {
-    let (_dir, q) = temp_query();
-    let wire = empty_resolved_wire();
-    q.block_queue_promote_wave(vec![
-        (6, wire.clone(), 64),
-        (7, wire.clone(), 64),
-        (8, wire, 64),
-    ])
-    .unwrap();
-    q.block_queue_dequeue_above(7).unwrap();
-    assert!(q.block_queue_resolved(6).is_some());
-    assert!(q.block_queue_resolved(7).is_some());
-    assert!(q.block_queue_resolved(8).is_none());
-}
-
-#[test]
-fn obfuscation_on_disk_via_store_put() {
-    let (_dir, q) = temp_query();
-    let script = vec![0x76, 0xa9, 0x14, 0x11, 0x22, 0x33];
-    let mut txid = [0u8; 32];
-    txid[0] = 0xee;
-    let tx = TxRecord {
-        txid,
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let inputs = vec![InputRecord::coinbase(
-        u32::MAX,
-        script.clone(),
-        vec![vec![9]],
-    )];
-    let outs = vec![OutputRecord::unspent(1, script.clone())];
-    let mut plain = Vec::new();
-    rbitcoin_store::encode_packed_tx_with_secret(&tx, &inputs, &outs, &mut plain, None);
-    let mut obf = Vec::new();
-    rbitcoin_store::encode_packed_tx_with_secret(
-        &tx,
-        &inputs,
-        &outs,
-        &mut obf,
-        Some(q.store().txs.store_secret()),
-    );
-    assert_ne!(plain, obf);
-    let fk = q
-        .store()
-        .txs
-        .put_full_batch_indexed(&[(tx, inputs, outs)], true)
-        .unwrap()[0];
-    let creates = load_creates_once(q.store(), &[fk], IdxBodyMode::Full).unwrap();
-    assert_eq!(creates.len(), 1);
-    assert!(
-        !creates[0]
-            .raw
-            .windows(script.len())
-            .any(|w| w == script.as_slice()),
-        "plaintext script must not appear on disk"
-    );
-    let (_dtx, _ins, douts, _) = decode_packed_tx_with_spender_rels_secret(
-        &creates[0].raw,
-        creates[0]
-            .decoded_full
-            .as_ref()
-            .map(|(tx, _, _, _)| tx.output_count)
-            .unwrap_or(1),
-        Some(q.store().txs.store_secret()),
-    )
-    .unwrap();
-    assert_eq!(douts[0].script, script);
 }

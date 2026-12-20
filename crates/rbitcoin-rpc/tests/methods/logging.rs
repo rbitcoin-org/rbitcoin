@@ -29,50 +29,53 @@ fn on_names(map: &Value) -> Vec<String> {
 }
 
 #[test]
-fn logging_no_args_returns_every_category_as_bool() {
+fn logging_rpc_categories_validation_and_help() {
+    assert!(METHOD_LIST.contains(&"logging"));
+    assert!(!rpc_call_reads_store("logging"));
+    let help = method_help("logging");
+    for name in all_names() {
+        assert!(
+            help.contains(&format!("\"{name}\"")),
+            "{name} missing: {help}"
+        );
+    }
+
     let _g = lock_categories();
     let (ctx, _dir) = ctx_empty();
+
+    // No-args returns every category as bool; Debug enables all.
     let map = dispatch(&ctx, "logging", vec![]).unwrap();
     let obj = map.as_object().unwrap();
     let keys: Vec<_> = obj.keys().map(String::as_str).collect();
     assert_eq!(keys, all_names());
     assert!(obj.values().all(|v| v == &json!(false)), "{map}");
     rbitcoin_log::init(Level::Debug);
-    let map = dispatch(&ctx, "logging", vec![]).unwrap();
-    assert_eq!(on_names(&map), all_names());
+    assert_eq!(
+        on_names(&dispatch(&ctx, "logging", vec![]).unwrap()),
+        all_names()
+    );
     rbitcoin_log::init(Level::Info);
-}
 
-#[test]
-fn logging_all_then_exclude_all_is_visible_in_a_later_call() {
-    let _g = lock_categories();
-    let (ctx, _dir) = ctx_empty();
+    // "all"/"1"/"" enable and exclude every category and persist across calls.
     let map = dispatch(&ctx, "logging", vec![json!(["all"])]).unwrap();
     assert_eq!(on_names(&map), all_names());
     assert_eq!(dispatch(&ctx, "logging", vec![]).unwrap(), map);
     let map = dispatch(&ctx, "logging", vec![json!([]), json!(["1"])]).unwrap();
     assert!(on_names(&map).is_empty(), "{map}");
     assert_eq!(dispatch(&ctx, "logging", vec![]).unwrap(), map);
-    // An empty name is every category, as in Core GetLogCategory.
     let map = dispatch(&ctx, "logging", vec![json!([""])]).unwrap();
     assert_eq!(on_names(&map), all_names());
     let map = dispatch(&ctx, "logging", vec![json!([]), json!([""])]).unwrap();
     assert!(on_names(&map).is_empty(), "{map}");
-    // The RPC still answers with every category off.
     assert!(dispatch(&ctx, "getrpcinfo", vec![]).is_ok());
-}
 
-#[test]
-fn logging_include_exclude_by_name_and_named_params() {
-    let _g = lock_categories();
-    let (ctx, _dir) = ctx_empty();
+    // Include/exclude by name, empty/null no-ops, and named params.
+    rbitcoin_log::init(Level::Info);
     let map = dispatch(&ctx, "logging", vec![json!(["mempool", "p2p"])]).unwrap();
     assert_eq!(on_names(&map), ["mempool", "p2p"]);
     assert!(rbitcoin_log::category_enabled(Category::Mempool));
-    // A name in both lists: include, then exclude, so it ends up off.
     let map = dispatch(&ctx, "logging", vec![json!(["ibd"]), json!(["ibd", "p2p"])]).unwrap();
     assert_eq!(on_names(&map), ["mempool"]);
-    // Empty arrays and nulls change nothing.
     let before = dispatch(&ctx, "logging", vec![]).unwrap();
     assert_eq!(
         dispatch(&ctx, "logging", vec![json!([]), json!([])]).unwrap(),
@@ -90,68 +93,48 @@ fn logging_include_exclude_by_name_and_named_params() {
     );
     let map = dispatch(&ctx, "logging", named).unwrap();
     assert_eq!(on_names(&map), ["tor"]);
+
+    // Unknown categories, wrong types, and unknown named params reject atomically.
+    check_logging_errors(&ctx);
     rbitcoin_log::init(Level::Info);
 }
 
-#[test]
-fn logging_unknown_category_is_rejected_and_changes_nothing() {
-    let _g = lock_categories();
-    let (ctx, _dir) = ctx_empty();
-    dispatch(&ctx, "logging", vec![json!(["store"])]).unwrap();
-    let before = dispatch(&ctx, "logging", vec![]).unwrap();
-    // The include half is valid; the unknown exclude name must not let it land.
-    let err = dispatch(&ctx, "logging", vec![json!(["mempool"]), json!(["bogus"])]).unwrap_err();
+fn check_logging_errors(ctx: &RpcContext) {
+    rbitcoin_log::init(Level::Info);
+    dispatch(ctx, "logging", vec![json!(["store"])]).unwrap();
+    let before = dispatch(ctx, "logging", vec![]).unwrap();
+    let err = dispatch(ctx, "logging", vec![json!(["mempool"]), json!(["bogus"])]).unwrap_err();
     assert_eq!(err["code"], json!(ERR_INVALID_PARAMETER));
     assert_eq!(err["message"], json!("unknown logging category bogus"));
-    let err = dispatch(&ctx, "logging", vec![json!(["Mempool"])]).unwrap_err();
+    let err = dispatch(ctx, "logging", vec![json!(["Mempool"])]).unwrap_err();
     assert_eq!(err["message"], json!("unknown logging category Mempool"));
-    // Core GetLogCategory has no `none` / `0` selector; `-debug=none` is a
-    // startup flag only.
     for name in ["none", "0"] {
-        let err = dispatch(&ctx, "logging", vec![json!([name])]).unwrap_err();
+        let err = dispatch(ctx, "logging", vec![json!([name])]).unwrap_err();
         assert_eq!(err["code"], json!(ERR_INVALID_PARAMETER));
         assert_eq!(
             err["message"],
             json!(format!("unknown logging category {name}"))
         );
-        let err = dispatch(&ctx, "logging", vec![json!([]), json!([name])]).unwrap_err();
+        let err = dispatch(ctx, "logging", vec![json!([]), json!([name])]).unwrap_err();
         assert_eq!(err["code"], json!(ERR_INVALID_PARAMETER));
     }
-    assert_eq!(dispatch(&ctx, "logging", vec![]).unwrap(), before);
-    rbitcoin_log::init(Level::Info);
-}
+    assert_eq!(dispatch(ctx, "logging", vec![]).unwrap(), before);
 
-#[test]
-fn logging_rejects_wrong_types_and_unknown_named_params() {
-    let _g = lock_categories();
-    let (ctx, _dir) = ctx_empty();
-    let err = dispatch(&ctx, "logging", vec![json!("mempool")]).unwrap_err();
+    rbitcoin_log::init(Level::Info);
+    let err = dispatch(ctx, "logging", vec![json!("mempool")]).unwrap_err();
     assert_eq!(err["code"], json!(ERR_TYPE_ERROR));
     assert_eq!(
         err["message"],
         json!("JSON value of type string is not of expected type array")
     );
-    let err = dispatch(&ctx, "logging", vec![json!([1])]).unwrap_err();
+    let err = dispatch(ctx, "logging", vec![json!([1])]).unwrap_err();
     assert_eq!(err["code"], json!(ERR_TYPE_ERROR));
     assert_eq!(
         err["message"],
         json!("JSON value of type number is not of expected type string")
     );
     let named = RpcParams::named(json!({"verbose": true}).as_object().unwrap().clone());
-    let err = dispatch(&ctx, "logging", named).unwrap_err();
+    let err = dispatch(ctx, "logging", named).unwrap_err();
     assert_eq!(err["code"], json!(ERR_INVALID_PARAMETER));
-    assert!(on_names(&dispatch(&ctx, "logging", vec![]).unwrap()).is_empty());
-}
-
-#[test]
-fn logging_is_listed_and_help_names_every_category() {
-    assert!(METHOD_LIST.contains(&"logging"));
-    assert!(!rpc_call_reads_store("logging"));
-    let help = method_help("logging");
-    for name in all_names() {
-        assert!(
-            help.contains(&format!("\"{name}\"")),
-            "{name} missing: {help}"
-        );
-    }
+    assert!(on_names(&dispatch(ctx, "logging", vec![]).unwrap()).is_empty());
 }

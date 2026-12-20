@@ -154,22 +154,81 @@ fn linked_child(parent: &HeaderRecord, parent_fk: Fk, salt: u32) -> HeaderRecord
 }
 
 #[test]
-fn ensure_batch_linked_headers_roundtrip() {
+fn ensure_and_batch_linked_dedup_and_false_parent_rules() {
+    // Linked batch roundtrip across reopen.
     let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let g = sample([0x10; 32]);
     let a = linked_child(&g, Fk(1), 1);
     let b = linked_child(&a, Fk(2), 2);
-    let fks = t.ensure_batch(&[g.clone(), a.clone(), b.clone()]).unwrap();
-    assert_eq!(fks, vec![Fk(1), Fk(2), Fk(3)]);
-    assert_eq!(t.count(), 3);
-    assert_eq!(t.get_by_hash(&g.hash).unwrap().unwrap().0, Fk(1));
-    assert_eq!(t.get_by_hash(&b.hash).unwrap().unwrap().0, Fk(3));
+    assert_eq!(
+        t.ensure_batch(&[g.clone(), a.clone(), b.clone()]).unwrap(),
+        vec![Fk(1), Fk(2), Fk(3)]
+    );
+    assert_eq!(
+        (
+            t.count(),
+            t.get_by_hash(&g.hash).unwrap().unwrap().0,
+            t.get_by_hash(&b.hash).unwrap().unwrap().0,
+        ),
+        (3, Fk(1), Fk(3))
+    );
     drop(t);
     let t = HeaderTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.count(), 3);
-    assert_eq!(t.get_by_hash(&a.hash).unwrap().unwrap().1.nonce, 1);
+    assert_eq!(
+        (t.count(), t.get_by_hash(&a.hash).unwrap().unwrap().1.nonce),
+        (3, 1)
+    );
     let _ = std::fs::remove_dir_all(&dir);
+
+    // Duplicate hash in batch is one row.
+    let d2 = tmp("header");
+    let t = HeaderTable::create_tiny(&d2).unwrap();
+    let g = sample([0x21; 32]);
+    let fks = t.ensure_batch(&[g.clone(), g.clone()]).unwrap();
+    assert_eq!((fks[0], t.count()), (fks[1], 1));
+    assert_eq!(
+        (
+            t.ensure_batch(std::slice::from_ref(&g)).unwrap()[0],
+            t.count()
+        ),
+        (fks[0], 1)
+    );
+    let _ = std::fs::remove_dir_all(&d2);
+
+    // Single ensure with divergent prev_fk on an existing hash is idempotent.
+    let d2b = tmp("header");
+    let t = HeaderTable::create_tiny(&d2b).unwrap();
+    let h = sample([7u8; 32]);
+    let fk1 = t.ensure(&h).unwrap();
+    let mut h2 = h;
+    h2.prev_fk = Fk(999);
+    assert_eq!((t.ensure(&h2).unwrap(), t.count()), (fk1, 1));
+    let _ = std::fs::remove_dir_all(&d2b);
+
+    // False parent edge rejects the whole batch with zero rows appended.
+    let d3 = tmp("header");
+    let t = HeaderTable::create_tiny(&d3).unwrap();
+    let g = sample([0x31; 32]);
+    let a = linked_child(&g, Fk(1), 1);
+    let mut lying = linked_child(&a, Fk(2), 2);
+    lying.prev_fk = Fk(1);
+    assert!(matches!(
+        t.ensure_batch(&[g, a, lying]),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(t.count(), 0);
+    let _ = std::fs::remove_dir_all(&d3);
+
+    // Parent inside the same batch assigns prev_fk.
+    let d4 = tmp("header");
+    let t = HeaderTable::create_tiny(&d4).unwrap();
+    let g = sample([0x41; 32]);
+    let a = linked_child(&g, Fk(1), 7);
+    assert_eq!(t.ensure_batch(&[g, a.clone()]).unwrap(), vec![Fk(1), Fk(2)]);
+    let got = t.get(Fk(2)).unwrap();
+    assert_eq!((got.prev_fk, got.hash), (Fk(1), a.hash));
+    let _ = std::fs::remove_dir_all(&d4);
 }
 
 /// The first append's data sync fails before any length moves. It leaves
@@ -343,51 +402,6 @@ fn a_failed_head_insert_refuses_header_puts_until_reopen() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn ensure_batch_duplicate_hash_is_one_row() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    let g = sample([0x21; 32]);
-    let fks = t.ensure_batch(&[g.clone(), g.clone()]).unwrap();
-    assert_eq!(fks[0], fks[1]);
-    assert_eq!(t.count(), 1);
-    let again = t.ensure_batch(&[g]).unwrap();
-    assert_eq!(again[0], fks[0]);
-    assert_eq!(t.count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn ensure_batch_false_parent_writes_nothing() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    let g = sample([0x31; 32]);
-    let a = linked_child(&g, Fk(1), 1);
-    let honest = linked_child(&a, Fk(2), 2);
-    let mut lying = honest.clone();
-    lying.prev_fk = Fk(1);
-    let err = t.ensure_batch(&[g.clone(), a.clone(), lying]).unwrap_err();
-    assert!(
-        matches!(err, StoreError::Corrupt(_)),
-        "false parent edge must be rejected, got {err}"
-    );
-    assert_eq!(t.count(), 0, "failed batch must not append");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn ensure_batch_parent_in_batch_assigns_prev_fk() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    let g = sample([0x41; 32]);
-    let a = linked_child(&g, Fk(1), 7);
-    let fks = t.ensure_batch(&[g, a.clone()]).unwrap();
-    assert_eq!(fks, vec![Fk(1), Fk(2)]);
-    assert_eq!(t.get(Fk(2)).unwrap().prev_fk, Fk(1));
-    assert_eq!(t.get(Fk(2)).unwrap().hash, a.hash);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Production failure shape: same full hash as an older block, but `prev_fk`
 /// points at a tip-extension header. Without the write gate this plants a
 /// false child edge that resume walks as "headers past tip".
@@ -448,56 +462,94 @@ fn ensure_rejects_duplicate_hash_with_divergent_prev_and_false_parent_edge() {
 }
 
 #[test]
-fn body_scan_stops_at_the_callers_count_and_bits_match_rows() {
+fn header_record_encoding_occupied_sum_and_body_scan() {
+    let rec = HeaderRecord {
+        prev_fk: Fk(0x0807_0605_0403_0201),
+        version: 0x0403_0201,
+        timestamp: 0x0807_0605,
+        bits: 0x0c0b_0a09,
+        nonce: 0x100f_0e0d,
+        merkle_root: std::array::from_fn(|i| i as u8),
+        hash: std::array::from_fn(|i| (i as u8).wrapping_add(32)),
+        size: 285,
+        weight: 1140,
+    };
+    let enc = rec.encode();
+    assert_eq!(enc.len(), HEADER_RECORD_LEN);
+    let back = HeaderRecord::decode(&enc).unwrap();
+    assert_eq!(
+        (
+            back.size,
+            back.weight,
+            back.prev_fk,
+            back.version,
+            back.timestamp,
+            back.bits,
+            back.nonce,
+            back.merkle_root,
+            back.hash,
+        ),
+        (
+            0,
+            0,
+            rec.prev_fk,
+            rec.version,
+            rec.timestamp,
+            rec.bits,
+            rec.nonce,
+            rec.merkle_root,
+            rec.hash,
+        )
+    );
+    assert!(matches!(
+        HeaderRecord::decode(&[0u8; 40]),
+        Err(StoreError::Corrupt("short header record"))
+    ));
+    let mut longer = [0u8; HEADER_RECORD_LEN_V24];
+    longer[..HEADER_RECORD_LEN].copy_from_slice(&enc);
+    let wide = HeaderRecord::decode(&longer).unwrap();
+    assert_eq!((wide.hash, wide.nonce), (rec.hash, rec.nonce));
+
     let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     let bits = [0x207f_ffff, 0x1e0f_ffff, 0x1d00_ffff];
     for (i, b) in bits.into_iter().enumerate() {
-        let mut rec = sample([i as u8 + 1; 32]);
-        rec.bits = b;
-        t.ensure(&rec).unwrap();
+        let mut r = sample([i as u8 + 1; 32]);
+        r.bits = b;
+        t.ensure(&r).unwrap();
     }
     let mut seen = Vec::new();
-    t.for_each_record_through(2, |fk, rec| {
-        seen.push((fk.0, rec.bits));
+    t.for_each_record_through(2, |fk, r| {
+        seen.push((fk.0, r.bits));
         Ok(())
     })
     .unwrap();
     assert_eq!(seen, vec![(1, bits[0]), (2, bits[1])]);
-    let got = t.bits_in_fk_order().unwrap();
-    assert_eq!(got, bits);
+    assert_eq!(t.bits_in_fk_order().unwrap(), bits);
     let _ = std::fs::remove_dir_all(&dir);
-}
 
-#[test]
-fn header_head_rolls_generation_when_gen0_is_full() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    let mut hashes = Vec::new();
-    for i in 0u32..80 {
-        let mut hash = [0u8; 32];
-        hash[0..4].copy_from_slice(&i.to_le_bytes());
-        hash[4] = 0xa5;
-        hashes.push(hash);
-        t.ensure(&sample(hash)).unwrap();
+    let occ_dir = tmp("header");
+    assert_eq!(header_head_occupied(&occ_dir).unwrap(), 0);
+    {
+        let h = HashHead::create_with_slots(occ_dir.join("header.head"), 64).unwrap();
+        h.insert(&[0x11; 32], Fk(1)).unwrap();
+        h.flush().unwrap();
     }
-    assert!(
-        dir.join("header.head.g1").is_file(),
-        "tiny 64-slot gen0 must roll header.head.g1"
-    );
-    assert!(dir.join("header.head").is_file());
-    let first = t.get_by_hash(&hashes[0]).unwrap().unwrap();
-    let last = t.get_by_hash(&hashes[79]).unwrap().unwrap();
-    assert_eq!(first.1.hash, hashes[0]);
-    assert_eq!(last.1.hash, hashes[79]);
-    assert_eq!(t.ensure(&sample(hashes[0])).unwrap(), first.0);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(header_head_occupied(&occ_dir).unwrap(), 1);
+    {
+        let g = HashHead::create_with_slots(occ_dir.join("header.head.g1"), 64).unwrap();
+        g.insert(&[0x22; 32], Fk(2)).unwrap();
+        g.insert(&[0x33; 32], Fk(3)).unwrap();
+        g.flush().unwrap();
+    }
+    assert_eq!(header_head_occupied(&occ_dir).unwrap(), 3);
+    std::fs::write(occ_dir.join("header.head"), [0u8; 3]).unwrap();
+    assert!(header_head_occupied(&occ_dir).is_err());
+    let _ = std::fs::remove_dir_all(&occ_dir);
 }
 
 #[test]
-fn ensure_batch_rolls_generation_when_gen0_is_full() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
+fn header_head_rolls_generation_for_single_and_batch_puts() {
     let recs: Vec<HeaderRecord> = (0u32..80)
         .map(|i| {
             let mut hash = [0u8; 32];
@@ -506,22 +558,39 @@ fn ensure_batch_rolls_generation_when_gen0_is_full() {
             sample(hash)
         })
         .collect();
-    let fks = t.ensure_batch(&recs).unwrap();
-    assert_eq!(fks.len(), 80);
-    assert_eq!(t.count(), 80);
-    assert!(
-        dir.join("header.head.g1").is_file(),
-        "tiny 64-slot gen0 must roll header.head.g1"
+
+    // Single-header puts roll header.head.g1.
+    let dir = tmp("header");
+    let t = HeaderTable::create_tiny(&dir).unwrap();
+    for rec in &recs {
+        t.ensure(rec).unwrap();
+    }
+    assert!(dir.join("header.head.g1").is_file() && dir.join("header.head").is_file());
+    let first = t.get_by_hash(&recs[0].hash).unwrap().unwrap();
+    let last = t.get_by_hash(&recs[79].hash).unwrap().unwrap();
+    assert_eq!((first.1.hash, last.1.hash), (recs[0].hash, recs[79].hash));
+    assert_eq!(t.ensure(&recs[0]).unwrap(), first.0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Batch puts roll header.head.g1 and reopen cleanly.
+    let dir2 = tmp("header");
+    let t = HeaderTable::create_tiny(&dir2).unwrap();
+    assert_eq!((t.ensure_batch(&recs).unwrap().len(), t.count()), (80, 80));
+    assert!(dir2.join("header.head.g1").is_file());
+    assert_eq!(
+        (
+            t.get_by_hash(&recs[0].hash).unwrap().unwrap().0,
+            t.get_by_hash(&recs[79].hash).unwrap().unwrap().0,
+        ),
+        (Fk(1), Fk(80))
     );
-    assert_eq!(t.get_by_hash(&recs[0].hash).unwrap().unwrap().0, Fk(1));
-    assert_eq!(t.get_by_hash(&recs[79].hash).unwrap().unwrap().0, Fk(80));
     drop(t);
-    let t = HeaderTable::open_tiny(&dir).unwrap();
+    let t = HeaderTable::open_tiny(&dir2).unwrap();
     assert_eq!(
         t.get_by_hash(&recs[40].hash).unwrap().unwrap().1.hash,
         recs[40].hash
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 #[test]
@@ -587,237 +656,129 @@ fn header_head_open_grows_undersized_single_gen() {
 }
 
 #[test]
-fn header_head_empty_target_sized_gen0_with_body_is_layout_refuse() {
+fn header_head_layout_refusals_empty_gen0_and_sharded_dir() {
     let dir = tmp("header");
     let t = HeaderTable::create_tiny(&dir).unwrap();
     t.ensure(&sample([0x44; 32])).unwrap();
     t.flush().unwrap();
     drop(t);
     std::fs::remove_file(dir.join("header.head")).unwrap();
-    let slots = initial_slots_for(HeadScale::Tiny);
     let staging = tmp("header");
-    let h = HashHead::create_with_slots(staging.join("header.head"), slots).unwrap();
+    let h = HashHead::create_with_slots(
+        staging.join("header.head"),
+        initial_slots_for(HeadScale::Tiny),
+    )
+    .unwrap();
     h.flush().unwrap();
     drop(h);
     std::fs::rename(staging.join("header.head"), dir.join("header.head")).unwrap();
     let _ = std::fs::remove_dir_all(&staging);
-    let err = match HeaderTable::open_tiny(&dir) {
-        Err(e) => e,
-        Ok(_) => panic!("expected Layout refuse for empty target-sized header.head"),
-    };
-    match err {
-        StoreError::Layout(m) => {
-            assert!(m.contains("header.head"), "{m}");
-            assert!(m.contains("header.body"), "{m}");
-            assert!(m.contains("header.head.mlt"), "{m}");
+    match HeaderTable::open_tiny(&dir) {
+        Err(StoreError::Layout(m)) => {
+            assert!(
+                m.contains("header.head")
+                    && m.contains("header.body")
+                    && m.contains("header.head.mlt"),
+                "{m}"
+            );
         }
-        other => panic!("expected Layout, got {other}"),
+        Err(other) => panic!("expected Layout, got {other}"),
+        Ok(_) => panic!("expected Layout refuse for empty target-sized header.head"),
     }
     let _ = std::fs::remove_dir_all(&dir);
-}
 
-#[test]
-fn header_head_directory_is_layout_refuse() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    drop(t);
-    let head = dir.join("header.head");
+    let sharded = tmp("header");
+    drop(HeaderTable::create_tiny(&sharded).unwrap());
+    let head = sharded.join("header.head");
     std::fs::remove_file(&head).unwrap();
     std::fs::create_dir(&head).unwrap();
     std::fs::write(head.join("00"), b"x").unwrap();
     std::fs::write(head.join("01"), b"y").unwrap();
-    let err = match HeaderTable::open_tiny(&dir) {
-        Err(e) => e,
+    match HeaderTable::open_tiny(&sharded) {
+        Err(StoreError::Layout(m)) => assert!(m.contains("header.head"), "{m}"),
+        Err(other) => panic!("expected Layout, got {other}"),
         Ok(_) => panic!("expected Layout refuse for sharded header.head dir"),
-    };
-    match err {
-        StoreError::Layout(m) => {
-            assert!(m.contains("header.head"), "{m}");
-        }
-        other => panic!("expected Layout, got {other}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&sharded);
 }
 
 #[test]
-fn ensure_same_hash_twice_is_idempotent() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
-    let h = sample([7u8; 32]);
-    let fk1 = t.ensure(&h).unwrap();
-    let mut h2 = h.clone();
-    h2.prev_fk = Fk(999); // divergent prev ignored on hit
-    let fk2 = t.ensure(&h2).unwrap();
-    assert_eq!(fk1, fk2);
-    assert_eq!(t.count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn header_record_roundtrip_is_88_bytes() {
-    let rec = HeaderRecord {
-        prev_fk: Fk(0x0807_0605_0403_0201),
-        version: 0x0403_0201,
-        timestamp: 0x0807_0605,
-        bits: 0x0c0b_0a09,
-        nonce: 0x100f_0e0d,
-        merkle_root: std::array::from_fn(|i| i as u8),
-        hash: std::array::from_fn(|i| (i as u8).wrapping_add(32)),
-        size: 285,
-        weight: 1140,
-    };
-    let enc = rec.encode();
-    assert_eq!(enc.len(), HEADER_RECORD_LEN);
-    let back = HeaderRecord::decode(&enc).unwrap();
-    assert_eq!(back.size, 0);
-    assert_eq!(back.weight, 0);
-    assert_eq!(back.prev_fk, rec.prev_fk);
-    assert_eq!(back.version, rec.version);
-    assert_eq!(back.timestamp, rec.timestamp);
-    assert_eq!(back.bits, rec.bits);
-    assert_eq!(back.nonce, rec.nonce);
-    assert_eq!(back.merkle_root, rec.merkle_root);
-    assert_eq!(back.hash, rec.hash);
-    assert!(matches!(
-        HeaderRecord::decode(&[0u8; 40]),
-        Err(StoreError::Corrupt(m)) if m == "short header record"
-    ));
-    let mut longer = [0u8; HEADER_RECORD_LEN_V24];
-    longer[..HEADER_RECORD_LEN].copy_from_slice(&enc);
-    let wide = HeaderRecord::decode(&longer).unwrap();
-    assert_eq!(wide.hash, rec.hash);
-    assert_eq!(wide.nonce, rec.nonce);
-}
-
-#[test]
-fn rewrite_v24_header_body_strips_size_weight() {
-    let dir = tmp("header");
-    let rec = sample([0x11; 32]);
-    {
+fn rewrite_v24_body_to_88_and_ambiguous_length_cases() {
+    let write_raw_body = |dir: &std::path::Path, recs: &[HeaderRecord], v24: bool| {
         let body = TableFile::create(dir.join("header.body"), TableKind::Header).unwrap();
-        let mut raw = [0u8; HEADER_RECORD_LEN_V24];
-        raw[..HEADER_RECORD_LEN].copy_from_slice(&rec.encode());
-        raw[88..92].copy_from_slice(&285u32.to_le_bytes());
-        raw[92..96].copy_from_slice(&1140u32.to_le_bytes());
-        body.write_at(FILE_HEADER_LEN as u64, &raw).unwrap();
-        body.set_logical_len(FILE_HEADER_LEN as u64 + HEADER_RECORD_LEN_V24 as u64)
+        let mut blob = Vec::new();
+        for rec in recs {
+            if v24 {
+                let mut raw = [0u8; HEADER_RECORD_LEN_V24];
+                raw[..HEADER_RECORD_LEN].copy_from_slice(&rec.encode());
+                raw[88..92].copy_from_slice(&285u32.to_le_bytes());
+                raw[92..96].copy_from_slice(&1140u32.to_le_bytes());
+                blob.extend_from_slice(&raw);
+            } else {
+                blob.extend_from_slice(&rec.encode());
+            }
+        }
+        body.write_at(FILE_HEADER_LEN as u64, &blob).unwrap();
+        body.set_logical_len(FILE_HEADER_LEN as u64 + blob.len() as u64)
             .unwrap();
         body.flush().unwrap();
         let h = HashHead::create_with_slots(dir.join("header.head"), 64).unwrap();
-        h.insert(&rec.hash, Fk(1)).unwrap();
+        for (i, rec) in recs.iter().enumerate() {
+            h.insert(&rec.hash, Fk(i as u64 + 1)).unwrap();
+        }
         h.flush().unwrap();
-    }
-    HeaderTable::rewrite_v24_body_to_88(&dir).unwrap();
-    let t = HeaderTable::open_tiny(&dir).unwrap();
+    };
+
+    // Single v24 row strips size/weight.
+    let d1 = tmp("header");
+    let rec = sample([0x11; 32]);
+    write_raw_body(&d1, std::slice::from_ref(&rec), true);
+    HeaderTable::rewrite_v24_body_to_88(&d1).unwrap();
+    let t = HeaderTable::open_tiny(&d1).unwrap();
     let got = t.get(Fk(1)).unwrap();
-    assert_eq!(got.hash, rec.hash);
-    assert_eq!(got.size, 0);
-    assert_eq!(got.weight, 0);
-    assert_eq!(t.count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    assert_eq!(
+        (t.count(), got.hash, got.size, got.weight),
+        (1, rec.hash, 0, 0)
+    );
+    let _ = std::fs::remove_dir_all(&d1);
 
-#[test]
-fn header_head_occupied_sums_base_and_gen() {
-    let dir = tmp("header");
-    assert_eq!(header_head_occupied(&dir).unwrap(), 0);
-    {
-        let h = HashHead::create_with_slots(dir.join("header.head"), 64).unwrap();
-        h.insert(&[0x11; 32], Fk(1)).unwrap();
-        h.flush().unwrap();
-    }
-    assert_eq!(header_head_occupied(&dir).unwrap(), 1);
-    {
-        let g = HashHead::create_with_slots(dir.join("header.head.g1"), 64).unwrap();
-        g.insert(&[0x22; 32], Fk(2)).unwrap();
-        g.insert(&[0x33; 32], Fk(3)).unwrap();
-        g.flush().unwrap();
-    }
-    assert_eq!(header_head_occupied(&dir).unwrap(), 3);
-    std::fs::write(dir.join("header.head"), [0u8; 3]).unwrap();
-    assert!(header_head_occupied(&dir).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rewrite_v24_already_88_is_nop() {
-    let dir = tmp("header");
-    let t = HeaderTable::create_tiny(&dir).unwrap();
+    // Already 88 B is a no-op.
+    let d2 = tmp("header");
+    let t = HeaderTable::create_tiny(&d2).unwrap();
     t.ensure(&sample([0x22; 32])).unwrap();
     t.flush().unwrap();
     drop(t);
-    HeaderTable::rewrite_v24_body_to_88(&dir).unwrap();
-    let t = HeaderTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    HeaderTable::rewrite_v24_body_to_88(&d2).unwrap();
+    assert_eq!(HeaderTable::open_tiny(&d2).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&d2);
 
-/// 11×96 B is the same byte length as 12×88 B. Occupied 11 must strip.
-#[test]
-fn rewrite_v24_ambiguous_96_strips_each_row() {
-    let dir = tmp("header");
-    let n = 11u64;
-    let recs: Vec<HeaderRecord> = (0..n).map(|i| sample([0xA0 + i as u8; 32])).collect();
-    {
-        let body = TableFile::create(dir.join("header.body"), TableKind::Header).unwrap();
-        let mut blob = Vec::with_capacity(n as usize * HEADER_RECORD_LEN_V24);
-        for rec in &recs {
-            let mut raw = [0u8; HEADER_RECORD_LEN_V24];
-            raw[..HEADER_RECORD_LEN].copy_from_slice(&rec.encode());
-            raw[88..92].copy_from_slice(&7u32.to_le_bytes());
-            blob.extend_from_slice(&raw);
-        }
-        body.write_at(FILE_HEADER_LEN as u64, &blob).unwrap();
-        body.set_logical_len(FILE_HEADER_LEN as u64 + blob.len() as u64)
-            .unwrap();
-        body.flush().unwrap();
-        let h = HashHead::create_with_slots(dir.join("header.head"), 64).unwrap();
-        for (i, rec) in recs.iter().enumerate() {
-            h.insert(&rec.hash, Fk(i as u64 + 1)).unwrap();
-        }
-        h.flush().unwrap();
-    }
-    HeaderTable::rewrite_v24_body_to_88(&dir).unwrap();
-    let t = HeaderTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.count(), n);
-    for (i, rec) in recs.iter().enumerate() {
+    // 11×96 B == 12×88 B: occupied 11 must strip.
+    let d3 = tmp("header");
+    let recs11: Vec<_> = (0..11u8).map(|i| sample([0xA0 + i; 32])).collect();
+    write_raw_body(&d3, &recs11, true);
+    HeaderTable::rewrite_v24_body_to_88(&d3).unwrap();
+    let t = HeaderTable::open_tiny(&d3).unwrap();
+    assert_eq!(t.count(), 11);
+    for (i, r) in recs11.iter().enumerate() {
         let got = t.get(Fk(i as u64 + 1)).unwrap();
-        assert_eq!(got.hash, rec.hash);
-        assert_eq!(got.size, 0);
+        assert_eq!((got.hash, got.size), (r.hash, 0));
     }
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    let _ = std::fs::remove_dir_all(&d3);
 
-/// 12×88 B is the same byte length as 11×96 B. Occupied 12 must not strip.
-#[test]
-fn rewrite_v24_ambiguous_88_stays() {
-    let dir = tmp("header");
-    let n = 12u64;
-    let recs: Vec<HeaderRecord> = (0..n).map(|i| sample([0xB0 + i as u8; 32])).collect();
-    {
-        let body = TableFile::create(dir.join("header.body"), TableKind::Header).unwrap();
-        let mut blob = Vec::with_capacity(n as usize * HEADER_RECORD_LEN);
-        for rec in &recs {
-            blob.extend_from_slice(&rec.encode());
-        }
-        body.write_at(FILE_HEADER_LEN as u64, &blob).unwrap();
-        body.set_logical_len(FILE_HEADER_LEN as u64 + blob.len() as u64)
-            .unwrap();
-        body.flush().unwrap();
-        let h = HashHead::create_with_slots(dir.join("header.head"), 64).unwrap();
-        for (i, rec) in recs.iter().enumerate() {
-            h.insert(&rec.hash, Fk(i as u64 + 1)).unwrap();
-        }
-        h.flush().unwrap();
-    }
-    let before = std::fs::metadata(dir.join("header.body")).unwrap().len();
-    HeaderTable::rewrite_v24_body_to_88(&dir).unwrap();
+    // 12×88 B == 11×96 B: occupied 12 must not strip.
+    let d4 = tmp("header");
+    let recs12: Vec<_> = (0..12u8).map(|i| sample([0xB0 + i; 32])).collect();
+    write_raw_body(&d4, &recs12, false);
+    let before = std::fs::metadata(d4.join("header.body")).unwrap().len();
+    HeaderTable::rewrite_v24_body_to_88(&d4).unwrap();
     assert_eq!(
-        std::fs::metadata(dir.join("header.body")).unwrap().len(),
+        std::fs::metadata(d4.join("header.body")).unwrap().len(),
         before
     );
-    let t = HeaderTable::open_tiny(&dir).unwrap();
-    assert_eq!(t.count(), n);
-    assert_eq!(t.get(Fk(n)).unwrap().hash, recs[n as usize - 1].hash);
-    let _ = std::fs::remove_dir_all(&dir);
+    let t = HeaderTable::open_tiny(&d4).unwrap();
+    assert_eq!(
+        (t.count(), t.get(Fk(12)).unwrap().hash),
+        (12, recs12[11].hash)
+    );
+    let _ = std::fs::remove_dir_all(&d4);
 }

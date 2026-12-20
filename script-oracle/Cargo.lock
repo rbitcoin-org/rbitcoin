@@ -385,9 +385,17 @@ dependencies = [
  "bitcoin",
  "bitcoin_hashes",
  "loom",
+ "rbitcoin-p521",
  "rbitcoin-primitives",
  "serde_json",
  "shuttle",
+]
+
+[[package]]
+name = "rbitcoin-p521"
+version = "0.10.99"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

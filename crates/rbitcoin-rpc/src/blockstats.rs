@@ -20,11 +20,6 @@ pub const PERCENTILES: [i64; 5] = [10, 25, 50, 75, 90];
 #[doc(hidden)]
 pub const HELP: &str = "getblockstats hash_or_height ( stats )";
 
-/// Core `CScript::IsUnspendable`: leading `OP_RETURN`, or over `MAX_SCRIPT_SIZE`.
-pub fn is_unspendable(script: &[u8]) -> bool {
-    rbitcoin_consensus::policy::is_unspendable(script)
-}
-
 #[doc(hidden)]
 pub struct StampedExtras {
     pub total_out: i64,
@@ -104,7 +99,7 @@ pub fn output_enters_utxo_set(
             return false;
         }
     }
-    !is_unspendable(script)
+    !rbitcoin_consensus::policy::is_unspendable(script)
 }
 
 /// Core `CalculateTruncatedMedian`: even length is the integer mean of the two middles.
@@ -699,11 +694,8 @@ fn stats_for_stamped(
     want: &[String],
 ) -> Result<BlockStats, Value> {
     let mediantime = median_time_past_header(ctx, &stamped.rec)?;
-    let params = match ctx.chain.as_ref() {
-        Some(c) => c.params.clone(),
-        None => rbitcoin_consensus::ChainParams::for_network(ctx.network),
-    };
-    let subsidy = rbitcoin_consensus::block_subsidy(height.0, &params);
+    let params = &ctx.chain.params;
+    let subsidy = rbitcoin_consensus::block_subsidy(height.0, params);
     let outputs = StampedOutputs::read(
         ctx.query.as_ref(),
         height.0,
@@ -758,11 +750,8 @@ fn stats_for_connected(
     parents: &PrevoutMap,
 ) -> Result<BlockStats, Value> {
     let mediantime = median_time_past_header(ctx, rec)?;
-    let params = match ctx.chain.as_ref() {
-        Some(c) => c.params.clone(),
-        None => rbitcoin_consensus::ChainParams::for_network(ctx.network),
-    };
-    let subsidy = rbitcoin_consensus::block_subsidy(height.0, &params);
+    let params = &ctx.chain.params;
+    let subsidy = rbitcoin_consensus::block_subsidy(height.0, params);
     compute_block_stats(height.0, block, mediantime, subsidy, |op| {
         parents.get(op).cloned()
     })

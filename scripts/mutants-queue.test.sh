@@ -510,12 +510,29 @@ assert_ok "outcome-count is the number of result lines" \
 
 NIGHTLY="$ROOT/scripts/mutants-nightly.sh"
 TOML="$ROOT/.cargo/mutants.toml"
-assert_ok "nightly list excludes rbitcoin-bench" \
-  bash -c 'grep -q -- "--exclude '"'"'crates/rbitcoin-bench/\*\*/\*.rs'"'"' --list" "$1"' _ "$NIGHTLY"
-assert_ok "nightly run excludes rbitcoin-bench" \
-  bash -c 'grep -q -- "--exclude '"'"'crates/rbitcoin-bench/\*\*/\*.rs'"'"'" "$1"' _ "$NIGHTLY"
-assert_ok "mutants.toml excludes rbitcoin-bench" \
-  grep -q 'crates/rbitcoin-bench/\*\*/\*.rs' "$TOML"
+for glob in \
+  'crates/rbitcoin-bench/**/*.rs' \
+  'crates/rbitcoin-test/**/*.rs' \
+  '**/testutil.rs' \
+  '**/write_probe.rs' \
+  '**/src/main.rs'; do
+  assert_ok "nightly excludes $glob" \
+    grep -Fq -- "--exclude '$glob'" "$NIGHTLY"
+  assert_ok "mutants.toml excludes $glob" \
+    grep -Fq -- "\"$glob\"" "$TOML"
+done
+for pat in \
+  'replace && with \|\|' \
+  'replace \|\| with &&'; do
+  assert_ok "nightly excludes-re $pat" \
+    grep -Fq -- "--exclude-re '$pat'" "$NIGHTLY"
+  assert_ok "mutants.toml excludes-re $pat" \
+    grep -Fq -- "'$pat'" "$TOML"
+done
+assert_ok "nightly list passes EXCLUDE_ARGS" \
+  grep -Fq -- '"${EXCLUDE_ARGS[@]}" --list' "$NIGHTLY"
+assert_ok "nightly phase-1 and phase-2 runs pass EXCLUDE_ARGS" \
+  test "$(grep -Fc -- '"${EXCLUDE_ARGS[@]}"' "$NIGHTLY")" -eq 3
 WF="$ROOT/.github/workflows/mutants.yml"
 CI="$ROOT/.github/workflows/ci.yml"
 assert_ok "nightly cron is 00:47 UTC" \

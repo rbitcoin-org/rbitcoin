@@ -1,5 +1,20 @@
-# Optional host client. Not a mutants gate. Same stance as coverage.
-# cargo-mutants ignores this file when the command line passes --exclude.
-exclude_globs = ["crates/rbitcoin-bench/**/*.rs"]
+# Test harnesses, optional bench client, write probe, and main trampolines are
+# not mutated (same boundary as scripts/coverage.sh).
+# Kept in sync with EXCLUDE_ARGS in scripts/mutants-nightly.sh (cargo-mutants
+# merges CLI --exclude / --exclude-re flags with config keys).
+exclude_globs = [
+  "crates/rbitcoin-bench/**/*.rs",
+  "crates/rbitcoin-test/**/*.rs",
+  "**/testutil.rs",
+  "**/write_probe.rs",
+  "**/src/main.rs",
+]
+# Logical && <-> || swaps are excluded globally: individual operand mutations
+# still run, and equivalent short-circuit pairs no longer force split `if`s or
+# bespoke pin tests.
+exclude_re = [
+  'replace && with \|\|',
+  'replace \|\| with &&',
+]
 # The skip attributes compile only with this feature. Default node builds leave it off.
 features = ["mutants"]

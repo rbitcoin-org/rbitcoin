@@ -50,6 +50,44 @@ fn backfill_inserts_creates_the_head_does_not_hold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The last create is reported while both rows are still in the open batch.
+/// Once those rows are in the head, the same create is reported with nothing
+/// newly inserted.
+#[test]
+fn backfill_inner_reports_the_open_batch_then_a_present_pass() {
+    let dir = tempfile_dir("backfill-progress");
+    let t = create_tiny(&dir);
+    let (pin, ins) = item(1);
+    let (tx, outs) = &*pin;
+    let (pin2, ins2) = item(2);
+    let (tx2, outs2) = &*pin2;
+    t.put_full_batch_indexed(
+        &[
+            (tx.clone(), ins, outs.clone()),
+            (tx2.clone(), ins2, outs2.clone()),
+        ],
+        false,
+    )
+    .unwrap();
+    let mut seen = Vec::new();
+    let n = t
+        .backfill_head_inner(false, |id, total, so_far| {
+            seen.push((id, total, so_far));
+        })
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(seen, vec![(2, 2, 2)]);
+    seen.clear();
+    let n = t
+        .backfill_head_inner(false, |id, total, so_far| {
+            seen.push((id, total, so_far));
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(seen, vec![(2, 2, 0)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A packed-create append refuses when one Class A stem has fallen behind the body.
 #[test]
 fn pin_append_refuses_when_one_class_a_stem_is_short() {

@@ -2,6 +2,7 @@ use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version as BlockVersion};
 use bitcoin::hashes::Hash;
 use bitcoin::{Block, OutPoint};
+use rbitcoin_query::testutil::FixtureChain;
 
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
@@ -106,28 +107,6 @@ fn basic_filter_matches_rust_bitcoin_without_a_copy_per_element() {
         asked.calls,
         scripts.len()
     );
-}
-
-/// Off does not open the table. On does. Deleting either `if` opens on disable
-/// or skips the first enable.
-#[test]
-fn set_block_filter_index_opens_only_when_enabled_and_empty() {
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("filter-enable-and");
-    let cold = q.store().cold_files_dir().to_path_buf();
-    let idx = rbitcoin_store::BlockFilterTable::idx_dir(&cold);
-    let body = rbitcoin_store::BlockFilterTable::body_dir(&cold);
-    q.set_block_filter_index(false).unwrap();
-    assert!(!idx.exists(), "disable must not create the filter index");
-    assert!(!body.exists(), "disable must not create the filter body");
-    assert!(!q.block_filter_enabled());
-    assert!(q.filter_index_next().is_none());
-    q.set_block_filter_index(true).unwrap();
-    assert!(idx.exists(), "enable must create the filter index");
-    assert!(body.exists(), "enable must create the filter body");
-    assert!(q.block_filter_enabled());
-    assert_eq!(q.filter_index_next(), Some(0));
-    q.set_block_filter_index(true).unwrap();
-    assert_eq!(q.filter_index_next(), Some(0));
 }
 
 #[test]
@@ -375,4 +354,47 @@ fn sealed_by_hash_drops_a_row_when_filter_header_mismatches() {
     rbitcoin_query::block_filter::lie_next_basic_filter_header(wrong_header);
     let (_, rebuilt_header) = q.basic_filter_for_hash(&hash).unwrap().unwrap();
     assert_eq!(rebuilt_header, good_header);
+}
+
+/// A P2TR output at the prune height, with the keep row gone, names the layout.
+#[test]
+fn pruned_tweak_at_the_prune_height_is_layout() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("filter-tweak-prune");
+    q.set_prune_seqsigwit(true).unwrap();
+    let header = rbitcoin_query::testutil::header_with_merkle_marker(
+        0,
+        rbitcoin_primitives::Fk::NULL,
+        None,
+        0xec,
+    );
+    let mut p2tr = rbitcoin_primitives::P2TR_PREFIX.to_vec();
+    p2tr.extend_from_slice(&[0x11; 32]);
+    let tx = rbitcoin_query::TxApply {
+        tx: rbitcoin_store::TxRecord {
+            txid: [0xcb; 32],
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![rbitcoin_store::InputRecord::coinbase(
+            u32::MAX,
+            vec![0xcb],
+            vec![],
+        )],
+        outputs: vec![rbitcoin_store::OutputRecord::unspent(50_0000_0000, p2tr)],
+    };
+    q.connect_block(rbitcoin_primitives::Height(0), &header, &[tx])
+        .unwrap();
+    q.set_pruneheight(Some(rbitcoin_primitives::Height(0)))
+        .unwrap();
+    q.clear_seqsigwit_ram_window();
+    let heights = q.index_heights(0, 0, Some(0)).unwrap();
+    match q.read_index_window(&heights) {
+        Err(err) => assert!(
+            err.to_string().contains("must be enabled before taproot"),
+            "{err}"
+        ),
+        Ok(_) => panic!("a pruned P2TR output with no keep row was read"),
+    }
 }

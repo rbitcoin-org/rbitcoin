@@ -11,7 +11,8 @@ use bitcoin::transaction::Version as TxVersion;
 use bitcoin::{Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 use rbitcoin_primitives::Height;
 use rbitcoin_rpc::methods::mine::{
-    during_next_submit_inputs, finish_submit, prepare_submit, SubmitInputsPoint, SubmitPrep,
+    during_next_submit_inputs, finish_submit, prepare_submit, submit_input_reads,
+    SubmitInputsPoint, SubmitPrep,
 };
 use rbitcoin_rpc::methods::*;
 use rbitcoin_store::testutil::TempDir;
@@ -172,11 +173,18 @@ fn submit_hooked(hub: &Arc<rbitcoin_net::ChainHub>, block: &Block) -> Value {
         SubmitPrep::Ready {
             block,
             already_held,
-        } => {
-            let result =
-                request_task_runtime().block_on(hub.accept_received_block_async(block.clone()));
-            finish_submit(hub, already_held, &block, result)
-        }
+            body_checked,
+        } => match body_checked
+            .then(|| submit_input_reads(hub, &block))
+            .flatten()
+        {
+            Some(outcome) => outcome,
+            None => {
+                let result =
+                    request_task_runtime().block_on(hub.accept_received_block_async(block.clone()));
+                finish_submit(hub, already_held, &block, result)
+            }
+        },
     };
     match outcome {
         SubmitBlockOutcome::Accepted => Value::Null,
@@ -184,6 +192,7 @@ fn submit_hooked(hub: &Arc<rbitcoin_net::ChainHub>, block: &Block) -> Value {
         SubmitBlockOutcome::IgnoredWeaker => json!("inconclusive"),
         SubmitBlockOutcome::Rejected(reason) => json!(reason),
         SubmitBlockOutcome::Error(e) => panic!("submit: {e}"),
+        SubmitBlockOutcome::Warmup => panic!("submit: catch-up owns the chain"),
     }
 }
 
@@ -230,6 +239,7 @@ fn submit_spent_race_reorg_undone_mid_check() {
                 .block_on(hub.invalidate_block_async(x.header.prev_blockhash))
                 .unwrap();
         }
+        SubmitInputsPoint::AfterBlockChecks => {}
     });
     assert_eq!(submit_hooked(&r.hub, &r.b), Value::Null);
     assert_eq!(r.hub.tip_hash(), Some(r.b.block_hash()));

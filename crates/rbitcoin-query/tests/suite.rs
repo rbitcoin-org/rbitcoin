@@ -35,6 +35,7 @@ mod soft_densify;
 mod sp_read;
 mod sp_store_tests;
 mod sp_tweaks;
+mod sp_tweaks_cap;
 mod spend_sync;
 mod stamp;
 mod structure_rule_tests;

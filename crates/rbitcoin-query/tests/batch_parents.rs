@@ -20,10 +20,12 @@ fn out(v: i64) -> OutputRecord {
     OutputRecord::unspent(v as u64, vec![0x51])
 }
 
-/// Vacant CreatePin insert must keep the script allocation (no PinOuts clone).
+/// `CreatePin` zero-copy sharing on vacant insert and full-pin merge, widening
+/// checked lists in place, ignoring live vouts outside checked, and falling
+/// back to `Sparse` when a live vout sits outside the full pin.
 #[test]
-fn insert_create_pin_shares_script_bytes() {
-    use rbitcoin_query::CreatePinInner;
+fn create_pin_zero_copy_sharing_widening_and_sparse_fallback() {
+    // 1. Vacant CreatePin insert shares the script allocation (no clone).
     let script = vec![0x51u8; 4096];
     let pin = CreatePinInner::records(tx(9), vec![OutputRecord::unspent(50, script)]);
     let expect = pin.out_parts(0).expect("vout 0").1.as_ptr();
@@ -38,20 +40,15 @@ fn insert_create_pin_shares_script_bytes() {
     );
     let got = bp
         .get_parent_txout_parts(Fk(9), 0, |v, sc, t| {
-            assert_eq!(v, 50);
-            assert_eq!(t[0], 9);
+            assert_eq!((v, t[0]), (50, 9));
             sc.as_ptr()
         })
         .expect("full pin prevout");
     assert_eq!(got, expect, "CreatePin insert must not clone script bytes");
-}
 
-/// Two blocks in one write batch spend different vouts of one in-window create.
-/// The merged pin keeps that create's script allocation.
-#[test]
-fn extend_from_full_pins_keeps_script_bytes() {
-    use rbitcoin_query::CreatePinInner;
-    let pin = CreatePinInner::records(
+    // 2. Merging two full pins for different vouts keeps both script pointers;
+    //    occupied insert with wider checked also widens in place.
+    let pin2 = CreatePinInner::records(
         TxRecord {
             output_count: 2,
             ..tx(9)
@@ -61,34 +58,199 @@ fn extend_from_full_pins_keeps_script_bytes() {
             OutputRecord::unspent(2, vec![0x52u8; 64]),
         ],
     );
-    let p0 = pin.out_parts(0).expect("vout 0").1.as_ptr();
-    let p1 = pin.out_parts(1).expect("vout 1").1.as_ptr();
+    let p0 = pin2.out_parts(0).expect("vout 0").1.as_ptr();
+    let p1 = pin2.out_parts(1).expect("vout 1").1.as_ptr();
     let mut a = BatchParents::new();
     a.insert_create_pin(
         Fk(9),
-        Arc::clone(&pin),
+        Arc::clone(&pin2),
         vec![0],
         Some(false),
         None,
         Vec::new(),
     );
     let mut b = BatchParents::new();
-    b.insert_create_pin(Fk(9), pin, vec![1], None, None, Vec::new());
+    b.insert_create_pin(Fk(9), Arc::clone(&pin2), vec![1], None, None, Vec::new());
     a.extend_from(b);
     assert!(a.pin_covered(Fk(9), &[0, 1]));
-    let got0 = a
-        .get_parent_txout_parts(Fk(9), 0, |_, script, _| script.as_ptr())
-        .expect("vout 0");
-    let got1 = a
-        .get_parent_txout_parts(Fk(9), 1, |_, script, _| script.as_ptr())
-        .expect("vout 1");
-    assert_eq!(got0, p0, "merged full pin must borrow vout 0");
-    assert_eq!(got1, p1, "merged full pin must borrow vout 1");
+    assert_eq!(
+        a.get_parent_txout_parts(Fk(9), 0, |_, s, _| s.as_ptr()),
+        Some(p0)
+    );
+    assert_eq!(
+        a.get_parent_txout_parts(Fk(9), 1, |_, s, _| s.as_ptr()),
+        Some(p1)
+    );
+
+    let mut w = BatchParents::new();
+    w.insert_create_pin(
+        Fk(9),
+        Arc::clone(&pin2),
+        vec![0],
+        Some(false),
+        None,
+        Vec::new(),
+    );
+    w.insert_create_pin(Fk(9), Arc::clone(&pin2), vec![0, 1], None, None, Vec::new());
+    assert!(w.pin_covered(Fk(9), &[0, 1]) && w.has_parent_out(Fk(9), 1));
+
+    // 3. Full pin composed with an extra live vout leaves Full and becomes Sparse.
+    let single = CreatePinInner::records(tx(9), vec![OutputRecord::unspent(1, vec![0x51])]);
+    match PinOuts::full(Arc::clone(&single), vec![0]).compose(&[(1, out(2))], &[0, 1]) {
+        PinOuts::Sparse { outs, checked } => {
+            assert_eq!(outs.len(), 2);
+            assert_eq!(checked, vec![0, 1]);
+        }
+        PinOuts::Full { .. } => panic!("extra live vout must leave Full"),
+    }
+
+    // 4. extend_from keeps a checked script outside a full pin, while ignoring
+    //    a live vout outside the checked list when all checked vouts are in the full pin.
+    let single1 = CreatePinInner::records(tx(1), vec![OutputRecord::unspent(1, vec![0x51])]);
+    let mut kept = BatchParents::new();
+    kept.insert_create_pin(Fk(1), single1, vec![0], None, None, Vec::new());
+    let mut later = BatchParents::new();
+    later.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1)), (1, out(2))],
+        vec![0, 1],
+        None,
+        None,
+        Vec::new(),
+    );
+    kept.extend_from(later);
+    assert!(kept.has_parent_out(Fk(1), 1) && kept.pin_covered(Fk(1), &[0, 1]));
+
+    let pin1_two = CreatePinInner::records(
+        TxRecord {
+            output_count: 2,
+            ..tx(1)
+        },
+        vec![
+            OutputRecord::unspent(1, vec![0x51]),
+            OutputRecord::unspent(2, vec![0x52]),
+        ],
+    );
+    let mut kept2 = BatchParents::new();
+    kept2.insert_create_pin(Fk(1), pin1_two, vec![0], None, None, Vec::new());
+    let mut later2 = BatchParents::new();
+    later2.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1)), (2, out(3))],
+        vec![0, 1],
+        None,
+        None,
+        Vec::new(),
+    );
+    kept2.extend_from(later2);
+    assert!(kept2.pin_covered(Fk(1), &[0, 1]) && !kept2.has_parent_out(Fk(1), 2));
 }
 
-/// Checked lists the vout and the script lives only on the other batch.
+/// Owned inserts, zero-copy script borrows, cloning, and `get_parent_outs_needed`
+/// checked-coverage semantics.
 #[test]
-fn extend_from_sparse_checked_without_script_keeps_source_record() {
+fn owned_insert_borrow_clone_and_checked_coverage() {
+    // 1. Owned insert layout, coinbase, covered, get_parent_out, and parts.
+    let mut bp = BatchParents::with_capacity(1);
+    bp.insert_owned(
+        Fk(9),
+        tx(9),
+        vec![(0, out(42)), (2, out(99))],
+        vec![0, 1, 2],
+        Some(true),
+        Some((1000, 200)),
+        vec![(0, 50), (1, 70), (2, 90)],
+    );
+    assert_eq!(bp.len(), 1);
+    assert!(bp.pin_covered(Fk(9), &[0, 1, 2]) && !bp.pin_covered(Fk(9), &[0, 3]));
+    assert!(!bp.has_parent_out(Fk(9), 1));
+    bp.set_spent_range_only(Fk(9), (2000, 24));
+    assert_eq!(bp.get_spender_abs(Fk(9), 2), Some(2016));
+    assert_eq!(bp.get_body_range(Fk(9)), Some((1000, 200)));
+    assert_eq!(bp.get_parent_coinbase(Fk(9)), Some(true));
+    assert!(bp.has_abs_layout(Fk(9)));
+    assert_eq!(bp.get_parent_out(Fk(9), 0).unwrap().1.value, 42);
+    let (v, script, parent_txid) = bp
+        .get_parent_txout_parts(Fk(9), 0, |v, s, t| (v, s.to_vec(), t))
+        .unwrap();
+    assert_eq!((v, script.as_slice(), parent_txid[0]), (42, &[0x51][..], 9));
+    assert!(bp.get_parent_txout_parts(Fk(9), 1, |_, _, _| ()).is_none());
+
+    // 2. Clone keeps pins; get_parent_txout_parts borrows the pin's script bytes directly.
+    let cloned = bp.clone();
+    assert_eq!(cloned.len(), 1);
+    assert!(cloned.has_parent_out(Fk(9), 0));
+
+    let mut borrow_bp = BatchParents::new();
+    borrow_bp.insert_owned(
+        Fk(9),
+        tx(9),
+        vec![(0, OutputRecord::unspent(42, vec![0x51, 0x52, 0x53]))],
+        vec![0],
+        Some(false),
+        None,
+        Vec::new(),
+    );
+    let pin_ptr = borrow_bp
+        .pins
+        .get(&9)
+        .unwrap()
+        .load_outs()
+        .get_parts(0)
+        .unwrap()
+        .1
+        .as_ptr();
+    assert!(borrow_bp
+        .get_parent_txout_parts(Fk(9), 0, |value, spk, txid| {
+            assert_eq!((value, spk, txid[0]), (42, &[0x51, 0x52, 0x53][..], 9));
+            assert_eq!(spk.as_ptr(), pin_ptr, "must borrow pin script bytes");
+            true
+        })
+        .unwrap());
+
+    // 3. get_parent_outs_needed requires checked coverage (empty or missing vout => false).
+    let mut cov = BatchParents::new();
+    cov.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(1))],
+        vec![0, 1],
+        None,
+        None,
+        Vec::new(),
+    );
+    cov.insert_owned(
+        Fk(2),
+        tx(2),
+        vec![(0, out(1))],
+        Vec::new(),
+        None,
+        None,
+        Vec::new(),
+    );
+    cov.insert_owned(
+        Fk(3),
+        tx(3),
+        vec![(0, out(1)), (1, out(2))],
+        vec![0],
+        None,
+        None,
+        Vec::new(),
+    );
+    let (rec, live, covered) = cov.get_parent_outs_needed(Fk(1), &[0]).unwrap();
+    assert_eq!((rec.txid[0], live.len(), covered), (1, 1, true));
+    assert!(!cov.get_parent_outs_needed(Fk(2), &[0]).unwrap().2);
+    let (_, live3, cov3) = cov.get_parent_outs_needed(Fk(3), &[1]).unwrap();
+    assert_eq!((live3.len(), cov3), (1, false));
+}
+
+/// `extend_from` preserves source records when checked lacks a script, merges
+/// disjoint and same-fk entries, and carries a later batch's spent range.
+#[test]
+fn extend_from_merges_sparse_disjoint_same_fk_and_spent_range() {
+    // 1. Checked lists vout 1 without script; source brings the record.
     let script = vec![0x52u8; 32];
     let mut a = BatchParents::new();
     a.insert_owned(
@@ -100,8 +262,7 @@ fn extend_from_sparse_checked_without_script_keeps_source_record() {
         None,
         Vec::new(),
     );
-    assert!(a.pin_covered(Fk(1), &[1]));
-    assert!(!a.has_parent_out(Fk(1), 1));
+    assert!(a.pin_covered(Fk(1), &[1]) && !a.has_parent_out(Fk(1), 1));
     let mut b = BatchParents::new();
     b.insert_owned(
         Fk(1),
@@ -114,12 +275,9 @@ fn extend_from_sparse_checked_without_script_keeps_source_record() {
     );
     a.extend_from(b);
     let (_, got) = a.get_parent_out(Fk(1), 1).expect("source script");
-    assert_eq!(got.value, 7);
-    assert_eq!(got.script, script);
-}
+    assert_eq!((got.value, got.script), (7, script));
 
-#[test]
-fn extend_from_merges_disjoint_and_same_fk() {
+    // 2. Disjoint and same-fk merges preserve coinbase flags and spender ranges.
     let mut a = BatchParents::new();
     a.insert_owned(
         Fk(1),
@@ -151,153 +309,39 @@ fn extend_from_merges_disjoint_and_same_fk() {
     );
     a.extend_from(b);
     assert_eq!(a.len(), 2);
-    assert!(a.has_parent_out(Fk(1), 0));
-    assert!(a.has_parent_out(Fk(1), 1));
-    assert!(a.has_parent_out(Fk(2), 0));
+    assert!(a.has_parent_out(Fk(1), 0) && a.has_parent_out(Fk(1), 1) && a.has_parent_out(Fk(2), 0));
     a.set_spent_range_only(Fk(1), (1000, 24));
     assert_eq!(a.get_spender_abs(Fk(1), 0), Some(1000));
     assert_eq!(a.get_spender_abs(Fk(1), 1), Some(1008));
     assert_eq!(a.get_parent_coinbase(Fk(1)), Some(false));
     assert_eq!(a.get_parent_coinbase(Fk(2)), Some(true));
-}
 
-#[test]
-fn insert_layout_coinbase_and_covered() {
-    let mut bp = BatchParents::with_capacity(1);
-    let live = vec![(0, out(42)), (2, out(99))];
-    bp.insert_owned(
-        Fk(9),
-        tx(9),
-        live,
-        vec![0, 1, 2],
-        Some(true),
-        Some((1000, 200)),
-        vec![(0, 50), (1, 70), (2, 90)],
-    );
-    assert_eq!(bp.len(), 1);
-    assert!(bp.pin_covered(Fk(9), &[0, 1, 2]));
-    assert!(!bp.pin_covered(Fk(9), &[0, 3]));
-    assert!(!bp.has_parent_out(Fk(9), 1));
-    bp.set_spent_range_only(Fk(9), (2000, 24));
-    assert_eq!(bp.get_spender_abs(Fk(9), 2), Some(2016));
-    assert_eq!(bp.get_body_range(Fk(9)), Some((1000, 200)));
-    assert_eq!(bp.get_parent_coinbase(Fk(9)), Some(true));
-    assert!(bp.has_abs_layout(Fk(9)));
-    let (_, o) = bp.get_parent_out(Fk(9), 0).unwrap();
-    assert_eq!(o.value, 42);
-    let (v, script, parent_txid) = bp
-        .get_parent_txout_parts(Fk(9), 0, |v, s, t| (v, s.to_vec(), t))
-        .unwrap();
-    assert_eq!(v, 42);
-    assert_eq!(script, &[0x51]);
-    assert_eq!(parent_txid[0], 9);
-    assert!(bp.get_parent_txout_parts(Fk(9), 1, |_, _, _| ()).is_none());
-}
-
-#[test]
-fn parent_txout_borrows_pin_script() {
-    let mut bp = BatchParents::new();
-    let script = vec![0x51, 0x52, 0x53];
-    bp.insert_owned(
-        Fk(9),
-        tx(9),
-        vec![(0, OutputRecord::unspent(42, script))],
-        vec![0],
-        Some(false),
-        None,
-        Vec::new(),
-    );
-    let pin_ptr = {
-        let e = bp.pins.get(&9).expect("pin");
-        let outs = e.load_outs();
-        outs.get_parts(0).expect("vout 0").1.as_ptr()
+    // 3. Later batch carries its spent range into the kept pin.
+    let seed = |bp: &mut BatchParents| {
+        bp.insert_owned(
+            Fk(1),
+            tx(1),
+            vec![(0, out(10))],
+            vec![0],
+            Some(false),
+            Some((100, 50)),
+            vec![(0, SPENDER_REL_UNKNOWN)],
+        );
     };
-    let hit = bp
-        .get_parent_txout_parts(Fk(9), 0, |value, spk, txid| {
-            assert_eq!(value, 42);
-            assert_eq!(spk, &[0x51, 0x52, 0x53]);
-            assert_eq!(txid[0], 9);
-            assert_eq!(
-                spk.as_ptr(),
-                pin_ptr,
-                "must borrow pin script bytes, not clone"
-            );
-            true
-        })
-        .expect("hit");
-    assert!(hit);
+    let (mut kept, mut later) = (BatchParents::new(), BatchParents::new());
+    seed(&mut kept);
+    seed(&mut later);
+    later.set_spent_range_only(Fk(1), (2000, 8));
+    kept.extend_from(later);
+    assert!(kept.has_abs_layout(Fk(1)));
+    assert_eq!(kept.get_spender_abs(Fk(1), 0), Some(2000));
 }
 
+/// `PinOuts` merges preserve `Arc` identity on no-ops, widen once on large
+/// scripts, release superseded snapshots, and never mutate prior snapshots.
 #[test]
-fn set_body_range_only_completes_layout_when_rels_present() {
-    let mut bp = BatchParents::with_capacity(1);
-    bp.insert_owned(
-        Fk(3),
-        tx(3),
-        vec![(0, out(1))],
-        vec![0],
-        None,
-        None,
-        vec![(0, 40)],
-    );
-    assert!(!bp.has_abs_layout(Fk(3)));
-    bp.set_body_range_only(Fk(3), (500, 80));
-    assert!(!bp.has_abs_layout(Fk(3)));
-    bp.set_spent_range_only(Fk(3), (500, 16));
-    assert!(bp.has_abs_layout(Fk(3)));
-    assert_eq!(bp.get_spender_abs(Fk(3), 0), Some(500));
-}
-
-#[test]
-fn sparse_spender_rels_skips_unknown() {
-    let dense = vec![10, SPENDER_REL_UNKNOWN, 30];
-    let sparse = sparse_spender_rels(&dense, &[0, 1, 2]);
-    assert_eq!(sparse, vec![(0, 10), (2, 30)]);
-    assert!(!layout_covers_need(Some((0, 100)), &sparse, &[0, 1, 2]));
-    assert!(layout_covers_need(
-        Some((0, 100)),
-        &[(0, 10), (2, 30)],
-        &[0, 2]
-    ));
-    assert!(!layout_covers_need(None, &[(0, 10)], &[0]));
-    assert!(
-        !layout_covers_need(None, &[], &[]),
-        "no body range is not coverage even with empty need"
-    );
-    assert!(layout_covers_need(Some((0, 8)), &[], &[]));
-    assert!(!layout_covers_need(
-        Some((0, 100)),
-        &[(0, 10), (1, SPENDER_REL_UNKNOWN)],
-        &[0, 1]
-    ));
-    assert!(!layout_covers_need(
-        Some((0, 100)),
-        &[(0, 10), (2, 30)],
-        &[0, 1]
-    ));
-}
-
-#[test]
-fn get_spender_abs_rejects_unknown_rel() {
-    let mut bp = BatchParents::with_capacity(1);
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(1))],
-        vec![0],
-        None,
-        Some((100, 50)),
-        vec![(0, SPENDER_REL_UNKNOWN)],
-    );
-    assert!(bp.get_spender_abs(Fk(1), 0).is_none());
-    bp.set_spent_range_only(Fk(1), (100, 8));
-    assert_eq!(bp.get_spender_abs(Fk(1), 0), Some(100));
-    assert!(bp.get_spender_abs(Fk(1), 1).is_none());
-}
-
-/// Q-M3: empty checked / already-covered live must not publish a new outs Arc.
-#[test]
-fn merge_outs_empty_checked_keeps_outs_arc() {
+fn pin_outs_merge_arc_identity_and_immutable_compose() {
+    // 1. No-op merges keep the outs Arc; occupied empty-checked new live widens.
     let mut bp = BatchParents::new();
     bp.insert_owned(
         Fk(1),
@@ -310,23 +354,13 @@ fn merge_outs_empty_checked_keeps_outs_arc() {
     );
     let pin = Arc::clone(bp.pins.get(&1).unwrap());
     let first = pin.load_outs();
-    assert!(first.covers_need(&[0]));
-    assert_eq!(first.get_parts(0).expect("vout 0").0, 10);
+    assert!(first.covers_need(&[0]) && first.get_parts(0).unwrap().0 == 10);
     pin.merge_outs(vec![], &[0]);
-    assert!(
-        Arc::ptr_eq(&pin.load_outs(), &first),
-        "covered checked no-op keeps the outs Arc"
-    );
+    assert!(Arc::ptr_eq(&pin.load_outs(), &first));
     pin.merge_outs(vec![], &[]);
-    assert!(
-        Arc::ptr_eq(&pin.load_outs(), &first),
-        "empty checked no-op keeps the outs Arc"
-    );
+    assert!(Arc::ptr_eq(&pin.load_outs(), &first));
     pin.merge_outs(vec![(0, out(10))], &[]);
-    assert!(
-        Arc::ptr_eq(&pin.load_outs(), &first),
-        "already-held live keeps the outs Arc"
-    );
+    assert!(Arc::ptr_eq(&pin.load_outs(), &first));
 
     bp.insert_owned(
         Fk(1),
@@ -338,61 +372,149 @@ fn merge_outs_empty_checked_keeps_outs_arc() {
         Vec::new(),
     );
     let after = pin.load_outs();
-    assert!(
-        after.covers_need(&[0]) && after.get_parts(1).expect("vout 1").0 == 20,
-        "Occupied empty-checked new live must still widen"
-    );
-}
-
-#[test]
-fn merge_outs_large_script_widens_once() {
-    let script = vec![0x51u8; 4096];
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(10))],
-        vec![0],
-        Some(false),
-        None,
-        Vec::new(),
-    );
-    let pin = Arc::clone(bp.pins.get(&1).unwrap());
-    let rec = OutputRecord::unspent(20, script.clone());
-    pin.merge_outs(vec![(1, rec.clone())], &[1]);
-    pin.merge_outs(vec![(1, rec)], &[1]);
-    let snap = pin.load_outs();
-    assert_eq!(snap.get_parts(0).expect("vout 0").0, 10);
-    assert_eq!(snap.get_parts(1).expect("vout 1").1.len(), 4096);
-    assert_eq!(snap.get_parts(1).unwrap().1, script);
-}
-
-#[test]
-fn compose_adds_vout_without_mutating_old_snap() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(10))],
-        vec![0],
-        Some(false),
-        None,
-        Vec::new(),
-    );
-    let pin = Arc::clone(bp.pins.get(&1).unwrap());
-    let old = pin.load_outs();
-    pin.merge_outs(vec![(1, out(20))], &[1]);
-    let new = pin.load_outs();
-    assert!(old.get_parts(1).is_none(), "old snap must not gain vouts");
-    assert_eq!(old.get_parts(0).expect("vout 0").0, 10);
-    assert_eq!(old.checked(), &[0]);
-    assert!(new.covers_need(&[0, 1]));
-    assert_eq!(new.get_parts(1).expect("vout 1").0, 20);
+    assert!(after.covers_need(&[0]) && after.get_parts(1).unwrap().0 == 20);
+    assert!(first.get_parts(1).is_none(), "old snap must not gain vouts");
     assert_eq!(
-        Arc::strong_count(&old),
-        1,
-        "the pin must not keep the narrower outs after a widen"
+        (first.get_parts(0).unwrap().0, first.checked()),
+        (10, &[0][..])
     );
+    assert_eq!(
+        Arc::strong_count(&first),
+        1,
+        "pin drops narrower outs after widen"
+    );
+
+    // 2. Large-script widen is idempotent on repeat merge.
+    let script = vec![0x51u8; 4096];
+    let mut bp2 = BatchParents::new();
+    bp2.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(10))],
+        vec![0],
+        Some(false),
+        None,
+        Vec::new(),
+    );
+    let pin2 = Arc::clone(bp2.pins.get(&1).unwrap());
+    let rec = OutputRecord::unspent(20, script.clone());
+    pin2.merge_outs(vec![(1, rec.clone())], &[1]);
+    pin2.merge_outs(vec![(1, rec)], &[1]);
+    let snap = pin2.load_outs();
+    assert_eq!(snap.get_parts(0).unwrap().0, 10);
+    assert_eq!(snap.get_parts(1).unwrap().1, script);
+
+    // 3. Direct SharedParentPin compose leaves source outs and layout immutable.
+    let shared = SharedParentPin::new(
+        tx(1),
+        vec![(0, out(10))],
+        vec![0],
+        Some(false),
+        Some((100, 50)),
+        vec![(0, 10)],
+    );
+    let (before_outs, before_lay) = (shared.load_outs(), shared.load_layout());
+    shared.merge_outs(vec![(1, out(20))], &[1]);
+    shared.maybe_merge_layout(None, &[(1, 20)]);
+    let (after_outs, after_lay) = (shared.load_outs(), shared.load_layout());
+    assert_eq!(
+        (before_outs.get_parts(0).unwrap().0, before_outs.checked()),
+        (10, &[0][..])
+    );
+    assert!(before_outs.get_parts(1).is_none());
+    assert_eq!(before_lay.spender_rels, vec![(0, 10)]);
+    assert!(after_outs.covers_need(&[0, 1]) && after_outs.get_parts(1).unwrap().0 == 20);
+    assert_eq!(after_lay.spender_rels, vec![(0, 10), (1, 20)]);
+}
+
+/// Layout-only writes, covered re-inserts, and spent-range updates preserve
+/// unaffected `Arc` halves and release superseded layout snapshots.
+#[test]
+fn layout_publish_arc_identity_and_spent_range_stability() {
+    // 1. Covered insert keeps both outs and layout Arcs.
+    let mut bp = BatchParents::new();
+    bp.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(10))],
+        vec![0],
+        Some(false),
+        Some((100, 50)),
+        vec![(0, 10)],
+    );
+    let pin = Arc::clone(bp.pins.get(&1).unwrap());
+    let (outs_before, lay_before) = (pin.load_outs(), pin.load_layout());
+    bp.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(10))],
+        vec![0],
+        None,
+        Some((100, 50)),
+        vec![(0, 10)],
+    );
+    let (outs_after, lay_after) = (pin.load_outs(), pin.load_layout());
+    assert!(Arc::ptr_eq(&outs_after, &outs_before));
+    assert!(Arc::ptr_eq(&lay_after, &lay_before));
+    assert_eq!(outs_after.get_parts(0).expect("vout 0").0, 10);
+    assert_eq!(lay_after.body_range, Some((100, 50)));
+    assert_eq!(lay_after.spender_rels, vec![(0, 10)]);
+
+    // 2. Layout-only write keeps outs Arc; spent range does not republish layout.
+    let mut bp2 = BatchParents::new();
+    bp2.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(10)), (1, out(20))],
+        vec![0, 1],
+        Some(false),
+        None,
+        vec![(0, 10)],
+    );
+    let pin2 = Arc::clone(bp2.pins.get(&1).unwrap());
+    let outs2 = pin2.load_outs();
+    let inserted_lay = pin2.load_layout();
+    bp2.set_layout_for_need(Fk(1), (500, 80), &[10, 20], &[]);
+    let outs2_after = pin2.load_outs();
+    assert!(Arc::ptr_eq(&outs2_after, &outs2));
+    assert_eq!(outs2_after.get_parts(0).expect("vout 0").0, 10);
+    assert_eq!(outs2_after.get_parts(1).expect("vout 1").0, 20);
+    assert_eq!(
+        Arc::strong_count(&inserted_lay),
+        1,
+        "pin dropped old layout"
+    );
+    assert_eq!(inserted_lay.body_range, None);
+    let with_body = pin2.load_layout();
+    assert_eq!(with_body.body_range, Some((500, 80)));
+
+    bp2.set_spent_range_only(Fk(1), (800, 24));
+    assert!(Arc::ptr_eq(&pin2.load_layout(), &with_body));
+    assert_eq!(bp2.get_spender_abs(Fk(1), 1), Some(808));
+    assert!(bp2.get_spender_abs(Fk(1), 3).is_none());
+    bp2.set_body_range_only(Fk(1), (500, 80));
+    bp2.set_spent_range_only(Fk(1), (800, 24));
+    assert!(Arc::ptr_eq(&pin2.load_layout(), &with_body));
+
+    // 3. Unknown spender rels still resolve via spent range without republishing layout.
+    let mut bp3 = BatchParents::new();
+    bp3.insert_owned(
+        Fk(1),
+        tx(1),
+        vec![(0, out(10)), (1, out(11))],
+        vec![0, 1],
+        Some(false),
+        Some((100, 50)),
+        vec![(0, SPENDER_REL_UNKNOWN), (1, SPENDER_REL_UNKNOWN)],
+    );
+    let pin3 = Arc::clone(bp3.pins.get(&1).unwrap());
+    let lay3 = pin3.load_layout();
+    assert!(!bp3.has_abs_layout(Fk(1)));
+    bp3.set_spent_range_only(Fk(1), (1000, 16));
+    assert!(Arc::ptr_eq(&pin3.load_layout(), &lay3));
+    assert!(bp3.has_abs_layout(Fk(1)));
+    assert_eq!(bp3.get_spender_abs(Fk(1), 1), Some(1008));
+    assert!(bp3.get_spender_abs(Fk(1), 2).is_none());
 }
 
 /// A publish frees the snapshot it replaced after the half's lock is
@@ -403,7 +525,6 @@ fn a_reader_does_not_wait_for_the_free_of_a_superseded_snapshot() {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    /// With a gate, `Drop` says it started and waits for the gate to open.
     struct SlowFree(Option<(Sender<()>, Mutex<Receiver<()>>)>);
     impl Drop for SlowFree {
         fn drop(&mut self) {
@@ -442,51 +563,8 @@ fn a_reader_does_not_wait_for_the_free_of_a_superseded_snapshot() {
     );
 }
 
-/// A layout publish leaves the superseded snapshot to its readers. The pin
-/// holds one layout after its first publish and after a later one.
-#[test]
-fn layout_publish_releases_the_superseded_snapshot() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(10))],
-        vec![0],
-        Some(false),
-        None,
-        Vec::new(),
-    );
-    let pin = Arc::clone(bp.pins.get(&1).unwrap());
-    let inserted = pin.load_layout();
-    bp.set_body_range_only(Fk(1), (100, 50));
-    let with_body = pin.load_layout();
-    bp.set_spent_range_only(Fk(1), (1000, 24));
-    assert_eq!(
-        Arc::strong_count(&inserted),
-        1,
-        "pin kept the insert layout"
-    );
-    assert_eq!(inserted.body_range, None);
-    let now = pin.load_layout();
-    assert!(
-        Arc::ptr_eq(&with_body, &now),
-        "the spent range is not a layout publish"
-    );
-    assert_eq!(now.body_range, Some((100, 50)));
-    assert_eq!(bp.get_spender_abs(Fk(1), 0), Some(1000));
-    bp.set_body_range_only(Fk(1), (100, 50));
-    bp.set_spent_range_only(Fk(1), (1000, 24));
-    assert!(
-        Arc::ptr_eq(&pin.load_layout(), &now),
-        "same ranges keep the layout Arc"
-    );
-}
-
 /// Prep∥write on one SharedParentPin: write set_layout_for_need must not
 /// clobber checked need-vouts or denserels composed by concurrent prep.
-///
-/// Bodies are immutable snapshots; concurrent compose publishes new Arcs
-/// under the pin lock so peer need-vouts and denserels survive.
 #[test]
 fn set_layout_merges_not_clobbers_under_concurrent_prep() {
     use std::sync::Barrier;
@@ -509,7 +587,6 @@ fn set_layout_merges_not_clobbers_under_concurrent_prep() {
     let barrier_prep = Arc::clone(&barrier);
     let prep = thread::spawn(move || {
         barrier_prep.wait();
-        // Concurrent prep batch spends vout 1 of the same create.
         for _ in 0..200 {
             pin_prep.merge_outs(vec![(1, out(20))], &[1]);
             pin_prep.maybe_merge_layout(None, &[(1, 20)]);
@@ -517,25 +594,16 @@ fn set_layout_merges_not_clobbers_under_concurrent_prep() {
     });
 
     barrier.wait();
-    // Write-side layout fill for this batch's need (vout 0); dense has both outs.
     for _ in 0..200 {
         writer.set_layout_for_need(Fk(1), (100, 80), &[10, 20], &[0]);
     }
     prep.join().expect("prep thread");
 
-    // Peer need-vout must still be covered (not wiped by stale checked replace).
-    assert!(
-        writer.pin_covered(Fk(1), &[0, 1]),
-        "checked must keep prep-merged vout 1 after write set_layout"
-    );
+    assert!(writer.pin_covered(Fk(1), &[0, 1]));
     assert!(writer.has_parent_out(Fk(1), 1));
     writer.set_spent_range_only(Fk(1), (1000, 24));
     assert_eq!(writer.get_spender_abs(Fk(1), 0), Some(1000));
-    assert_eq!(
-        writer.get_spender_abs(Fk(1), 1),
-        Some(1008),
-        "spent abs covers peer vout after merge"
-    );
+    assert_eq!(writer.get_spender_abs(Fk(1), 1), Some(1008));
 }
 
 /// Sticky outs: consecutive same-parent lookups share one Arc (no re-load).
@@ -551,25 +619,33 @@ fn sticky_assemble_reuses_outs_arc() {
         None,
         Vec::new(),
     );
-    let (v0, s0, t0) = bp
-        .get_parent_txout_parts(Fk(7), 0, |v, s, t| (v, s.to_vec(), t))
-        .unwrap();
-    let (v1, s1, t1) = bp
-        .get_parent_txout_parts(Fk(7), 1, |v, s, t| (v, s.to_vec(), t))
-        .unwrap();
-    let (v2, s2, t2) = bp
-        .get_parent_txout_parts(Fk(7), 2, |v, s, t| (v, s.to_vec(), t))
-        .unwrap();
-    assert_eq!(v0, 10);
-    assert_eq!(v1, 20);
-    assert_eq!(v2, 30);
-    assert_eq!(s0, vec![0x51]);
-    assert_eq!(s1, vec![0x51]);
-    assert_eq!(s2, vec![0x51]);
-    assert_eq!(t0[0], 7);
-    assert_eq!(t1[0], 7);
-    assert_eq!(t2[0], 7);
+    for (vout, expect_val) in [(0, 10), (1, 20), (2, 30)] {
+        let (v, s, t) = bp
+            .get_parent_txout_parts(Fk(7), vout, |v, s, t| (v, s.to_vec(), t))
+            .unwrap();
+        assert_eq!((v, s.as_slice(), t[0]), (expect_val, &[0x51][..], 7));
+    }
     assert_eq!(bp.sticky_outs.borrow().as_ref().map(|(id, _)| *id), Some(7));
+
+    let pin = Arc::clone(bp.pins.get(&7).unwrap());
+    pin.publish_outs(|_| {
+        Some(PinOuts::new(
+            vec![(0, OutputRecord::unspent(99, vec![0x52]))],
+            vec![0],
+        ))
+    });
+    bp.invalidate_sticky(99);
+    assert_eq!(
+        bp.get_parent_txout_parts(Fk(7), 0, |v, s, _| (v, s.to_vec()))
+            .unwrap(),
+        (10, vec![0x51])
+    );
+    bp.invalidate_sticky(7);
+    assert_eq!(
+        bp.get_parent_txout_parts(Fk(7), 0, |v, s, _| (v, s.to_vec()))
+            .unwrap(),
+        (99, vec![0x52])
+    );
     bp.insert_owned(
         Fk(8),
         tx(8),
@@ -583,105 +659,52 @@ fn sticky_assemble_reuses_outs_arc() {
     assert_eq!(bp.sticky_outs.borrow().as_ref().map(|(id, _)| *id), Some(8));
 }
 
-/// Pure compose helpers: widening need and layout builds new halves without
-/// mutating the source snapshots (AGENTS prefer-immutable).
+/// Sparse/body-range layout surface, unknown-rel handling, `layout_covers_need`,
+/// and null/missing pin accessors.
 #[test]
-fn pin_body_compose_does_not_mutate_source() {
-    let pin = SharedParentPin::new(
-        tx(1),
-        vec![(0, out(10))],
-        vec![0],
-        Some(false),
-        Some((100, 50)),
-        vec![(0, 10)],
-    );
-    let before_outs = pin.load_outs();
-    let before_lay = pin.load_layout();
-    pin.merge_outs(vec![(1, out(20))], &[1]);
-    pin.maybe_merge_layout(None, &[(1, 20)]);
-    let after_outs = pin.load_outs();
-    let after_lay = pin.load_layout();
-    assert_eq!(before_outs.get_parts(0).expect("vout 0").0, 10);
-    assert!(before_outs.get_parts(1).is_none());
-    assert_eq!(before_outs.checked(), &[0]);
-    assert_eq!(before_lay.spender_rels, vec![(0, 10)]);
-    assert_eq!(after_outs.get_parts(1).expect("vout 1").0, 20);
-    assert!(after_outs.covers_need(&[0, 1]));
-    assert_eq!(after_lay.spender_rels, vec![(0, 10), (1, 20)]);
-}
+fn layout_sparse_unknown_rels_and_null_missing_helpers() {
+    // 1. sparse_spender_rels skips SPENDER_REL_UNKNOWN and layout_covers_need checks range + rels.
+    let sparse = sparse_spender_rels(&[10, SPENDER_REL_UNKNOWN, 30], &[0, 1, 2]);
+    assert_eq!(sparse, vec![(0, 10), (2, 30)]);
+    assert!(!layout_covers_need(Some((0, 100)), &sparse, &[0, 1, 2]));
+    assert!(layout_covers_need(
+        Some((0, 100)),
+        &[(0, 10), (2, 30)],
+        &[0, 2]
+    ));
+    assert!(!layout_covers_need(None, &[(0, 10)], &[0]));
+    assert!(!layout_covers_need(None, &[], &[]));
+    assert!(layout_covers_need(Some((0, 8)), &[], &[]));
+    assert!(!layout_covers_need(
+        Some((0, 100)),
+        &[(0, 10), (1, SPENDER_REL_UNKNOWN)],
+        &[0, 1]
+    ));
+    assert!(!layout_covers_need(
+        Some((0, 100)),
+        &[(0, 10), (2, 30)],
+        &[0, 1]
+    ));
 
-/// Covered share hit must not replace outs Arc (no full clone on no-op).
-#[test]
-fn covered_insert_keeps_outs_arc_identity() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(10))],
-        vec![0],
-        Some(false),
-        Some((100, 50)),
-        vec![(0, 10)],
-    );
-    let pin = Arc::clone(bp.pins.get(&1).unwrap());
-    let outs_before = pin.load_outs();
-    let lay_before = pin.load_layout();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(10))],
-        vec![0],
-        None,
-        Some((100, 50)),
-        vec![(0, 10)],
-    );
-    let outs_after = pin.load_outs();
-    let lay_after = pin.load_layout();
-    assert!(Arc::ptr_eq(&outs_after, &outs_before));
-    assert!(Arc::ptr_eq(&lay_after, &lay_before));
-    assert_eq!(outs_after.get_parts(0).expect("vout 0").0, 10);
-    assert_eq!(lay_after.body_range, Some((100, 50)));
-    assert_eq!(lay_after.spender_rels, vec![(0, 10)]);
-}
-
-/// Layout-only write must not replace outs Arc (scripts stay shared).
-#[test]
-fn layout_only_write_keeps_outs_arc() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(10)), (1, out(20))],
-        vec![0, 1],
-        Some(false),
-        None,
-        vec![(0, 10)],
-    );
-    let pin = Arc::clone(bp.pins.get(&1).unwrap());
-    let outs_before = pin.load_outs();
-    bp.set_layout_for_need(Fk(1), (500, 80), &[10, 20], &[]);
-    let outs_after = pin.load_outs();
-    let lay = pin.load_layout();
-    assert!(Arc::ptr_eq(&outs_after, &outs_before));
-    assert_eq!(outs_after.get_parts(0).expect("vout 0").0, 10);
-    assert_eq!(outs_after.get_parts(1).expect("vout 1").0, 20);
-    assert_eq!(lay.body_range, Some((500, 80)));
-    bp.set_spent_range_only(Fk(1), (800, 24));
-    assert_eq!(bp.get_spender_abs(Fk(1), 1), Some(808));
-}
-
-/// `set_layout_sparse` / `set_body_range_only` edges on missing pins.
-#[test]
-fn layout_sparse_and_body_range_only_surface() {
+    // 2. Null / missing pin early-outs and accessors.
     let mut bp = BatchParents::with_capacity(8);
-    // Null / missing pin early-outs (set_layout_sparse + set_body_range_only).
+    assert!(!bp.has_abs_layout(Fk::NULL) && !bp.has_abs_layout(Fk(1)));
+    assert!(bp.get_parent_tx(Fk::NULL).is_none());
+    assert!(bp.get_parent_coinbase(Fk::NULL).is_none());
+    assert!(bp.get_body_range(Fk::NULL).is_none());
     bp.set_layout_sparse(Fk::NULL, (0, 10), vec![(0, 1)], &[]);
     bp.set_layout_sparse(Fk(99), (0, 10), vec![(0, 1)], &[0]);
     bp.set_body_range_only(Fk::NULL, (1, 2));
     bp.set_body_range_only(Fk(99), (1, 2));
     bp.set_layout(Fk::NULL, (0, 1), &[1]);
     bp.set_layout_for_need(Fk(99), (0, 1), &[1], &[]);
+}
 
+/// `set_layout_sparse` widens checked; `set_body_range_only` updates and
+/// deduplicates; `get_spender_abs` rejects unknown rels until spent range lands.
+#[test]
+fn layout_sparse_body_range_and_unknown_rel_resolution() {
+    let mut bp = BatchParents::with_capacity(3);
     bp.insert_owned(
         Fk(1),
         tx(1),
@@ -698,198 +721,57 @@ fn layout_sparse_and_body_range_only_surface() {
         vec![0],
         Some(false),
         Some((100, 40)),
-        vec![(0, 5)],
+        vec![(0, SPENDER_REL_UNKNOWN)],
+    );
+    bp.insert_owned(
+        Fk(3),
+        tx(3),
+        vec![(0, out(1))],
+        vec![0],
+        None,
+        None,
+        vec![(0, 40)],
     );
 
-    // Grow checked via extra_need, then fill sparse layout.
     bp.set_layout_sparse(Fk(1), (200, 50), vec![(0, 7), (1, 8)], &[1]);
-    assert!(bp.has_parent_out(Fk(1), 0));
+    assert!(bp.has_parent_out(Fk(1), 0) && bp.pin_covered(Fk(1), &[0, 1]));
     assert_eq!(bp.get_body_range(Fk(1)), Some((200, 50)));
     assert!(!bp.has_abs_layout(Fk(1)));
     bp.set_spent_range_only(Fk(1), (200, 24));
     assert!(bp.has_abs_layout(Fk(1)));
-    // No-op when layout already covers same range+rels.
     bp.set_layout_sparse(Fk(1), (200, 50), vec![(0, 7), (1, 8)], &[]);
     assert_eq!(bp.get_spender_abs(Fk(1), 1), Some(208));
 
-    // set_body_range_only updates range; same range is no-op.
+    assert!(bp.get_spender_abs(Fk(2), 0).is_none());
+    bp.set_body_range_only(Fk(2), (300, 60));
     bp.set_body_range_only(Fk(2), (300, 60));
     assert_eq!(bp.get_body_range(Fk(2)), Some((300, 60)));
-    bp.set_body_range_only(Fk(2), (300, 60));
-    assert_eq!(bp.get_body_range(Fk(2)), Some((300, 60)));
+    bp.set_spent_range_only(Fk(2), (100, 8));
+    assert_eq!(bp.get_spender_abs(Fk(2), 0), Some(100));
+    assert!(bp.get_spender_abs(Fk(2), 1).is_none());
+
+    assert!(!bp.has_abs_layout(Fk(3)));
+    bp.set_body_range_only(Fk(3), (500, 80));
+    assert!(!bp.has_abs_layout(Fk(3)));
+    bp.set_spent_range_only(Fk(3), (500, 16));
+    assert!(bp.has_abs_layout(Fk(3)));
+    assert_eq!(bp.get_spender_abs(Fk(3), 0), Some(500));
 }
 
+/// Dense/sparse layout need widening, range rewrites, sorting/deduping helpers,
+/// and `spend_abs_jobs` deduplication + missing-pin error.
 #[test]
-fn spend_abs_jobs_unique_and_missing_is_corrupt() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(Fk(1), tx(1), vec![(0, out(1))], vec![0], None, None, vec![]);
-    bp.set_spent_range_only(Fk(1), (1000, 24));
-    let jobs = bp
-        .spend_abs_jobs([
-            (Fk(1), 0, Fk(9), 0),
-            (Fk::NULL, 0, Fk(9), 0),
-            (Fk(1), 0, Fk(9), 1),
-        ])
-        .expect("abs");
+fn layout_need_widen_rewrite_sort_and_spend_abs_jobs() {
+    // 1. ensure_outs_sorted and ensure_checked_sorted sort and dedup.
+    let sorted = ensure_outs_sorted(vec![(2, out(2)), (1, out(1)), (0, out(0))]);
     assert_eq!(
-        jobs,
-        vec![(1, 0, rbitcoin_store::spent_abs(1000, 0), Fk(9), 0)]
-    );
-    let err = bp.spend_abs_jobs([(Fk(2), 0, Fk(9), 0)]).unwrap_err();
-    assert!(
-        err.to_string().contains("missing pin denserels/abs"),
-        "got {err}"
-    );
-}
-
-/// has_abs_layout null and missing pins.
-#[test]
-fn has_layout_helpers_null_and_missing() {
-    let bp = BatchParents::new();
-    assert!(!bp.has_abs_layout(Fk::NULL));
-    assert!(!bp.has_abs_layout(Fk(1)));
-    assert!(bp.get_parent_tx(Fk::NULL).is_none());
-    assert!(bp.get_parent_coinbase(Fk::NULL).is_none());
-    assert!(bp.get_body_range(Fk::NULL).is_none());
-}
-
-/// A create's spent range is fixed at its Class A append, so setting it does
-/// not publish a new layout snapshot (no `spender_rels` clone), and spend
-/// slots resolve from it without the layout half.
-#[test]
-fn spent_range_does_not_republish_the_layout() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(10)), (1, out(11))],
-        vec![0, 1],
-        Some(false),
-        Some((100, 50)),
-        vec![(0, SPENDER_REL_UNKNOWN), (1, SPENDER_REL_UNKNOWN)],
-    );
-    let pin = Arc::clone(bp.pins.get(&1).unwrap());
-    let layout = pin.load_layout();
-    assert!(!bp.has_abs_layout(Fk(1)));
-    bp.set_spent_range_only(Fk(1), (1000, 16));
-    assert!(
-        Arc::ptr_eq(&pin.load_layout(), &layout),
-        "the spent range republished the layout"
-    );
-    assert!(bp.has_abs_layout(Fk(1)));
-    assert_eq!(bp.get_spender_abs(Fk(1), 1), Some(1008));
-    assert!(bp.get_spender_abs(Fk(1), 2).is_none());
-}
-
-/// A later batch's pin for the same create brings its spent range along when
-/// the write batch absorbs it, so the kept pin needs no loc read for it.
-#[test]
-fn extend_from_carries_the_spent_range() {
-    let pin = |bp: &mut BatchParents| {
-        bp.insert_owned(
-            Fk(1),
-            tx(1),
-            vec![(0, out(10))],
-            vec![0],
-            Some(false),
-            Some((100, 50)),
-            vec![(0, SPENDER_REL_UNKNOWN)],
-        );
-    };
-    let mut kept = BatchParents::new();
-    pin(&mut kept);
-    let mut later = BatchParents::new();
-    pin(&mut later);
-    later.set_spent_range_only(Fk(1), (2000, 8));
-    kept.extend_from(later);
-    assert!(kept.has_abs_layout(Fk(1)));
-    assert_eq!(kept.get_spender_abs(Fk(1), 0), Some(2000));
-}
-
-/// Clone keeps the pins. `Default` would drop them.
-#[test]
-fn clone_keeps_the_pins() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(1))],
-        vec![0],
-        Some(false),
-        Some((10, 8)),
-        vec![(0, 0)],
-    );
-    let cloned = bp.clone();
-    assert!(cloned.has_parent_out(Fk(1), 0));
-    assert_eq!(cloned.len(), 1);
-}
-
-/// A full pin that is missing a live vout becomes sparse. Deleting `!`
-/// would keep Full and drop that script.
-#[test]
-fn compose_full_with_an_extra_vout_goes_sparse() {
-    let pin = CreatePinInner::records(tx(9), vec![OutputRecord::unspent(1, vec![0x51])]);
-    let full = PinOuts::full(pin, vec![0]);
-    let extra = vec![(1, out(2))];
-    let next = full.compose(&extra, &[0, 1]);
-    match next {
-        PinOuts::Sparse { outs, checked } => {
-            assert_eq!(outs.len(), 2);
-            assert_eq!(checked, vec![0, 1]);
-        }
-        PinOuts::Full { .. } => panic!("extra live vout must leave Full"),
-    }
-}
-
-/// Occupied insert with a wider checked list applies the pin. Deleting `!`
-/// would skip the extra vout.
-#[test]
-fn insert_create_pin_widens_checked() {
-    let pin = CreatePinInner::records(
-        TxRecord {
-            output_count: 2,
-            ..tx(9)
-        },
-        vec![
-            OutputRecord::unspent(1, vec![0x51]),
-            OutputRecord::unspent(2, vec![0x52]),
-        ],
-    );
-    let mut bp = BatchParents::new();
-    bp.insert_create_pin(
-        Fk(9),
-        Arc::clone(&pin),
-        vec![0],
-        Some(false),
-        None,
-        Vec::new(),
-    );
-    bp.insert_create_pin(Fk(9), pin, vec![0, 1], None, None, Vec::new());
-    assert!(bp.pin_covered(Fk(9), &[0, 1]));
-    assert!(bp.has_parent_out(Fk(9), 1));
-}
-
-/// Unsorted live outs are ordered. `>` inverted leaves them reversed.
-#[test]
-fn ensure_outs_sorts_descending_vouts() {
-    let got = ensure_outs_sorted(vec![(2, out(2)), (1, out(1)), (0, out(0))]);
-    assert_eq!(
-        got.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+        sorted.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
-}
-
-/// Duplicate checked vouts are dropped. `==` to `!=` would keep them.
-#[test]
-fn ensure_checked_sorts_and_dedups() {
     assert_eq!(ensure_checked_sorted(vec![2, 1, 0]), vec![0, 1, 2]);
     assert_eq!(ensure_checked_sorted(vec![1, 1, 1]), vec![1]);
-}
 
-/// Dense layout with empty checked grows the list from the rels. `&&` to
-/// `||` would skip that fill when extra_need is also empty.
-#[test]
-fn set_layout_for_need_fills_empty_checked_from_dense() {
+    // 2. Dense empty-checked fill, sticky retention vs explicit extra_need, and range moves.
     let mut bp = BatchParents::new();
     bp.insert_owned(
         Fk(1),
@@ -903,65 +785,28 @@ fn set_layout_for_need_fills_empty_checked_from_dense() {
     bp.set_layout_for_need(Fk(1), (100, 50), &[10, 20], &[]);
     assert!(bp.pin_covered(Fk(1), &[0, 1]));
     assert_eq!(bp.get_body_range(Fk(1)), Some((100, 50)));
-}
 
-/// Sparse extra_need widens checked. Deleting `!` skips the widen.
-#[test]
-fn set_layout_sparse_widens_extra_need() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
-        Fk(1),
-        tx(1),
-        vec![(0, out(1)), (1, out(2))],
-        vec![0],
-        None,
-        None,
-        Vec::new(),
-    );
-    bp.set_layout_sparse(Fk(1), (8, 16), vec![(0, 0), (1, 8)], &[1]);
-    assert!(bp.pin_covered(Fk(1), &[0, 1]));
-}
-
-/// Needed vouts that are only on the checked list, not live, report covered.
-/// Deleting `!` on empty checked would claim coverage.
-#[test]
-fn get_parent_outs_needed_uses_checked_coverage() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
+    let mut sticky = BatchParents::new();
+    sticky.insert_owned(
         Fk(1),
         tx(1),
         vec![(0, out(1))],
-        vec![0, 1],
+        vec![3],
         None,
         None,
         Vec::new(),
     );
-    let (rec, live, covered) = bp.get_parent_outs_needed(Fk(1), &[0]).expect("need");
-    assert_eq!(rec.txid[0], 1);
-    assert_eq!(live.len(), 1);
-    assert!(covered);
-    let mut empty = BatchParents::new();
-    empty.insert_owned(
-        Fk(2),
-        tx(2),
-        vec![(0, out(1))],
-        Vec::new(),
-        None,
-        None,
-        Vec::new(),
-    );
-    let (_, _, covered) = empty
-        .get_parent_outs_needed(Fk(2), &[0])
-        .expect("live without checked");
-    assert!(!covered, "empty checked is not coverage");
-}
+    sticky.load_parent_outs(Fk(1), 0).expect("prime sticky");
+    sticky.set_layout_for_need(Fk(1), (100, 40), &[10, 20], &[]);
+    assert!(sticky.sticky_outs.borrow().is_some());
 
-/// Same range and rels is a no-op. A new range still writes when rels already
-/// cover: `already_covers` is not enough without the range match.
-#[test]
-fn set_layout_rewrites_when_the_range_moves() {
-    let mut bp = BatchParents::new();
-    bp.insert_owned(
+    let mut wide = BatchParents::new();
+    wide.insert_owned(Fk(1), tx(1), Vec::new(), Vec::new(), None, None, Vec::new());
+    wide.set_layout_for_need(Fk(1), (100, 40), &[10, 20], &[4]);
+    assert!(wide.pin_covered(Fk(1), &[4]) && !wide.pin_covered(Fk(1), &[0]));
+
+    let mut mv = BatchParents::new();
+    mv.insert_owned(
         Fk(1),
         tx(1),
         vec![(0, out(10))],
@@ -970,18 +815,41 @@ fn set_layout_rewrites_when_the_range_moves() {
         None,
         Vec::new(),
     );
-    bp.set_layout(Fk(1), (100, 40), &[5]);
-    bp.set_spent_range_only(Fk(1), (200, 8));
-    assert_eq!(bp.get_body_range(Fk(1)), Some((100, 40)));
-    assert_eq!(bp.get_spender_abs(Fk(1), 0), Some(200));
-    bp.set_layout(Fk(1), (100, 40), &[5]);
-    assert_eq!(bp.get_body_range(Fk(1)), Some((100, 40)));
-    bp.set_layout(Fk(1), (300, 40), &[5]);
-    assert_eq!(bp.get_body_range(Fk(1)), Some((300, 40)));
-    assert_eq!(bp.get_spender_abs(Fk(1), 0), Some(200));
+    mv.set_layout(Fk(1), (100, 40), &[5]);
+    mv.set_spent_range_only(Fk(1), (200, 8));
+    mv.set_layout(Fk(1), (100, 40), &[5]);
+    assert_eq!(
+        (mv.get_body_range(Fk(1)), mv.get_spender_abs(Fk(1), 0)),
+        (Some((100, 40)), Some(200))
+    );
+    mv.set_layout(Fk(1), (300, 40), &[5]);
+    assert_eq!(
+        (mv.get_body_range(Fk(1)), mv.get_spender_abs(Fk(1), 0)),
+        (Some((300, 40)), Some(200))
+    );
+    mv.set_layout_sparse(Fk(1), (300, 40), vec![(0, 0)], &[]);
+    assert_eq!(mv.get_body_range(Fk(1)), Some((300, 40)));
+    mv.set_layout_sparse(Fk(1), (400, 40), vec![(0, 0)], &[]);
+    assert_eq!(mv.get_body_range(Fk(1)), Some((400, 40)));
 
-    bp.set_layout_sparse(Fk(1), (300, 40), vec![(0, 0)], &[]);
-    assert_eq!(bp.get_body_range(Fk(1)), Some((300, 40)));
-    bp.set_layout_sparse(Fk(1), (400, 40), vec![(0, 0)], &[]);
-    assert_eq!(bp.get_body_range(Fk(1)), Some((400, 40)));
+    // 3. spend_abs_jobs deduplicates, skips Fk::NULL, and rejects missing pins.
+    let mut jobs_bp = BatchParents::new();
+    jobs_bp.insert_owned(Fk(1), tx(1), vec![(0, out(1))], vec![0], None, None, vec![]);
+    jobs_bp.set_spent_range_only(Fk(1), (1000, 24));
+    let jobs = jobs_bp
+        .spend_abs_jobs([
+            (Fk(1), 0, Fk(9), 0),
+            (Fk::NULL, 0, Fk(9), 0),
+            (Fk(1), 0, Fk(9), 1),
+        ])
+        .expect("abs");
+    assert_eq!(
+        jobs,
+        vec![(1, 0, rbitcoin_store::spent_abs(1000, 0), Fk(9), 0)]
+    );
+    let err = jobs_bp.spend_abs_jobs([(Fk(2), 0, Fk(9), 0)]).unwrap_err();
+    assert!(
+        err.to_string().contains("missing pin denserels/abs"),
+        "got {err}"
+    );
 }

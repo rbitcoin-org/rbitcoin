@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 #[cfg(debug_assertions)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,7 +18,7 @@ pub use chain::{tip_hash_height, wait_timeout_ms};
 
 /// Cap for `waitfor*` and `getblocktemplate` long-poll. Not a knob.
 pub const RPC_WAIT_TIMEOUT_MS: u64 = 120_000;
-pub use mine::gbt_template;
+pub use mine::{gbt_template, gbt_template_from_hub};
 pub use net::{parse_rpc_client_version, RPC_COMPAT_VERSION};
 
 /// HTTP methods whose connect runs on `tip-accept` and must be awaited on the
@@ -119,23 +119,23 @@ pub fn set_http_wait_satisfied(v: bool) {
     HTTP_WAIT_SATISFIED.with(|c| c.set(v));
 }
 
-pub fn http_wait_satisfied() -> bool {
+pub(crate) fn http_wait_satisfied() -> bool {
     HTTP_WAIT_SATISFIED.with(|c| c.get())
 }
 
 /// Tip, stop, and template subscriptions for one long-poll.
 pub struct RpcWake {
-    tips: Option<tokio::sync::broadcast::Receiver<rbitcoin_net::TipEvent>>,
+    tips: tokio::sync::broadcast::Receiver<rbitcoin_net::TipEvent>,
     stop: tokio::sync::watch::Receiver<bool>,
-    template: Option<tokio::sync::watch::Receiver<u64>>,
+    template: tokio::sync::watch::Receiver<u64>,
 }
 
 impl RpcWake {
     pub fn arm(ctx: &RpcContext) -> Self {
         Self {
-            tips: ctx.chain.as_ref().map(|c| c.subscribe_tips()),
+            tips: ctx.chain.subscribe_tips(),
             stop: ctx.stop.subscribe(),
-            template: ctx.mempool.as_ref().map(|m| m.subscribe_template()),
+            template: ctx.mempool.subscribe_template(),
         }
     }
 
@@ -148,21 +148,9 @@ impl RpcWake {
         tokio::pin!(sleep);
         tokio::select! {
             _ = &mut sleep => {}
-            _ = async {
-                if let Some(rx) = self.tips.as_mut() {
-                    let _ = rx.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            _ = self.tips.recv() => {}
             _ = self.stop.changed() => {}
-            _ = async {
-                if let Some(rx) = self.template.as_mut() {
-                    let _ = rx.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            _ = self.template.changed() => {}
         }
     }
 }
@@ -208,12 +196,9 @@ pub fn parse_hash32_display(hex: &str) -> Result<[u8; 32], Value> {
 }
 
 /// The node's consensus parameters, including operator overlays such as
-/// `--version-bits-params`, or the network defaults without a chain hub.
+/// `--version-bits-params`.
 pub(crate) fn ctx_params(ctx: &RpcContext) -> rbitcoin_consensus::ChainParams {
-    ctx.chain
-        .as_ref()
-        .map(|c| c.params.clone())
-        .unwrap_or_else(|| rbitcoin_consensus::ChainParams::for_network(ctx.network))
+    ctx.chain.params.clone()
 }
 
 /// Core's `ConnectBlock` returns before adding the genesis coinbase output
@@ -281,28 +266,21 @@ impl StopFlag {
 /// Shared process context for RPC handlers.
 pub struct RpcContext {
     pub query: Arc<Query>,
-    pub mempool: Option<Arc<MempoolHub>>,
+    pub mempool: Arc<MempoolHub>,
     pub network: Network,
     pub start: Instant,
     pub stop: Arc<StopFlag>,
-    /// Best-effort live peer count (updated by node; 0 if unknown).
-    pub connections: Arc<AtomicU64>,
-    /// Fallback IBD flag when no `ChainHub` is attached (tests / smoke RPC).
-    /// `getblockchaininfo` prefers `ChainHub::in_ibd` (relay-inhibited:
-    /// `--min-chain-work` + `--max-tip-age` after densify; Core RPC name
-    /// `initialblockdownload`).
-    pub initial_block_download: Arc<AtomicBool>,
     /// `getnetworkinfo.subversion` (BIP14 / Core `-uacomment` shape).
     pub subversion: String,
     /// Set on a network that may mine locally: the gate for `generate*`, and
     /// `setmocktime`'s clock. The mining RPCs use [`Self::chain`].
     pub regtest: Option<Arc<dyn RpcRegtest>>,
     /// Live P2P sessions (`getpeerinfo` / `addnode` / `disconnectnode`).
-    pub peers: Option<Arc<rbitcoin_net::PeerHub>>,
+    pub peers: Arc<rbitcoin_net::PeerHub>,
     /// Live chain (invalidate / reconsider / precious).
-    pub chain: Option<Arc<rbitcoin_net::ChainHub>>,
-    /// Shared addrman for `addpeeraddress` / seednode (optional).
-    pub addrman: Option<Arc<std::sync::Mutex<rbitcoin_net::AddrMan>>>,
+    pub chain: Arc<rbitcoin_net::ChainHub>,
+    /// Shared addrman for `addpeeraddress` / `getnodeaddresses`.
+    pub addrman: Arc<std::sync::Mutex<rbitcoin_net::AddrMan>>,
     /// Core `getrpcinfo.logpath` (`{datadir}/debug.log`).
     pub logpath: String,
     /// Core `-alertnotify` (`%s` = warning). Fired once when warnings appear.
@@ -370,6 +348,8 @@ pub enum SubmitBlockOutcome {
     /// Local store fault, not a verdict on the block.
     /// Core `state.IsError()`: `RPC_VERIFY_ERROR`, not a BIP22 result.
     Error(String),
+    /// Catch-up owns the chain: `RPC_IN_WARMUP`, so the caller retries.
+    Warmup,
 }
 
 /// Regtest-only clock control. Implemented by the node (not a mining
@@ -410,31 +390,32 @@ impl RpcContext {
     }
 
     /// Blocksonly wins over catch-up so a miner does not retry forever.
-    /// No pool is not catch-up: there is nothing to strip.
     pub(crate) fn pool_listing(&self) -> PoolListing {
-        if self.blocksonly {
-            return PoolListing::Blocksonly;
-        }
-        if self.mempool.as_ref().is_none_or(|m| m.pool_maintained()) {
-            PoolListing::Ready
-        } else {
-            PoolListing::Downloading
-        }
+        pool_listing_of(self.blocksonly, &self.mempool)
     }
 }
 
-/// An empty catch-up pool has no confirmed transactions left in it.
-pub(crate) fn catch_up_pool_empty(ctx: &RpcContext) -> bool {
-    ctx.mempool.as_ref().is_none_or(|m| m.live_count() == 0)
+pub(crate) fn pool_listing_of(blocksonly: bool, mempool: &MempoolHub) -> PoolListing {
+    if blocksonly {
+        return PoolListing::Blocksonly;
+    }
+    if mempool.pool_maintained() {
+        PoolListing::Ready
+    } else {
+        PoolListing::Downloading
+    }
 }
 
 /// `getblocktemplate` on a catch-up pool that still holds transactions, and
 /// on `-blocksonly`. An empty catch-up pool is served: regtest builds the
 /// next block before the tip is recent.
-pub(crate) fn refuse_unmaintained_template(ctx: &RpcContext) -> Result<(), Value> {
-    match ctx.pool_listing() {
+pub(crate) fn refuse_unmaintained_template(
+    blocksonly: bool,
+    mempool: &MempoolHub,
+) -> Result<(), Value> {
+    match pool_listing_of(blocksonly, mempool) {
         PoolListing::Ready => Ok(()),
-        PoolListing::Downloading if catch_up_pool_empty(ctx) => Ok(()),
+        PoolListing::Downloading if mempool.live_count() == 0 => Ok(()),
         other => Err(pool_listing_unavailable(other)),
     }
 }
@@ -484,6 +465,8 @@ pub const ERR_INVALID_IP_OR_SUBNET: i64 = -30;
 pub const ERR_VERIFY_REJECTED: i64 = -26;
 /// Core `RPC_VERIFY_ALREADY_IN_UTXO_SET`.
 pub const ERR_VERIFY_ALREADY_IN_UTXO_SET: i64 = -27;
+/// Core `RPC_IN_WARMUP`: try again later (here, while catch-up owns the chain).
+pub const ERR_IN_WARMUP: i64 = -28;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 /// Core `RPC_INTERNAL_ERROR` (undo data that does not read).
 pub const ERR_INTERNAL: i64 = -32603;
@@ -816,10 +799,7 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
         }
         "getpeerinfo" => {
             params.reject_unknown(&[])?;
-            let Some(hub) = ctx.peers.as_ref() else {
-                return Ok(json!([]));
-            };
-            Ok(getpeerinfo(ctx, hub))
+            Ok(getpeerinfo(ctx))
         }
         // Journey wait. Debug builds only, and left off METHOD_LIST, so a
         // release node answers -32601 like Core.
@@ -834,8 +814,7 @@ pub fn dispatch_inner(ctx: &RpcContext, method: &str, params: RpcParams) -> Resu
         }
         "addnode" => {
             params.reject_unknown(&["node", "command", "v2transport"])?;
-            let hub = require_peers(ctx)?;
-            addnode(ctx, hub, &params)
+            addnode(ctx, &params)
         }
         "disconnectnode" => disconnectnode(ctx, &params),
         "setban" => setban(ctx, &params),

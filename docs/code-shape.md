@@ -92,7 +92,7 @@ CI is `cargo clippy --workspace --all-targets -- -D warnings`.
 each crate root (`lib.rs`, and `rbitcoin-cli`'s `main.rs`). A new `unsafe`
 block in those libraries fails the build. Integration tests are separate
 crates and are not covered. Store, net, consensus, primitives, node, query,
-ibd, and sv2 stay open: they call FFI.
+ibd, sv2, and p521 stay open: they call FFI.
 
 `unsafe_op_in_unsafe_fn` is workspace deny. An `unsafe fn` wraps each
 unsafe operation in its own block. The four `loc_simd` helpers are a
@@ -156,27 +156,18 @@ The calls that still bypass the door are the baseline. `page_guard`
 (image restore) is the protocol bypass on that list. A baseline edit belongs in the commit
 that adds or removes the call.
 
-**Goal:** no `[workspace.lints.clippy]` `= "allow"`, except the two below.
+**Goal:** no `[workspace.lints.clippy]` `= "allow"`.
 A lint that is wrong for one item is `#[allow(clippy::lint)]` on **that
 item**, with a one-line reason (Core-faithful opcode loop, wire layout,
 dispatch bag, `result_large_err` on a public error enum, …). Do not add a
 new workspace or crate-wide allow. Do not peel **R-10**, flatten an
 io_uring machine, or split `interpreter.rs` to silence a lint.
 
-`collapsible_if` and `if_same_then_else` are workspace `allow`. Those
-lints only ask to join two `if`s into `&&` or `||`. cargo-mutants swaps
-those operators, and [`TESTING.md`](../TESTING.md) kills that miss by
-keeping the `if`s apart. Do not add a site allow for either lint.
-A production `&&` or `||` stays when the two operands can differ in a
-state production reaches. Swapping the operator then changes the
-outcome. The operator to split is the one where only both-true and
-both-false are reachable, so `&&` and `||` have the same outcome and
-cargo-mutants cannot show the swap. Split that one into separate `if`s.
-Deleting either `if` has to change a result the suite sees
-([`TESTING.md`](../TESTING.md)). Identical source text (`a && a`) is
-not that test. A source count cannot see which pairs production can
-reach, so `qc` does not fail on a new `&&` or `||`. Do not turn the
-split into an ast-grep style ban ([`quality.md`](./quality.md)).
+`cargo-mutants` excludes `replace && with ||` and `replace || with &&`
+globally ([`.cargo/mutants.toml`](../.cargo/mutants.toml)), so write normal
+`&&` / `||` expressions and let `collapsible_if` and `if_same_then_else`
+enforce idiomatic control flow instead of splitting `if`s to appease
+mutation testing.
 
 Complexity still drops because the types got better, not because clippy
 denied a Core-faithful loop. That is a **site** allow on that function, not

@@ -338,6 +338,10 @@ fn sh_history_caps() {
     q.set_max_sh_creates(2);
     assert_unspent_newest_page_stops(&q, quiet_sh, tip_cb_txid);
 
+    // A short page decodes no transaction past the cap, and the fixture's
+    // coinbases carry 3 outputs: at cap 3 the 7 creates are still over it.
+    q.set_max_sh_creates(3);
+
     let view = q.pin_sh_chain_view().unwrap().expect("sh view");
     let page = rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None);
     let mut slot = None;
@@ -356,6 +360,7 @@ fn sh_history_caps() {
         .rows;
     assert!(!sums.is_empty());
     assert!(slot.is_none());
+    q.set_max_sh_creates(2);
     let err = q
         .scripthash_history_filtered_slot_in(
             &sh,
@@ -766,7 +771,9 @@ fn newest_page_ignores_cap_and_sibling_spends() {
     assert_newest_page_leaves_slot_empty(&q, &sh);
     q.set_max_sh_creates(100);
     assert_newest_page_leaves_slot_empty(&q, &sh);
-    q.set_max_sh_creates(1);
+    // A short page decodes no transaction past the cap, and the oldest
+    // create carries 2 outputs: at cap 2 the 4 creates are still over it.
+    q.set_max_sh_creates(2);
     assert_eq!(
         short_newest_summary(&q, &sh, None),
         open,
@@ -774,6 +781,7 @@ fn newest_page_ignores_cap_and_sibling_spends() {
     );
     assert_eq!(short_newest_summary(&q, &sh, Some(hi)), after_hi);
     assert_newest_page_leaves_slot_empty(&q, &sh);
+    q.set_max_sh_creates(1);
     let err = q.scripthash_chain_stats(&sh).unwrap_err();
     assert!(
         err.to_string() == "scripthash join exceeds --max-sh-creates (4 creates, cap 1)",
@@ -948,4 +956,384 @@ fn height_page_and_unpaged_join_follow_spend_groups() {
     assert_eq!(quiet[0].txid, pay_txid(0));
     assert_eq!(quiet[1].txid, pay_txid(1));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One block on `tip` holding `txs`; the new tip.
+fn outputs_block(
+    q: &Query,
+    tip: Option<(u32, Fk, [u8; 32])>,
+    txs: &[TxApply],
+) -> Option<(u32, Fk, [u8; 32])> {
+    let (h, prev_fk, prev_hash) = match tip {
+        None => (0, Fk::NULL, None),
+        Some((h, fk, hash)) => (h + 1, fk, Some(hash)),
+    };
+    let header = rbitcoin_query::testutil::fixture_header(h, 0, prev_fk, prev_hash, txs);
+    let fk = q.connect_block(Height(h), &header, txs).unwrap();
+    Some((h, fk, header.hash))
+}
+
+/// One transaction paying `script` with `outputs` outputs.
+fn pay_outputs(tag: u8, outputs: u32, script: &[u8]) -> TxApply {
+    let mut txid = [0u8; 32];
+    txid[0] = tag;
+    txid[31] = 0xd7;
+    TxApply {
+        tx: TxRecord { txid, version: 2, locktime: 0, input_count: 1, output_count: outputs },
+        inputs: vec![InputRecord::coinbase(u32::MAX, vec![tag], vec![])],
+        outputs: (0..u64::from(outputs))
+            .map(|v| OutputRecord::unspent(v + 1, script.to_vec()))
+            .collect(),
+    }
+}
+
+/// With `--max-sh-creates` off, a script paid by two transactions is
+/// admitted light on its create count. Its expanded outputs count against
+/// `--heavy-sh-creates`: at the threshold the read stays light and answers
+/// while another read holds the heavy turn; one output past it the read
+/// takes the turn, so it refuses `heavy turn busy` while the turn is held
+/// and answers once the turn is free.
+#[test]
+fn heavy_turn_counts_outputs_not_transactions() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-heavy-outputs");
+    let heavy = 8;
+    q.set_heavy_sh_creates(heavy);
+    assert_eq!(q.heavy_sh_creates(), heavy);
+    q.set_max_sh_creates(0);
+    let half = heavy / 2;
+    let (at, over): (&[u8], &[u8]) = (&[0x5a], &[0x5b]);
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    let tip = outputs_block(&q, tip, &[pay_outputs(2, half, at), pay_outputs(3, half, at)]);
+    outputs_block(&q, tip, &[pay_outputs(4, half, over), pay_outputs(5, half + 1, over)]);
+    let (sh_at, sh_over) = (script_hash(at), script_hash(over));
+    assert_eq!(q.scripthash_create_count(&sh_at).unwrap(), 2);
+    assert_eq!(q.scripthash_create_count(&sh_over).unwrap(), 2);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+
+    let turn = std::sync::Arc::clone(&q.heavy_sh_join).try_acquire_owned().unwrap();
+    let stats = q.scripthash_chain_stats_in(&sh_at, &view).unwrap();
+    assert_eq!(stats.funded_txo_count, heavy);
+    let err = q.scripthash_chain_stats_in(&sh_over, &view).unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Rejected("heavy turn busy")),
+        "{err}"
+    );
+    drop(turn);
+    let stats = q.scripthash_chain_stats_in(&sh_over, &view).unwrap();
+    assert_eq!(stats.funded_txo_count, heavy + 1);
+    assert_eq!(q.heavy_sh_join.available_permits(), 1);
+}
+
+/// With `--max-sh-creates` at 4, a script paid by one transaction with four
+/// outputs answers, and one paid by one transaction with five outputs is
+/// refused before that transaction is decoded: its output count is read
+/// from index metadata first, so no decode holds the five outputs.
+#[cfg(debug_assertions)]
+#[test]
+fn one_create_past_the_cap_is_refused_before_its_decode() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-one-create-cap");
+    q.set_max_sh_creates(4);
+    let (at, over): (&[u8], &[u8]) = (&[0x5e], &[0x5f]);
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[pay_outputs(2, 4, at), pay_outputs(3, 5, over)]);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let stats = q.scripthash_chain_stats_in(&script_hash(at), &view).unwrap();
+    assert_eq!(stats.funded_txo_count, 4);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 4);
+    let err = q
+        .scripthash_chain_stats_in(&script_hash(over), &view)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rbitcoin_store::StoreError::ShTxOutputsCap { outputs: 5, cap: 4 }
+        ),
+        "{err}"
+    );
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 0);
+}
+
+/// With `--max-sh-creates` at 4, a transaction paying the script once among
+/// five outputs is refused before its decode with the transaction-wide
+/// error, not the error that counts outputs paying the script: one output
+/// pays it, five are in the transaction.
+#[cfg(debug_assertions)]
+#[test]
+fn a_transaction_past_the_cap_is_refused_with_its_own_error() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-tx-outputs-cap");
+    q.set_max_sh_creates(4);
+    let (paid, other): (&[u8], &[u8]) = (&[0x61], &[0x62]);
+    let mut mixed = pay_outputs(2, 5, other);
+    mixed.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[mixed]);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let err = q
+        .scripthash_chain_stats_in(&script_hash(paid), &view)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rbitcoin_store::StoreError::ShTxOutputsCap { outputs: 5, cap: 4 }
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "scripthash join exceeds --max-sh-creates (a transaction paying the script has 5 outputs, cap 4)"
+    );
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 0);
+}
+
+/// A store with `--max-sh-creates` at 4, so one decode wave holds at most
+/// four outputs. Script `at` is paid by two transactions of two outputs
+/// each (four, one wave); script `over` by two and three (five, one output
+/// past the wave). Neither passes the cap in transactions.
+#[cfg(debug_assertions)]
+fn wave_budget_store(
+    label: &str,
+) -> (rbitcoin_query::testutil::TempDir, Query, [u8; 32], [u8; 32]) {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    q.set_max_sh_creates(4);
+    let (at, over): (&[u8], &[u8]) = (&[0x5c], &[0x5d]);
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    let tip = outputs_block(&q, tip, &[pay_outputs(2, 2, at), pay_outputs(3, 2, at)]);
+    outputs_block(&q, tip, &[pay_outputs(4, 2, over), pay_outputs(5, 3, over)]);
+    let (sh_at, sh_over) = (script_hash(at), script_hash(over));
+    assert_eq!(q.scripthash_create_count(&sh_at).unwrap(), 2);
+    assert_eq!(q.scripthash_create_count(&sh_over).unwrap(), 2);
+    (dir, q, sh_at, sh_over)
+}
+
+/// The Esplora history walk is served whatever its outputs, and decodes
+/// each step in output-bounded waves: at the wave budget one decode holds
+/// all four outputs, one output past it no decode holds more than the
+/// budget.
+#[cfg(debug_assertions)]
+#[test]
+fn history_walk_decodes_in_output_bounded_waves() {
+    let (_dir, q, sh_at, sh_over) = wave_budget_store("sh-walk-waves");
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let wave = rbitcoin_query::scripthash::SH_JOIN_WAVE;
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    assert_eq!(walk_all(&q, &sh_at, &view, wave).unwrap().len(), 2);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 4);
+    assert_eq!(walk_all(&q, &sh_over, &view, wave).unwrap().len(), 2);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
+}
+
+/// A newest-first page no longer than its limit is served whatever its
+/// outputs, and its spend-index read decodes in output-bounded waves: at
+/// the wave budget one decode holds all four outputs, one output past it
+/// no decode holds more than the budget.
+#[cfg(debug_assertions)]
+#[test]
+fn short_newest_page_decodes_in_output_bounded_waves() {
+    let (_dir, q, sh_at, sh_over) = wave_budget_store("sh-page-waves");
+    assert!(q.spend_index_enabled());
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    assert_eq!(short_newest_summary(&q, &sh_at, None).len(), 2);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 4);
+    assert_eq!(short_newest_summary(&q, &sh_over, None).len(), 2);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
+}
+
+/// A newest-first page longer than its limit decodes the bodies of its
+/// rows in the same output-bounded waves as its spend read. With
+/// `--max-sh-creates` at 4, two transactions at one height each pay the
+/// script once among three outputs; a page of one keeps both (same
+/// height), counts two outputs paying the script and is served, and no
+/// decode holds more than one transaction's three outputs.
+#[cfg(debug_assertions)]
+#[test]
+fn newest_page_body_decodes_in_output_bounded_waves() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-body-waves");
+    q.set_max_sh_creates(4);
+    let (paid, other): (&[u8], &[u8]) = (&[0x63], &[0x64]);
+    let mut first = pay_outputs(2, 3, other);
+    first.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let mut second = pay_outputs(3, 3, other);
+    second.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    outputs_block(&q, tip, &[first, second]);
+    let sh = script_hash(paid);
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 2);
+    assert!(q.spend_index_enabled());
+    let mut filter = rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None);
+    filter.limit = Some(1);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let rows = q
+        .scripthash_history_summary_filtered_in(&sh, &filter, &view)
+        .expect("newest page of one")
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].value, 1);
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3);
+}
+
+#[cfg(debug_assertions)]
+static SH_PAGE_BODY_HELD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(debug_assertions)]
+fn note_sh_page_body_heavy_held(q: &Query) {
+    let held = q.heavy_sh_join.available_permits() == 0;
+    SH_PAGE_BODY_HELD.store(held, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A newest-first page of one row over a script paid by two transactions
+/// is admitted light on its create count (`--heavy-sh-creates` at 4). Its
+/// spend read expands five outputs paying the script and takes the heavy
+/// turn; the page still holds that turn when it decodes its rows' bodies.
+#[cfg(debug_assertions)]
+#[test]
+fn newest_page_keeps_the_heavy_turn_its_outputs_took() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-page-turn");
+    q.set_max_sh_creates(0);
+    q.set_heavy_sh_creates(4);
+    let script: &[u8] = &[0x60];
+    let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+    let tip = outputs_block(&q, tip, &[pay_outputs(2, 5, script)]);
+    outputs_block(&q, tip, &[pay_outputs(3, 5, script)]);
+    let sh = script_hash(script);
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 2);
+    assert!(q.spend_index_enabled());
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    let filter = rbitcoin_query::scripthash::HistoryFilter {
+        limit: Some(1),
+        ..rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None)
+    };
+    assert_eq!(q.heavy_sh_join.available_permits(), 1);
+    SH_PAGE_BODY_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+    rbitcoin_query::scripthash::set_sh_page_body_hook_for_test(Some(
+        note_sh_page_body_heavy_held,
+    ));
+    let page = q
+        .scripthash_history_summary_filtered_in(&sh, &filter, &view)
+        .expect("a one-row newest page");
+    assert_eq!(page.rows.len(), 1);
+    assert!(
+        SH_PAGE_BODY_HELD.load(std::sync::atomic::Ordering::SeqCst),
+        "the heavy turn was released before the page decoded its rows"
+    );
+    assert_eq!(q.heavy_sh_join.available_permits(), 1);
+}
+
+/// A newest-first page of `sh` no longer than its limit (25), its rows or
+/// its refusal.
+fn short_newest_page(
+    q: &Query,
+    sh: &[u8; 32],
+) -> Result<Vec<rbitcoin_query::scripthash::ScriptHashTxSummary>, rbitcoin_store::StoreError> {
+    let filter = rbitcoin_query::scripthash::HistoryFilter::esplora_chain_page(None);
+    let view = q.pin_sh_chain_view().unwrap().expect("sh view");
+    q.scripthash_history_summary_filtered_in(sh, &filter, &view)
+        .map(|page| page.rows)
+}
+
+/// A newest-first page no longer than its limit decodes its rows' bodies,
+/// and with the spend index its spend read decodes them first. With
+/// `--max-sh-creates` at 4, a transaction paying the script once among
+/// five outputs is refused from its `create.loc` row before either decode,
+/// with the spend index and without it. With the cap lifted the page is
+/// served.
+#[cfg(debug_assertions)]
+#[test]
+fn a_short_newest_page_refuses_a_transaction_past_the_cap_before_its_decode() {
+    for spend_index in [true, false] {
+        let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-short-page-tx-cap");
+        q.set_max_sh_creates(4);
+        q.set_spend_index(spend_index);
+        let (paid, other): (&[u8], &[u8]) = (&[0x6b], &[0x6c]);
+        let mut mixed = pay_outputs(2, 5, other);
+        mixed.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
+        let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+        outputs_block(&q, tip, &[mixed]);
+        let sh = script_hash(paid);
+        assert_eq!(q.scripthash_create_count(&sh).unwrap(), 1);
+        let _ = q.sample_reset_sh_decode_wave_peak();
+        let err = short_newest_page(&q, &sh).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rbitcoin_store::StoreError::ShTxOutputsCap { outputs: 5, cap: 4 }
+            ),
+            "spend index {spend_index}: {err}"
+        );
+        assert_eq!(q.sample_reset_sh_decode_wave_peak(), 0, "spend index {spend_index}");
+        let _lift = rbitcoin_query::scripthash::lift_max_sh_creates();
+        let rows = short_newest_page(&q, &sh).expect("the page with the cap lifted");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, 1);
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static SH_SHORT_PAGE_BODIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(debug_assertions)]
+fn count_short_page_body(_q: &Query) {
+    SH_SHORT_PAGE_BODIES.with(|n| n.set(n.get() + 1));
+}
+
+/// A newest-first page no longer than its limit holds the outputs paying
+/// the script of its rows, one per row and the extra ones past the first.
+/// With `--max-sh-creates` at 4 (a wave of 4 outputs), two transactions
+/// paying the script with all three of their outputs hold 4 extra outputs
+/// and are served. Three transactions paying it with all four outputs are
+/// refused once the extra outputs pass 4, after the second transaction's
+/// wave (6 extra), with the spend index and without it; no decode holds
+/// more than one transaction's outputs. With the spend index the spend
+/// read refuses, so the page body is never decoded; without it the body
+/// decode refuses. With the cap lifted the page of three is served.
+#[cfg(debug_assertions)]
+#[test]
+fn a_short_newest_page_counts_the_extra_outputs_paying_the_script() {
+    for spend_index in [true, false] {
+        let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-short-page-outputs");
+        q.set_max_sh_creates(4);
+        q.set_spend_index(spend_index);
+        let (served, refused): (&[u8], &[u8]) = (&[0x68], &[0x69]);
+        let tip = outputs_block(&q, None, &[pay_outputs(1, 1, &[0x53])]);
+        let tip = outputs_block(&q, tip, &[pay_outputs(2, 3, served), pay_outputs(3, 3, served)]);
+        outputs_block(
+            &q,
+            tip,
+            &[pay_outputs(4, 4, refused), pay_outputs(5, 4, refused), pay_outputs(6, 4, refused)],
+        );
+        let (sh_served, sh_refused) = (script_hash(served), script_hash(refused));
+        assert_eq!(q.scripthash_create_count(&sh_served).unwrap(), 2);
+        assert_eq!(q.scripthash_create_count(&sh_refused).unwrap(), 3);
+
+        let _ = q.sample_reset_sh_decode_wave_peak();
+        let rows = short_newest_page(&q, &sh_served).expect("4 extra outputs at the cap");
+        assert_eq!(rows.len(), 2, "spend index {spend_index}");
+        assert!(rows.iter().all(|row| row.value == 6), "{rows:?}");
+        assert_eq!(q.sample_reset_sh_decode_wave_peak(), 3, "spend index {spend_index}");
+
+        SH_SHORT_PAGE_BODIES.with(|n| n.set(0));
+        rbitcoin_query::scripthash::set_sh_page_body_hook_for_test(Some(count_short_page_body));
+        let err = short_newest_page(&q, &sh_refused).unwrap_err();
+        rbitcoin_query::scripthash::set_sh_page_body_hook_for_test(None);
+        assert!(
+            matches!(
+                err,
+                rbitcoin_store::StoreError::ShOutputsCap { outputs: 6, cap: 4 }
+            ),
+            "spend index {spend_index}: {err}"
+        );
+        assert_eq!(q.sample_reset_sh_decode_wave_peak(), 4, "spend index {spend_index}");
+        let bodies = if spend_index { 0 } else { 1 };
+        assert_eq!(SH_SHORT_PAGE_BODIES.with(std::cell::Cell::get), bodies);
+
+        let _lift = rbitcoin_query::scripthash::lift_max_sh_creates();
+        let rows = short_newest_page(&q, &sh_refused).expect("the page with the cap lifted");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.value == 10), "{rows:?}");
+    }
 }

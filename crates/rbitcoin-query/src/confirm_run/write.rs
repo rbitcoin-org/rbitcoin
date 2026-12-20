@@ -72,13 +72,6 @@ pub fn hold_spindle(query: &Query) -> SpindleScope<'_> {
     scope
 }
 
-/// `Some` returns that batch. `None` is empty.
-pub fn take_queued_batch(
-    queued: &mut Option<Vec<([u8; 32], rbitcoin_primitives::Fk)>>,
-) -> Vec<([u8; 32], rbitcoin_primitives::Fk)> {
-    queued.take().unwrap_or_default()
-}
-
 #[doc(hidden)]
 pub fn submit_queued<'a>(
     query: &'a Query,
@@ -330,11 +323,9 @@ pub fn write_phase(
     let result = write_phase_inner(query, params, milestone, batch);
     // Script warns stay quiet until this batch connects. A failed write logs
     // only its own hard reason.
-    if result.is_ok() {
-        if !batch.trust_script_warns.is_empty() {
-            for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
-                let _ = rbitcoin_consensus::soften_at(Some(h), err);
-            }
+    if result.is_ok() && !batch.trust_script_warns.is_empty() {
+        for (h, err) in std::mem::take(&mut batch.trust_script_warns) {
+            let _ = rbitcoin_consensus::soften_at(Some(h), err);
         }
     }
     scope.finish(&ids, result.as_ref().err(), true);
@@ -399,7 +390,7 @@ fn write_phase_inner(
     let early_drain = if query.store().datadir_hdd() {
         None
     } else {
-        Some(submit_queued(query, take_queued_batch(&mut queued)))
+        Some(submit_queued(query, queued.take().unwrap_or_default()))
     };
 
     let overlap = (|| -> Result<_, ConfirmError> {
@@ -484,7 +475,7 @@ fn write_phase_inner(
     let drain = if let Some(drain) = early_drain {
         drain
     } else {
-        submit_queued(query, take_queued_batch(&mut queued))
+        submit_queued(query, queued.take().unwrap_or_default())
     };
     let (drain_res, restore) = join_head_drain(query, drain);
     // The insert ran whether or not the checks below reject: a reject after
@@ -573,7 +564,7 @@ fn finish_post_commit_hashes_checked(
     let early_drain = if query.store().datadir_hdd() || queued_empty {
         None
     } else {
-        Some(submit_queued(query, take_queued_batch(&mut queued)))
+        Some(submit_queued(query, queued.take().unwrap_or_default()))
     };
 
     let annotate_res = {
@@ -599,7 +590,7 @@ fn finish_post_commit_hashes_checked(
     let drain = if let Some(drain) = early_drain {
         Some(drain)
     } else {
-        let batch = take_queued_batch(&mut queued);
+        let batch = queued.take().unwrap_or_default();
         if batch.is_empty() {
             None
         } else {
@@ -1011,13 +1002,8 @@ pub fn fill_planned_create_layout_after_commit(
     let mut need: U64Map<Vec<u32>> = U64Map::default();
     for p in prepared {
         for &(_txid, vout, sfk, cfk, _vin) in &p.spends {
-            if sfk.is_null() {
-                continue;
-            }
-            if cfk.is_null() {
-                continue;
-            }
-            if batch_parents.get_spender_abs(cfk, vout).is_some() {
+            if sfk.is_null() || cfk.is_null() || batch_parents.get_spender_abs(cfk, vout).is_some()
+            {
                 continue;
             }
             if let Some(id) = cfk.get() {
@@ -1029,12 +1015,7 @@ pub fn fill_planned_create_layout_after_commit(
         return Ok(());
     }
     if !planned_fks.is_empty() {
-        if loc.len() != planned_fks.len() {
-            return Err(ConfirmError::Store(StoreError::Corrupt(
-                "invariant: append loc length",
-            )));
-        }
-        if packed.len() != planned_fks.len() {
+        if loc.len() != planned_fks.len() || packed.len() != planned_fks.len() {
             return Err(ConfirmError::Store(StoreError::Corrupt(
                 "invariant: append loc length",
             )));

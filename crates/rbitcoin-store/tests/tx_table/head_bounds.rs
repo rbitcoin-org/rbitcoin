@@ -32,6 +32,21 @@ fn one_tx(
     )
 }
 
+/// Empty queue is empty. A later note for the same txid is the one lookup returns.
+#[test]
+fn pending_inserts_report_empty_and_the_latest_fk() {
+    use rbitcoin_store::tx_table::pending_head::PendingHeadInserts;
+    let q = PendingHeadInserts::new();
+    assert!(q.is_empty());
+    let first = [1u8; 32];
+    let second = [2u8; 32];
+    q.note(&[(first, Fk(7)), (second, Fk(9)), (first, Fk(11))]);
+    assert!(!q.is_empty());
+    assert_eq!(q.queued_fk(&first), Some(Fk(11)));
+    assert_eq!(q.queued_fk(&second), Some(Fk(9)));
+    assert_eq!(q.queued_fk(&[3u8; 32]), None);
+}
+
 fn v17_input_count(nin: u64) -> Vec<u8> {
     let mut buf = vec![BODY_META_V17_LAYOUT17 | BODY_META_V17_VER_1 | BODY_META_V17_LOCKTIME_ZERO];
     write_uleb128(&mut buf, nin);

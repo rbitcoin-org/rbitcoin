@@ -195,10 +195,8 @@ impl PoolEngine {
                     .wait_timeout(q, deadline.saturating_duration_since(now))
                     .unwrap_or_else(|e| e.into_inner());
                 q = qq;
-                if wr.timed_out() {
-                    if q.is_empty() {
-                        return false;
-                    }
+                if wr.timed_out() && q.is_empty() {
+                    return false;
                 }
             } else {
                 break;

@@ -64,7 +64,60 @@ fn filter_marks_only_p2tr_need_seqsigwit() {
 #[test]
 fn jobs_from_ranges_skips_zero_len() {
     let jobs = jobs_from_ranges(&[Some((8, 0)), Some((16, 4)), None], None);
-    assert!(jobs[0].buf.is_empty());
+    // A zero length must stay off the read arm. That arm floors the
+    // buffer at one byte, so this job would come back at offset 8.
+    assert_eq!(jobs[0].off, 0);
+    assert_eq!(jobs[0].buf.len(), 0);
+    assert_eq!(jobs[1].off, 16);
     assert_eq!(jobs[1].buf.len(), 4);
-    assert!(jobs[2].buf.is_empty());
+    assert_eq!(jobs[2].off, 0);
+    assert_eq!(jobs[2].buf.len(), 0);
+}
+
+/// Neighborhood of `run_preads`. An empty job sits between two reads.
+/// Both reads come back full, and the empty job stays empty.
+#[test]
+fn run_preads_skips_an_empty_job_between_two_reads() {
+    let dir = tmp_dir();
+    let path = dir.path().join("body");
+    std::fs::write(&path, b"aaaabbbbccccdddd").unwrap();
+    // `table_open_opts` sets `FILE_FLAG_OVERLAPPED` on Windows. A plain
+    // `File::open` is not a valid IOCP handle, so `run_preads` returns
+    // `InvalidInput` before the asserts. When io_uring will not open, the
+    // pool backend still runs this function.
+    let file = rbitcoin_store::file::table_open_opts().open(&path).unwrap();
+    let fd = rbitcoin_store::io_handle::IoHandle::from_file(&file);
+    let mut session = match rbitcoin_store::uring_session::UringSession::try_open(64) {
+        Ok(session) => session,
+        Err(_) => rbitcoin_store::uring_session::UringSession::try_open_kind(
+            rbitcoin_store::uring_session::SessionKind::Pool,
+            64,
+        )
+        .unwrap(),
+    };
+    let mut jobs = vec![
+        PreadJob {
+            off: 0,
+            buf: vec![0; 4],
+        },
+        PreadJob {
+            off: 4,
+            buf: Vec::new(),
+        },
+        PreadJob {
+            off: 8,
+            buf: vec![0; 4],
+        },
+    ];
+    run_preads(
+        &mut session,
+        fd,
+        &path,
+        rbitcoin_store::uring_session::KIND_SP_TXOUT,
+        &mut jobs,
+    )
+    .unwrap();
+    assert_eq!(jobs[0].buf, b"aaaa");
+    assert!(jobs[1].buf.is_empty());
+    assert_eq!(jobs[2].buf, b"cccc");
 }

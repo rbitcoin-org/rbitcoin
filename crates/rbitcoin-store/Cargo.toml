@@ -48,6 +48,11 @@ path = "tests/suite.rs"
 name = "model"
 path = "tests/model/main.rs"
 
+# Own binary: storing URING_MODE must not change the suite's backend.
+[[test]]
+name = "io_backend_flag"
+path = "tests/io_backend_flag.rs"
+
 [target.'cfg(loom)'.dependencies]
 loom = "0.7.3"
 

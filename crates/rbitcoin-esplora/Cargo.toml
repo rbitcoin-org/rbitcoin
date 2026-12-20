@@ -49,5 +49,13 @@ tokio = { workspace = true, features = ["test-util"] }
 name = "suite"
 path = "tests/suite.rs"
 
+[[test]]
+name = "source_cap"
+path = "tests/source_cap.rs"
+
 [lints]
 workspace = true
+
+[[test]]
+name = "utxo_body_peak"
+path = "tests/utxo_body_peak.rs"
