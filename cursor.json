@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
   "new_skip": 14132,
-  "old_index": 18003,
-  "old_name": "crates/rbitcoin-store/src/idx_body_pipeline.rs:61:9: replace IdxBodyJob::from_fk -> Option<Self> with None",
+  "old_index": 18593,
+  "old_name": "crates/rbitcoin-store/src/point_table.rs:136:18: replace > with == in for_each_spender_create",
   "new_cap_used": true,
   "run_id": "50587309635",
   "new_len": 18754,
   "new_remaining": 4622,
   "old_len": 23212,
-  "old_remaining": 22759,
-  "completed_new": 477,
-  "completed_old": 453
+  "old_remaining": 22622,
+  "completed_new": 0,
+  "completed_old": 590
 }
