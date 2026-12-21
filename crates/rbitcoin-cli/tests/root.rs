@@ -1337,12 +1337,14 @@ fn dashboards_take_no_method_and_do_not_combine() {
     }
 }
 
+/// `conntime` and the `last*` times sit just before `NETINFO_NOW`. Peer 3
+/// leaves out every optional key; `future_net` is a network Core does not name.
 const NETINFO_PEERS: &str = r#"[
-    {"id":0,"network":"ipv4","inbound":true,"connection_type":"inbound"},
-    {"id":1,"network":"ipv4","inbound":false,"connection_type":"outbound-full-relay"},
-    {"id":2,"network":"ipv6","inbound":false,"connection_type":"block-relay-only"},
-    {"id":3,"network":"onion","inbound":false,"connection_type":"manual"},
-    {"id":4,"network":"not_publicly_routable","inbound":true,"connection_type":"inbound"},
+    {"id":0,"network":"ipv4","inbound":true,"connection_type":"inbound","addr":"203.0.113.5:51234","subver":"/Satoshi:27.0.0/","version":70016,"servicesnames":["NETWORK","WITNESS","NETWORK_LIMITED","P2P_V2"],"transport_protocol_type":"v2","minping":0.0123,"pingtime":0.0456,"addr_processed":0,"addr_rate_limited":0,"conntime":1699999400,"lastsend":1699999995,"lastrecv":1699999993,"last_transaction":0,"last_block":0,"bip152_hb_to":false,"bip152_hb_from":false,"relaytxes":true},
+    {"id":1,"network":"ipv4","inbound":false,"connection_type":"outbound-full-relay","addr":"198.51.100.7:8333","subver":"/Satoshi:28.1.0/","version":70016,"servicesnames":["NETWORK","WITNESS"],"transport_protocol_type":"v1","minping":0.2,"pingtime":0.25,"addr_processed":1234,"addr_rate_limited":12,"conntime":1699992800,"lastsend":1699999999,"lastrecv":1699999998,"last_transaction":1699999820,"last_block":1699999940,"bip152_hb_to":true,"bip152_hb_from":true,"relaytxes":true,"mapped_as":64496,"addr_relay_enabled":true},
+    {"id":12,"network":"ipv6","inbound":false,"connection_type":"block-relay-only","addr":"[2001:db8::2]:8333","subver":"/Satoshi:26.0.0/","version":70016,"servicesnames":["NETWORK","WITNESS","NETWORK_LIMITED"],"transport_protocol_type":"v1","minping":0.08,"addr_processed":0,"addr_rate_limited":0,"conntime":0,"lastsend":0,"lastrecv":0,"last_transaction":0,"last_block":0,"bip152_hb_to":false,"bip152_hb_from":false,"relaytxes":false,"addr_relay_enabled":false},
+    {"id":3,"network":"onion","inbound":false,"connection_type":"manual","addr":"abcdefghijklmnop.onion:8333","subver":"","version":0,"servicesnames":[],"transport_protocol_type":"detecting","addr_processed":0,"addr_rate_limited":0,"conntime":1699999970,"lastsend":0,"lastrecv":0,"last_transaction":0,"last_block":0,"bip152_hb_to":false,"bip152_hb_from":false},
+    {"id":4,"network":"not_publicly_routable","inbound":true,"connection_type":"inbound","addr":"127.0.0.1:40000","subver":"/Satoshi:27.0.0/","version":70016,"servicesnames":["NETWORK"],"transport_protocol_type":"v1","minping":0.001,"pingtime":0.002,"addr_processed":0,"addr_rate_limited":0,"conntime":1699999940,"lastsend":1699999997,"lastrecv":1699999996,"last_transaction":0,"last_block":0,"bip152_hb_to":false,"bip152_hb_from":true,"relaytxes":true,"addr_relay_enabled":true},
     {"id":5,"network":"future_net","inbound":true,"connection_type":"inbound"}
 ]"#;
 
@@ -1524,4 +1526,130 @@ fn netinfo_arguments_follow_core() {
             Ok(_) => panic!("{args:?} must not parse"),
         }
     }
+}
+
+const NETINFO_NOW: i64 = 1_700_000_000;
+
+fn netinfo_report(
+    peers: &serde_json::Value,
+    network: &serde_json::Value,
+    chain: Network,
+    args: &[&str],
+    now: i64,
+) -> Result<String, String> {
+    format_netinfo(peers, network, chain, netinfo_opts(args)?, now)
+}
+
+fn netinfo_detail(args: &[&str]) -> Result<String, String> {
+    netinfo_report(
+        &serde_json::from_str(NETINFO_PEERS).unwrap(),
+        &serde_json::from_str(NETINFO_NETWORK).unwrap(),
+        Network::Regtest,
+        args,
+        NETINFO_NOW,
+    )
+}
+
+/// The detail header, `Peers` lines in order, then the counts every level
+/// prints (no `Local services` line once peers are listed).
+fn netinfo_detail_page(peers: &[&str]) -> String {
+    let mut page = format!(
+        "rbitcoin client v{} regtest - server 70016/rbitcoin:0.10.99/ - services nwl2\n\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    page.extend(peers.iter().copied());
+    page.push_str(concat!(
+        "         ipv4    ipv6   onion     npr   total   block  manual\n",
+        "in          1       0       0       1       2\n",
+        "out         1       1       1       0       3       1       1\n",
+        "total       2       1       1       1       5\n\n",
+        "Local addresses: n/a\n",
+    ));
+    page
+}
+
+/// Inbound first, then lowest minimum ping. A missing `addr_relay_enabled`
+/// leaves `addrp` blank; only an explicit `false` prints Core's `.`.
+#[test]
+fn netinfo_level_1_lists_peers_inbound_first() {
+    assert_eq!(
+        netinfo_detail(&["1"]).unwrap(),
+        netinfo_detail_page(&[
+            "<->   type   net   serv  v  mping   ping send recv  txn  blk  hb addrp addrl  age  asmap id \n",
+            " in          npr      n  1      1      2    3    4             *                1         4 \n",
+            " in         ipv4   nwl2  2     12     46    5    7                             10         0 \n",
+            "out manual onion                                                                0         3 \n",
+            "out  block  ipv6    nwl  1     80                     *              .                   12 \n",
+            "out   full  ipv4     nw  1    200    250    1    2    3    1  .*  1234    12  120  64496  1 \n",
+            "                               ms     ms  sec  sec  min  min                  min\n",
+            "\n",
+        ])
+    );
+}
+
+#[test]
+fn netinfo_level_4_adds_address_and_version() {
+    let page = netinfo_detail_page(&[
+            "<->   type   net   serv  v  mping   ping send recv  txn  blk  hb addrp addrl  age  asmap id address                     version\n",
+            " in          npr      n  1      1      2    3    4             *                1         4 127.0.0.1:40000             70016/Satoshi:27.0.0/\n",
+            " in         ipv4   nwl2  2     12     46    5    7                             10         0 203.0.113.5:51234           70016/Satoshi:27.0.0/\n",
+            "out manual onion                                                                0         3 abcdefghijklmnop.onion:8333 \n",
+            "out  block  ipv6    nwl  1     80                     *              .                   12 [2001:db8::2]:8333          70016/Satoshi:26.0.0/\n",
+            "out   full  ipv4     nw  1    200    250    1    2    3    1  .*  1234    12  120  64496  1 198.51.100.7:8333           70016/Satoshi:28.1.0/\n",
+            "                               ms     ms  sec  sec  min  min                  min\n",
+            "\n",
+    ]);
+    assert_eq!(netinfo_detail(&["4"]).unwrap(), page);
+    assert_eq!(
+        netinfo_detail(&["9"]).unwrap(),
+        page,
+        "a level above 4 reads as 4"
+    );
+}
+
+#[test]
+fn netinfo_outonly_lists_outbound_peers_but_counts_all() {
+    let page = netinfo_detail_page(&[
+            "<->   type   net   serv  v  mping   ping send recv  txn  blk  hb addrp addrl  age  asmap id address                     version\n",
+            "out manual onion                                                                0         3 abcdefghijklmnop.onion:8333 \n",
+            "out  block  ipv6    nwl  1     80                     *              .                   12 [2001:db8::2]:8333          70016/Satoshi:26.0.0/\n",
+            "out   full  ipv4     nw  1    200    250    1    2    3    1  .*  1234    12  120  64496  1 198.51.100.7:8333           70016/Satoshi:28.1.0/\n",
+            "                               ms     ms  sec  sec  min  min                  min\n",
+            "\n",
+    ]);
+    assert_eq!(netinfo_detail(&["4", "outonly"]).unwrap(), page);
+    assert_eq!(netinfo_detail(&["4", "o"]).unwrap(), page);
+}
+
+#[test]
+fn netinfo_details_skip_an_empty_peer_list() {
+    let out = netinfo_report(
+        &serde_json::json!([]),
+        &serde_json::from_str(NETINFO_NETWORK).unwrap(),
+        Network::Mainnet,
+        &["1"],
+        NETINFO_NOW,
+    )
+    .unwrap();
+    assert!(
+        out.starts_with(&format!(
+            "rbitcoin client v{} - server 70016/rbitcoin:0.10.99/ - services nwl2\n\n     ",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn netinfo_details_name_a_peer_without_an_address() {
+    let peers = serde_json::json!([{
+        "id": 0, "network": "ipv4", "inbound": true, "connection_type": "inbound"
+    }]);
+    let network = serde_json::from_str(NETINFO_NETWORK).unwrap();
+    let err = netinfo_report(&peers, &network, Network::Regtest, &["1"], NETINFO_NOW);
+    assert_eq!(err.unwrap_err(), "netinfo: missing addr");
+    assert!(
+        netinfo_report(&peers, &network, Network::Regtest, &[], NETINFO_NOW).is_ok(),
+        "level 0 reads only the keys it counts"
+    );
 }

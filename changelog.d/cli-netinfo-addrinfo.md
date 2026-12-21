@@ -5,7 +5,10 @@ Added
   the node has no `getaddrmaninfo` yet, so there is no new/tried split.
 - **`rbitcoin-cli --netinfo [level [outonly]]`.** Core's peer dashboard:
   peers in, out and total per network, block-relay and manual counts, local
-  services and local addresses. Unlike Core's `bitcoin-cli -netinfo`, it
+  services and local addresses. Levels 1 to 4 add the per-peer table
+  (direction, type, network, services, transport, ping, last send/receive,
+  last transaction/block, address counts, age, asmap, id, and at 2 to 4 the
+  address and version); `outonly` lists outbound peers only. Unlike Core's `bitcoin-cli -netinfo`, it
   works against a server that reports a client version below 209900, which
   this node does by default.
 - Only one of `--getinfo`, `--addrinfo` and `--netinfo` runs at a time.
