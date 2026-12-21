@@ -200,7 +200,8 @@ const LONG_OPTIONS: &[(&str, LongOpt)] = &[
         }),
     ),
     ("named", LongOpt::Switch(|c| c.named = true)),
-    ("getinfo", LongOpt::Switch(|c| c.getinfo = true)),
+    ("getinfo", LongOpt::Dashboard(Dashboard::Getinfo)),
+    ("addrinfo", LongOpt::Dashboard(Dashboard::Addrinfo)),
 ];
 
 /// What one long option does when it parses.
@@ -212,6 +213,25 @@ enum LongOpt {
     Switch(fn(&mut CliConfig)),
     /// Takes `=VALUE` or the next argument.
     Value(fn(&mut CliConfig, &str) -> Result<(), String>),
+    /// Takes no value. Selects a dashboard in place of an RPC method.
+    Dashboard(Dashboard),
+}
+
+/// A Core-style summary the client assembles from several RPCs.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dashboard {
+    Getinfo,
+    Addrinfo,
+}
+
+impl Dashboard {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Getinfo => "--getinfo",
+            Self::Addrinfo => "--addrinfo",
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -253,6 +273,7 @@ pub fn usage() -> String {
                                   (a negative N is refused; Core reads it as no limit)\n\
            --named                pass named (name=value) parameters instead of positional\n\
            --getinfo              print a Core-style chain/network summary\n\
+           --addrinfo             count the addresses the node knows, per network\n\
          \n\
          Each option also takes Core's single dash (-rpcwait, -datadir=PATH).\n\
          Options are read anywhere before --, so a parameter spelled like an\n\
@@ -278,7 +299,7 @@ pub struct CliConfig {
     pub rpcclienttimeout: TimeoutArg,
     pub rpcwaittimeout: TimeoutArg,
     pub named: bool,
-    pub getinfo: bool,
+    pub dashboard: Option<Dashboard>,
 }
 
 /// A seconds option where `0` means no limit, as Core reads it.
@@ -395,7 +416,7 @@ impl Default for CliConfig {
             rpcclienttimeout: TimeoutArg::Omitted,
             rpcwaittimeout: TimeoutArg::Omitted,
             named: false,
-            getinfo: false,
+            dashboard: None,
         }
     }
 }
@@ -463,6 +484,19 @@ fn apply_long_option(
         LongOpt::Version => return Ok(Some(Action::Version)),
         LongOpt::Switch(set) => {
             set(cfg);
+            return Ok(None);
+        }
+        LongOpt::Dashboard(d) => {
+            match cfg.dashboard {
+                Some(other) if other != d => {
+                    return Err(format!(
+                        "{} cannot be combined with {}",
+                        d.flag(),
+                        other.flag()
+                    ))
+                }
+                _ => cfg.dashboard = Some(d),
+            }
             return Ok(None);
         }
     };
@@ -1006,11 +1040,14 @@ fn rpc_call(
 
 #[doc(hidden)]
 pub fn dispatch_call(cfg: &CliConfig) -> Result<String, String> {
-    if cfg.getinfo {
+    if let Some(d) = cfg.dashboard {
         if cfg.command.is_some() || !cfg.params.is_empty() {
-            return Err("--getinfo takes no arguments".to_string());
+            return Err(format!("{} takes no arguments", d.flag()));
         }
-        return getinfo(cfg);
+        return match d {
+            Dashboard::Getinfo => getinfo(cfg),
+            Dashboard::Addrinfo => addrinfo(cfg),
+        };
     }
     let cmd = cfg.command.as_deref().ok_or_else(usage)?;
     if cmd == "help" {
@@ -1176,6 +1213,44 @@ pub fn format_warnings(network: &Value) -> String {
     } else {
         warnings.join(", ")
     }
+}
+
+fn addrinfo(cfg: &CliConfig) -> Result<String, String> {
+    let rows = rpc_call(
+        connect(cfg)?,
+        cfg,
+        "getnodeaddresses",
+        &Value::Array(vec![Value::from(0)]),
+    )?;
+    format_addrinfo(&rows)
+}
+
+/// Core's `-addrinfo` reply, counted from `getnodeaddresses 0` because the
+/// node has no `getaddrmaninfo`. Keys keep Core's network order.
+fn format_addrinfo(rows: &Value) -> Result<String, String> {
+    const NETWORKS: [&str; 5] = ["ipv4", "ipv6", "onion", "i2p", "cjdns"];
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| "addrinfo: getnodeaddresses not an array".to_string())?;
+    let mut counts = [0u64; NETWORKS.len()];
+    for row in rows {
+        let net = row
+            .get("network")
+            .ok_or_else(|| "addrinfo: missing network".to_string())?;
+        if let Some(i) = NETWORKS.iter().position(|n| Some(*n) == net.as_str()) {
+            counts[i] += 1;
+        }
+    }
+    let per_net: Vec<String> = NETWORKS
+        .iter()
+        .zip(counts)
+        .map(|(n, c)| format!("\"{n}\":{c}"))
+        .collect();
+    Ok(format!(
+        "{{\"addresses_known\":{{{},\"total\":{}}}}}",
+        per_net.join(","),
+        rows.len()
+    ))
 }
 
 fn getinfo_field<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {

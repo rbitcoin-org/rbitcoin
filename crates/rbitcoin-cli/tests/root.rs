@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 type CapturedCall = Arc<Mutex<Option<(String, serde_json::Value)>>>;
+/// `(method, params)` of every request a dashboard mock served.
+#[cfg(unix)]
+type RpcCalls = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
 
 struct TmpDir(PathBuf);
 impl TmpDir {
@@ -227,6 +230,7 @@ fn rpc_addr_default_ports_and_usage_surface() {
         "--rpcwaittimeout N",
         "--named",
         "--getinfo",
+        "--addrinfo",
     ] {
         assert!(u.contains(needle), "usage must list {needle}");
     }
@@ -357,7 +361,8 @@ fn parse_args_options_and_timeouts() {
         "getnetworkhashps",
         "-1",
     ]);
-    assert!(cfg.rpcwait && cfg.named && cfg.stdin && cfg.getinfo);
+    assert!(cfg.rpcwait && cfg.named && cfg.stdin);
+    assert_eq!(cfg.dashboard, Some(Dashboard::Getinfo));
     assert_eq!(cfg.datadir, PathBuf::from("/d"));
     assert_eq!(cfg.network, Network::Regtest);
     assert_eq!(cfg.rpc_url.as_deref(), Some("127.0.0.1:18443"));
@@ -1193,36 +1198,30 @@ fn getinfo_prints_a_core_style_summary() {
     let dir = TmpDir::new();
     let sock = dir.join("rpc.sock");
     let cfg = call_cfg(&["rbitcoin-cli", "--getinfo", "--datadir", dir.str()]);
-    let listener = UnixListener::bind(&sock).unwrap();
-    let methods = Arc::new(Mutex::new(Vec::new()));
-    let seen = methods.clone();
-    let h = thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut s, _) = listener.accept().unwrap();
-            let method = read_http_json_request(&mut s)
-                .get("method")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            seen.lock().unwrap().push(method.clone());
-            let result = match method.as_str() {
-                "getblockchaininfo" => {
-                    r#"{"chain":"regtest","blocks":100,"headers":100,"verificationprogress":0.5,"difficulty":1}"#
-                }
-                "getnetworkinfo" => {
-                    r#"{"version":259900,"timeoffset":0,"connections":2,"connections_in":1,"connections_out":1,"relayfee":0.00001,"networks":[{"name":"ipv4","proxy":"127.0.0.1:9050"},{"name":"ipv6","proxy":""},{"name":"onion","proxy":"127.0.0.1:9050"}],"warnings":["fee estimation disabled"]}"#
-                }
-                _ => "null",
-            };
-            write_json_rpc_ok(&mut s, result);
-        }
-    });
+    let (calls, h) = serve_dashboard_mock(
+        UnixListener::bind(&sock).unwrap(),
+        &[
+            (
+                "getblockchaininfo",
+                r#"{"chain":"regtest","blocks":100,"headers":100,"verificationprogress":0.5,"difficulty":1}"#,
+            ),
+            (
+                "getnetworkinfo",
+                r#"{"version":259900,"timeoffset":0,"connections":2,"connections_in":1,"connections_out":1,"relayfee":0.00001,"networks":[{"name":"ipv4","proxy":"127.0.0.1:9050"},{"name":"ipv6","proxy":""},{"name":"onion","proxy":"127.0.0.1:9050"}],"warnings":["fee estimation disabled"]}"#,
+            ),
+        ],
+    );
     let out = dispatch_call(&cfg).unwrap();
     assert_eq!(
         out,
         "Chain: regtest\nBlocks: 100\nHeaders: 100\nVerification progress: ▒▒▒▒▒▒▒▒▒▒░░░░░░░░░░ 50.0000%\nDifficulty: 1\n\nNetwork: in 1, out 1, total 2\nVersion: 259900\nTime offset (s): 0\nProxies: 127.0.0.1:9050 (ipv4, onion)\nMin tx relay fee rate (BTC/kvB): 0.00001000\n\nWarnings: fee estimation disabled"
     );
-    let mut got = methods.lock().unwrap().clone();
+    let mut got: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
     got.sort();
     assert_eq!(
         got,
@@ -1232,4 +1231,107 @@ fn getinfo_prints_a_core_style_summary() {
         ]
     );
     let _ = h.join();
+}
+
+/// Serves one connection per entry of `replies`, answering each with the
+/// result paired to the method it receives. Returns every `(method, params)`.
+#[cfg(unix)]
+fn serve_dashboard_mock(
+    listener: std::os::unix::net::UnixListener,
+    replies: &'static [(&'static str, &'static str)],
+) -> (RpcCalls, thread::JoinHandle<()>) {
+    let calls = RpcCalls::default();
+    let seen = calls.clone();
+    let h = thread::spawn(move || {
+        for _ in replies {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_http_json_request(&mut s);
+            let method = req["method"].as_str().unwrap_or_default().to_string();
+            let result = replies
+                .iter()
+                .find(|(m, _)| *m == method)
+                .map_or("null", |(_, r)| r);
+            seen.lock().unwrap().push((method, req["params"].clone()));
+            write_json_rpc_ok(&mut s, result);
+        }
+    });
+    (calls, h)
+}
+
+#[cfg(unix)]
+const NODE_ADDRESSES: &str = r#"[
+    {"time":1,"services":9,"address":"1.2.3.4","port":8333,"network":"ipv4"},
+    {"time":1,"services":9,"address":"5.6.7.8","port":8333,"network":"ipv4"},
+    {"time":1,"services":9,"address":"2001:db8::1","port":8333,"network":"ipv6"},
+    {"time":1,"services":9,"address":"aaaa.onion","port":8333,"network":"onion"},
+    {"time":1,"services":9,"address":"bbbb.b32.i2p","port":0,"network":"i2p"}
+]"#;
+
+/// Every known address (`getnodeaddresses 0`, not its default of one),
+/// counted in Core's network order; a row without a network is an error.
+#[cfg(unix)]
+#[test]
+fn addrinfo_counts_known_addresses_per_network() {
+    use std::os::unix::net::UnixListener;
+    let dir = TmpDir::new();
+    let cfg = call_cfg(&["rbitcoin-cli", "--addrinfo", "--datadir", dir.str()]);
+    let (calls, h) = serve_dashboard_mock(
+        UnixListener::bind(dir.join("rpc.sock")).unwrap(),
+        &[("getnodeaddresses", NODE_ADDRESSES)],
+    );
+    assert_eq!(
+        dispatch_call(&cfg).unwrap(),
+        r#"{"addresses_known":{"ipv4":2,"ipv6":1,"onion":1,"i2p":1,"cjdns":0,"total":5}}"#
+    );
+    let _ = h.join();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![("getnodeaddresses".to_string(), serde_json::json!([0]))]
+    );
+
+    let dir = TmpDir::new();
+    let cfg = call_cfg(&["rbitcoin-cli", "--addrinfo", "--datadir", dir.str()]);
+    let (_, h) = serve_dashboard_mock(
+        UnixListener::bind(dir.join("rpc.sock")).unwrap(),
+        &[("getnodeaddresses", r#"[{"address":"1.2.3.4","port":8333}]"#)],
+    );
+    assert_eq!(
+        dispatch_call(&cfg).unwrap_err(),
+        "addrinfo: missing network"
+    );
+    let _ = h.join();
+}
+
+/// One dashboard per call, and `--addrinfo` takes no method or parameters.
+#[test]
+fn dashboards_take_no_method_and_do_not_combine() {
+    assert_eq!(
+        call_cfg(&["rbitcoin-cli", "-addrinfo"]).dashboard,
+        Some(Dashboard::Addrinfo)
+    );
+    for args in [
+        &["rbitcoin-cli", "--addrinfo", "getblockcount"][..],
+        &["rbitcoin-cli", "-addrinfo", "getblockcount", "1"][..],
+    ] {
+        assert_eq!(
+            dispatch_call(&call_cfg(args)).unwrap_err(),
+            "--addrinfo takes no arguments",
+            "{args:?}"
+        );
+    }
+    for (args, err) in [
+        (
+            &["rbitcoin-cli", "--addrinfo", "--getinfo"][..],
+            "--getinfo cannot be combined with --addrinfo",
+        ),
+        (
+            &["rbitcoin-cli", "-getinfo", "-addrinfo"][..],
+            "--addrinfo cannot be combined with --getinfo",
+        ),
+    ] {
+        match parse_args(&os_args(args)) {
+            Err(e) => assert_eq!(e, err, "{args:?}"),
+            Ok(_) => panic!("{args:?} must not parse"),
+        }
+    }
 }
