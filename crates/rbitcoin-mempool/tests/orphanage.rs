@@ -721,3 +721,389 @@ fn eviction_summary_is_due_without_a_further_orphan() {
     );
     assert_eq!(orphanage_lines(&later, Level::Info), Vec::<String>::new());
 }
+
+/// Core `p2p_opportunistic_1p1c.py:test_orphanage_dos_many`: announcement
+/// fanout is capped at global latency score 3,000, evicting from the highest-
+/// score peer so an honest peer's single orphan survives both shared-orphan
+/// fanout and a single-peer flood.
+#[test]
+fn latency_score_cap_evicts_dosiest_peer_and_protects_honest_peer() {
+    let mut o = Orphanage::new();
+    let parent = txid_n(40);
+    let shared: Vec<_> = (0u8..51).map(|i| make_orphan(parent, i)).collect();
+    for tx in &shared {
+        assert!(o.insert_from(tx.clone(), miss_one_parent(parent), Some(1)));
+    }
+    for peer in 2u64..=60 {
+        for tx in &shared {
+            let _ = o.add_announcer(&tx.compute_wtxid(), peer);
+        }
+    }
+    let total_anns =
+        |o: &Orphanage| -> usize { o.snapshot().iter().map(|s| s.announcers.len()).sum() };
+    assert_eq!(total_anns(&o), 3_000);
+
+    let honest = make_orphan(txid_n(41), 255);
+    let honest_w = honest.compute_wtxid();
+    assert!(o.insert_from(honest, miss_one_parent(txid_n(41)), Some(999)));
+    assert!(o.contains_wtxid(&honest_w));
+    assert_eq!(total_anns(&o), 3_000);
+
+    for i in 0u8..100 {
+        let flood = make_orphan(txid_n(42), i);
+        let _ = o.insert_from(flood, miss_one_parent(txid_n(42)), Some(1_000));
+    }
+    assert!(
+        o.contains_wtxid(&honest_w),
+        "honest peer's orphan must survive a doser's flood"
+    );
+    assert_eq!(total_anns(&o), 3_000);
+}
+
+/// High-input orphans contribute `vin.len() / 10` (deduplicated per unique
+/// orphan globally, charged per peer) and DoS eviction compares normalized
+/// memory usage and latency score so a heavy-weight peer is evicted ahead of a
+/// peer with a few tiny orphans.
+#[test]
+fn latency_score_charges_inputs_and_dos_score_weighs_memory_and_latency() {
+    let mut o = Orphanage::new();
+    let parent = txid_n(43);
+
+    // 300 distinct 100-input small orphans: each unique orphan adds
+    // `100 / 10 = 10` input score plus 1 announcement (= 11), so 300 orphans
+    // reach score 3,300 > 3,000 well under 3,000 announcements and 10.1M WU.
+    let mut wide_orphans = Vec::new();
+    for i in 0u16..300 {
+        let mut tx = make_orphan(parent, (i & 0xff) as u8);
+        tx.lock_time = LockTime::from_height(10_000 + i as u32).unwrap();
+        for vout in 1u32..100 {
+            tx.input
+                .push(rbitcoin_consensus::testutil::tx_in_rbf(parent, vout));
+        }
+        wide_orphans.push(tx);
+    }
+    // 300 unique 100-input orphans = 300 * (10 + 1) = 3,300 > 3,000, even
+    // though total announcements is only 300 and weight is well below 10.1M WU.
+    for (idx, tx) in wide_orphans.iter().enumerate() {
+        let peer = (idx / 10) as u64 + 1;
+        let _ = o.insert_from(tx.clone(), miss_one_parent(parent), Some(peer));
+    }
+    assert!(
+        o.len() < wide_orphans.len(),
+        "input-count latency score must cap high-input orphans before 3,000 announcements: len={}",
+        o.len()
+    );
+
+    // Now test Core `GetDosScore` dynamic per-peer divisor (`3000 / peer_count`):
+    // 1. With 62 peers (peer_allowance = 3000 / 62 ~= 48.4), 60 fanout peers
+    //    at latency 50 (50 / 48.4 = 103.3%) outrank a peer at 100% memory
+    //    reserve (1 x 404k WU, latency 1) and are trimmed first; the reserve
+    //    peer survives!
+    let mut o2 = Orphanage::new();
+    let heavy_parent = txid_n(44);
+    let heavy = orphan_of_weight(heavy_parent, ORPHAN_RESERVED_WEIGHT_PER_PEER);
+    let heavy_w = heavy.compute_wtxid();
+    assert!(o2.insert_from(heavy, miss_one_parent(heavy_parent), Some(1)));
+
+    let tiny_parent = txid_n(45);
+    let tiny1 = make_orphan(tiny_parent, 1);
+    let tiny2 = make_orphan(tiny_parent, 2);
+    let tiny1_w = tiny1.compute_wtxid();
+    let tiny2_w = tiny2.compute_wtxid();
+    assert!(o2.insert_from(tiny1, miss_one_parent(tiny_parent), Some(2)));
+    assert!(o2.insert_from(tiny2, miss_one_parent(tiny_parent), Some(2)));
+
+    let shared: Vec<_> = (0u8..50).map(|i| make_orphan(txid_n(46), i)).collect();
+    for tx in &shared {
+        let _ = o2.insert_from(tx.clone(), miss_one_parent(txid_n(46)), Some(100));
+    }
+    for peer in 101u64..160 {
+        for tx in &shared {
+            let _ = o2.add_announcer(&tx.compute_wtxid(), peer);
+        }
+    }
+    assert!(
+        o2.contains_wtxid(&heavy_w),
+        "with 62 peers, 50-score fanout peers exceed Core allowance (3000/62) and must be evicted ahead of a 100%-reserve peer"
+    );
+    assert!(o2.contains_wtxid(&tiny1_w));
+    assert!(o2.contains_wtxid(&tiny2_w));
+
+    // 2. When global weight cap triggers with 25 peers at 100% memory reserve
+    //    plus 1 honest peer with 1 tiny orphan, DoS-score eviction trims a
+    //    100%-memory peer rather than the honest peer's older tiny orphan.
+    let mut o3 = Orphanage::new();
+    let honest3 = make_orphan(txid_n(49), 1);
+    let honest3_w = honest3.compute_wtxid();
+    assert!(o3.insert_from(honest3, miss_one_parent(txid_n(49)), Some(1)));
+    for peer in 2u64..=27 {
+        let mut heavy = orphan_of_weight(txid_n(48), ORPHAN_RESERVED_WEIGHT_PER_PEER);
+        heavy.lock_time = LockTime::from_height(peer as u32).unwrap();
+        let _ = o3.insert_from(heavy, miss_one_parent(txid_n(48)), Some(peer));
+    }
+    assert!(
+        o3.contains_wtxid(&honest3_w),
+        "honest peer's older tiny orphan must survive 26 heavy-weight peers filling the weight cap"
+    );
+}
+
+/// Claude Bug #3: two doser peers staying inside their 404k WU per-peer weight
+/// reserves by parking 1,500 minimal orphans each (3,000 total) must NOT evict
+/// an honest peer's older single orphan via FIFO when `max_count` is reached;
+/// DoS-score eviction must trim the dosers instead.
+#[test]
+fn two_dosers_cannot_evict_honest_peer_at_unique_count_cap() {
+    let mut o = Orphanage::new();
+    let honest = make_orphan(txid_n(50), 1);
+    let honest_w = honest.compute_wtxid();
+    assert!(o.insert_from(honest, miss_one_parent(txid_n(50)), Some(1)));
+
+    for doser in [2u64, 3u64] {
+        for i in 0u32..1_550 {
+            let mut tx = make_orphan(txid_n(51 + doser as u8), (i & 0xff) as u8);
+            tx.lock_time = LockTime::from_height(50_000 + i).unwrap();
+            let _ = o.insert_from(tx, miss_one_parent(txid_n(51 + doser as u8)), Some(doser));
+        }
+    }
+    assert!(
+        o.contains_wtxid(&honest_w),
+        "honest peer's single orphan must survive 2 dosers flooding 3,100 minimal orphans inside their weight reserves"
+    );
+    assert!(o.len() <= DEFAULT_ORPHAN_MAX_COUNT);
+}
+
+/// Cancelling a failed 1p1c child removes it from the orphanage and also marks
+/// any in-flight `take_children_of` record dropped so concurrent promotion
+/// cannot re-park it.
+#[test]
+fn cancel_and_remove_wtxid_prevents_inflight_take_repark() {
+    let mut o = Orphanage::new();
+    let parent = txid_n(47);
+    let tx = make_orphan(parent, 1);
+    let wtxid = tx.compute_wtxid();
+    assert!(o.insert_from(tx, miss_one_parent(parent), Some(5)));
+    let taken = o.take_children_of(&parent, |_| false);
+    assert_eq!(taken.len(), 1);
+    assert!(o.cancel_and_remove_wtxid(&wtxid).is_none());
+    assert!(!o.has_announcer(5));
+}
+
+/// Core `ByPeerView`: evicting one orphan from a peer drops that peer's own
+/// oldest announcement (`seq`), not the globally oldest orphan that the peer
+/// only announced more recently.
+#[test]
+fn evict_one_from_peer_drops_peers_oldest_announcement_not_global_fifo() {
+    let mut o = Orphanage::new();
+    let p1 = txid_n(60);
+    let p2 = txid_n(61);
+    let shared_old = make_orphan(p1, 1);
+    let shared_old_w = shared_old.compute_wtxid();
+    let peer2_first = make_orphan(p2, 2);
+    let peer2_first_w = peer2_first.compute_wtxid();
+
+    // Peer 1 parks `shared_old` first (global FIFO front).
+    assert!(o.insert_from(shared_old, miss_one_parent(p1), Some(1)));
+    // Peer 2 parks `peer2_first` (Peer 2's oldest announcement).
+    assert!(o.insert_from(peer2_first, miss_one_parent(p2), Some(2)));
+    // Peer 2 later announces `shared_old` (Peer 2's newer announcement).
+    assert!(o.add_announcer(&shared_old_w, 2));
+
+    assert!(o.evict_one_from_peer(2));
+    assert!(
+        !o.has_announcer_for(&peer2_first_w, 2),
+        "Peer 2's oldest announcement must be dropped first"
+    );
+    assert!(
+        o.has_announcer_for(&shared_old_w, 2),
+        "Peer 2's newer announcement of the globally older orphan must remain"
+    );
+}
+
+/// Kimi Bug #1: `take_children_of` preserves live announcements in `taken`, so
+/// their latency score must stay accounted until `forget_taken_gen`,
+/// `claim_taken`, `erase_for_peer`, or `cancel_and_remove_wtxid` settles them.
+/// Taking 3,000 orphans must not drop the global latency score to 0 or allow
+/// another peer to park 3,000 more un-evicted announcements on top.
+#[test]
+fn take_children_of_preserves_live_latency_accounting_until_settled() {
+    let mut o = Orphanage::new();
+    let honest_parent = txid_n(70);
+    let honest = make_orphan(honest_parent, 1);
+    let honest_w = honest.compute_wtxid();
+    assert!(o.insert_from(honest, miss_one_parent(honest_parent), Some(1)));
+
+    // Three flooder peers park 999 + 1,000 + 1,000 = 2,999 minimal orphans on
+    // `taken_parent` (each staying inside its 404k WU per-peer weight reserve).
+    let taken_parent = txid_n(71);
+    for (peer, count) in [(2u64, 999u32), (3u64, 1_000u32), (4u64, 1_000u32)] {
+        for i in 0..count {
+            let mut tx = make_orphan(taken_parent, (i & 0xff) as u8);
+            tx.lock_time = LockTime::from_height(100_000 + (peer as u32) * 10_000 + i).unwrap();
+            assert!(o.insert_from(tx, miss_one_parent(taken_parent), Some(peer)));
+        }
+    }
+    assert_eq!(o.total_latency_score(), 3_000);
+
+    // Take all 2,999 children of `taken_parent` for promotion.
+    let taken = o.take_children_of(&taken_parent, |_| false);
+    assert_eq!(taken.len(), 2_999);
+    assert_eq!(o.len(), 1);
+    assert_eq!(
+        o.total_latency_score(),
+        3_000,
+        "in-flight taken announcements must stay accounted in total_latency_score"
+    );
+
+    // While those 2,999 announcements remain in `taken`, a quiet peer (5)
+    // parking 100 orphans stays under the 3,000 latency cap by trimming 100
+    // `taken` announcements from the highest-DoS flooders (Peers 2-4), while
+    // both Peer 1's honest orphan and Peer 5's 100 orphans survive.
+    let flood_parent = txid_n(72);
+    for i in 0u32..100 {
+        let mut tx = make_orphan(flood_parent, (i & 0xff) as u8);
+        tx.lock_time = LockTime::from_height(200_000 + i).unwrap();
+        assert!(o.insert_from(tx, miss_one_parent(flood_parent), Some(5)));
+    }
+    assert!(
+        o.contains_wtxid(&honest_w),
+        "honest peer must survive while taken announcements hold the latency cap"
+    );
+    assert_eq!(
+        o.total_latency_score(),
+        DEFAULT_ORPHAN_MAX_LATENCY_SCORE,
+        "latency cap must stay enforced across parked + taken orphans"
+    );
+
+    // Disconnecting Peer 2 drops Peer 2's remaining taken announcements cleanly.
+    o.erase_for_peer(2);
+    assert!(o.total_latency_score() < DEFAULT_ORPHAN_MAX_LATENCY_SCORE);
+
+    // Cancelling one of Peer 3's still-live taken wtxids drops its accounting once.
+    let before_cancel = o.total_latency_score();
+    let p3_snap = taken
+        .iter()
+        .rev()
+        .find(|s| s.announcers == vec![3])
+        .unwrap();
+    let p3_w = p3_snap.tx.compute_wtxid();
+    assert!(o.cancel_and_remove_wtxid(&p3_w).is_none());
+    assert_eq!(o.total_latency_score(), before_cancel - 1);
+
+    // Forgetting all remaining taken gens releases the rest back to Peer 1 (1) + Peer 5 (100).
+    for snap in &taken {
+        o.forget_taken_gen(snap.taken_gen);
+    }
+    assert_eq!(
+        o.total_latency_score(),
+        101,
+        "settling all taken gens must restore exact latency score"
+    );
+}
+
+/// Grok Bug 2: when a flooder's orphans are in `taken` (zero parked weight,
+/// high latency score), exceeding the global latency cap must drop the
+/// flooder's `taken` announcements instead of evicting honest peers' parked
+/// orphans.
+#[test]
+fn evict_over_latency_cap_evicts_taken_only_flooder_not_honest_parked_peer() {
+    let mut o = Orphanage::new();
+    let honest_parent = txid_n(80);
+    let h1 = make_orphan(honest_parent, 1);
+    let h2 = make_orphan(honest_parent, 2);
+    let h1_w = h1.compute_wtxid();
+    let h2_w = h2.compute_wtxid();
+    assert!(o.insert_from(h1, miss_one_parent(honest_parent), Some(1)));
+    assert!(o.insert_from(h2, miss_one_parent(honest_parent), Some(1)));
+
+    // Three flooder peers park 2,998 orphans on `taken_parent` and then have
+    // them taken for promotion (leaving them with 0 parked weight, high taken
+    // latency score).
+    let taken_parent = txid_n(81);
+    for (peer, count) in [(2u64, 999u32), (3u64, 999u32), (4u64, 1_000u32)] {
+        for i in 0..count {
+            let mut tx = make_orphan(taken_parent, (i & 0xff) as u8);
+            tx.lock_time = LockTime::from_height(300_000 + (peer as u32) * 10_000 + i).unwrap();
+            assert!(o.insert_from(tx, miss_one_parent(taken_parent), Some(peer)));
+        }
+    }
+    assert_eq!(o.total_latency_score(), 3_000);
+    let taken = o.take_children_of(&taken_parent, |_| false);
+    assert_eq!(taken.len(), 2_998);
+    assert_eq!(o.len(), 2);
+
+    // Honest Peer 5 parks 1 orphan -> pushes total_latency_score to 3,001.
+    // Peer 4 (1,000 taken) must lose its oldest taken announcement while
+    // honest Peer 1 (2 parked) and Peer 5 (1 parked) keep all their orphans.
+    let h5 = make_orphan(honest_parent, 5);
+    let h5_w = h5.compute_wtxid();
+    assert!(o.insert_from(h5, miss_one_parent(honest_parent), Some(5)));
+    assert_eq!(o.total_latency_score(), 3_000);
+    assert!(
+        o.contains_wtxid(&h1_w) && o.contains_wtxid(&h2_w),
+        "honest Peer 1's parked orphans must not be evicted for a taken-only flooder"
+    );
+    assert!(
+        o.contains_wtxid(&h5_w),
+        "honest Peer 5's parked orphan must survive"
+    );
+    // Settling all remaining taken gens leaves only the 3 honest parked orphans.
+    for snap in &taken {
+        o.forget_taken_gen(snap.taken_gen);
+    }
+    assert_eq!(o.total_latency_score(), 3);
+}
+
+/// DeepSeek Suggestion 2: when the highest-DoS peer holds both an older `taken`
+/// announcement and a newer parked announcement, latency-cap eviction must drop
+/// the older `taken` announcement first (strict oldest-`seq` order across both).
+#[test]
+fn evict_dosiest_peer_picks_oldest_seq_across_parked_and_taken() {
+    let mut o = Orphanage::new();
+    let taken_parent = txid_n(85);
+    let parked_parent = txid_n(86);
+
+    // Peer 1 parks 1,000 orphans on `taken_parent` FIRST (lowest seqs), then
+    // has them taken for promotion, then parks 2,000 orphans on `parked_parent`
+    // (higher seqs) to hit the 3,000 global latency cap.
+    for i in 0u32..1_000 {
+        let mut tx = make_orphan(taken_parent, (i & 0xff) as u8);
+        tx.lock_time = LockTime::from_height(400_000 + i).unwrap();
+        assert!(o.insert_from(tx, miss_one_parent(taken_parent), Some(1)));
+    }
+    let taken = o.take_children_of(&taken_parent, |_| false);
+    assert_eq!(taken.len(), 1_000);
+
+    // Peer 1 now parks 1,000 newer orphans and Peer 2 parks 1,000 orphans
+    // (each staying inside its 404k WU per-peer weight reserve), reaching the
+    // 3,000 global latency cap with Peer 1 as the highest-DoS peer (2,000 vs 1,000).
+    for i in 0u32..1_000 {
+        let mut tx = make_orphan(parked_parent, (i & 0xff) as u8);
+        tx.lock_time = LockTime::from_height(410_000 + i).unwrap();
+        assert!(o.insert_from(tx, miss_one_parent(parked_parent), Some(1)));
+    }
+    for i in 0u32..1_000 {
+        let mut tx = make_orphan(parked_parent, (i & 0xff) as u8);
+        tx.lock_time = LockTime::from_height(420_000 + i).unwrap();
+        assert!(o.insert_from(tx, miss_one_parent(parked_parent), Some(2)));
+    }
+    assert_eq!(o.total_latency_score(), 3_000);
+    assert_eq!(o.len(), 2_000);
+
+    // Peer 3 parks 1 orphan -> pushes total_latency_score to 3,001.
+    // Peer 1 is the dosiest peer (2,000 score vs Peer 2's 1,000 and Peer 3's 1).
+    // Peer 1's oldest announcement is in `taken` (seq < all parked seqs), so
+    // the eviction must drop a `taken` announcement and keep all 2,000 parked
+    // orphans + Peer 3's 1 parked orphan (= 2,001 parked).
+    let p3 = make_orphan(txid_n(87), 1);
+    assert!(o.insert_from(p3, miss_one_parent(txid_n(87)), Some(3)));
+    assert_eq!(o.total_latency_score(), 3_000);
+    assert_eq!(
+        o.len(),
+        2_001,
+        "evicting Peer 1's oldest seq must drop its older taken announcement, not a newer parked one"
+    );
+    for snap in &taken {
+        o.forget_taken_gen(snap.taken_gen);
+    }
+    assert_eq!(o.total_latency_score(), 2_001);
+}

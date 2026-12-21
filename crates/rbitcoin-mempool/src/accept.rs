@@ -1823,14 +1823,27 @@ impl ActiveMempool {
         missing: BTreeSet<Txid>,
         from: Option<u64>,
     ) -> AcceptError {
+        let one = from.map(|p| [(p, None)]);
+        let announcers: &[(u64, Option<u64>)] = one.as_ref().map_or(&[], |a| a.as_slice());
+        self.park_orphan_with(tx, missing, announcers)
+    }
+
+    fn park_orphan_with(
+        &mut self,
+        tx: &Transaction,
+        missing: BTreeSet<Txid>,
+        announcers: &[(u64, Option<u64>)],
+    ) -> AcceptError {
         let txid = tx.compute_txid();
         if self.graph.get(&txid).is_some() {
             return AcceptError::Duplicate(txid);
         }
         let wtxid = tx.compute_wtxid();
         if let Some(parked) = self.orphanage.missing_of(&wtxid).cloned() {
-            if let Some(peer) = from {
-                self.orphanage.add_announcer(&wtxid, peer);
+            if !announcers.is_empty() {
+                let _ = self
+                    .orphanage
+                    .park_announcers(tx.clone(), missing, announcers);
             }
             return AcceptError::Orphaned {
                 txid,
@@ -1843,7 +1856,7 @@ impl ActiveMempool {
         }
         if self
             .orphanage
-            .insert_from(tx.clone(), missing.clone(), from)
+            .park_announcers(tx.clone(), missing.clone(), announcers)
         {
             AcceptError::Orphaned {
                 txid,
@@ -2782,7 +2795,7 @@ impl ActiveMempool {
             let Some(e) = untried.next() else {
                 break other?;
             };
-            if e.announcers.contains(&peer) {
+            if e.announcers.contains_key(&peer) {
                 break e;
             }
             other.get_or_insert(e);
@@ -2793,17 +2806,15 @@ impl ActiveMempool {
     /// Park the orphan of take `gen` again under the announcers that take's
     /// in-flight record still holds, and end the take.
     ///
-    /// A disconnect while the orphan was out edited that record. The first
-    /// peer is recorded by the insert. The rest are added before this write
-    /// lock returns, so a disconnect sees the full set. A take whose last
-    /// announcer disconnected parks nothing.
+    /// A disconnect while the orphan was out edited that record. All surviving
+    /// announcers are attached atomically before enforcing the latency cap. A
+    /// take whose last announcer disconnected parks nothing.
     pub fn park_announced(
         &mut self,
         tx: &Transaction,
         missing: BTreeSet<Txid>,
         gen: u64,
     ) -> AcceptError {
-        let wtxid = tx.compute_wtxid();
         let Some(live) = self.orphanage.claim_taken(gen) else {
             return AcceptError::Orphaned {
                 txid: tx.compute_txid(),
@@ -2811,12 +2822,9 @@ impl ActiveMempool {
                 fresh: false,
             };
         };
-        let first = live.first().copied();
-        let err = self.park_orphan_from(tx, missing, first);
-        for peer in live.iter().skip(1) {
-            self.orphanage.add_announcer(&wtxid, *peer);
-        }
-        err
+        let announcers: Vec<(u64, Option<u64>)> =
+            live.into_iter().map(|(p, s)| (p, Some(s))).collect();
+        self.park_orphan_with(tx, missing, &announcers)
     }
 
     #[doc(hidden)]
