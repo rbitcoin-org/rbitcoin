@@ -1219,20 +1219,19 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     ));
     let one_sat = spend_vout(OutPoint::new(lpid, 0), 25_0000_0000 - 1);
     assert!(matches!(
-        hub.admit(&one_sat),
+        hub.admit_from(&one_sat, TxOrigin::Relay(Some(2))),
         Err(AcceptError::Orphaned { .. })
     ));
-    assert_eq!(hub.orphan_count(), 1);
     let payer = spend_vout(OutPoint::new(lpid, 1), 1_000);
-    hub.admit_from(&payer, TxOrigin::Local)
+    assert!(matches!(
+        hub.admit_from(&payer, TxOrigin::Relay(Some(1))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert_eq!(hub.orphan_count(), 2);
+    hub.admit_from(&lp, TxOrigin::Relay(Some(1)))
         .expect("hub 1p1c must admit parent+child");
     assert!(hub.contains(&lpid));
     assert!(hub.contains(&payer.compute_txid()));
-    assert!(hub.is_local_origin(&payer.compute_txid()));
-    assert!(
-        !hub.is_local_origin(&lpid),
-        "the remembered parent came from the network, not this submit"
-    );
     assert!(
         !hub.contains(&one_sat.compute_txid()),
         "1-sat sibling must not ride 1p1c promote at floor 0"
@@ -1251,9 +1250,7 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     assert!(hub.contains(&lpid));
     assert!(hub.contains(&sib_id));
     assert!(hub.relay_seq_of(&sib_w).is_some());
-    assert!(hub.is_local_origin(&payer.compute_txid()));
-    // The local submit path is async. A child of a below-relay parent still
-    // brings that parent in without a blocking-pool thread.
+    // Async peer 1p1c path admits parent+child without a blocking-pool thread.
     let hub = Arc::new(hub);
     hub.set_min_relay_sat_kvb(50_000);
     let lp2 = Transaction {
@@ -1264,19 +1261,20 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
         ..spend_true(cbs[8], 0, spk.clone())
     };
     let lp2_id = lp2.compute_txid();
-    assert!(matches!(
-        hub.admit(&lp2),
-        Err(AcceptError::Policy("min relay fee"))
-    ));
     let payer2 = spend_vout(OutPoint::new(lp2_id, 1), 1_000);
     let payer2_id = payer2.compute_txid();
-    let admitted = tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap()
-        .block_on(hub.accept_tx_from_async(payer2, TxOrigin::Local))
+        .unwrap();
+    assert!(matches!(
+        rt.block_on(hub.accept_tx_from_async(payer2, TxOrigin::Relay(Some(1)))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    let admitted = rt
+        .block_on(hub.accept_tx_from_async(lp2, TxOrigin::Relay(Some(1))))
         .expect("async 1p1c");
-    assert_eq!(admitted.txid, payer2_id);
+    assert_eq!(admitted.txid, lp2_id);
     assert!(hub.contains(&lp2_id));
     assert!(hub.contains(&payer2_id));
 }
@@ -2167,10 +2165,13 @@ fn package_and_onep_rollback_unindex_slot_eviction_and_restore_rbf() {
     rbitcoin_mempool::testutil::pin_full_slot_table(&mut hub2.lock_write().store);
     let p2 = spend_true(cbs[1], 50_000, ScriptBuf::from_bytes(vec![0x00]));
     let p2_id = p2.compute_txid();
-    assert!(hub2.try_note_extra_compact(&p2));
     keep_on_pair_path(&hub2, &p2, 50_000);
     let child2 = spend_vout(OutPoint::new(p2_id, 0), 1_000);
-    let _ = hub2.admit(&child2);
+    let parked = hub2
+        .admit_from(&child2, TxOrigin::Relay(Some(1)))
+        .expect_err("child orphans");
+    assert!(matches!(parked, AcceptError::Orphaned { .. }), "{parked:?}");
+    let _ = hub2.admit_from(&p2, TxOrigin::Relay(Some(1)));
     assert!(!hub2.contains(&p2_id));
     assert!(!hub2.contains(&victim_id));
     assert!(!hub2.sh_index.lock().unwrap().by_tx.contains_key(&victim_id));
@@ -2240,11 +2241,22 @@ fn child_failure_restores_the_replaced_conflict() {
 
     let parent = spend_true(cbs[0], 50_000, spk);
     let parent_id = parent.compute_txid();
-    assert!(hub.try_note_extra_compact(&parent));
     keep_on_pair_path(&hub, &parent, 50_000);
-    let child = spend_vout(OutPoint::new(parent_id, 0), 1);
-    let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
-    assert_eq!(err, BroadcastReject::max_fee());
+    let mut child = spend_vout(OutPoint::new(parent_id, 0), 1);
+    child.input[0].script_sig = ScriptBuf::from_bytes(vec![0x6a]);
+    let parked = block_on(hub.accept_tx_from_async(child, TxOrigin::Relay(Some(1))))
+        .expect_err("child orphans");
+    assert!(matches!(parked, AcceptError::Orphaned { .. }), "{parked:?}");
+    let err = block_on(hub.accept_tx_from_async(parent, TxOrigin::Relay(Some(1))))
+        .expect_err("child script failure rolls parent back");
+    assert!(
+        matches!(
+            err,
+            AcceptError::Policy("min relay fee" | "mempool min fee")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(hub.orphan_count(), 0, "script-failing child was evicted");
     assert!(!hub.contains(&parent_id), "the failed parent rolls back");
     assert!(!hub.scripthash_indexes_tx(&sh, &parent_id));
     assert!(!hub.relay_indexed(&parent_id));
@@ -2283,11 +2295,22 @@ fn child_failure_restores_a_trust_marked_conflict() {
 
     let parent = spend_true(cbs[0], 50_000, spk);
     let parent_id = parent.compute_txid();
-    assert!(hub.try_note_extra_compact(&parent));
     keep_on_pair_path(&hub, &parent, 50_000);
-    let child = spend_vout(OutPoint::new(parent_id, 0), 1);
-    let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
-    assert_eq!(err, BroadcastReject::max_fee());
+    let mut child = spend_vout(OutPoint::new(parent_id, 0), 1);
+    child.input[0].script_sig = ScriptBuf::from_bytes(vec![0x6a]);
+    let parked = block_on(hub.accept_tx_from_async(child, TxOrigin::Relay(Some(1))))
+        .expect_err("child orphans");
+    assert!(matches!(parked, AcceptError::Orphaned { .. }), "{parked:?}");
+    let err = block_on(hub.accept_tx_from_async(parent, TxOrigin::Relay(Some(1))))
+        .expect_err("child script failure rolls parent back");
+    assert!(
+        matches!(
+            err,
+            AcceptError::Policy("min relay fee" | "mempool min fee")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(hub.orphan_count(), 0, "script-failing child was evicted");
     assert!(!hub.contains(&parent_id), "the failed parent rolls back");
     assert!(
         hub.contains(&victim_id),
@@ -2321,11 +2344,22 @@ fn child_failure_publishes_the_floor_with_the_conflict_back() {
     hub.admit(&victim).expect("victim");
     let parent = spend_true(cbs[0], 50_000, spk);
     let parent_id = parent.compute_txid();
-    assert!(hub.try_note_extra_compact(&parent));
     keep_on_pair_path(&hub, &parent, 50_000);
-    let child = spend_vout(OutPoint::new(parent_id, 0), 1);
-    let err = block_on(hub.broadcast_client_async(child)).expect_err("child over max fee");
-    assert_eq!(err, BroadcastReject::max_fee());
+    let mut child = spend_vout(OutPoint::new(parent_id, 0), 1);
+    child.input[0].script_sig = ScriptBuf::from_bytes(vec![0x6a]);
+    let parked = block_on(hub.accept_tx_from_async(child, TxOrigin::Relay(Some(1))))
+        .expect_err("child orphans");
+    assert!(matches!(parked, AcceptError::Orphaned { .. }), "{parked:?}");
+    let err = block_on(hub.accept_tx_from_async(parent, TxOrigin::Relay(Some(1))))
+        .expect_err("child script failure rolls parent back");
+    assert!(
+        matches!(
+            err,
+            AcceptError::Policy("min relay fee" | "mempool min fee")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(hub.orphan_count(), 0, "script-failing child was evicted");
     assert!(hub.contains(&victim_id));
     assert!(!hub.contains(&parent_id));
     let full =
@@ -2379,43 +2413,15 @@ fn a_parent_that_stays_keeps_its_replacement() {
     );
 }
 
-/// Max-fee cap enforcement on local broadcasts: both an extra-pool 1p1c child
-/// and a child of an already-pooled parent fail without committing over the
-/// cap, admit under the cap, and report missing inputs when unresolved.
+/// Max-fee cap enforcement on local broadcasts: a child of an already-pooled
+/// parent fails without committing over the cap, admits under the cap, and
+/// reports missing inputs when unresolved.
 #[test]
-fn local_and_pooled_child_max_fee_cap_checks() {
+fn pooled_child_max_fee_cap_checks() {
     let (_store, q, cbs) = pad_cbs(4);
     let spk = || rbitcoin_consensus::testutil::op_true_script();
     let cap = rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
 
-    // 1. Extra-pool 1p1c parent: over-cap rolls back parent; under-cap commits both.
-    let dir1 = tmp();
-    let hub = Arc::new(MempoolHub::open(&dir1, Arc::clone(&q)).unwrap());
-    hub.set_relay_enabled(true);
-    let parent = spend_true(cbs[0], 0, spk());
-    let pid = parent.compute_txid();
-    assert!(hub.try_note_extra_compact(&parent));
-    let over = spend_vout(OutPoint::new(pid, 0), 1);
-    assert_eq!(
-        block_on(hub.broadcast_client_async(over.clone())).unwrap_err(),
-        BroadcastReject::max_fee()
-    );
-    assert!(!hub.contains(&pid) && !hub.contains(&over.compute_txid()));
-
-    let modest = spend_true(cbs[1], 0, spk());
-    let mid = modest.compute_txid();
-    assert!(hub.try_note_extra_compact(&modest));
-    let ok = spend_vout(
-        OutPoint::new(mid, 0),
-        modest.output[0].value.to_sat() - 5_000,
-    );
-    assert_eq!(
-        block_on(hub.broadcast_client_async(ok.clone())).expect("under cap"),
-        LocalBroadcast::Admitted
-    );
-    assert!(hub.contains(&mid) && hub.contains(&ok.compute_txid()));
-
-    // 2. Pooled parent: over-cap leaves parent in pool and rejects child; under-cap admits; missing input reports missing.
     let dir2 = tmp();
     let hub = Arc::new(MempoolHub::open(&dir2, q).unwrap());
     hub.set_relay_enabled(true);
@@ -2447,7 +2453,6 @@ fn local_and_pooled_child_max_fee_cap_checks() {
         "bad-txns-inputs-missingorspent"
     );
 }
-
 /// Pricing one mempool input copies that output. It does not copy the
 /// parent's output vector.
 #[test]
@@ -2494,7 +2499,6 @@ fn failed_1p1c_trim_restores_the_conflict() {
         hub.admit(&victim).expect("victim");
         let parent = spend_true(cbs[round], 2_000, spk.clone());
         let parent_id = parent.compute_txid();
-        assert!(hub.try_note_extra_compact(&parent));
         keep_on_pair_path(&hub, &parent, 2_000);
         // The child pays for both over the raised floor, so the pair
         // commits and the trim decides.
@@ -2506,11 +2510,9 @@ fn failed_1p1c_trim_restores_the_conflict() {
             parent.output[0].value.to_sat() - 1_000_000,
         );
         child.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51; 4_000]);
-        let err = if on_async {
-            block_on(hub.accept_tx_from_async(child.clone(), TxOrigin::Relay(None)))
-        } else {
-            hub.admit(&child)
-        };
+        let parked = from_peer(&hub, &child, 1, on_async).expect_err("child orphans");
+        assert!(matches!(parked, AcceptError::Orphaned { .. }), "{parked:?}");
+        let err = from_peer(&hub, &parent, 1, on_async);
         assert!(
             err.is_err(),
             "an over-budget 1p1c must not stay, got {err:?}"
@@ -3574,10 +3576,10 @@ fn compact_orphan_extra_fill_and_reject_parent_edges() {
     let missing = stub_tx(0x21, 0, Witness::from_slice(&[vec![0x01]]), 1);
     let other = stub_tx(0x22, 0, Witness::from_slice(&[vec![0x01]]), 1);
     let err = AcceptError::MissingPrevout(missing.input[0].previous_output);
-    hub.note_if_accept_failure(&other, &err);
+    hub.note_if_accept_failure(&other, &err, TxOrigin::Relay(Some(1)));
     assert!(!hub.try_recent_reject_txid(&other.compute_txid()));
     hub.note_recent_reject_txid(parent);
-    hub.note_if_accept_failure(&missing, &err);
+    hub.note_if_accept_failure(&missing, &err, TxOrigin::Relay(Some(1)));
     assert!(hub.try_recent_reject_txid(&missing.compute_txid()));
 }
 
@@ -4148,13 +4150,14 @@ fn peer_anchor_pair_erases_the_parents_parked_copy() {
         hub.set_relay_enabled(true);
         let parent = zero_fee_anchor(cbs[round * 2]);
         let child = spend_anchor(&parent, cbs[round * 2 + 1], 50_000);
-        from_peer(&hub, &parent, 7, on_async).expect_err("alone");
+        let parked = from_peer(&hub, &child, 7, on_async).expect_err("child orphans");
+        assert!(matches!(parked, AcceptError::Orphaned { .. }), "{parked:?}");
         assert!(hub.lock_write().orphanage.insert_from(
             parent.clone(),
             BTreeSet::from([Txid::from_byte_array([0x5b; 32])]),
             Some(9),
         ));
-        from_peer(&hub, &child, 8, on_async).expect("1p1c");
+        from_peer(&hub, &parent, 7, on_async).expect("1p1c");
         assert!(hub.contains(&parent.compute_txid()));
         assert!(
             !hub.lock_read()
@@ -4677,26 +4680,28 @@ fn peer_anchor_pair_admits_under_static_and_rolling_floors() {
         let _mp_dir = tmp();
         let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
         hub.set_relay_enabled(true);
+        let assert_orphaned = |hub: &Arc<MempoolHub>, tx: &Transaction, peer: u64| {
+            assert!(matches!(
+                from_peer(hub, tx, peer, on_async),
+                Err(AcceptError::Orphaned { .. })
+            ));
+        };
         let parent = zero_fee_anchor(cbs[0]);
         let child = spend_anchor(&parent, cbs[1], 50_000);
         assert!(matches!(
             from_peer(&hub, &parent, 7, on_async),
             Err(AcceptError::Policy("min relay fee"))
         ));
-        from_peer(&hub, &child, 8, on_async).expect("parent first");
-        assert!(hub.contains(&parent.compute_txid()));
-        assert!(hub.contains(&child.compute_txid()));
+        assert_orphaned(&hub, &child, 7);
+        from_peer(&hub, &parent, 7, on_async).expect("parent first re-sent");
+        assert!(hub.contains(&parent.compute_txid()) && hub.contains(&child.compute_txid()));
 
         let parent = zero_fee_anchor(cbs[2]);
         let child = spend_anchor(&parent, cbs[3], 50_000);
-        assert!(matches!(
-            from_peer(&hub, &child, 8, on_async),
-            Err(AcceptError::Orphaned { .. })
-        ));
-        let r = from_peer(&hub, &parent, 7, on_async).expect("child first");
+        assert_orphaned(&hub, &child, 8);
+        let r = from_peer(&hub, &parent, 8, on_async).expect("child first");
         assert_eq!(r.txid, parent.compute_txid());
-        assert!(hub.contains(&parent.compute_txid()));
-        assert!(hub.contains(&child.compute_txid()));
+        assert!(hub.contains(&parent.compute_txid()) && hub.contains(&child.compute_txid()));
         assert_eq!(hub.orphan_count(), 0);
 
         // 2. Raised rolling floor: paying pair admits in either order; underpaying pair fails both.
@@ -4710,16 +4715,14 @@ fn peer_anchor_pair_admits_under_static_and_rolling_floors() {
             from_peer(&hub, &parent, 7, on_async),
             Err(AcceptError::Policy("mempool min fee"))
         ));
-        from_peer(&hub, &child, 8, on_async).expect("parent first");
+        assert_orphaned(&hub, &child, 7);
+        from_peer(&hub, &parent, 7, on_async).expect("parent first re-sent");
         assert!(hub.contains(&child.compute_txid()));
 
         let parent = zero_fee_anchor(cbs[6]);
         let child = spend_anchor(&parent, cbs[7], 50_000);
-        assert!(matches!(
-            from_peer(&hub, &child, 8, on_async),
-            Err(AcceptError::Orphaned { .. })
-        ));
-        from_peer(&hub, &parent, 7, on_async).expect("child first");
+        assert_orphaned(&hub, &child, 8);
+        from_peer(&hub, &parent, 8, on_async).expect("child first");
         assert!(hub.contains(&child.compute_txid()));
 
         // 3. Underpaying pair on a fresh raised-floor hub stays out in either order.
@@ -4742,8 +4745,8 @@ fn peer_anchor_pair_admits_under_static_and_rolling_floors() {
 }
 
 /// The anchor is anyone-can-spend, so a peer can park invalid spenders of
-/// it. Each parent delivery tries one waiting child; a child that failed is
-/// dropped, not tried again, so the paying child is reached.
+/// it. Each parent delivery tries one waiting child (newest first); a child
+/// that failed is dropped, not tried again, so the paying child is reached.
 #[test]
 fn invalid_anchor_spenders_do_not_hold_the_slot() {
     let (_store, q, cbs) = pad_cbs(12);
@@ -4752,14 +4755,17 @@ fn invalid_anchor_spenders_do_not_hold_the_slot() {
         let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
         hub.set_relay_enabled(true);
         let parent = zero_fee_anchor(cbs[0]);
+        // Park the valid paying child first, then 5 invalid dust spenders after
+        // it from the same peer so newest-first tries all 5 bad ones before
+        // reaching the valid child.
+        let child = spend_anchor(&parent, cbs[1], 50_000);
+        assert!(from_peer(&hub, &child, 7, on_async).is_err());
         for fee in 1..=5u64 {
             let mut bad = spend_anchor(&parent, cbs[1], 50_000 + fee);
             bad.output.push(pay_true(0));
-            let err = from_peer(&hub, &bad, 9, on_async).expect_err("parked");
+            let err = from_peer(&hub, &bad, 7, on_async).expect_err("parked");
             assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
         }
-        let child = spend_anchor(&parent, cbs[1], 50_000);
-        assert!(from_peer(&hub, &child, 8, on_async).is_err());
         assert_eq!(hub.orphan_count(), 6);
         for _ in 0..6 {
             if from_peer(&hub, &parent, 7, on_async).is_ok() {
@@ -4823,7 +4829,7 @@ fn peer_anchor_pair_dust_child_and_sender_priority() {
             Err(AcceptError::Orphaned { .. })
         ));
         assert!(matches!(
-            from_peer(&hub, &spends, 8, on_async),
+            from_peer(&hub, &spends, 7, on_async),
             Err(AcceptError::Orphaned { .. })
         ));
         let r = from_peer(&hub, &parent, 7, on_async).expect("the pair admits");
@@ -4878,30 +4884,52 @@ fn peer_anchor_pair_failure_remembered_until_next_block() {
 
         // 1. Pre-remembered package hash skips retrying an oversize TRUC parent.
         let oversize = padded_anchor(cbs[0], 10_100);
-        assert!(matches!(
-            from_peer(&hub, &oversize, 7, on_async),
-            Err(AcceptError::Policy("min relay fee"))
-        ));
-        assert!(hub.try_note_extra_compact(&oversize));
         let first = spend_anchor(&oversize, cbs[1], 50_000);
-        hub.note_recent_reject(package_hash(&oversize, &first));
-        assert!(from_peer(&hub, &first, 8, on_async).is_err());
-        assert!(!hub.try_recent_reject(&oversize.compute_wtxid()));
+        assert!(matches!(
+            from_peer(&hub, &first, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        hub.note_reconsiderable_reject(package_hash(&oversize, &first));
+        let err = from_peer(&hub, &oversize, 7, on_async).expect_err("alone");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "{err:?}"
+        );
+        assert!(
+            !hub.try_recent_reject(&oversize.compute_wtxid()),
+            "a remembered pair is not tried again"
+        );
 
         // 2. Failed pair waits until the next block (`note_recent_confirmed`) clears rejects.
         let parent = zero_fee_anchor(cbs[8]);
         let child = spend_anchor(&parent, cbs[9], 50_000);
         hub.prioritise_tx(child.compute_txid(), -50_000);
-        assert!(from_peer(&hub, &parent, 7, on_async).is_err());
         assert!(matches!(
-            from_peer(&hub, &child, 8, on_async),
+            from_peer(&hub, &child, 7, on_async),
             Err(AcceptError::Orphaned { .. })
         ));
+        assert!(from_peer(&hub, &parent, 7, on_async).is_err());
         assert!(!hub.contains(&parent.compute_txid()));
-        hub.prioritise_tx(child.compute_txid(), 50_000);
+        assert_eq!(
+            hub.orphan_count(),
+            1, // `first` from step 1 is still parked
+            "failed low-fee pair drops its child from the orphanage"
+        );
+        assert!(hub.try_reconsiderable_reject(&package_hash(&parent, &child)));
+        assert!(hub.try_reconsiderable_reject(&child.compute_wtxid()));
+
+        // Re-sending parent in this block does not retry the failed pair.
         assert!(from_peer(&hub, &parent, 7, on_async).is_err());
         assert!(!hub.contains(&child.compute_txid()));
+
+        // A new block clears recent_rejects_reconsiderable; with the fee delta
+        // removed, child + parent enter on the next round.
+        hub.prioritise_tx(child.compute_txid(), 50_000);
         hub.note_recent_confirmed(&[]);
+        assert!(matches!(
+            from_peer(&hub, &child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
         from_peer(&hub, &parent, 7, on_async).expect("a new block clears it");
         assert!(hub.contains(&child.compute_txid()));
     }
@@ -5562,17 +5590,11 @@ fn package_inside_promote_admits_parent_orphans() {
         50_0000_0000 - 1 - half - 20_000,
     );
     let err = hub
-        .admit_from(&sibling, TxOrigin::Relay(Some(1)))
+        .admit_from(&sibling, TxOrigin::Relay(Some(2)))
         .unwrap_err();
     assert!(
         matches!(err, AcceptError::Orphaned { .. }),
         "sibling waits on the low parent, got {err:?}"
-    );
-    // Remembered after the sibling parked, so the sibling did not pair with
-    // it as 1p1c.
-    assert!(
-        hub.try_note_extra_compact(&low_parent),
-        "low parent is remembered for 1p1c and is not in the mempool"
     );
     assert!(!hub.try_contains(&low_parent.compute_txid()));
     let conf = spend_true(cbs[1], 10_000, spk.clone());
@@ -5606,11 +5628,16 @@ fn package_inside_promote_admits_parent_orphans() {
     );
     accept_and_connect_block(&q, &params, Height(tip_h + 1), &block, Milestone::NONE)
         .expect("connect the chain parent");
-    rbitcoin_net::tx_relay::reset_promote_depth();
     hub.remove_for_block(&[conf.compute_txid()]);
+    rbitcoin_net::tx_relay::reset_promote_depth();
+    // After conf confirms, child's sole missing parent is low_parent; peer 1
+    // sending low_parent admits (low_parent, child) as 1p1c and promotes
+    // sibling in one walk.
+    hub.admit_from(&low_parent, TxOrigin::Relay(Some(1)))
+        .expect("1p1c admits low_parent with child");
     assert!(
         hub.contains(&low_parent.compute_txid()),
-        "1p1c inside the walk must admit the low parent"
+        "1p1c must admit the low parent"
     );
     assert!(hub.contains(&child.compute_txid()));
     assert!(
@@ -7661,26 +7688,24 @@ fn admit_1p1c_meters_the_chunk_before_orphan_promotion() {
     let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
     hub.set_relay_enabled(true);
     hub.set_min_relay_sat_kvb(50_000);
-    // The sibling arrives before the parent is known, so it parks instead
-    // of pairing with it as 1p1c. The local parent does not take a waiting
-    // peer spender.
+    // Sibling is parked from peer 2 and child from peer 1, so peer 1's parent
+    // pairs with child (same peer) and then promotes sibling.
     let parked = hub
-        .admit_from(&sibling, TxOrigin::Relay(Some(1)))
+        .admit_from(&sibling, TxOrigin::Relay(Some(2)))
         .unwrap_err();
     assert!(
         matches!(parked, AcceptError::Orphaned { .. }),
         "the paying sibling waits on the parent, got {parked:?}"
     );
+    let parked_child = hub
+        .admit_from(&child, TxOrigin::Relay(Some(1)))
+        .unwrap_err();
     assert!(
-        matches!(
-            hub.admit(&parent),
-            Err(AcceptError::Policy("min relay fee"))
-        ),
-        "the parent stays out of the pool while the sibling is parked"
+        matches!(parked_child, AcceptError::Orphaned { .. }),
+        "the child waits on the parent, got {parked_child:?}"
     );
-    assert!(!hub.contains(&sibling_id));
-    hub.admit_from(&child, TxOrigin::Local)
-        .expect("local 1p1c admits the parent with the child");
+    hub.admit_from(&parent, TxOrigin::Relay(Some(1)))
+        .expect("peer 1p1c admits the parent with peer 1's child");
     assert!(hub.contains(&parent_id));
     assert!(hub.contains(&child_id));
     assert!(
@@ -9211,8 +9236,8 @@ fn cpfp_pair(coin: Txid, fee_p: u64, fee_c: u64, v3: bool) -> (Transaction, Tran
 /// Core 1p1c (`p2p_opportunistic_1p1c.py`): a parent that clears the static
 /// min relay feerate but not the rolling floor fails `CheckFeeRate` as
 /// `TX_RECONSIDERABLE`, and a child that pays for both brings it in, in
-/// either arrival order. The pair also forms when two peers sent the two
-/// halves. 100 sat clears 0.1 sat/vB on any tx under 1,000 vB.
+/// either arrival order (parent-first via orphan + parent re-arrival from the
+/// same peer; child-first immediately when the same peer sends the parent).
 #[test]
 fn peer_cpfp_pair_under_the_rolling_floor_admits_in_either_order() {
     let (_store, q, cbs) = pad_cbs(12);
@@ -9229,14 +9254,17 @@ fn peer_cpfp_pair_under_the_rolling_floor_admits_in_either_order() {
             matches!(err, AcceptError::Policy("mempool min fee")),
             "{err:?}"
         );
-        from_peer(&hub, &child, 8, on_async).expect("parent first");
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("parent first orphans child");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        let r = from_peer(&hub, &parent, 7, on_async).expect("parent re-sent admits 1p1c");
+        assert_eq!(r.txid, parent.compute_txid());
         assert!(hub.contains(&parent.compute_txid()));
         assert!(hub.contains(&child.compute_txid()));
 
         let (parent, child) = cpfp_pair(cbs[base + 1], 100, 50_000, false);
         let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
         assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-        let r = from_peer(&hub, &parent, 7, on_async).expect("child first");
+        let r = from_peer(&hub, &parent, 8, on_async).expect("child first");
         assert_eq!(r.txid, parent.compute_txid());
         assert!(hub.contains(&parent.compute_txid()));
         assert!(hub.contains(&child.compute_txid()));
@@ -9277,7 +9305,9 @@ fn pair_parent_does_not_raise_its_childs_floor() {
             matches!(err, AcceptError::Policy("min relay fee")),
             "{err:?}"
         );
-        from_peer(&hub, &child, 8, on_async).expect("parent first");
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("orphan");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        from_peer(&hub, &parent, 7, on_async).expect("parent re-sent admits 1p1c");
         assert!(hub.contains(&parent.compute_txid()));
         assert!(hub.contains(&child.compute_txid()));
         assert_eq!(hub.lock_read().mempool_min_fee_sat_kvb(), lifted);
@@ -9289,7 +9319,7 @@ fn pair_parent_does_not_raise_its_childs_floor() {
         let (parent, child) = cpfp_pair(cbs[base + 1], fee_p, fee_c, false);
         let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
         assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-        let r = from_peer(&hub, &parent, 7, on_async).expect("child first");
+        let r = from_peer(&hub, &parent, 8, on_async).expect("child first");
         assert_eq!(r.txid, parent.compute_txid());
         assert!(hub.contains(&child.compute_txid()));
         assert_eq!(hub.orphan_count(), 0);
@@ -9329,14 +9359,16 @@ fn peer_child_lifts_a_zero_fee_v2_parent() {
             matches!(err, AcceptError::Policy(r) if r == reason),
             "{err:?}"
         );
-        from_peer(&hub, &child, 8, on_async).expect("parent first");
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("orphan");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        from_peer(&hub, &parent, 7, on_async).expect("parent first re-sent");
         assert!(hub.contains(&parent.compute_txid()));
         assert!(hub.contains(&child.compute_txid()));
 
         let (parent, child) = cpfp_pair(cbs[base + 1], 0, 50_000, false);
         let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
         assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-        let r = from_peer(&hub, &parent, 7, on_async).expect("child first");
+        let r = from_peer(&hub, &parent, 8, on_async).expect("child first");
         assert_eq!(r.txid, parent.compute_txid());
         assert!(hub.contains(&child.compute_txid()));
         assert_eq!(hub.orphan_count(), 0);
@@ -9367,26 +9399,27 @@ fn peer_pair_is_judged_on_modified_fees() {
 
         let (parent, child) = cpfp_pair(cbs[base], 100, 50_000, false);
         hub.prioritise_tx(parent.compute_txid(), -60_000);
-        from_peer(&hub, &parent, 7, on_async).expect_err("alone");
-        let err = from_peer(&hub, &child, 8, on_async).expect_err("parent marked down");
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("orphan");
         assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        from_peer(&hub, &parent, 7, on_async).expect_err("parent marked down");
         assert!(!hub.contains(&parent.compute_txid()));
         assert!(!hub.contains(&child.compute_txid()));
 
         let (parent, child) = cpfp_pair(cbs[base + 1], 0, 100, false);
         hub.prioritise_tx(child.compute_txid(), 50_000);
-        from_peer(&hub, &parent, 7, on_async).expect_err("alone");
-        from_peer(&hub, &child, 8, on_async).expect("child marked up");
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("orphan");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        from_peer(&hub, &parent, 7, on_async).expect("child marked up");
         assert!(hub.contains(&parent.compute_txid()));
         assert!(hub.contains(&child.compute_txid()));
     }
 }
 
-/// A parent lifted over the floor (via positive `prioritisetransaction`,
-/// clearing a negative delta, rolling-floor decay, or racing while its child
-/// waits) enters alone and its child is judged alone.
+/// A parent lifted over the floor (via positive `prioritisetransaction` or
+/// clearing a negative delta) enters alone when re-sent for a waiting child
+/// and its waiting child is judged alone on promotion.
 #[test]
-fn lifted_parent_enters_alone_across_prioritise_unprioritise_decay_and_wait() {
+fn lifted_parent_enters_alone_across_prioritise_and_unprioritise() {
     let (_store, q, cbs) = pad_cbs(12);
     for on_async in [false, true] {
         // 1. Positive prioritise lifts parent over rolling floor; child is judged alone.
@@ -9396,21 +9429,26 @@ fn lifted_parent_enters_alone_across_prioritise_unprioritise_decay_and_wait() {
         hub.lock_write().note_evicted_feerate(5_000);
         let (p1, c1) = cpfp_pair(cbs[0], 100, 100, false);
         from_peer(&hub, &p1, 7, on_async).expect_err("alone");
-        hub.prioritise_tx(p1.compute_txid(), 50_000);
         assert!(matches!(
-            from_peer(&hub, &c1, 8, on_async),
-            Err(AcceptError::Policy("mempool min fee"))
+            from_peer(&hub, &c1, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
         ));
+        hub.prioritise_tx(p1.compute_txid(), 50_000);
+        from_peer(&hub, &p1, 7, on_async).expect("prioritised parent enters alone");
         assert!(hub.contains(&p1.compute_txid()));
         assert!(!hub.contains(&c1.compute_txid()));
         assert_eq!(hub.orphan_count(), 0);
         let (p2, c2) = cpfp_pair(cbs[1], 100, 50_000, false);
         from_peer(&hub, &p2, 7, on_async).expect_err("alone");
+        assert!(matches!(
+            from_peer(&hub, &c2, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
         hub.prioritise_tx(p2.compute_txid(), 50_000);
-        from_peer(&hub, &c2, 8, on_async).expect("child pays its own way");
+        from_peer(&hub, &p2, 7, on_async).expect("prioritised parent promotes paying child");
         assert!(hub.contains(&p2.compute_txid()) && hub.contains(&c2.compute_txid()));
 
-        // 2. Reverting a negative delta lets a retained parent enter alone at static floor.
+        // 2. Reverting a negative delta lets a parent enter alone at static floor when re-sent for a waiting child.
         let _mp_dir = tmp();
         let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
         hub.set_relay_enabled(true);
@@ -9420,29 +9458,34 @@ fn lifted_parent_enters_alone_across_prioritise_unprioritise_decay_and_wait() {
             from_peer(&hub, &p3, 7, on_async),
             Err(AcceptError::Policy("min relay fee"))
         ));
-        hub.prioritise_tx(p3.compute_txid(), 10_000);
         assert!(matches!(
-            from_peer(&hub, &c3, 8, on_async),
-            Err(AcceptError::Policy("min relay fee"))
+            from_peer(&hub, &c3, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
         ));
+        hub.prioritise_tx(p3.compute_txid(), 10_000);
+        from_peer(&hub, &p3, 7, on_async).expect("parent enters alone");
         assert!(hub.contains(&p3.compute_txid()) && !hub.contains(&c3.compute_txid()));
         assert_eq!(hub.orphan_count(), 0);
         let (p4, c4) = cpfp_pair(cbs[3], 10_000, 10_000, false);
         hub.prioritise_tx(p4.compute_txid(), -10_000);
         from_peer(&hub, &p4, 7, on_async).expect_err("alone");
+        assert!(matches!(
+            from_peer(&hub, &c4, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
         hub.prioritise_tx(p4.compute_txid(), 10_000);
-        from_peer(&hub, &c4, 8, on_async).expect("child pays its own way");
+        from_peer(&hub, &p4, 7, on_async).expect("parent promotes paying child");
         assert!(hub.contains(&p4.compute_txid()) && hub.contains(&c4.compute_txid()));
     }
 }
 
-/// A retained parent enters alone after rolling-floor decay or after being
-/// lifted while its child waits in the orphanage.
+/// A parent rejected below the rolling floor enters alone once the floor has
+/// decayed under its own feerate when re-sent for a waiting child, and a
+/// 0-fee child is refused on promotion without taking the parent out.
 #[test]
-fn lifted_parent_enters_alone_via_floor_decay_or_wait() {
+fn lifted_parent_enters_alone_via_floor_decay() {
     let (_store, q, cbs) = pad_cbs(12);
     for on_async in [false, true] {
-        // 1. Rolling-floor decay admits a retained parent alone; 0-fee child is refused.
         let _mp_dir = tmp();
         let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
         hub.set_relay_enabled(true);
@@ -9452,6 +9495,10 @@ fn lifted_parent_enters_alone_via_floor_decay_or_wait() {
             from_peer(&hub, &p5, 7, on_async),
             Err(AcceptError::Policy("mempool min fee"))
         ));
+        assert!(matches!(
+            from_peer(&hub, &c5, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
         {
             let mut g = hub.lock_write();
             g.rolling_updated_ms = g
@@ -9460,662 +9507,16 @@ fn lifted_parent_enters_alone_via_floor_decay_or_wait() {
         }
         let parent_rate = 100 * 1_000 / p5.vsize() as u64;
         assert!(hub.lock_read().mempool_min_fee_sat_kvb() < parent_rate);
-        assert!(matches!(
-            from_peer(&hub, &c5, 8, on_async),
-            Err(AcceptError::Policy("mempool min fee"))
-        ));
+        from_peer(&hub, &p5, 7, on_async).expect("decayed floor admits parent alone");
         assert!(hub.contains(&p5.compute_txid()) && !hub.contains(&c5.compute_txid()));
         assert_eq!(hub.orphan_count(), 0);
-
-        // 4. Parent lifted while its child waits enters alone and promotes the waiting child.
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
-        hub.lock_write().note_evicted_feerate(5_000);
-        let (p6, c6) = cpfp_pair(cbs[5], 100, 50_000, false);
-        assert!(matches!(
-            from_peer(&hub, &c6, 8, on_async),
-            Err(AcceptError::Orphaned { .. })
-        ));
-        let lift = Arc::clone(&hub);
-        let pid = p6.compute_txid();
-        hub.set_before_waiting_spender(move || lift.prioritise_tx(pid, 50_000));
-        let r = from_peer(&hub, &p6, 7, on_async).expect("lifted parent");
-        assert_eq!(r.txid, pid);
-        assert!(hub.contains(&pid) && hub.contains(&c6.compute_txid()));
-        assert_eq!(hub.orphan_count(), 0);
     }
 }
-
-/// Capped broadcast & concurrent lone-parent hold rules: capped broadcast
-/// reports `max_fee` before promoting the peer's parked copy (whether parked
-/// beforehand or during the lone-parent hook), a held child refuses 1p1c
-/// pairing with a peer parent, and a concurrent admit of the lone parent still
-/// judges the waiting child.
-#[test]
-fn capped_broadcast_and_concurrent_lone_parent_hold_rules() {
-    let (_store, q, cbs) = pad_cbs(4);
-
-    // 1. Pre-parked child: broadcast reports max_fee, then peer copy promotes uncapped.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-    let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
-    assert!(matches!(
-        from_peer(&hub, &child, 8, false),
-        Err(AcceptError::Orphaned { .. })
-    ));
-    assert!(matches!(
-        hub.admit(&parent),
-        Err(AcceptError::Policy("mempool min fee"))
-    ));
-    hub.prioritise_tx(parent.compute_txid(), 50_000);
-    assert_eq!(
-        block_on(hub.broadcast_client_async(child.clone())).unwrap_err(),
-        BroadcastReject::max_fee()
-    );
-    assert!(hub.contains(&parent.compute_txid()) && hub.contains(&child.compute_txid()));
-    assert_eq!(hub.orphan_count(), 0);
-
-    // 2. Child parked during lone-parent hook still waits for broadcast verdict then promotes.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-    let (parent, child) = cpfp_pair(cbs[1], 100, 1_000_000, false);
-    let pid = parent.compute_txid();
-    assert!(matches!(
-        hub.admit(&parent),
-        Err(AcceptError::Policy("mempool min fee"))
-    ));
-    hub.prioritise_tx(pid, 50_000);
-    let (park, copy) = (Arc::clone(&hub), child.clone());
-    hub.set_before_lone_parent(move || {
-        let err = park
-            .lock_write()
-            .park_orphan_from(&copy, BTreeSet::from([pid]), Some(8));
-        assert!(matches!(err, AcceptError::Orphaned { fresh: true, .. }));
-    });
-    assert_eq!(
-        block_on(hub.broadcast_client_async(child.clone())).unwrap_err(),
-        BroadcastReject::max_fee()
-    );
-    assert!(hub.contains(&pid) && hub.contains(&child.compute_txid()));
-
-    // 3. Held child refuses 1p1c pairing with a peer parent when parent delta is reverted.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-    let (parent, child) = cpfp_pair(cbs[2], 100, 1_000_000, false);
-    let pid = parent.compute_txid();
-    assert!(matches!(
-        from_peer(&hub, &child, 8, false),
-        Err(AcceptError::Orphaned { .. })
-    ));
-    assert!(matches!(
-        hub.admit(&parent),
-        Err(AcceptError::Policy("mempool min fee"))
-    ));
-    hub.prioritise_tx(pid, 50_000);
-    let (peer, peer_parent) = (Arc::clone(&hub), parent.clone());
-    hub.set_before_lone_parent(move || {
-        peer.prioritise_tx(pid, -50_000);
-        assert!(matches!(
-            from_peer(&peer, &peer_parent, 9, false),
-            Err(AcceptError::Policy("mempool min fee"))
-        ));
-    });
-    block_on(hub.broadcast_client_async(child.clone())).expect_err("parent stays out");
-    assert!(!hub.contains(&pid) && !hub.contains(&child.compute_txid()));
-    assert_eq!(hub.orphan_count(), 1);
-
-    // 4. Concurrent admit puts the lone parent in -> waiting child is still judged against it.
-    for on_async in [false, true] {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
-        hub.lock_write().note_evicted_feerate(5_000);
-        let (parent, child) = cpfp_pair(cbs[3], 100, 50_000, false);
-        let pid = parent.compute_txid();
-        assert!(matches!(
-            hub.admit(&parent),
-            Err(AcceptError::Policy("mempool min fee"))
-        ));
-        hub.prioritise_tx(pid, 50_000);
-        let (other, first) = (Arc::clone(&hub), parent.clone());
-        hub.set_before_lone_parent(move || {
-            from_peer(&other, &first, 9, false).expect("the other admit");
-        });
-        from_peer(&hub, &child, 8, on_async).expect("child judged with its parent");
-        assert!(hub.contains(&pid) && hub.contains(&child.compute_txid()));
-        assert_eq!(hub.orphan_count(), 0);
-    }
-}
-
-/// A capped broadcast dropped while it holds the child (a client that went
-/// away, a timeout) releases the hold: the parked copy can be promoted
-/// again afterwards.
-#[test]
-fn dropped_lone_parent_call_releases_its_hold() {
-    let (_store, q, cbs) = pad_cbs(1);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-
-    let (parent, child) = cpfp_pair(cbs[0], 100, 50_000, false);
-    let pid = parent.compute_txid();
-    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
-    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-    let err = hub.admit(&parent).expect_err("parent alone");
-    assert!(
-        matches!(err, AcceptError::Policy("mempool min fee")),
-        "{err:?}"
-    );
-    hub.prioritise_tx(pid, 50_000);
-    // Parked before the parent admit and never let go: the drop below
-    // always finds the call pending there.
-    hub.pause_before_lone_parent.store(true, Ordering::Release);
-
-    // Poll the broadcast until it is parked on the latch, then drop it.
-    let mut send = Box::pin(hub.broadcast_client_async(child.clone()));
-    block_on(async {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let ready = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(std::future::Future::poll(send.as_mut(), cx).is_ready())
-            })
-            .await;
-            assert!(!ready, "the broadcast finished before it was dropped");
-            if hub.lone_parent_parked.load(Ordering::Acquire) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the broadcast did not park");
-            tokio::task::yield_now().await;
-        }
-    });
-    drop(send);
-
-    // The parent may have entered before the drop. Admit it if not, then
-    // promote its orphans.
-    match hub.admit(&parent) {
-        Ok(_) | Err(AcceptError::Duplicate(_)) => {}
-        Err(e) => panic!("parent: {e:?}"),
-    }
-    hub.promote_orphans_staged(pid, &hub.utxo_provider());
-    assert!(hub.contains(&pid));
-    assert!(
-        hub.contains(&child.compute_txid()),
-        "the dropped call released its hold"
-    );
-    assert_eq!(hub.orphan_count(), 0);
-}
-
-/// A capped broadcast dropped after its lifted parent entered, while the
-/// child is judged: the hold is released and the parent's orphans are
-/// promoted without a further call, so the peer's parked copy enters.
-#[test]
-fn dropped_call_after_the_lone_parent_promotes_the_parked_copy() {
-    let (_store, q, cbs) = pad_cbs(1);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-
-    // Over the broadcast's cap, so only the peer's copy can enter.
-    let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
-    let pid = parent.compute_txid();
-    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
-    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-    let err = hub.admit(&parent).expect_err("parent alone");
-    assert!(
-        matches!(err, AcceptError::Policy("mempool min fee")),
-        "{err:?}"
-    );
-    hub.prioritise_tx(pid, 50_000);
-    // Parked after the parent entered and never let go: the drop below
-    // always finds the call pending there.
-    hub.pause_after_lone_parent.store(true, Ordering::Release);
-
-    let mut send = Box::pin(hub.broadcast_client_async(child.clone()));
-    block_on(async {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let ready = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(std::future::Future::poll(send.as_mut(), cx).is_ready())
-            })
-            .await;
-            assert!(!ready, "the broadcast finished before it was dropped");
-            if hub.lone_parent_parked.load(Ordering::Acquire) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the parent did not enter");
-            tokio::task::yield_now().await;
-        }
-    });
-    assert!(hub.contains(&pid));
-    drop(send);
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !hub.contains(&child.compute_txid()) {
-        assert!(
-            Instant::now() < deadline,
-            "the parked copy was not promoted"
-        );
-        std::thread::yield_now();
-    }
-    assert_eq!(hub.orphan_count(), 0);
-}
-
-/// An API broadcast dropped after its lone parent entered leaves a
-/// promotion behind, and that promotion reads under the broadcast's store
-/// budget: while another caller holds the surface's one permit it waits
-/// in the budget queue, and the parked copy enters once the permit is back.
-#[test]
-fn promotion_after_a_dropped_call_keeps_its_store_budget() {
-    use rbitcoin_query::{ApiReadBudget, ApiSurface};
-    let (_store, q, cbs) = pad_cbs(1);
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-
-    // Over the broadcast's cap, so only the peer's copy can enter.
-    let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
-    let pid = parent.compute_txid();
-    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
-    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-    let err = hub.admit(&parent).expect_err("parent alone");
-    assert!(
-        matches!(err, AcceptError::Policy("mempool min fee")),
-        "{err:?}"
-    );
-    hub.prioritise_tx(pid, 50_000);
-    hub.pause_after_lone_parent.store(true, Ordering::Release);
-
-    let budget = ApiReadBudget::new(1, &[ApiSurface::Electrum]);
-    let mut send: SendFuture = Box::pin(rbitcoin_net::with_store_budget(
-        Arc::clone(&budget),
-        ApiSurface::Electrum,
-        {
-            let hub = Arc::clone(&hub);
-            let child = child.clone();
-            async move { hub.broadcast_client_async(child).await }
-        },
-    ));
-    // The permit is taken while the call is parked: leaving `block_on`
-    // shuts the runtime down, which drops the call and starts the promotion.
-    let permit = block_on(async {
-        poll_until_lone_parent_parks(&hub, &mut send).await;
-        budget
-            .try_acquire(ApiSurface::Electrum)
-            .expect("the parked call holds no permit")
-    });
-    assert!(hub.contains(&pid));
-    drop(send);
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while budget.waiting(ApiSurface::Electrum) == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the promotion did not wait for the store budget"
-        );
-        std::thread::yield_now();
-    }
-    assert!(!hub.contains(&child.compute_txid()));
-    drop(permit);
-    while !hub.contains(&child.compute_txid()) {
-        assert!(
-            Instant::now() < deadline,
-            "the parked copy was not promoted"
-        );
-        std::thread::yield_now();
-    }
-    assert_eq!(hub.orphan_count(), 0);
-}
-
-/// A broadcast future, polled by hand.
-type SendFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<LocalBroadcast, BroadcastReject>>>>;
-
-/// A capped broadcast of an over-cap child, set to park after its lifted
-/// parent entered, with a peer's copy of the child parked.
-struct ParkedBroadcast {
-    hub: Arc<MempoolHub>,
-    parent: Transaction,
-    child: Transaction,
-    /// A coin no other tx spends.
-    spare: Txid,
-    send: SendFuture,
-    _store: (Arc<Query>, Option<rbitcoin_store::testutil::TempDir>),
-    _mp_dir: rbitcoin_store::testutil::TempDir,
-}
-
-fn parked_lone_parent_broadcast() -> ParkedBroadcast {
-    let (store, q, cbs) = pad_cbs(2);
-    let mp_dir = tmp();
-    let hub = MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-    let (parent, child) = cpfp_pair(cbs[0], 100, 1_000_000, false);
-    let pid = parent.compute_txid();
-    let err = from_peer(&hub, &child, 8, false).expect_err("orphan");
-    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-    let err = hub.admit(&parent).expect_err("parent alone");
-    assert!(
-        matches!(err, AcceptError::Policy("mempool min fee")),
-        "{err:?}"
-    );
-    hub.prioritise_tx(pid, 50_000);
-    hub.pause_after_lone_parent.store(true, Ordering::Release);
-    let send = Box::pin({
-        let hub = Arc::clone(&hub);
-        let child = child.clone();
-        async move { hub.broadcast_client_async(child).await }
-    });
-    ParkedBroadcast {
-        hub,
-        parent,
-        child,
-        spare: cbs[1],
-        send,
-        _store: (q, store),
-        _mp_dir: mp_dir,
-    }
-}
-
-/// Polls `send` until it parks on the lone-parent latch.
-async fn poll_until_lone_parent_parks(hub: &MempoolHub, send: &mut SendFuture) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let ready = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(send.as_mut(), cx).is_ready())
-        })
-        .await;
-        assert!(!ready, "the broadcast finished before it was dropped");
-        if hub.lone_parent_parked.load(Ordering::Acquire) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the broadcast did not park");
-        tokio::task::yield_now().await;
-    }
-}
-
-/// The promotion a dropped call leaves behind verifies the child's scripts
-/// off the node's one off-pool worker. A second admit, which needs that
-/// worker, goes through while the child's check is held.
-#[test]
-fn promotion_after_a_dropped_call_does_not_hold_up_commits() {
-    let ParkedBroadcast {
-        _mp_dir,
-        _store,
-        hub,
-        parent,
-        child,
-        spare,
-        mut send,
-    } = parked_lone_parent_broadcast();
-    let other = spend_true(
-        spare,
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    {
-        let (parked, release) = (Arc::clone(&parked), Arc::clone(&release));
-        hub.set_before_scripts(child.compute_txid(), move || {
-            parked.store(true, Ordering::Release);
-            while !release.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-        });
-    }
-    // The second admit runs on its own thread once the child's check is
-    // held, and always lets that check go.
-    let second = {
-        let (hub, parked, release) = (Arc::clone(&hub), Arc::clone(&parked), Arc::clone(&release));
-        let other = other.clone();
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !parked.load(Ordering::Acquire) {
-                if Instant::now() > deadline {
-                    release.store(true, Ordering::Release);
-                    return Err("the promotion never reached the child's scripts".to_string());
-                }
-                std::thread::yield_now();
-            }
-            let admitted = block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), hub.accept_tx_async(other)).await
-            });
-            release.store(true, Ordering::Release);
-            match admitted {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(e)) => Err(format!("second admit: {e:?}")),
-                Err(_) => Err("second admit waited on the promotion".to_string()),
-            }
-        })
-    };
-
-    // The admit runs as a task of this runtime: leaving `block_on` shuts the
-    // runtime down and drops the parked call.
-    block_on(poll_until_lone_parent_parks(&hub, &mut send));
-    assert!(hub.contains(&parent.compute_txid()));
-    drop(send);
-    second.join().unwrap().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !hub.contains(&child.compute_txid()) {
-        assert!(
-            Instant::now() < deadline,
-            "the parked copy was not promoted"
-        );
-        std::thread::yield_now();
-    }
-    assert!(hub.contains(&other.compute_txid()));
-}
-
-/// A panic in the promotion a dropped call leaves behind is caught (and
-/// logged at WARN), and later admits still go through.
-#[test]
-fn panicking_promotion_after_a_dropped_call_is_caught() {
-    let ParkedBroadcast {
-        _mp_dir,
-        _store,
-        hub,
-        parent,
-        child,
-        spare,
-        mut send,
-    } = parked_lone_parent_broadcast();
-    hub.set_before_scripts(child.compute_txid(), || panic!("promotion panics"));
-    block_on(poll_until_lone_parent_parks(&hub, &mut send));
-    assert!(hub.contains(&parent.compute_txid()));
-    drop(send);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while hub.orphan_promote_panics.load(Ordering::Acquire) == 0 {
-        assert!(Instant::now() < deadline, "the panic was not caught");
-        std::thread::yield_now();
-    }
-    assert!(!hub.contains(&child.compute_txid()));
-
-    let other = spend_true(
-        spare,
-        10_000,
-        rbitcoin_consensus::testutil::op_true_script(),
-    );
-    block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), hub.accept_tx_async(other.clone())).await
-    })
-    .expect("a later admit waited on a dead worker")
-    .expect("a later admit goes through");
-    assert!(hub.contains(&other.compute_txid()));
-}
-
-/// Connects the next regtest block over `q`'s tip with `txs`.
-fn connect_block_with(q: &Query, txs: Vec<Transaction>) {
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    let tip_h = q.tip_height().expect("tip").0;
-    let fk = q.tip_header_fk().unwrap().expect("tip header");
-    let rec = q.get_header(fk).unwrap();
-    let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
-    let block = rbitcoin_consensus::mine_regtest_paying(
-        tip,
-        rec.timestamp + 600,
-        tip_h + 1,
-        rbitcoin_consensus::testutil::op_true_script(),
-        txs,
-    );
-    rbitcoin_query::accept_and_connect_block(
-        q,
-        &ChainParams::regtest(),
-        Height(tip_h + 1),
-        &block,
-        Milestone::NONE,
-    )
-    .unwrap();
-    q.apply_sh_pending().unwrap();
-}
-
-/// Unwinding sync calls (whether the lone parent stays in mempool or confirms
-/// into a block) and dropped async calls after parent confirmation all release
-/// the hold and promote the peer's parked child copy.
-#[test]
-fn unwinding_and_dropped_lone_parent_calls_promote_parked_children() {
-    let (_store, q, cbs) = pad_cbs(2);
-
-    // 1. Sync unwind with lone parent in mempool promotes the parked child.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-    let (parent, child) = cpfp_pair(cbs[0], 100, 50_000, false);
-    let pid = parent.compute_txid();
-    assert!(matches!(
-        from_peer(&hub, &child, 8, false),
-        Err(AcceptError::Orphaned { .. })
-    ));
-    assert!(matches!(
-        hub.admit(&parent),
-        Err(AcceptError::Policy("mempool min fee"))
-    ));
-    hub.prioritise_tx(pid, 50_000);
-    hub.set_after_lone_parent(|| panic!("unwind after the lone parent"));
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.admit(&child))).is_err());
-    assert!(hub.contains(&pid) && hub.contains(&child.compute_txid()));
-    assert_eq!(hub.orphan_count(), 0);
-
-    // 2. Sync unwind after lone parent confirmed into a block still promotes the parked child.
-    let _mp_dir = tmp();
-    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    hub.lock_write().note_evicted_feerate(5_000);
-    let (parent, child) = cpfp_pair(cbs[1], 100, 50_000, false);
-    let pid = parent.compute_txid();
-    assert!(matches!(
-        from_peer(&hub, &child, 8, false),
-        Err(AcceptError::Orphaned { .. })
-    ));
-    assert!(matches!(
-        hub.admit(&parent),
-        Err(AcceptError::Policy("mempool min fee"))
-    ));
-    hub.prioritise_tx(pid, 50_000);
-    let (block_hub, block_q, mined) = (Arc::clone(&hub), Arc::clone(&q), parent.clone());
-    hub.set_after_lone_parent(move || {
-        connect_block_with(&block_q, vec![mined]);
-        assert!(block_hub.remove_for_block(&[pid]) >= 1);
-        assert_eq!(block_hub.orphan_count(), 1);
-        panic!("unwind after the parent confirmed");
-    });
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.admit(&child))).is_err());
-    assert!(!hub.contains(&pid) && hub.contains(&child.compute_txid()));
-    assert_eq!(hub.orphan_count(), 0);
-
-    // 3. Dropped async call after parent confirmation promotes the parked child asynchronously.
-    let ParkedBroadcast {
-        _mp_dir,
-        _store,
-        hub,
-        parent,
-        child,
-        mut send,
-        ..
-    } = parked_lone_parent_broadcast();
-    let pid = parent.compute_txid();
-    let q2 = Arc::clone(&_store.0);
-    block_on(async {
-        poll_until_lone_parent_parks(&hub, &mut send).await;
-        assert!(hub.contains(&pid));
-        let (hub, mined) = (Arc::clone(&hub), parent.clone());
-        std::thread::spawn(move || {
-            connect_block_with(&q2, vec![mined]);
-            assert!(hub.remove_for_block(&[pid]) >= 1);
-            assert_eq!(hub.orphan_count(), 1);
-        })
-        .join()
-        .unwrap();
-    });
-    drop(send);
-    assert!(!hub.contains(&pid));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !hub.contains(&child.compute_txid()) {
-        assert!(
-            Instant::now() < deadline,
-            "the parked copy was not promoted"
-        );
-        std::thread::yield_now();
-    }
-    assert_eq!(hub.orphan_count(), 0);
-}
-
-/// A lifted parent that fails its lone admit leaves the child's parked copy
-/// as it was: the original announcer still owns it, so that peer's
-/// disconnect drops it.
-#[test]
-fn failed_lone_parent_keeps_the_child_entry_of_its_peer() {
-    let (_store, q, cbs) = pad_cbs(2);
-    for (round, on_async) in [false, true].into_iter().enumerate() {
-        let _mp_dir = tmp();
-        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
-        hub.set_relay_enabled(true);
-        hub.lock_write().note_evicted_feerate(5_000);
-
-        let (parent, child) = cpfp_pair(cbs[round], 100, 50_000, false);
-        let pid = parent.compute_txid();
-        let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
-        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-        let err = hub.admit(&parent).expect_err("parent alone");
-        assert!(
-            matches!(err, AcceptError::Policy("mempool min fee")),
-            "{err:?}"
-        );
-        hub.prioritise_tx(pid, 50_000);
-        let conflict = spend_true(cbs[round], 200_000, ScriptBuf::from_bytes(vec![0x52]));
-        let rival = Arc::clone(&hub);
-        let rival_tx = conflict.clone();
-        hub.set_before_lone_parent(move || {
-            rival.admit(&rival_tx).expect("conflict enters");
-        });
-
-        if on_async {
-            block_on(hub.broadcast_client_async(child.clone())).expect_err("parent fails");
-        } else {
-            hub.admit(&child).expect_err("parent fails");
-        }
-        assert!(hub.contains(&conflict.compute_txid()));
-        assert!(!hub.contains(&pid));
-        assert_eq!(hub.orphan_count(), 1);
-        hub.erase_orphans_for_peer(8);
-        assert_eq!(hub.orphan_count(), 0, "peer 8 still announces the child");
-    }
-}
-
 /// A 0-fee version-2 parent whose child clears the floor alone but does not
-/// lift the package over it stays out, and the child waits in the orphanage, at the static
-/// floor (`min relay fee`) and under a raised one (`mempool min fee`). A
-/// TRUC parent enters as 1p1c with a child that pays for both.
+/// lift the package over it stays out (and the failed pair's child leaves the
+/// orphanage and is marked reconsiderable), at the static floor (`min relay fee`)
+/// and under a raised one (`mempool min fee`). A TRUC parent enters as 1p1c
+/// with a child that pays for both.
 #[test]
 fn peer_child_of_a_parent_below_min_relay_waits() {
     let (_store, q, cbs) = pad_cbs(12);
@@ -10149,23 +9550,2388 @@ fn peer_child_of_a_parent_below_min_relay_waits() {
             matches!(err, AcceptError::Policy(r) if r == reason),
             "{err:?}"
         );
-        let err = from_peer(&hub, &child, 8, on_async).expect_err("parent first");
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("parent first orphans child");
         assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        from_peer(&hub, &parent, 7, on_async).expect_err("short package fails");
         assert!(!hub.contains(&parent.compute_txid()));
         assert!(!hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 0);
 
         let (parent, child) = short(cbs[base + 1]);
         let err = from_peer(&hub, &child, 8, on_async).expect_err("orphan");
         assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
-        from_peer(&hub, &parent, 7, on_async).expect_err("child first");
+        from_peer(&hub, &parent, 8, on_async).expect_err("child first fails");
         assert!(!hub.contains(&parent.compute_txid()));
         assert!(!hub.contains(&child.compute_txid()));
-        assert_eq!(hub.orphan_count(), 2);
+        assert_eq!(hub.orphan_count(), 0);
 
         let (parent, child) = cpfp_pair(cbs[base + 2], 0, 50_000, true);
         from_peer(&hub, &parent, 7, on_async).expect_err("alone");
-        from_peer(&hub, &child, 8, on_async).expect("TRUC parent first");
+        assert!(matches!(
+            from_peer(&hub, &child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        from_peer(&hub, &parent, 7, on_async).expect("TRUC parent re-sent admits 1p1c");
         assert!(hub.contains(&parent.compute_txid()));
         assert!(hub.contains(&child.compute_txid()));
     }
+}
+
+/// Core `p2p_opportunistic_1p1c.py:test_basic_parent_then_child`: a
+/// fee-rejected parent enters `recent_rejects_reconsiderable` (not hard
+/// `recent_rejects`), so `on_inv_wtxid` ignores re-announcements from
+/// other peers while orphan parent fetch still requests the parent by txid.
+#[test]
+fn reconsiderable_reject_suppresses_inv_but_allows_orphan_parent_fetch() {
+    use rbitcoin_net::peer::{on_inv_wtxid, schedule_orphan_parent_getdata};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+    let (parent, child) = cpfp_pair(cbs[0], 0, 50_000, false);
+    let pid = parent.compute_txid();
+    let pwtxid = parent.compute_wtxid();
+
+    let err = mp
+        .admit_from(&parent, TxOrigin::Relay(Some(peer.id)))
+        .expect_err("0-fee parent rejected");
+    assert!(
+        matches!(err, AcceptError::Policy("min relay fee")),
+        "{err:?}"
+    );
+    assert!(!mp.try_recent_reject(&pwtxid));
+    assert!(mp.try_reconsiderable_reject(&pwtxid));
+    assert!(
+        mp.lock_read().extra_by_txid(pid).is_some(),
+        "fee reject still enters extra_compact for BIP152 compact-block fill"
+    );
+
+    // Another peer announcing the same wtxid is ignored.
+    let mut capped = false;
+    assert_eq!(
+        on_inv_wtxid(&hub, Some(&peer), true, &pwtxid, &mut capped),
+        None
+    );
+
+    // Orphan child still schedules a parent txid request.
+    let err = mp
+        .admit_from(&child, TxOrigin::Relay(Some(peer.id)))
+        .expect_err("child orphans");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    schedule_orphan_parent_getdata(&mp, &child, Some(&peer), &[]);
+    let due = mp.take_due_parent_getdata(peer.id, peer.clock_now() + 60);
+    assert!(
+        due.iter()
+            .any(|d| !d.wtxid && d.hash == pid.to_byte_array()),
+        "reconsiderable parent must still be requested for an orphan child"
+    );
+}
+
+/// Core `p2p_opportunistic_1p1c.py:test_low_and_high_child`: a low-fee child
+/// that fails 1p1c is evicted from the orphanage and recorded in
+/// `recent_rejects_reconsiderable` (so other peers' invs of it are ignored),
+/// while a later high-fee child from the same peer still admits the pair.
+#[test]
+fn low_fee_child_is_dropped_and_high_fee_child_still_enters() {
+    use rbitcoin_net::peer::on_inv_wtxid;
+
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let RelayNode {
+            _store,
+            _mp_dir,
+            hub,
+            mp,
+            peer,
+            _peers,
+            cbs,
+            ..
+        } = relay_node_with_peer();
+        mp.lock_write().note_evicted_feerate(5_000);
+
+        let (parent, low_child) = cpfp_pair(cbs[round], 100, 100, false);
+        let pid = parent.compute_txid();
+        let high_child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 100 - 100_000)],
+        );
+
+        assert!(from_peer(&mp, &parent, peer.id, on_async).is_err());
+        assert!(matches!(
+            from_peer(&mp, &low_child, peer.id, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert!(from_peer(&mp, &parent, peer.id, on_async).is_err());
+        assert_eq!(mp.orphan_count(), 0);
+        assert!(mp.try_reconsiderable_reject(&low_child.compute_wtxid()));
+        assert!(mp.try_reconsiderable_reject(&package_hash(&parent, &low_child)));
+        let mut capped = false;
+        assert_eq!(
+            on_inv_wtxid(
+                &hub,
+                Some(&peer),
+                true,
+                &low_child.compute_wtxid(),
+                &mut capped
+            ),
+            None
+        );
+
+        assert!(matches!(
+            from_peer(&mp, &high_child, peer.id, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        from_peer(&mp, &parent, peer.id, on_async).expect("high-fee child rescues parent");
+        assert!(mp.contains(&pid));
+        assert!(mp.contains(&high_child.compute_txid()));
+        assert!(!mp.contains(&low_child.compute_txid()));
+    }
+}
+
+/// Core `p2p_opportunistic_1p1c.py:test_multiple_parents`: an orphan missing
+/// more than one parent when one is already a reconsiderable nonsegwit reject
+/// (`txid == wtxid`) is not parked in the orphanage.
+#[test]
+fn orphan_missing_two_parents_with_reconsiderable_is_not_parked() {
+    let (_store, q, cbs) = pad_cbs(6);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        let base = round * 2;
+        let p1 = spend_true(cbs[base], 0, ScriptBuf::from_bytes(vec![0x51]));
+        let p2 = spend_true(cbs[base + 1], 0, ScriptBuf::from_bytes(vec![0x51]));
+        assert_eq!(
+            p1.compute_txid().to_byte_array(),
+            p1.compute_wtxid().to_byte_array()
+        );
+        assert!(from_peer(&hub, &p1, 7, on_async).is_err());
+        assert!(from_peer(&hub, &p2, 7, on_async).is_err());
+
+        let child = v2_spend(
+            &[
+                OutPoint::new(p1.compute_txid(), 0),
+                OutPoint::new(p2.compute_txid(), 0),
+            ],
+            vec![pay_true(COINBASE_SAT)],
+        );
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("multi-parent drop");
+        assert!(
+            matches!(err, AcceptError::Orphaned { ref missing, fresh: false, .. } if missing.is_empty()),
+            "{err:?}"
+        );
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
+/// Core `p2p_opportunistic_1p1c.py:test_other_parent_in_mempool` and
+/// `test_1p1c_on_1p1c`: peer 1p1c admits a 0-fee parent that spends an
+/// already-pooled grandparent and a child that also spends a second
+/// already-pooled parent.
+#[test]
+fn peer_1p1c_works_over_live_mempool_grandparent_and_second_parent() {
+    let (_store, q, cbs) = pad_cbs(6);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(5_000);
+        let base = round * 2;
+
+        let gp = v2_spend(
+            &[OutPoint::new(cbs[base], 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        let other = v2_spend(
+            &[OutPoint::new(cbs[base + 1], 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        from_peer(&hub, &gp, 7, on_async).expect("grandparent");
+        from_peer(&hub, &other, 7, on_async).expect("other parent");
+
+        let parent = v2_spend(
+            &[OutPoint::new(gp.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        let child = v2_spend(
+            &[
+                OutPoint::new(parent.compute_txid(), 0),
+                OutPoint::new(other.compute_txid(), 0),
+            ],
+            vec![pay_true(2 * (COINBASE_SAT - 50_000) - 100_000)],
+        );
+
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("child orphans on parent");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        from_peer(&hub, &parent, 7, on_async).expect("1p1c over pooled ancestors");
+        assert!(hub.contains(&parent.compute_txid()));
+        assert!(hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
+/// Core `p2p_orphan_handling.py:test_orphan_rejected_parents_exceptions`:
+/// a peer's 0-fee parent is rejected as reconsiderable (not retained in
+/// `extra_compact` for immediate child-second pairing). A paying child sent
+/// next orphans so the node requests the parent via `getdata` and pairs on
+/// parent re-arrival from the same peer.
+#[test]
+fn fee_rejected_parent_orphans_later_child_until_same_peer_resends() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        let (parent, child) = cpfp_pair(cbs[round], 0, 50_000, false);
+        let pid = parent.compute_txid();
+        let cid = child.compute_txid();
+
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("0-fee parent rejected");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "{err:?}"
+        );
+        assert!(!hub.contains(&pid));
+
+        let err = from_peer(&hub, &child, 8, on_async).expect_err("child must orphan, not pair");
+        assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+        assert!(!hub.contains(&pid));
+        assert!(!hub.contains(&cid));
+        assert_eq!(hub.orphan_count(), 1);
+
+        // A different peer resending the parent does not pair with peer 8's orphan.
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("cross-peer must not pair");
+        assert!(matches!(err, AcceptError::Policy(_)), "{err:?}");
+        assert!(!hub.contains(&pid));
+        assert_eq!(hub.orphan_count(), 1);
+
+        // Same peer (8) serving the parent after getdata admits both as 1p1c.
+        let r = from_peer(&hub, &parent, 8, on_async).expect("same-peer 1p1c admits");
+        assert_eq!(r.txid, pid);
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&cid));
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
+/// `"mempool min fee"` is reconsiderable, never a hard recent reject.
+#[test]
+fn is_hard_recent_reject_excludes_mempool_min_fee() {
+    assert!(!rbitcoin_net::tx_relay::is_hard_recent_reject(
+        &AcceptError::Policy("mempool min fee")
+    ));
+    assert!(!rbitcoin_net::tx_relay::is_hard_recent_reject(
+        &AcceptError::Policy("min relay fee")
+    ));
+}
+
+/// Core `MempoolRejectedTx` (`fRejectedParents`): an orphan missing one
+/// reconsiderable parent plus one unknown parent is still parked and can be
+/// rescued once the unknown parent enters and the reconsiderable parent is
+/// resent; only `> 1` reconsiderable missing parents drops the orphan and
+/// records both its txid and wtxid in hard `recent_rejects`.
+#[test]
+fn orphan_with_one_reconsiderable_and_one_unknown_parent_is_parked_and_rescued() {
+    let (_store, q, cbs) = pad_cbs(8);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        let base = round * 4;
+
+        // Case 1: 1 reconsiderable parent + 1 unknown normal parent -> parked & rescued!
+        let p_low = spend_true(cbs[base], 0, ScriptBuf::from_bytes(vec![0x51]));
+        let p_high = v2_spend(
+            &[OutPoint::new(cbs[base + 1], 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        assert!(from_peer(&hub, &p_low, 7, on_async).is_err());
+        let child = v2_spend(
+            &[
+                OutPoint::new(p_low.compute_txid(), 0),
+                OutPoint::new(p_high.compute_txid(), 0),
+            ],
+            vec![pay_true(2 * COINBASE_SAT - 150_000)],
+        );
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("parks missing both");
+        assert!(
+            matches!(err, AcceptError::Orphaned { ref missing, fresh: true, .. } if missing.len() == 2),
+            "on_async={on_async}: {err:?}"
+        );
+        assert_eq!(hub.orphan_count(), 1);
+
+        // High-fee unknown parent enters; child re-parks missing only p_low.
+        from_peer(&hub, &p_high, 7, on_async).expect("high-fee parent enters");
+        assert!(hub.contains(&p_high.compute_txid()));
+        assert_eq!(hub.orphan_count(), 1);
+
+        // Re-sending p_low from the same peer rescues (p_low, child) via 1p1c.
+        from_peer(&hub, &p_low, 7, on_async).expect("1p1c rescues child");
+        assert!(hub.contains(&p_low.compute_txid()));
+        assert!(hub.contains(&child.compute_txid()));
+        assert_eq!(hub.orphan_count(), 0);
+
+        // Case 2: 2 reconsiderable parents -> dropped AND added to hard recent_rejects
+        // by both txid and wtxid.
+        let p_low_a = spend_true(cbs[base + 2], 0, ScriptBuf::from_bytes(vec![0x51]));
+        let p_low_b = spend_true(cbs[base + 3], 0, ScriptBuf::from_bytes(vec![0x51]));
+        assert!(from_peer(&hub, &p_low_a, 7, on_async).is_err());
+        assert!(from_peer(&hub, &p_low_b, 7, on_async).is_err());
+        let dropped = v2_spend(
+            &[
+                OutPoint::new(p_low_a.compute_txid(), 0),
+                OutPoint::new(p_low_b.compute_txid(), 0),
+            ],
+            vec![pay_true(2 * COINBASE_SAT - 100_000)],
+        );
+        let err = from_peer(&hub, &dropped, 7, on_async).expect_err("two reconsiderable parents");
+        assert!(
+            matches!(err, AcceptError::Orphaned { ref missing, fresh: false, .. } if missing.is_empty()),
+            "{err:?}"
+        );
+        assert!(hub.try_recent_reject(&dropped.compute_wtxid()));
+        assert!(hub.try_recent_reject_txid(&dropped.compute_txid()));
+    }
+}
+
+/// Without a waiting child, a re-sent reconsiderable parent skips UTXO
+/// revalidation (Core DoS filter) until the next block or a positive
+/// `prioritisetransaction` delta on that tx; prioritising one tx does not wipe
+/// unrelated entries from `recent_rejects_reconsiderable`.
+#[test]
+fn resent_reconsiderable_parent_without_child_skips_until_tip_or_prioritise() {
+    let (_store, q, cbs) = pad_cbs(6);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        hub.lock_write().note_evicted_feerate(10_000);
+        let base = round * 3;
+
+        let (parent, _) = cpfp_pair(cbs[base], 100, 0, false);
+        let (other, _) = cpfp_pair(cbs[base + 1], 0, 0, false);
+        let (after_tip, _) = cpfp_pair(cbs[base + 2], 100, 0, false);
+        let pid = parent.compute_txid();
+        let at_id = after_tip.compute_txid();
+
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("below rolling floor");
+        assert!(matches!(err, AcceptError::Policy("mempool min fee")));
+        let _ = from_peer(&hub, &other, 7, on_async).expect_err("other 0-fee");
+        let _ = from_peer(&hub, &after_tip, 7, on_async).expect_err("after_tip below floor");
+        assert!(hub.try_reconsiderable_reject(&other.compute_wtxid()));
+        assert!(hub.try_reconsiderable_reject(&after_tip.compute_wtxid()));
+
+        // Decay the rolling floor below `parent` and `after_tip`.
+        {
+            let mut g = hub.lock_write();
+            g.rolling_updated_ms = g
+                .rolling_updated_ms
+                .saturating_sub(4 * rbitcoin_mempool::accept::ROLLING_FEE_HALFLIFE_MS);
+        }
+
+        // With no waiting child, re-sending `parent` or `after_tip` stays
+        // suppressed by the reconsiderable filter without UTXO lookup.
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("suppressed without child");
+        assert!(matches!(err, AcceptError::Policy(_)), "{err:?}");
+        assert!(!hub.contains(&pid));
+        assert!(from_peer(&hub, &after_tip, 7, on_async).is_err());
+        assert!(!hub.contains(&at_id));
+
+        // Prioritising `parent` lets it enter alone without wiping `other` or `after_tip`.
+        hub.prioritise_tx(pid, 1_000);
+        assert!(
+            hub.try_reconsiderable_reject(&other.compute_wtxid()),
+            "unrelated reconsiderable entry must stay cached"
+        );
+        from_peer(&hub, &parent, 7, on_async).expect("prioritised parent enters alone");
+        assert!(hub.contains(&pid));
+
+        // Advancing the tip clears `recent_rejects_reconsiderable` so `after_tip`
+        // enters alone without any prioritisation.
+        hub.note_recent_confirmed(&[]);
+        assert!(
+            !hub.try_reconsiderable_reject(&after_tip.compute_wtxid()),
+            "new tip must clear recent_rejects_reconsiderable"
+        );
+        from_peer(&hub, &after_tip, 7, on_async).expect("after tip advance, parent enters alone");
+        assert!(hub.contains(&at_id));
+    }
+}
+
+/// A re-sent reconsiderable parent whose 1p1c pair fails returns the actual
+/// pair failure error rather than always fabricating `"mempool min fee"`.
+#[test]
+fn resent_reconsiderable_parent_preserves_pair_failure_error() {
+    let (_store, q, cbs) = pad_cbs(2);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        // Static min relay failure (rolling floor is at default min relay):
+        // parent pays 0 sat, child pays 0 sat -> pair fails static "min relay fee".
+        let (parent, child) = cpfp_pair(cbs[round], 0, 0, false);
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("0-fee parent");
+        assert!(matches!(err, AcceptError::Policy("min relay fee")));
+        let _ = from_peer(&hub, &child, 7, on_async).expect_err("child orphans");
+
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("0-fee pair fails");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "expected static min relay fee, got {err:?} (on_async={on_async})"
+        );
+    }
+}
+
+/// Core `p2p_opportunistic_1p1c.py:test_orphanage_dos_many` contention race:
+/// `on_inv_wtxid` for an already-parked orphan must not misclassify it as
+/// `NeedFetch` when another peer briefly holds the mempool write lock (e.g.
+/// during concurrent `add_orphan_announcer`); it must record the announcer.
+#[test]
+fn on_inv_wtxid_for_parked_orphan_waits_for_write_lock_and_adds_announcer() {
+    use rbitcoin_net::peer::on_inv_wtxid;
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+    let (_, orphan) = cpfp_pair(cbs[0], 0, 50_000, false);
+    let wtxid = orphan.compute_wtxid();
+    let err = mp
+        .admit_from(&orphan, TxOrigin::Relay(Some(peer.id + 1)))
+        .expect_err("parks as orphan");
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let mp_hold = Arc::clone(&mp);
+    let holder = std::thread::spawn(move || {
+        let _g = mp_hold.lock_write();
+        let _ = locked_tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    });
+    locked_rx.recv().unwrap();
+
+    let mut capped = false;
+    let inv = on_inv_wtxid(&hub, Some(&peer), true, &wtxid, &mut capped);
+    holder.join().unwrap();
+
+    assert_eq!(inv, None, "must not misclassify parked orphan as NeedFetch");
+    assert!(
+        mp.lock_read().orphanage.has_announcer_for(&wtxid, peer.id),
+        "must record peer as orphan announcer despite brief write contention"
+    );
+}
+
+/// Core `MempoolRejectedTx` (`!m_mempool.exists(parent_txid)`): if one of two
+/// previously reconsiderable parents has since entered the live mempool while
+/// `missing` was snapshotted earlier, `rejected_orphan_parent` skips the live
+/// parent and does not falsely hard-reject the orphan.
+#[test]
+fn rejected_orphan_parent_skips_reconsiderable_parent_already_in_mempool() {
+    let (_store, q, cbs) = pad_cbs(4);
+    let _mp_dir = tmp();
+    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+
+    let p1 = spend_true(cbs[0], 0, ScriptBuf::from_bytes(vec![0x51]));
+    let p2 = spend_true(cbs[1], 0, ScriptBuf::from_bytes(vec![0x51]));
+    let p1_id = p1.compute_txid();
+    let p2_id = p2.compute_txid();
+
+    assert!(from_peer(&hub, &p1, 7, false).is_err());
+    assert!(from_peer(&hub, &p2, 7, false).is_err());
+    let both = BTreeSet::from([p1_id, p2_id]);
+    assert!(
+        hub.rejected_orphan_parent(&both).is_some(),
+        "two missing reconsiderable parents disqualify the orphan"
+    );
+
+    // Admit p1 via prioritisation while p1 remains in recent_rejects_reconsiderable.
+    hub.prioritise_tx(p1_id, 50_000);
+    from_peer(&hub, &p1, 7, false).expect("p1 enters live mempool");
+    assert!(hub.contains(&p1_id));
+    assert!(hub.try_reconsiderable_reject(&p1.compute_wtxid()));
+
+    // With p1 now live in the mempool, only p2 is a missing reconsiderable parent.
+    assert_eq!(
+        hub.rejected_orphan_parent(&both),
+        None,
+        "live mempool parent must not count toward >1 reconsiderable parents"
+    );
+}
+
+/// Regression for `retain_unconfirmed_unrejected` and `retain_missing_parents`:
+/// brief lock contention on `recent_confirmed`, `recent_rejects`, or `inner`
+/// must not skip parent filtering and schedule `getdata` for a confirmed,
+/// hard-rejected, or live-mempool parent.
+#[test]
+fn orphan_parent_filtering_waits_under_lock_contention() {
+    use rbitcoin_net::peer::{on_inv_wtxid, schedule_orphan_parent_getdata};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+
+    // 1. `recent_confirmed` contention during `on_inv_wtxid` on a parked orphan.
+    let (parent_conf, orphan_conf) = cpfp_pair(cbs[0], 0, 50_000, false);
+    let w_conf = orphan_conf.compute_wtxid();
+    assert!(matches!(
+        mp.admit_from(&orphan_conf, TxOrigin::Relay(Some(peer.id + 1))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    mp.note_recent_confirmed(std::slice::from_ref(&parent_conf));
+    {
+        let (tx_sig, rx_sig) = std::sync::mpsc::channel();
+        let mp_hold = Arc::clone(&mp);
+        let holder = std::thread::spawn(move || {
+            let _g = mp_hold.recent_confirmed.lock().unwrap();
+            let _ = tx_sig.send(());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        });
+        rx_sig.recv().unwrap();
+        let mut capped = false;
+        assert_eq!(
+            on_inv_wtxid(&hub, Some(&peer), true, &w_conf, &mut capped),
+            None
+        );
+        holder.join().unwrap();
+    }
+    assert!(
+        !mp.lock_read().orphanage.has_announcer_for(&w_conf, peer.id),
+        "confirmed parent must be filtered despite recent_confirmed contention"
+    );
+    assert!(mp
+        .take_due_parent_getdata(peer.id, peer.clock_now() + 60)
+        .is_empty());
+
+    // 2. `recent_rejects` contention during `schedule_orphan_parent_getdata`
+    // (`retain_missing_parents` -> `retain_unconfirmed_unrejected`, with no
+    // earlier `recent_rejects` lock to consume the contention).
+    let (parent_rej, orphan_rej) = cpfp_pair(cbs[1], 0, 50_000, false);
+    mp.note_recent_reject_txid(parent_rej.compute_txid());
+    {
+        let (tx_sig, rx_sig) = std::sync::mpsc::channel();
+        let mp_hold = Arc::clone(&mp);
+        let holder = std::thread::spawn(move || {
+            let _g = mp_hold.recent_rejects.lock().unwrap();
+            let _ = tx_sig.send(());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        });
+        rx_sig.recv().unwrap();
+        schedule_orphan_parent_getdata(&mp, &orphan_rej, Some(&peer), &[]);
+        holder.join().unwrap();
+    }
+    assert!(
+        !mp.parent_req.lock().unwrap().peer_has_waiting(peer.id),
+        "hard-rejected parent must not be scheduled despite recent_rejects contention"
+    );
+
+    // 3. `inner` write contention during `schedule_orphan_parent_getdata`
+    // (`retain_missing_parents`) when the parent is already in the live mempool.
+    let (parent_live, child_live) = cpfp_pair(cbs[2], 50_000, 50_000, false);
+    mp.admit_from(&parent_live, TxOrigin::Relay(Some(peer.id + 1)))
+        .expect("parent enters live mempool");
+    {
+        let (tx_sig, rx_sig) = std::sync::mpsc::channel();
+        let mp_hold = Arc::clone(&mp);
+        let holder = std::thread::spawn(move || {
+            let _g = mp_hold.lock_write();
+            let _ = tx_sig.send(());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        });
+        rx_sig.recv().unwrap();
+        schedule_orphan_parent_getdata(&mp, &child_live, Some(&peer), &[]);
+        holder.join().unwrap();
+    }
+    assert!(
+        !mp.parent_req.lock().unwrap().peer_has_waiting(peer.id),
+        "live mempool parent must not be scheduled despite inner write contention"
+    );
+}
+
+/// Regression for Tokio reactor non-blocking invariant: a contended mempool
+/// write lock during `Inventory::WTx` processing must never park a Tokio worker
+/// thread; `on_inv` offloads the contended tail to `spawn_blocking` and still
+/// records the peer as an orphan announcer.
+#[test]
+fn wtxid_inv_never_blocks_tokio_worker_and_offloads_contention() {
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use rbitcoin_net::peer::{on_inv, PeerFollowState};
+    use std::time::Duration;
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+    let hub = hub.into_arc();
+    let (_, orphan) = cpfp_pair(cbs[0], 0, 50_000, false);
+    let wtxid = orphan.compute_wtxid();
+    assert!(matches!(
+        mp.admit_from(&orphan, TxOrigin::Relay(Some(peer.id + 1))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mp_hold = Arc::clone(&mp);
+    let holder = std::thread::spawn(move || {
+        let _g = mp_hold.lock_write();
+        let _ = locked_tx.send(());
+        release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+    });
+    locked_rx.recv().unwrap();
+
+    let hub_t = Arc::clone(&hub);
+    let peer_t = Arc::clone(&peer);
+    let (out_tx, _out_rx) = peer_out_channel();
+    let inv_task = rt.spawn(async move {
+        let mut follow = PeerFollowState::new();
+        on_inv(
+            &hub_t,
+            &out_tx,
+            &mut follow,
+            Some(&peer_t),
+            &[Inventory::WTx(wtxid)],
+        )
+        .await
+    });
+    // Must execute on the SAME single Tokio worker while `inv_task` waits for
+    // the offloaded blocking pool job. If `inv_task` blocked the worker, this
+    // task never runs and `holder` times out.
+    let releaser = rt.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = release_tx.send(());
+    });
+
+    let released_by_worker = holder.join().unwrap();
+    rt.block_on(async {
+        releaser.await.unwrap();
+        inv_task.await.unwrap().unwrap();
+    });
+    assert!(
+        released_by_worker,
+        "on_inv must not block the Tokio worker while mempool write lock is held"
+    );
+    assert!(
+        mp.lock_read().orphanage.has_announcer_for(&wtxid, peer.id),
+        "offloaded WTx inv must record peer as orphan announcer"
+    );
+
+    drop(rt);
+}
+
+/// Core `MempoolRejectedTx`: only peer-originated fee rejections populate
+/// `recent_rejects_reconsiderable`. Local `sendrawtransaction` and `import_tx`
+/// fee rejections must not suppress later peer `inv` announcements.
+#[test]
+fn local_and_import_fee_rejects_do_not_enter_reconsiderable_filter() {
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use rbitcoin_net::peer::on_inv_wtxid;
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+    let (local_tx, _) = cpfp_pair(cbs[0], 0, 0, false);
+    let (import_tx, _) = cpfp_pair(cbs[1], 0, 0, false);
+    let local_w = local_tx.compute_wtxid();
+    let import_w = import_tx.compute_wtxid();
+
+    let err = mp
+        .admit_from(&local_tx, TxOrigin::Local)
+        .expect_err("0-fee local rejected");
+    assert!(matches!(err, AcceptError::Policy("min relay fee")));
+    assert!(
+        !mp.try_reconsiderable_reject(&local_w),
+        "TxOrigin::Local must not enter recent_rejects_reconsiderable"
+    );
+    assert!(
+        mp.lock_read()
+            .extra_by_txid(local_tx.compute_txid())
+            .is_some(),
+        "local fee reject still populates extra_compact"
+    );
+    let mut capped = false;
+    assert_eq!(
+        on_inv_wtxid(&hub, Some(&peer), true, &local_w, &mut capped),
+        Some(Inventory::WTx(local_w)),
+        "local fee reject must not suppress peer WTx inv"
+    );
+
+    let err = mp
+        .import_tx(&import_tx, 1)
+        .expect_err("0-fee import rejected");
+    assert!(matches!(err, AcceptError::Policy("min relay fee")));
+    assert!(
+        !mp.try_reconsiderable_reject(&import_w),
+        "import_tx must not enter recent_rejects_reconsiderable"
+    );
+    assert_eq!(
+        on_inv_wtxid(&hub, Some(&peer), true, &import_w, &mut capped),
+        Some(Inventory::WTx(import_w)),
+        "import_tx fee reject must not suppress peer WTx inv"
+    );
+
+    // Peer-originated fee reject DOES enter recent_rejects_reconsiderable.
+    let err = mp
+        .admit_from(&local_tx, TxOrigin::Relay(Some(peer.id)))
+        .expect_err("peer 0-fee rejected");
+    assert!(matches!(err, AcceptError::Policy("min relay fee")));
+    assert!(mp.try_reconsiderable_reject(&local_w));
+}
+
+/// If a parent's prevout disappears before a 1p1c attempt (e.g. a mempool
+/// grandparent was replaced), `package_clears_floor` returns `MissingPrevout`
+/// and must NOT evict or mark the waiting child as reconsiderable/rejected.
+#[test]
+fn missing_prevout_during_1p1c_leaves_child_parked_and_unrejected() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        // Grandparent in mempool, 0-fee parent spending it, high-fee child spending parent.
+        let gp = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![pay_true(COINBASE_SAT - 10_000)],
+        );
+        from_peer(&hub, &gp, 7, on_async).expect("gp enters");
+        let parent = v2_spend(
+            &[OutPoint::new(gp.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 10_000)],
+        );
+        let child = v2_spend(
+            &[OutPoint::new(parent.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 10_000 - 100_000)],
+        );
+
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("0-fee parent");
+        assert!(matches!(err, AcceptError::Policy("min relay fee")));
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("child orphans");
+        assert!(matches!(err, AcceptError::Orphaned { .. }));
+        assert_eq!(hub.orphan_count(), 1);
+
+        // Replace gp with a conflicting higher-fee tx so parent's prevout vanishes.
+        let gp_rbf = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        from_peer(&hub, &gp_rbf, 8, on_async).expect("gp replaced");
+        assert!(!hub.contains(&gp.compute_txid()));
+
+        // Resending parent hits MissingPrevout during package_clears_floor.
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("parent prevout missing");
+        assert!(
+            matches!(err, AcceptError::MissingPrevout(_)),
+            "expected MissingPrevout, got {err:?} (on_async={on_async})"
+        );
+        assert_eq!(
+            hub.orphan_count(),
+            1,
+            "child must stay parked on MissingPrevout (on_async={on_async})"
+        );
+        assert!(
+            !hub.try_recent_reject(&child.compute_wtxid()),
+            "child must not enter hard recent_rejects"
+        );
+        assert!(
+            !hub.try_reconsiderable_reject(&child.compute_wtxid()),
+            "child must not enter recent_rejects_reconsiderable"
+        );
+        assert!(
+            !hub.try_reconsiderable_reject(&package_hash(&parent, &child)),
+            "unresolved pair must not be cached as failed"
+        );
+    }
+}
+
+/// `waiting_spender_for` skips a parked child whose txid is in hard
+/// `recent_rejects` and selects the next eligible newest child instead.
+#[test]
+fn waiting_spender_for_skips_hard_rejected_child_txid() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        let (parent, good_child) = cpfp_pair(cbs[round], 0, 50_000, false);
+        let pid = parent.compute_txid();
+        let bad_child = v2_spend(&[OutPoint::new(pid, 0)], vec![pay_true(COINBASE_SAT - 10)]);
+
+        assert!(matches!(
+            from_peer(&hub, &good_child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert!(matches!(
+            from_peer(&hub, &bad_child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        // Mark the newer bad_child's txid in hard recent_rejects.
+        hub.note_recent_reject_txid(bad_child.compute_txid());
+
+        from_peer(&hub, &parent, 7, on_async)
+            .expect("should skip hard-rejected bad_child and pair with good_child");
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&good_child.compute_txid()));
+        assert!(!hub.contains(&bad_child.compute_txid()));
+    }
+}
+
+/// A re-sent reconsiderable parent with no waiting child reports the current
+/// fee floor policy error (`"min relay fee"` when at static floor, `"mempool
+/// min fee"` when rolling floor is elevated).
+#[test]
+fn resent_reconsiderable_parent_without_child_returns_current_floor_error() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        let base = round * 2;
+
+        let (p_static, _) = cpfp_pair(cbs[base], 0, 0, false);
+        assert!(matches!(
+            from_peer(&hub, &p_static, 7, on_async),
+            Err(AcceptError::Policy("min relay fee"))
+        ));
+        let err = from_peer(&hub, &p_static, 7, on_async).expect_err("still rejected");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "expected static min relay fee, got {err:?} (on_async={on_async})"
+        );
+
+        hub.lock_write().note_evicted_feerate(10_000);
+        let (p_rolling, _) = cpfp_pair(cbs[base + 1], 100, 0, false);
+        assert!(matches!(
+            from_peer(&hub, &p_rolling, 7, on_async),
+            Err(AcceptError::Policy("mempool min fee"))
+        ));
+        let err = from_peer(&hub, &p_rolling, 7, on_async).expect_err("still rejected");
+        assert!(
+            matches!(err, AcceptError::Policy("mempool min fee")),
+            "expected mempool min fee, got {err:?} (on_async={on_async})"
+        );
+    }
+}
+
+/// First-arrival and re-sent 1p1c both return the parent's own fee error (0 ban
+/// score for the parent's sender) when a waiting child fails script validation,
+/// while evicting and caching the bad child.
+#[test]
+fn first_arrival_and_resent_1p1c_return_same_pair_error() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        // Parent outputs OP_FALSE (0x00), so spending it fails script evaluation.
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![TxOut {
+                value: Amount::from_sat(COINBASE_SAT),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x00]),
+            }],
+        );
+        let bad_child = v2_spend(
+            &[OutPoint::new(parent.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        assert!(matches!(
+            from_peer(&hub, &bad_child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+
+        let err =
+            from_peer(&hub, &parent, 7, on_async).expect_err("script-invalid child fails 1p1c");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "first-arrival 1p1c must return parent's own fee error, got {err:?} (on_async={on_async})"
+        );
+        assert_eq!(
+            rbitcoin_net::peer::tx_reject_ban_score(&err),
+            0,
+            "parent's sender must not take ban score for waiting child's script failure"
+        );
+        assert!(
+            !hub.lock_read()
+                .orphanage
+                .contains_wtxid(&bad_child.compute_wtxid()),
+            "script-invalid child must still be evicted from orphanage"
+        );
+
+        // Re-sent parent with another script-invalid child returns the same
+        // 0-ban-score parent fee error as first arrival.
+        let mut bad_child2 = bad_child.clone();
+        bad_child2.lock_time = LockTime::from_height(42).unwrap();
+        assert!(matches!(
+            from_peer(&hub, &bad_child2, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        let err2 = from_peer(&hub, &parent, 7, on_async)
+            .expect_err("re-sent 1p1c with script-invalid child fails");
+        assert_eq!(err2, err);
+    }
+}
+
+/// Lock-order regression: `finish_parked_orphan_announcers` acquires `inner`
+/// before `parent_req`, so while it waits on a contended mempool write lock,
+/// peer sessions calling `take_due_parent_getdata` do not block on `parent_req`.
+#[test]
+fn finish_parked_orphan_announcers_does_not_block_take_due_parent_getdata() {
+    use std::time::{Duration, Instant};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        mp,
+        peer,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+    let (_, orphan) = cpfp_pair(cbs[0], 0, 50_000, false);
+    let wtxid = orphan.compute_wtxid();
+    assert!(matches!(
+        mp.admit_from(&orphan, TxOrigin::Relay(Some(peer.id + 1))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    mp.parent_req.lock().unwrap().sessions.insert(peer.id);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mp_hold = Arc::clone(&mp);
+    let holder = std::thread::spawn(move || {
+        let _g = mp_hold.lock_write();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    });
+    locked_rx.recv().unwrap();
+
+    let mp_task = Arc::clone(&mp);
+    let peer_id = peer.id;
+    let finish_task = rt.spawn(async move {
+        mp_task
+            .finish_parked_orphan_announcers(wtxid, vec![peer_id], None)
+            .await;
+    });
+    // Give `finish_parked_orphan_announcers` time to reach `mp.lock_write()` on
+    // `rbtc-off-pool`.
+    std::thread::sleep(Duration::from_millis(30));
+
+    let t0 = Instant::now();
+    let _ = mp.take_due_parent_getdata(peer.id, peer.clock_now());
+    let elapsed = t0.elapsed();
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    rt.block_on(finish_task).unwrap();
+
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "take_due_parent_getdata blocked behind finish_parked_orphan_announcers ({elapsed:?})"
+    );
+    assert!(
+        mp.lock_read().orphanage.has_announcer_for(&wtxid, peer.id),
+        "announcer update must still complete once write lock releases"
+    );
+
+    drop(rt);
+}
+
+/// Core `AddTxAnnouncement` / `AlreadyHaveTx(gtxid, include_reconsiderable=true)`:
+/// a non-segwit parent (`txid == wtxid`) that failed on fee is suppressed when a
+/// txid-relay peer announces it by txid.
+#[test]
+fn reconsiderable_reject_suppresses_txid_inv_for_nonsegwit_parent() {
+    use rbitcoin_net::peer::on_inv_txid;
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+    let parent = spend_true(cbs[0], 0, ScriptBuf::from_bytes(vec![0x51]));
+    let pid = parent.compute_txid();
+    assert_eq!(pid.to_byte_array(), parent.compute_wtxid().to_byte_array());
+
+    let err = mp
+        .admit_from(&parent, TxOrigin::Relay(Some(peer.id)))
+        .expect_err("0-fee parent rejected");
+    assert!(matches!(err, AcceptError::Policy("min relay fee")));
+    assert!(mp.try_reconsiderable_reject(&parent.compute_wtxid()));
+
+    let mut capped = false;
+    let wtxid_scan = std::cell::OnceCell::new();
+    assert_eq!(
+        on_inv_txid(&hub, Some(&peer), true, &pid, &mut capped, &wtxid_scan),
+        None,
+        "txid inv for a reconsiderable non-segwit parent must not emit getdata"
+    );
+}
+
+/// Under a zero-floor configuration (`min_relay_sat_kvb == 0`), a 0-fee parent
+/// carrying an ephemeral dust output that was rejected under a raised rolling
+/// floor must NOT bypass 1p1c via `parent_clears_floor` once the rolling floor
+/// decays back to 0: lone admission would reject the unspent dust, whereas
+/// staying on 1p1c admits `(parent, child)` together.
+#[test]
+fn zero_floor_ephemeral_dust_parent_still_pairs_instead_of_lone_admit() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        hub.set_min_relay_sat_kvb(0);
+        hub.lock_write().note_evicted_feerate(10_000);
+
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![
+                pay_true(COINBASE_SAT),
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+                },
+            ],
+        );
+        let pid = parent.compute_txid();
+        let child = v2_spend(
+            &[OutPoint::new(pid, 0), OutPoint::new(pid, 1)],
+            vec![pay_true(COINBASE_SAT - 10_000)],
+        );
+
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("below elevated rolling floor");
+        assert!(matches!(err, AcceptError::Policy("mempool min fee")));
+        let err = from_peer(&hub, &child, 7, on_async).expect_err("child orphans");
+        assert!(matches!(err, AcceptError::Orphaned { .. }));
+
+        // Decay the rolling floor back to 0 (matching `min_relay_sat_kvb == 0`).
+        {
+            let mut g = hub.lock_write();
+            g.rolling_updated_ms = g
+                .rolling_updated_ms
+                .saturating_sub(20 * rbitcoin_mempool::accept::ROLLING_FEE_HALFLIFE_MS);
+            g.rolling_min_sat_kvb = 0;
+        }
+
+        from_peer(&hub, &parent, 7, on_async)
+            .expect("dust parent must stay on 1p1c path and admit with child");
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&child.compute_txid()));
+    }
+}
+
+/// Child-first cross-peer race (`#2420` table): Peer B sends `child` first and
+/// gets a delayed parent txid request; before that request fires, Peer A sends
+/// the 0-fee `parent`, which fails alone and calls `resolve_tx_request(false)`.
+/// Peer B's waiting txid request must remain scheduled so B still fetches and
+/// serves `parent`, admitting `(parent, child)` via same-peer 1p1c.
+#[test]
+fn child_first_from_b_still_fetches_and_pairs_after_a_sends_low_fee_parent() {
+    use rbitcoin_net::peer::schedule_orphan_parent_getdata;
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        mp,
+        peer: peer_b,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+    let peer_a_id = peer_b.id + 100;
+    let (parent, child) = cpfp_pair(cbs[0], 0, 50_000, false);
+    let pid = parent.compute_txid();
+    let pwtxid = parent.compute_wtxid();
+
+    // 1. Peer B sends child first; orphan parks under B and schedules delayed parent fetch.
+    let err = mp
+        .admit_from(&child, TxOrigin::Relay(Some(peer_b.id)))
+        .expect_err("child orphans");
+    assert!(matches!(err, AcceptError::Orphaned { .. }));
+    schedule_orphan_parent_getdata(&mp, &child, Some(&peer_b), &[]);
+
+    // 2. Before B's delayed request fires, Peer A delivers the 0-fee parent.
+    let err = mp
+        .admit_from(&parent, TxOrigin::Relay(Some(peer_a_id)))
+        .expect_err("A's parent fails alone (cannot pair with B's orphan)");
+    assert!(matches!(err, AcceptError::Policy("min relay fee")));
+    mp.resolve_tx_request(&pid, &pwtxid, false);
+    assert!(mp.try_reconsiderable_reject(&pwtxid));
+
+    // 3. Peer B's waiting txid request still becomes due (reconsiderable does not drop it).
+    let due = mp.take_due_parent_getdata(peer_b.id, peer_b.clock_now() + 60);
+    assert!(
+        due.iter()
+            .any(|d| !d.wtxid && d.hash == pid.to_byte_array()),
+        "Peer B's delayed parent request must stay scheduled after A's failed delivery"
+    );
+
+    // 4. Peer B replies with parent -> same-peer 1p1c admits both.
+    mp.admit_from(&parent, TxOrigin::Relay(Some(peer_b.id)))
+        .expect("Peer B's reply pairs with Peer B's waiting child");
+    assert!(mp.contains(&pid));
+    assert!(mp.contains(&child.compute_txid()));
+    assert_eq!(mp.orphan_count(), 0);
+}
+
+/// Self re-review Bug 1: promoting a non-trusted peer's parked orphan must
+/// preserve its announcer peer so a fee rejection still records the tx in
+/// `recent_rejects_reconsiderable` and triggers same-peer 1p1c with a waiting
+/// child (e.g. 3-tx chain `gp -> 0-fee parent -> high-fee child` when `gp`
+/// arrives last).
+#[test]
+fn promoted_fee_rejected_orphan_records_reconsiderable_and_pairs_with_child() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        let base = round * 2;
+
+        // Subcase A: promoted 0-fee orphan with no waiting child still enters
+        // `recent_rejects_reconsiderable`.
+        let gp_a = v2_spend(
+            &[OutPoint::new(cbs[base], 0)],
+            vec![pay_true(COINBASE_SAT - 10_000)],
+        );
+        let p_a = v2_spend(
+            &[OutPoint::new(gp_a.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 10_000)],
+        );
+        assert!(matches!(
+            from_peer(&hub, &p_a, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        from_peer(&hub, &gp_a, 7, on_async).expect("gp_a enters and promotes p_a");
+        assert!(!hub.contains(&p_a.compute_txid()));
+        assert!(
+            hub.try_reconsiderable_reject(&p_a.compute_wtxid()),
+            "promoted peer orphan fee reject must enter recent_rejects_reconsiderable (on_async={on_async})"
+        );
+
+        // Subcase B: 3-tx chain (gp_b -> 0-fee p_b -> high-fee c_b) where gp_b
+        // arrives last; promoting p_b must pair with peer 7's waiting c_b.
+        let gp_b = v2_spend(
+            &[OutPoint::new(cbs[base + 1], 0)],
+            vec![pay_true(COINBASE_SAT - 10_000)],
+        );
+        let p_b = v2_spend(
+            &[OutPoint::new(gp_b.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 10_000)],
+        );
+        let c_b = v2_spend(
+            &[OutPoint::new(p_b.compute_txid(), 0)],
+            vec![pay_true(COINBASE_SAT - 10_000 - 100_000)],
+        );
+        assert!(matches!(
+            from_peer(&hub, &p_b, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert!(matches!(
+            from_peer(&hub, &c_b, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert_eq!(hub.orphan_count(), 2);
+
+        from_peer(&hub, &gp_b, 7, on_async)
+            .expect("gp_b enters and promotes p_b into 1p1c with c_b");
+        assert!(hub.contains(&gp_b.compute_txid()));
+        assert!(
+            hub.contains(&p_b.compute_txid()),
+            "promoted 0-fee parent must admit via 1p1c with waiting child (on_async={on_async})"
+        );
+        assert!(
+            hub.contains(&c_b.compute_txid()),
+            "waiting child must admit with promoted 0-fee parent (on_async={on_async})"
+        );
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
+/// Self re-review Bug 2: if a parent's prevout vanishes between
+/// `package_clears_floor` and `admit_staged(parent)` inside `admit_pair`,
+/// `PairOutcome::ParentFailed(MissingPrevout)` must neither promote `parent`
+/// into hard `recent_rejects` nor cache `package_hash(parent, child)` in
+/// `recent_rejects_reconsiderable`, so a retry succeeds once the prevout is
+/// available again.
+#[test]
+fn parent_missing_prevout_inside_admit_pair_does_not_hard_reject_or_cache_pair() {
+    use rbitcoin_mempool::{Coin, UtxoProvider};
+    use std::sync::atomic::AtomicUsize;
+
+    struct VanishAfterN<U> {
+        inner: U,
+        target: OutPoint,
+        remaining: AtomicUsize,
+    }
+
+    impl<U: UtxoProvider> UtxoProvider for VanishAfterN<U> {
+        fn get_coin(&self, op: &OutPoint) -> Option<Coin> {
+            if *op == self.target {
+                let left = self.remaining.load(Ordering::Relaxed);
+                if left == 0 {
+                    return None;
+                }
+                self.remaining.store(left - 1, Ordering::Relaxed);
+            }
+            self.inner.get_coin(op)
+        }
+    }
+
+    let (_store, q, cbs) = pad_cbs(2);
+    let _mp_dir = tmp();
+    let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+
+    let (parent, child) = cpfp_pair(cbs[0], 0, 50_000, false);
+    let pid = parent.compute_txid();
+    let cid = child.compute_txid();
+    let coin_op = parent.input[0].previous_output;
+
+    // 1. Parent fails alone on fee -> enters reconsiderable rejects.
+    let err = hub
+        .admit_from(&parent, TxOrigin::Relay(Some(7)))
+        .expect_err("0-fee parent");
+    assert!(matches!(err, AcceptError::Policy("min relay fee")));
+    // 2. Child orphans waiting on parent.
+    assert!(matches!(
+        hub.admit_from(&child, TxOrigin::Relay(Some(7))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+
+    // 3. On resend, `parent_clears_floor` (1st read) and `package_clears_floor`
+    // (2nd read) see `coin_op`, then `admit_staged(parent)` (3rd read) sees
+    // `None` -> `PairOutcome::ParentFailed(MissingPrevout)`.
+    let utxo = VanishAfterN {
+        inner: hub.utxo_provider(),
+        target: coin_op,
+        remaining: AtomicUsize::new(2),
+    };
+    let err = hub
+        .accept_with_utxo(
+            &parent,
+            &utxo,
+            TxOrigin::Relay(Some(7)),
+            AcceptPath::Relay,
+            0,
+        )
+        .expect_err("vanished prevout fails parent inside admit_pair");
+    assert!(matches!(err, AcceptError::MissingPrevout(_)), "{err:?}");
+    assert!(
+        !hub.try_recent_reject(&parent.compute_wtxid()),
+        "transient MissingPrevout inside admit_pair must not hard-reject parent"
+    );
+    assert!(
+        !hub.try_reconsiderable_reject(&package_hash(&parent, &child)),
+        "transient MissingPrevout inside admit_pair must not cache package_hash"
+    );
+    assert_eq!(hub.orphan_count(), 1, "child must remain parked");
+
+    // 4. Retry with real UTXO provider succeeds and admits both.
+    hub.admit_from(&parent, TxOrigin::Relay(Some(7)))
+        .expect("retry admits 1p1c pair");
+    assert!(hub.contains(&pid));
+    assert!(hub.contains(&cid));
+    assert_eq!(hub.orphan_count(), 0);
+}
+
+/// Kimi Bug #2: a parked child whose outputs exceed its inputs (negative fee)
+/// must fail 1p1c with `AcceptError::Policy("negative fee")` and enter hard
+/// `recent_rejects`, never be misclassified as `BelowFloor` / reconsiderable.
+#[test]
+fn negative_fee_child_in_1p1c_is_hard_rejected_not_reconsiderable() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![pay_true(COINBASE_SAT)],
+        );
+        let pid = parent.compute_txid();
+        // Child spends `parent:0` (COINBASE_SAT) and creates COINBASE_SAT + 10_000 -> negative fee.
+        let neg_child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT + 10_000)],
+        );
+        let cw = neg_child.compute_wtxid();
+
+        assert!(matches!(
+            from_peer(&hub, &neg_child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("negative-fee child fails 1p1c");
+        assert!(
+            matches!(err, AcceptError::Policy("min relay fee")),
+            "expected parent fee error Policy(\"min relay fee\"), got {err:?} (on_async={on_async})"
+        );
+        assert!(
+            hub.try_recent_reject(&cw),
+            "negative-fee child must enter hard recent_rejects (on_async={on_async})"
+        );
+        assert!(
+            !hub.try_reconsiderable_reject(&cw),
+            "negative-fee child must not enter recent_rejects_reconsiderable (on_async={on_async})"
+        );
+        assert_eq!(hub.orphan_count(), 0);
+    }
+}
+
+/// Kimi Nit #1: when a child's second parent disappears before 1p1c floor
+/// precheck, `admit_waiting_pair` returns `MissingPrevout` carrying the child's
+/// actual missing outpoint rather than fabricating `parent.input[0]`.
+#[test]
+fn missing_child_prevout_reports_actual_missing_outpoint() {
+    let (_store, q, cbs) = pad_cbs(6);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+        let base = round * 2;
+
+        let other = v2_spend(
+            &[OutPoint::new(cbs[base + 1], 0)],
+            vec![pay_true(COINBASE_SAT - 10_000)],
+        );
+        let other_op = OutPoint::new(other.compute_txid(), 0);
+        from_peer(&hub, &other, 7, on_async).expect("other enters");
+
+        let parent = v2_spend(&[OutPoint::new(cbs[base], 0)], vec![pay_true(COINBASE_SAT)]);
+        let child = v2_spend(
+            &[OutPoint::new(parent.compute_txid(), 0), other_op],
+            vec![pay_true(2 * COINBASE_SAT - 100_000)],
+        );
+        assert!(matches!(
+            from_peer(&hub, &parent, 7, on_async),
+            Err(AcceptError::Policy("min relay fee"))
+        ));
+        assert!(matches!(
+            from_peer(&hub, &child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+
+        // Replace `other` so `other_op` vanishes while `parent.input[0]` stays live.
+        let other_rbf = v2_spend(
+            &[OutPoint::new(cbs[base + 1], 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        from_peer(&hub, &other_rbf, 8, on_async).expect("other replaced");
+
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("child prevout missing");
+        assert_eq!(
+            err,
+            AcceptError::MissingPrevout(other_op),
+            "must report actual missing child outpoint, not parent.input[0] (on_async={on_async})"
+        );
+        assert_eq!(hub.orphan_count(), 1);
+    }
+}
+
+/// Kimi Bugs #3 & #4: `AcceptError::Durable` must never hard-reject a tx, and
+/// a concurrent `Duplicate` child commit during `admit_pair` must not record
+/// the live child or package hash in `recent_rejects_reconsiderable`.
+#[test]
+fn duplicate_child_and_durable_errors_are_not_recorded_as_rejects() {
+    use std::time::{Duration, Instant};
+
+    let (_store, q, cbs) = pad_cbs(2);
+    let _mp_dir = tmp();
+    let hub = Arc::new(MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+
+    let (parent, child) = cpfp_pair(cbs[0], 0, 50_000, false);
+    let pid = parent.compute_txid();
+    let cid = child.compute_txid();
+    let cw = child.compute_wtxid();
+
+    // Bug #4: Durable IO error is never a hard or reconsiderable reject.
+    let durable = AcceptError::Durable("transient io".to_string());
+    assert!(!rbitcoin_net::tx_relay::is_hard_recent_reject(&durable));
+    hub.note_if_accept_failure(&child, &durable, TxOrigin::Relay(Some(7)));
+    assert!(!hub.try_recent_reject(&cw));
+    assert!(!hub.try_reconsiderable_reject(&cw));
+
+    // Bug #3: Concurrent admit commits `child` while `parent` is tentatively
+    // committed inside `admit_pair_work_held`; `Duplicate(cid)` must not mark
+    // the live child or package hash in `recent_rejects_reconsiderable`.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let _ = hub
+            .accept_tx_from_async(child.clone(), TxOrigin::Relay(Some(7)))
+            .await
+            .expect_err("child orphans");
+        hub.pause_after_tentative_commit
+            .store(true, Ordering::Release);
+        let hub_op = Arc::clone(&hub);
+        let parent_op = parent.clone();
+        let op = tokio::spawn(async move {
+            hub_op
+                .accept_tx_from_async(parent_op, TxOrigin::Relay(Some(7)))
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hub.contains(&pid) || !hub.tentative_commit_parked.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "1p1c did not park on parent");
+            tokio::task::yield_now().await;
+        }
+        // Peer 8 admits `child` directly while `parent` is live in the pool.
+        hub.accept_tx_from_async(child.clone(), TxOrigin::Relay(Some(8)))
+            .await
+            .expect("peer 8 admits child directly");
+        assert!(hub.contains(&cid));
+        hub.pause_after_tentative_commit
+            .store(false, Ordering::Release);
+        let res = op.await.expect("join 1p1c");
+        assert!(
+            matches!(res, Err(AcceptError::Policy("min relay fee"))),
+            "expected parent fee error on concurrent Duplicate(child), got {res:?}"
+        );
+    });
+    assert!(hub.contains(&pid), "parent kept live by peer 8's child");
+    assert!(hub.contains(&cid), "child stays live");
+    assert!(
+        !hub.try_reconsiderable_reject(&cw),
+        "live Duplicate child must not enter recent_rejects_reconsiderable"
+    );
+    assert!(
+        !hub.try_reconsiderable_reject(&package_hash(&parent, &child)),
+        "Duplicate child race must not cache package_hash as failed"
+    );
+}
+
+/// Kimi Bug #5: an exact `Duplicate` resend of a previously reconsiderable
+/// parent must NOT erase parked alternative-witness orphans of that parent;
+/// only `"txn-same-nonwitness-data-in-mempool"` (different witness) erases them.
+#[test]
+fn exact_duplicate_resent_reconsiderable_parent_keeps_other_witness_orphan() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![pay_true(COINBASE_SAT)],
+        );
+        let mut parent_alt = parent.clone();
+        parent_alt.input[0].witness = Witness::from_slice(&[vec![0x02]]);
+        assert_eq!(parent.compute_txid(), parent_alt.compute_txid());
+        assert_ne!(parent.compute_wtxid(), parent_alt.compute_wtxid());
+
+        let pid = parent.compute_txid();
+        let child_live = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        let mut child_alt = child_live.clone();
+        child_alt.input[0].witness = Witness::from_slice(&[vec![0x02]]);
+        assert_eq!(child_live.compute_txid(), child_alt.compute_txid());
+        assert_ne!(child_live.compute_wtxid(), child_alt.compute_wtxid());
+
+        // 1. Both parent witnesses fail on fee -> enter reconsiderable rejects.
+        assert!(matches!(
+            from_peer(&hub, &parent, 7, on_async),
+            Err(AcceptError::Policy("min relay fee"))
+        ));
+        assert!(matches!(
+            from_peer(&hub, &parent_alt, 7, on_async),
+            Err(AcceptError::Policy("min relay fee"))
+        ));
+        // 2. Peer 7 parks child_alt (alternate witness) as an orphan of parent.
+        assert!(matches!(
+            from_peer(&hub, &child_alt, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert_eq!(hub.orphan_count(), 1);
+
+        // 3. Local package admits `(parent, child_live)`, leaving `child_alt` parked.
+        let pkg = hub.submit_package_rpc(&[parent.clone(), child_live.clone()]);
+        assert!(
+            pkg.rows.iter().all(|r| r.result.is_ok()),
+            "package must admit parent + child_live: {pkg:?}"
+        );
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&child_live.compute_txid()));
+        assert_eq!(hub.orphan_count(), 1);
+
+        // 4. Exact duplicate resend of `parent` from Peer 7 returns `Duplicate`
+        // and does NOT erase `child_alt`.
+        let err = from_peer(&hub, &parent, 7, on_async).expect_err("duplicate parent");
+        assert!(
+            matches!(err, AcceptError::Duplicate(id) if id == pid),
+            "{err:?}"
+        );
+        assert_eq!(
+            hub.orphan_count(),
+            1,
+            "exact Duplicate resend must not erase parked alternative-witness orphans (on_async={on_async})"
+        );
+
+        // 5. Different-witness resend (`parent_alt`) returns
+        // `txn-same-nonwitness-data-in-mempool` and DOES erase `child_alt`.
+        let err = from_peer(&hub, &parent_alt, 7, on_async).expect_err("different witness");
+        assert!(
+            matches!(
+                err,
+                AcceptError::Policy("txn-same-nonwitness-data-in-mempool")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            hub.orphan_count(),
+            0,
+            "different-witness resend must erase pooled orphans (on_async={on_async})"
+        );
+        assert!(
+            hub.try_recent_reject(&parent_alt.compute_wtxid()),
+            "different-witness resend must record alt wtxid in hard recent_rejects (on_async={on_async})"
+        );
+    }
+}
+
+/// Kimi Bug #6: a deferred ordinary txid `inv` announcement must be dropped by
+/// `take_due_parent_getdata` once the tx enters `recent_rejects_reconsiderable`,
+/// while an orphan-parent txid fetch for the same hash from another peer stays
+/// scheduled so 1p1c rescue still works.
+#[test]
+fn deferred_ordinary_txid_inv_dropped_on_reconsiderable_reject_while_orphan_parent_kept() {
+    use rbitcoin_net::peer::schedule_orphan_parent_getdata;
+    use rbitcoin_net::tx_relay::{InvSource, ParentNote};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        mp,
+        peer: peer_b,
+        _peers,
+        cbs,
+        ..
+    } = relay_node_with_peer();
+    let peer_a_id = peer_b.id + 100;
+    let peer_c_id = peer_b.id + 200;
+    let parent = spend_true(cbs[0], 0, ScriptBuf::from_bytes(vec![0x51]));
+    let pid = parent.compute_txid();
+    let pwtxid = parent.compute_wtxid();
+    assert_eq!(pid.to_byte_array(), pwtxid.to_byte_array());
+    let child = v2_spend(
+        &[OutPoint::new(pid, 0)],
+        vec![pay_true(COINBASE_SAT - 50_000)],
+    );
+
+    let now = peer_b.clock_now();
+    // 1. Peer A (non-preferred) announces `parent` by ordinary txid inv -> deferred.
+    assert_eq!(
+        mp.note_inv_tx_requested(
+            InvSource::new(peer_a_id, false),
+            pid.to_byte_array(),
+            now,
+            false
+        ),
+        ParentNote::Deferred
+    );
+    // 2. Peer B sends `child` -> orphans and schedules an orphan-parent txid fetch.
+    assert!(matches!(
+        mp.admit_from(&child, TxOrigin::Relay(Some(peer_b.id))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    schedule_orphan_parent_getdata(&mp, &child, Some(&peer_b), &[]);
+
+    // 3. Peer C delivers `parent` -> rejected `"min relay fee"` (reconsiderable).
+    assert!(matches!(
+        mp.admit_from(&parent, TxOrigin::Relay(Some(peer_c_id))),
+        Err(AcceptError::Policy("min relay fee"))
+    ));
+    mp.resolve_tx_request(&pid, &pwtxid, false);
+    assert!(mp.try_reconsiderable_reject(&pwtxid));
+
+    // 4. When both become due: Peer A's ordinary deferred txid inv is dropped
+    // (no redundant getdata), while Peer B's orphan-parent fetch still fires.
+    let due_a = mp.take_due_parent_getdata(peer_a_id, now + 60);
+    assert!(
+        due_a.is_empty(),
+        "deferred ordinary txid inv must be suppressed after reconsiderable reject: len={}",
+        due_a.len()
+    );
+    let due_b = mp.take_due_parent_getdata(peer_b.id, now + 60);
+    assert!(
+        due_b
+            .iter()
+            .any(|d| !d.wtxid && d.hash == pid.to_byte_array()),
+        "orphan-parent fetch from Peer B must stay scheduled after Peer A's ordinary inv is dropped"
+    );
+}
+
+/// When Peer A has already parked `child` as an orphan and Peer B announces
+/// `child` via `WTx` inv, Peer B is recorded as a co-announcer and scheduled
+/// for orphan-parent getdata, so `child` survives Peer A's disconnect and
+/// enables same-peer 1p1c when Peer B delivers the low-fee `parent`.
+#[test]
+fn second_peer_wtxid_inv_for_parked_orphan_records_announcer_and_enables_1p1c() {
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use rbitcoin_net::peer::{on_inv, on_tx, PeerFollowState};
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer: peer_b,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let peer_a_id = peer_b.id + 100;
+    let parent = spend_true(cbs[0], 0, ScriptBuf::from_bytes(vec![0x51]));
+    let pid = parent.compute_txid();
+    let child = v2_spend(
+        &[OutPoint::new(pid, 0)],
+        vec![pay_true(COINBASE_SAT - 50_000)],
+    );
+    let cid = child.compute_txid();
+    let cw = child.compute_wtxid();
+
+    // 1. Peer A parks `child` as an orphan missing `parent`.
+    assert!(matches!(
+        mp.admit_from(&child, TxOrigin::Relay(Some(peer_a_id))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert!(mp.lock_read().orphanage.has_announcer_for(&cw, peer_a_id));
+
+    // 2. Peer B announces `child` via `WTx` inv (Core's co-announcer path).
+    let (out_tx, _out_rx) = peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    block_on(on_inv(
+        &hub,
+        &out_tx,
+        &mut follow,
+        Some(&peer_b),
+        &[Inventory::WTx(cw)],
+    ))
+    .expect("Peer B WTx inv");
+
+    assert!(
+        mp.lock_read().orphanage.has_announcer_for(&cw, peer_b.id),
+        "Peer B must be recorded as an announcer of the already-parked orphan via WTx inv"
+    );
+    let due_b = mp.take_due_parent_getdata(peer_b.id, peer_b.clock_now() + 60);
+    assert!(
+        due_b
+            .iter()
+            .any(|d| !d.wtxid && d.hash == pid.to_byte_array()),
+        "Peer B must have orphan-parent getdata scheduled for parent"
+    );
+
+    // 3. Peer A disconnects: `child` must remain parked under Peer B.
+    mp.erase_orphans_for_peer(peer_a_id);
+    assert!(
+        mp.lock_read().orphanage.has_announcer_for(&cw, peer_b.id),
+        "child must survive Peer A's disconnect while Peer B announces it"
+    );
+
+    // 4. Peer B delivers the 0-fee `parent` -> 1p1c admits both!
+    block_on(on_tx(&hub, &out_tx, &mut follow, Some(&peer_b), &parent))
+        .expect("Peer B parent triggers 1p1c");
+    assert!(mp.contains(&pid), "parent must enter via Peer B 1p1c");
+    assert!(mp.contains(&cid), "child must enter via Peer B 1p1c");
+}
+
+/// Claude Suggestion 1: an attacker co-announcing an already-parked honest
+/// child and sending a stuffed-witness version of the low-fee parent (causing
+/// package `BelowFloor`) must drop only the attacker's announcement and cache
+/// only the bad package hash — leaving the honest peer's child parked so the
+/// honest `(parent, child)` pair still admits.
+#[test]
+fn stuffed_witness_parent_from_attacker_does_not_censor_honest_child() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![pay_true(COINBASE_SAT)],
+        );
+        let pid = parent.compute_txid();
+        // Child pays 2,000 sat: easily covers honest `(parent, child)` (~160 vB),
+        // but fails `BelowFloor` once an attacker pads `parent` with a 300 KB junk witness.
+        let child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 2_000)],
+        );
+        let cid = child.compute_txid();
+        let cw = child.compute_wtxid();
+
+        let mut parent_stuffed = parent.clone();
+        parent_stuffed.input[0].witness = Witness::from_slice(&[vec![0xaa; 300_000]]);
+        assert_eq!(parent_stuffed.compute_txid(), pid);
+        assert_ne!(parent_stuffed.compute_wtxid(), parent.compute_wtxid());
+
+        // 1. Honest Peer 7 parks `child`, then Attacker Peer 8 co-announces `child`.
+        assert!(matches!(
+            from_peer(&hub, &child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert!(hub.add_orphan_announcer(&cw, 8));
+
+        // 2. Attacker Peer 8 sends stuffed-witness `parent_stuffed` -> BelowFloor.
+        let err = from_peer(&hub, &parent_stuffed, 8, on_async)
+            .expect_err("stuffed-witness pair fails BelowFloor");
+        assert!(
+            matches!(
+                err,
+                AcceptError::Policy("min relay fee" | "mempool min fee")
+            ),
+            "{err:?}"
+        );
+        assert!(
+            hub.try_reconsiderable_reject(&package_hash(&parent_stuffed, &child)),
+            "bad stuffed package hash is cached"
+        );
+        assert!(
+            !hub.try_reconsiderable_reject(&cw),
+            "honest co-announced child wtxid must NOT be poisoned as reconsiderable (on_async={on_async})"
+        );
+        assert!(
+            !hub.lock_read().orphanage.has_announcer_for(&cw, 8),
+            "attacker announcement is dropped"
+        );
+        assert!(
+            hub.lock_read().orphanage.has_announcer_for(&cw, 7),
+            "honest Peer 7 keeps child parked (on_async={on_async})"
+        );
+
+        // 3. Honest Peer 7 delivers real `parent` -> 1p1c admits both!
+        from_peer(&hub, &parent, 7, on_async).expect("honest (parent, child) enters");
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&cid));
+    }
+}
+
+/// DeepSeek Bug 2: a transient parent commit failure (e.g. `RbfInsufficient`)
+/// inside 1p1c must leave the child parked AND must NOT cache the package hash
+/// in `recent_rejects_reconsiderable`, so once the conflict clears in the same
+/// block the pair can retry and succeed.
+#[test]
+fn transient_parent_failure_in_1p1c_does_not_cache_package_hash() {
+    let (_store, q, cbs) = pad_cbs(4);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        // High-fee conflict spends `cbs[round]:0`.
+        let conflict = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![pay_true(COINBASE_SAT - 500_000)],
+        );
+        from_peer(&hub, &conflict, 9, on_async).expect("conflict enters");
+
+        // 0-fee parent also spends `cbs[round]:0`; child pays 50_000 sat (clears
+        // package floor, but parent alone fails `RbfInsufficient` against conflict).
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[round], 0)],
+            vec![pay_true(COINBASE_SAT)],
+        );
+        let pid = parent.compute_txid();
+        let child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        assert!(matches!(
+            from_peer(&hub, &child, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        let err = from_peer(&hub, &parent, 7, on_async)
+            .expect_err("parent fails RbfInsufficient against conflict");
+        assert!(
+            matches!(err, AcceptError::RbfInsufficient),
+            "expected RbfInsufficient, got {err:?} (on_async={on_async})"
+        );
+        assert_eq!(hub.orphan_count(), 1, "child stays parked");
+        assert!(
+            !hub.try_reconsiderable_reject(&package_hash(&parent, &child)),
+            "transient ParentFailed must not cache package hash (on_async={on_async})"
+        );
+    }
+}
+
+/// GLM 5.3 Bug 1 & Suggestion 2:
+/// 1. `note_if_pair_child_failure` keeps `extra_compact` and hard-reject side
+///    effects while NOT unconditionally inserting a fee-error child's wtxid
+///    into `recent_rejects_reconsiderable` (leaving it to `record_failed_pair_fee`'s
+///    last-announcer gate).
+/// 2. Pinning the child's `min_relay` floor to the T0 `package_clears_floor`
+///    snapshot keeps an in-flight 1p1c pair from spuriously failing child
+///    prepare if the rolling floor rises mid-pair.
+#[test]
+fn pair_child_fee_error_inside_admit_pair_respects_last_announcer_gate() {
+    use std::time::{Duration, Instant};
+
+    let (_store, q, cbs) = pad_cbs(4);
+    let _mp_dir = tmp();
+    let hub = Arc::new(MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap());
+    hub.set_relay_enabled(true);
+
+    // 1. Bug 1: `note_if_pair_child_failure` must NOT mark a fee-error child
+    // reconsiderable, while still keeping `extra_compact` and hard rejects.
+    let (parent, child) = cpfp_pair(cbs[0], 0, 10_000, false);
+    let pid = parent.compute_txid();
+    let cid = child.compute_txid();
+    let cw = child.compute_wtxid();
+
+    hub.note_if_pair_child_failure(
+        &child,
+        &AcceptError::Policy("mempool min fee"),
+        TxOrigin::Relay(Some(8)),
+    );
+    assert!(
+        !hub.try_reconsiderable_reject(&cw),
+        "pair-child fee error must not unconditionally mark child wtxid reconsiderable"
+    );
+    assert!(
+        hub.lock_read().extra_by_txid(cid).is_some(),
+        "extra_compact side effect is still preserved"
+    );
+
+    // 2. Suggestion 2: raising the rolling floor after parent tentative commit
+    // must not fail child prepare against the T1 floor (T0 floor is pinned).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        assert!(matches!(
+            hub.accept_tx_from_async(child.clone(), TxOrigin::Relay(Some(7)))
+                .await,
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert!(hub.add_orphan_announcer(&cw, 8));
+        hub.pause_after_tentative_commit
+            .store(true, Ordering::Release);
+        let hub_op = Arc::clone(&hub);
+        let parent_op = parent.clone();
+        let op = tokio::spawn(async move {
+            hub_op
+                .accept_tx_from_async(parent_op, TxOrigin::Relay(Some(8)))
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !hub.contains(&pid) || !hub.tentative_commit_parked.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "1p1c did not park on parent");
+            tokio::task::yield_now().await;
+        }
+        // Bump rolling floor far above child's feerate mid-pair.
+        hub.lock_write().note_evicted_feerate(500_000);
+        hub.pause_after_tentative_commit
+            .store(false, Ordering::Release);
+        op.await
+            .expect("join 1p1c")
+            .expect("pinned T0 floor admits pair despite mid-pair floor bump");
+    });
+    assert!(hub.contains(&pid));
+    assert!(hub.contains(&cid));
+    assert!(!hub.try_reconsiderable_reject(&cw));
+}
+
+/// GLM 5.3 Suggestion 3: `on_inv` for a `WTx` matching an already-parked orphan
+/// must offload to the blocking pool when `parent_req` is contended instead of
+/// blocking the Tokio worker thread.
+#[test]
+fn wtxid_inv_new_orphan_announcer_offloads_when_parent_req_contended() {
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use rbitcoin_net::peer::{on_inv, PeerFollowState};
+    use std::time::Duration;
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer: peer_b,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let hub = hub.into_arc();
+    let peer_a_id = peer_b.id + 100;
+    let parent = spend_true(cbs[0], 0, ScriptBuf::from_bytes(vec![0x51]));
+    let pid = parent.compute_txid();
+    let child = v2_spend(
+        &[OutPoint::new(pid, 0)],
+        vec![pay_true(COINBASE_SAT - 50_000)],
+    );
+    let cw = child.compute_wtxid();
+
+    assert!(matches!(
+        mp.admit_from(&child, TxOrigin::Relay(Some(peer_a_id))),
+        Err(AcceptError::Orphaned { .. })
+    ));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mp_hold = Arc::clone(&mp);
+    let holder = std::thread::spawn(move || {
+        let _guard = mp_hold.parent_req.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(3));
+    });
+    locked_rx.recv().unwrap();
+
+    rt.block_on(async {
+        let hub_inv = Arc::clone(&hub);
+        let peer_inv = Arc::clone(&peer_b);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let inv_task = tokio::spawn(async move {
+            let (out_tx, _out_rx) = peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            let _ = entered_tx.send(());
+            on_inv(
+                &hub_inv,
+                &out_tx,
+                &mut follow,
+                Some(&peer_inv),
+                &[Inventory::WTx(cw)],
+            )
+            .await
+            .unwrap();
+        });
+        entered_rx.await.unwrap();
+        // Measure wall time directly: on a 1-worker runtime, a blocked worker
+        // also stalls Tokio's timer driver, so `Instant::now()` catches any
+        // stall immediately.
+        let t0 = std::time::Instant::now();
+        let canary = tokio::spawn(async { 42u32 });
+        let val = canary.await.unwrap();
+        let elapsed = t0.elapsed();
+        let _ = release_tx.send(());
+        assert_eq!(val, 42);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "single Tokio worker blocked on parent_req.lock() for {elapsed:?}"
+        );
+        inv_task.await.unwrap();
+    });
+    holder.join().unwrap();
+
+    assert!(
+        mp.lock_read().orphanage.has_announcer_for(&cw, peer_b.id),
+        "offloaded WTx inv must still record Peer B as orphan announcer"
+    );
+}
+
+/// Claude Bug 1: when a 1p1c pair clears the floor snapshot, commits, and is
+/// then evicted by `trim_over_budget()`, the parked child must NOT have been
+/// erased for all peers at commit time; only the sending peer's announcement
+/// is dropped, honest co-announcers keep the child parked, its wtxid is NOT
+/// marked reconsiderable, and an honest peer's smaller parent still pairs it.
+#[test]
+fn trim_rollback_preserves_co_announcer_and_does_not_blacklist_child() {
+    let (_store, q, cbs) = pad_cbs(6);
+    // Standard P2WSH witness script: 25 x OP_2DROP (0x6d) + OP_TRUE (0x51),
+    // taking 50 stack items (each <= 80 bytes for standardness) so honest and
+    // stuffed witnesses share the exact same txid and both pass CLEANSTACK.
+    let mut script_bytes = vec![0x6du8; 25];
+    script_bytes.push(0x51);
+    let p2wsh_true_script = ScriptBuf::from_bytes(script_bytes);
+    let p2wsh_true_spk = ScriptBuf::new_p2wsh(&p2wsh_true_script.wscript_hash());
+
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let base = round * 3;
+        // High-feerate filler that stays at the top of the mempool during trim.
+        let filler = spend_true(cbs[base], 500_000, ScriptBuf::from_bytes(vec![0x51]));
+        // Fund a P2WSH output so `honest_parent` and `stuffed_parent`
+        // share the EXACT same txid while having different witness sizes.
+        let funder = spend_true(cbs[base + 1], 200_000, p2wsh_true_spk.clone());
+        let funder_id = funder.compute_txid();
+
+        let mut honest_parent = v2_spend(
+            &[OutPoint::new(funder_id, 0)],
+            vec![pay_true(funder.output[0].value.to_sat())],
+        );
+        let mut honest_items: Vec<&[u8]> = vec![&[]; 50];
+        honest_items.push(p2wsh_true_script.as_bytes());
+        honest_parent.input[0].witness = Witness::from_slice(&honest_items);
+        let pid = honest_parent.compute_txid();
+
+        let pad_item = [0x01u8; 80];
+        let mut stuffed_parent = honest_parent.clone();
+        let mut stuffed_items: Vec<&[u8]> = vec![&pad_item; 50];
+        stuffed_items.push(p2wsh_true_script.as_bytes());
+        stuffed_parent.input[0].witness = Witness::from_slice(&stuffed_items);
+        assert_eq!(stuffed_parent.compute_txid(), pid);
+
+        let child = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(honest_parent.output[0].value.to_sat() - 20_000)],
+        );
+        let cw = child.compute_wtxid();
+
+        // Budget fits filler + funder + honest_parent + child, but NOT
+        // filler + funder + stuffed_parent + child. Both pairs clear the static
+        // 1,000 sat/kvB floor (20,000 sat on ~2.2 kvB stuffed pair ~= 9,000 sat/kvB),
+        // so the stuffed pair commits and `trim_over_budget()` evicts it.
+        let budget = filler.weight().to_wu()
+            + funder.weight().to_wu()
+            + honest_parent.weight().to_wu()
+            + child.weight().to_wu()
+            + 200;
+        assert!(
+            filler.weight().to_wu()
+                + funder.weight().to_wu()
+                + stuffed_parent.weight().to_wu()
+                + child.weight().to_wu()
+                > budget
+        );
+
+        let dir = tmp();
+        let hub = MempoolHub::open_with_weight(&dir, Arc::clone(&q), budget).unwrap();
+        hub.set_relay_enabled(true);
+        hub.admit(&filler).expect("filler");
+        hub.admit(&funder).expect("funder");
+
+        // Honest peer 8 parks `child`; attacker peer 7 also announces `child`.
+        assert!(matches!(
+            from_peer(&hub, &child, 8, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert!(hub.add_orphan_announcer(&cw, 7));
+
+        // Attacker peer 7 sends `stuffed_parent`: commits, gets trimmed, rolls back.
+        let err = from_peer(&hub, &stuffed_parent, 7, on_async)
+            .expect_err("stuffed pair must be trimmed and rolled back");
+        assert_eq!(
+            rbitcoin_net::peer::tx_reject_ban_score(&err),
+            0,
+            "trim rollback must carry 0 ban score (on_async={on_async})"
+        );
+        assert!(!hub.contains(&pid));
+        assert!(!hub.contains(&child.compute_txid()));
+        assert!(
+            !hub.try_reconsiderable_reject(&cw),
+            "trim rollback must NOT mark child wtxid reconsiderable while peer 8 still announces it (on_async={on_async})"
+        );
+        assert!(
+            hub.lock_read().orphanage.has_announcer_for(&cw, 8),
+            "honest peer 8 must still be an announcer of child after peer 7's trim rollback (on_async={on_async})"
+        );
+        assert!(
+            !hub.lock_read().orphanage.has_announcer_for(&cw, 7),
+            "attacker peer 7's announcement must be dropped after trim rollback (on_async={on_async})"
+        );
+
+        // Honest peer 8 sends `honest_parent`: fits budget and admits both!
+        from_peer(&hub, &honest_parent, 8, on_async)
+            .expect("honest peer 8 must still pair child after attacker's trim rollback");
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&child.compute_txid()));
+    }
+}
+
+/// Claude Bug 2, Claude Suggestion 1, and Grok Bug 1:
+/// 1. A waiting pair child's `AcceptError::Script` returns the parent's own fee
+///    error (0 ban score for the parent's sender), never the child's Script error.
+/// 2. When a peer has a newer bad-witness child and an older valid child of the
+///    same parent, 1p1c drops the bad child and retries the older valid child.
+/// 3. When a peer has a newer child spending an out-of-range vout (`parent:99`),
+///    it is cached/evicted via `record_failed_pair_child` instead of starving the
+///    peer's older valid child forever.
+#[test]
+fn pair_child_error_zero_ban_score_and_oob_or_bad_child_does_not_starve_older_valid_child() {
+    let (_store, q, cbs) = pad_cbs(8);
+    for (round, on_async) in [false, true].into_iter().enumerate() {
+        let base = round * 3;
+        let _mp_dir = tmp();
+        let hub = MempoolHub::open(&_mp_dir, Arc::clone(&q)).unwrap();
+        hub.set_relay_enabled(true);
+
+        // 1. Bad-witness newer child fails script -> evicted & older valid child pairs!
+        // Parent has 2 outputs: vout 0 is OP_TRUE (valid), vout 1 is OP_FALSE (script fail).
+        let parent = v2_spend(
+            &[OutPoint::new(cbs[base], 0)],
+            vec![
+                pay_true(COINBASE_SAT - 100_000),
+                TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey: ScriptBuf::from_bytes(vec![0x00]),
+                },
+            ],
+        );
+        let pid = parent.compute_txid();
+        let child_good = v2_spend(
+            &[OutPoint::new(pid, 0)],
+            vec![pay_true(COINBASE_SAT - 150_000)],
+        );
+        let child_bad = v2_spend(&[OutPoint::new(pid, 1)], vec![pay_true(50_000)]);
+        assert!(matches!(
+            from_peer(&hub, &child_good, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert!(matches!(
+            from_peer(&hub, &child_bad, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+
+        from_peer(&hub, &parent, 7, on_async)
+            .expect("bad newer child must be evicted and older valid child paired");
+        assert!(hub.contains(&pid));
+        assert!(hub.contains(&child_good.compute_txid()));
+        assert!(!hub
+            .lock_read()
+            .orphanage
+            .contains_wtxid(&child_bad.compute_wtxid()));
+
+        // 2. Out-of-range parent vout (`parent2:99`) newer child must NOT starve
+        // older valid child (`parent2:0`) — and when alone, must be evicted & cached.
+        let parent2 = v2_spend(
+            &[OutPoint::new(cbs[base + 1], 0)],
+            vec![pay_true(COINBASE_SAT)],
+        );
+        let pid2 = parent2.compute_txid();
+        let child2_good = v2_spend(
+            &[OutPoint::new(pid2, 0)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        let child2_oob = v2_spend(
+            &[OutPoint::new(pid2, 99)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        assert!(matches!(
+            from_peer(&hub, &child2_good, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        assert!(matches!(
+            from_peer(&hub, &child2_oob, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        from_peer(&hub, &parent2, 7, on_async)
+            .expect("out-of-range vout newer child must be evicted and older valid child paired");
+        assert!(hub.contains(&pid2));
+        assert!(hub.contains(&child2_good.compute_txid()));
+        assert!(!hub
+            .lock_read()
+            .orphanage
+            .contains_wtxid(&child2_oob.compute_wtxid()));
+        assert!(hub.try_reconsiderable_reject(&package_hash(&parent2, &child2_oob)));
+
+        // 3. Alone, an out-of-range vout child is evicted, cached, and returns parent's fee error.
+        let parent3 = v2_spend(
+            &[OutPoint::new(cbs[base + 2], 0)],
+            vec![pay_true(COINBASE_SAT)],
+        );
+        let pid3 = parent3.compute_txid();
+        let child3_oob = v2_spend(
+            &[OutPoint::new(pid3, 99)],
+            vec![pay_true(COINBASE_SAT - 50_000)],
+        );
+        assert!(matches!(
+            from_peer(&hub, &child3_oob, 7, on_async),
+            Err(AcceptError::Orphaned { .. })
+        ));
+        let err = from_peer(&hub, &parent3, 7, on_async).expect_err("oob child cannot pair");
+        assert_eq!(
+            rbitcoin_net::peer::tx_reject_ban_score(&err),
+            0,
+            "oob child error must carry 0 ban score (on_async={on_async})"
+        );
+        assert!(matches!(err, AcceptError::Policy("min relay fee")));
+        assert!(!hub
+            .lock_read()
+            .orphanage
+            .contains_wtxid(&child3_oob.compute_wtxid()));
+        assert!(hub.try_reconsiderable_reject(&package_hash(&parent3, &child3_oob)));
+    }
+}
+
+/// DeepSeek Bug 2 & Suggestion 1: `on_inv` for an unknown `WTx` (`NeedFetch`)
+/// must offload instead of blocking the Tokio worker when `parent_req` is
+/// contended, and a live `Graph` tx with `isolated_broadcast` enabled must
+/// offload when `local_origin` is contended.
+#[test]
+fn wtxid_inv_need_fetch_and_graph_offload_when_contended() {
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::p2p::message_blockdata::Inventory;
+    use rbitcoin_net::peer::{on_inv, PeerFollowState};
+    use std::time::Duration;
+
+    let RelayNode {
+        _store,
+        _mp_dir,
+        hub,
+        mp,
+        peer,
+        _peers,
+        cbs,
+    } = relay_node_with_peer();
+    let hub = hub.into_arc();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1. Unknown WTx (`NeedFetch`) while `parent_req` is contended.
+    let unknown = Wtxid::from_byte_array([0xde; 32]);
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mp_hold = Arc::clone(&mp);
+    let holder = std::thread::spawn(move || {
+        let _guard = mp_hold.parent_req.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(3));
+    });
+    locked_rx.recv().unwrap();
+
+    rt.block_on(async {
+        let hub_inv = Arc::clone(&hub);
+        let peer_inv = Arc::clone(&peer);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let inv_task = tokio::spawn(async move {
+            let (out_tx, mut out_rx) = peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            let _ = entered_tx.send(());
+            on_inv(
+                &hub_inv,
+                &out_tx,
+                &mut follow,
+                Some(&peer_inv),
+                &[Inventory::WTx(unknown)],
+            )
+            .await
+            .unwrap();
+            out_rx.try_recv().ok()
+        });
+        entered_rx.await.unwrap();
+        let t0 = std::time::Instant::now();
+        let canary = tokio::spawn(async { 99u32 });
+        let val = canary.await.unwrap();
+        let elapsed = t0.elapsed();
+        let _ = release_tx.send(());
+        assert_eq!(val, 99);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "NeedFetch WTx inv blocked single Tokio worker on parent_req for {elapsed:?}"
+        );
+        let msg = inv_task.await.unwrap();
+        assert!(
+            msg.is_some(),
+            "offloaded NeedFetch WTx inv must still emit getdata"
+        );
+    });
+    holder.join().unwrap();
+
+    // 2. Live Graph WTx with `isolated_broadcast = true` while `local_origin` is contended.
+    mp.set_isolated_broadcast(true);
+    let live_tx = spend_true(cbs[0], 10_000, ScriptBuf::from_bytes(vec![0x51]));
+    mp.admit_from(&live_tx, TxOrigin::Local).expect("local tx");
+    let live_w = live_tx.compute_wtxid();
+
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mp_hold = Arc::clone(&mp);
+    let holder = std::thread::spawn(move || {
+        mp_hold.with_local_origin_locked(|| {
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        });
+    });
+    locked_rx.recv().unwrap();
+
+    rt.block_on(async {
+        let hub_inv = Arc::clone(&hub);
+        let peer_inv = Arc::clone(&peer);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let inv_task = tokio::spawn(async move {
+            let (out_tx, _out_rx) = peer_out_channel();
+            let mut follow = PeerFollowState::new();
+            let _ = entered_tx.send(());
+            on_inv(
+                &hub_inv,
+                &out_tx,
+                &mut follow,
+                Some(&peer_inv),
+                &[Inventory::WTx(live_w)],
+            )
+            .await
+            .unwrap();
+        });
+        entered_rx.await.unwrap();
+        let t0 = std::time::Instant::now();
+        let canary = tokio::spawn(async { 77u32 });
+        let val = canary.await.unwrap();
+        let elapsed = t0.elapsed();
+        let _ = release_tx.send(());
+        assert_eq!(val, 77);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Graph WTx inv blocked single Tokio worker on local_origin for {elapsed:?}"
+        );
+        inv_task.await.unwrap();
+    });
+    holder.join().unwrap();
 }

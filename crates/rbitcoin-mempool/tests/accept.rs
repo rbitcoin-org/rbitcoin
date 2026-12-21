@@ -3420,6 +3420,83 @@ fn orphan_repark_respects_disconnect_and_forget_gen() {
     assert_eq!(mp2.orphanage.announcers_of(&child.compute_wtxid()), vec![4]);
 }
 
+/// Self re-review Bug 3: `park_announced` attaches all surviving announcers
+/// atomically before enforcing the latency cap and preserves each peer's
+/// original announcement sequence.
+#[test]
+fn park_announced_preserves_all_surviving_announcers_and_seqs() {
+    let dir = tmp_dir();
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let p_a = OutPoint {
+        txid: Txid::from_byte_array([0xb0; 32]),
+        vout: 0,
+    };
+    let p_b = OutPoint {
+        txid: Txid::from_byte_array([0xb1; 32]),
+        vout: 0,
+    };
+    let shared = ver_tx(&[p_a, p_b], 2, vec![pay(1_000)]);
+    let shared_w = shared.compute_wtxid();
+    let missing = BTreeSet::from([p_a.txid, p_b.txid]);
+
+    mp.park_orphan_from(&shared, missing.clone(), Some(1));
+    mp.park_orphan_from(&shared, missing.clone(), Some(20));
+    assert_eq!(mp.orphanage.announcers_of(&shared_w), vec![1, 20]);
+
+    let taken = mp.take_orphan_children(p_a.txid);
+    assert_eq!(taken.len(), 1);
+    let gen = taken[0].taken_gen;
+
+    // Fill orphanage to the 3,000 latency-score cap while `shared` is taken
+    // (Peer 1 has 1,000 + 1 taken = 1,001, strictly highest DoS score).
+    let filler_parent = Txid::from_byte_array([0xb2; 32]);
+    let fill_missing = BTreeSet::from([filler_parent]);
+    for (peer, count) in [(1u64, 1_000u32), (2u64, 999u32), (3u64, 999u32)] {
+        for i in 0..count {
+            let mut tx = ver_tx(
+                &[OutPoint {
+                    txid: filler_parent,
+                    vout: i,
+                }],
+                2,
+                vec![pay(1_000 + peer)],
+            );
+            tx.lock_time = bitcoin::absolute::LockTime::from_height(50_000 + i).unwrap();
+            assert!(mp
+                .orphanage
+                .insert_from(tx, fill_missing.clone(), Some(peer)));
+        }
+    }
+    assert_eq!(mp.orphanage.total_latency_score(), 3_000);
+
+    let err = mp.park_announced(&shared, BTreeSet::from([p_b.txid]), gen);
+    assert!(matches!(err, AcceptError::Orphaned { .. }), "{err:?}");
+    assert_eq!(mp.orphanage.announcers_of(&shared_w), vec![1, 20]);
+    assert_eq!(mp.orphanage.total_latency_score(), 3_000);
+
+    // Triggering one global-cap eviction evicts Peer 1's oldest announcement
+    // (`shared`, because its original seq=1 was preserved) while quiet Peer 20
+    // keeps `shared` parked.
+    let trigger = ver_tx(
+        &[OutPoint {
+            txid: filler_parent,
+            vout: 99_999,
+        }],
+        2,
+        vec![pay(9_999)],
+    );
+    assert!(mp.orphanage.insert_from(trigger, fill_missing, Some(4)));
+    assert!(
+        !mp.orphanage.has_announcer_for(&shared_w, 1),
+        "noisy Peer 1's oldest preserved announcement must be evicted first"
+    );
+    assert!(
+        mp.orphanage.has_announcer_for(&shared_w, 20),
+        "quiet Peer 20 must keep the shared orphan parked"
+    );
+    assert_eq!(mp.orphanage.total_latency_score(), 3_000);
+}
+
 /// Package admit, rollback, and script-reject all leave parked members under
 /// their peer with no lingering in-flight record.
 #[test]
@@ -3553,17 +3630,24 @@ mod accept_mutant_pins {
         };
         assert_eq!(empty.utxo_view_stamp(), Some(0));
 
+        // Fee failures still feed `extra_compact` for BIP152 compact-block
+        // reconstruction (Core `vExtraTxnForCompact`), while `mempool full`
+        // records nothing.
         let dust = padded(1, 0);
         let paid = padded(1, 1_000);
-        let err = AcceptError::Policy("mempool min fee");
-        assert_eq!(
-            ActiveMempool::accept_failure_record(&dust, &err),
-            Some(AcceptFailureRecord::Extra)
-        );
-        assert_eq!(
-            ActiveMempool::accept_failure_record(&paid, &err),
-            Some(AcceptFailureRecord::Extra)
-        );
+        for err in [
+            AcceptError::Policy("min relay fee"),
+            AcceptError::Policy("mempool min fee"),
+        ] {
+            assert_eq!(
+                ActiveMempool::accept_failure_record(&dust, &err),
+                Some(AcceptFailureRecord::Extra)
+            );
+            assert_eq!(
+                ActiveMempool::accept_failure_record(&paid, &err),
+                Some(AcceptFailureRecord::Extra)
+            );
+        }
         assert_eq!(
             ActiveMempool::accept_failure_record(&paid, &AcceptError::Policy("mempool full")),
             None
@@ -3674,7 +3758,10 @@ mod accept_mutant_pins {
             matches!(&err, AcceptError::Orphaned { missing, fresh: true, .. } if *missing == both),
             "{err}"
         );
-        assert!(mp.pair_child(&parent, 1, |_| false).is_none());
+        // Attach peer 1 as announcer so `pair_child(&parent, 1, ..)` actually
+        // exercises the `missing.len() == 1` filter rather than failing on peer.
+        assert!(mp.orphanage.add_announcer(&child.compute_wtxid(), 1));
+        assert!(mp.pair_child(&parent, 1, |_, _| false).is_none());
 
         // One dead slot vs one live slot compacts on slot count even when dead bytes < live bytes.
         let slot_dir = tmp_dir();
@@ -3695,6 +3782,187 @@ mod accept_mutant_pins {
         assert!(mp_slot.store.meta().slot_cap >= 8);
         assert!(!mp_slot.store.body_compaction_due().unwrap());
         assert!(mp_slot.maybe_compact().unwrap().is_some());
+    }
+
+    /// `pair_child` selects the newest orphan in `peer`'s own announcement
+    /// order, unaffected by when another peer first parked those orphans.
+    #[test]
+    fn pair_child_orders_by_per_peer_announcement_sequence() {
+        let dir = tmp_dir();
+        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+        let mut parent = tx_spending(Txid::from_byte_array([12; 32]), 12);
+        parent.version = Version::non_standard(3);
+        let pid = parent.compute_txid();
+        let c1 = tx_spending(pid, 1);
+        let c2 = tx_spending(pid, 2);
+        let miss = std::collections::BTreeSet::from([pid]);
+        // Peer 1 parks c1 first, then c2.
+        assert!(mp.orphanage.insert_from(c1.clone(), miss.clone(), Some(1)));
+        assert!(mp.orphanage.insert_from(c2.clone(), miss, Some(1)));
+        // Peer 2 announces c2 first, then c1 — so c1 is newer for peer 2.
+        assert!(mp.orphanage.add_announcer(&c2.compute_wtxid(), 2));
+        assert!(mp.orphanage.add_announcer(&c1.compute_wtxid(), 2));
+
+        let mut visited_p1 = Vec::new();
+        assert_eq!(
+            mp.pair_child(&parent, 1, |w, _| {
+                visited_p1.push(*w);
+                false
+            })
+            .map(|t| t.compute_wtxid()),
+            Some(c2.compute_wtxid()),
+            "peer 1's newest announcement is c2"
+        );
+        assert_eq!(
+            visited_p1,
+            vec![c2.compute_wtxid()],
+            "newest-first walk stops at the first untried child without visiting older ones"
+        );
+        let mut visited_p2 = Vec::new();
+        assert_eq!(
+            mp.pair_child(&parent, 2, |w, _| {
+                visited_p2.push(*w);
+                false
+            })
+            .map(|t| t.compute_wtxid()),
+            Some(c1.compute_wtxid()),
+            "peer 2's newest announcement is c1"
+        );
+        assert_eq!(visited_p2, vec![c1.compute_wtxid()]);
+    }
+
+    /// A dust-carrying parent never clears the lone admission floor on its own,
+    /// even when the floor is zero, because ephemeral dust must enter with a
+    /// spending child.
+    #[test]
+    fn parent_clears_floor_is_false_for_dust_parent_even_at_zero_floor() {
+        let dir = tmp_dir();
+        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+        mp.min_relay_sat_kvb = 0;
+        let (ops, utxos) = chain_coins(&[100_000]);
+        let mut parent = spend_tx(ops[0], 100_000);
+        parent.output.push(TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+        });
+        assert!(!mp.parent_clears_floor(&parent, &utxos, 0));
+    }
+
+    /// Taking a multi-parent orphan when one parent arrives and re-parking it
+    /// via `park_announced` preserves its original per-peer announcement
+    /// sequence, so a genuinely newer orphan still wins `pair_child`.
+    #[test]
+    fn park_announced_preserves_per_peer_announcement_sequence() {
+        let dir = tmp_dir();
+        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+        let mut parent = tx_spending(Txid::from_byte_array([13; 32]), 13);
+        parent.version = Version::non_standard(3);
+        let pid = parent.compute_txid();
+        let other = Txid::from_byte_array([0xef; 32]);
+        let mut c_old = tx_spending(pid, 1);
+        c_old.input.push(TxIn {
+            previous_output: OutPoint {
+                txid: other,
+                vout: 0,
+            },
+            ..c_old.input[0].clone()
+        });
+        let c_new = tx_spending(pid, 2);
+
+        // Peer 1 parks c_old first (missing pid + other), then c_new (missing pid).
+        assert!(mp.orphanage.insert_from(
+            c_old.clone(),
+            std::collections::BTreeSet::from([pid, other]),
+            Some(1)
+        ));
+        assert!(mp.orphanage.insert_from(
+            c_new.clone(),
+            std::collections::BTreeSet::from([pid]),
+            Some(1)
+        ));
+
+        // `other` arrives: take c_old and re-park it missing only `pid`.
+        let taken = mp.orphanage.take_children_of(&other, |_| false);
+        assert_eq!(taken.len(), 1);
+        let _ = mp.park_announced(
+            &taken[0].tx,
+            std::collections::BTreeSet::from([pid]),
+            taken[0].taken_gen,
+        );
+
+        assert_eq!(
+            mp.pair_child(&parent, 1, |_, _| false)
+                .map(|t| t.compute_wtxid()),
+            Some(c_new.compute_wtxid()),
+            "re-parking c_old must not promote it ahead of c_new"
+        );
+    }
+
+    /// `park_announced` preserves `park_orphan_from`'s guards: if a taken
+    /// orphan became live in the mempool before repark it returns `Duplicate`
+    /// without re-parking it, and if the wtxid is already parked again it
+    /// returns the stored `missing` set.
+    #[test]
+    fn park_announced_guards_live_duplicate_and_already_parked() {
+        let dir = tmp_dir();
+        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+        let (ops, utxos) = chain_coins(&[100_000]);
+        let live_tx = spend_tx(ops[0], 99_000);
+        let tid = live_tx.compute_txid();
+        let wtxid = live_tx.compute_wtxid();
+        let fake_parent = Txid::from_byte_array([0xab; 32]);
+
+        // Park live_tx as an orphan and take it as if promoting.
+        assert!(mp.orphanage.insert_from(
+            live_tx.clone(),
+            std::collections::BTreeSet::from([fake_parent]),
+            Some(1)
+        ));
+        let taken = mp.orphanage.take_children_of(&fake_parent, |_| false);
+        assert_eq!(taken.len(), 1);
+
+        // Admit live_tx into the live mempool before repark.
+        mp.accept_tx(&live_tx, &utxos, TIP_OK).unwrap();
+        assert!(mp.graph.contains(&tid));
+
+        // Reparking must return Duplicate and must NOT re-insert into orphanage.
+        let err = mp.park_announced(
+            &live_tx,
+            std::collections::BTreeSet::from([fake_parent]),
+            taken[0].taken_gen,
+        );
+        assert!(
+            matches!(err, AcceptError::Duplicate(id) if id == tid),
+            "{err:?}"
+        );
+        assert!(!mp.orphanage.contains_wtxid(&wtxid));
+
+        // Already-parked guard: returns the orphanage's stored missing set.
+        let p1 = Txid::from_byte_array([0x11; 32]);
+        let p2 = Txid::from_byte_array([0x22; 32]);
+        let orphan = tx_spending(p1, 7);
+        assert!(mp.orphanage.insert_from(
+            orphan.clone(),
+            std::collections::BTreeSet::from([p1]),
+            Some(2)
+        ));
+        let taken2 = mp.orphanage.take_children_of(&p1, |_| false);
+        // Re-parked under stored missing `{p1}` by another arrival before taken2 finishes.
+        assert!(mp.orphanage.insert_from(
+            orphan.clone(),
+            std::collections::BTreeSet::from([p1]),
+            Some(3)
+        ));
+        let err2 = mp.park_announced(
+            &orphan,
+            std::collections::BTreeSet::from([p1, p2]),
+            taken2[0].taken_gen,
+        );
+        assert!(
+            matches!(err2, AcceptError::Orphaned { ref missing, fresh: false, .. } if *missing == std::collections::BTreeSet::from([p1])),
+            "{err2:?}"
+        );
+        assert!(mp.orphanage.has_announcer_for(&orphan.compute_wtxid(), 2));
     }
 }
 
