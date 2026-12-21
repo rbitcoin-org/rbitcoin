@@ -231,6 +231,7 @@ fn rpc_addr_default_ports_and_usage_surface() {
         "--named",
         "--getinfo",
         "--addrinfo",
+        "--netinfo",
     ] {
         assert!(u.contains(needle), "usage must list {needle}");
     }
@@ -1327,6 +1328,195 @@ fn dashboards_take_no_method_and_do_not_combine() {
         (
             &["rbitcoin-cli", "-getinfo", "-addrinfo"][..],
             "--addrinfo cannot be combined with --getinfo",
+        ),
+    ] {
+        match parse_args(&os_args(args)) {
+            Err(e) => assert_eq!(e, err, "{args:?}"),
+            Ok(_) => panic!("{args:?} must not parse"),
+        }
+    }
+}
+
+const NETINFO_PEERS: &str = r#"[
+    {"id":0,"network":"ipv4","inbound":true,"connection_type":"inbound"},
+    {"id":1,"network":"ipv4","inbound":false,"connection_type":"outbound-full-relay"},
+    {"id":2,"network":"ipv6","inbound":false,"connection_type":"block-relay-only"},
+    {"id":3,"network":"onion","inbound":false,"connection_type":"manual"},
+    {"id":4,"network":"not_publicly_routable","inbound":true,"connection_type":"inbound"},
+    {"id":5,"network":"future_net","inbound":true,"connection_type":"inbound"}
+]"#;
+
+/// `version` is the node's default 190000: below Core's 209900 floor,
+/// which the client must not enforce.
+const NETINFO_NETWORK: &str = r#"{
+    "version":190000,"subversion":"/rbitcoin:0.10.99/","protocolversion":70016,
+    "localservicesnames":["NETWORK","WITNESS","NETWORK_LIMITED","P2P_V2"],
+    "networks":[
+        {"name":"ipv4","reachable":true},{"name":"ipv6","reachable":true},
+        {"name":"onion","reachable":true},{"name":"i2p","reachable":false},
+        {"name":"cjdns","reachable":false}
+    ],
+    "localaddresses":[]
+}"#;
+
+#[cfg(unix)]
+fn netinfo_against(
+    replies: &'static [(&'static str, &'static str)],
+    extra: &[&str],
+) -> (Result<String, String>, Vec<String>) {
+    use std::os::unix::net::UnixListener;
+    let dir = TmpDir::new();
+    let mut args = vec![
+        "rbitcoin-cli",
+        "--netinfo",
+        "--network",
+        "regtest",
+        "--datadir",
+        dir.str(),
+    ];
+    args.extend_from_slice(extra);
+    let cfg = call_cfg(&args);
+    let (calls, h) =
+        serve_dashboard_mock(UnixListener::bind(dir.join("rpc.sock")).unwrap(), replies);
+    let out = dispatch_call(&cfg);
+    let _ = h.join();
+    let mut methods: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
+    methods.sort();
+    (out, methods)
+}
+
+#[cfg(unix)]
+#[test]
+fn netinfo_level_0_counts_peers_per_network() {
+    let (out, methods) = netinfo_against(
+        &[
+            ("getpeerinfo", NETINFO_PEERS),
+            ("getnetworkinfo", NETINFO_NETWORK),
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.unwrap(),
+        concat!(
+            "rbitcoin client v",
+            env!("CARGO_PKG_VERSION"),
+            " regtest - server 70016/rbitcoin:0.10.99/\n\n",
+            "         ipv4    ipv6   onion     npr   total   block  manual\n",
+            "in          1       0       0       1       2\n",
+            "out         1       1       1       0       3       1       1\n",
+            "total       2       1       1       1       5\n\n",
+            "Local services: network, witness, network limited, p2p v2\n\n",
+            "Local addresses: n/a\n",
+        )
+    );
+    assert_eq!(methods, vec!["getnetworkinfo", "getpeerinfo"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn netinfo_level_0_lists_local_addresses() {
+    const NETWORK: &str = r#"{
+        "protocolversion":70016,"subversion":"/rbitcoin:0.10.99/",
+        "localservicesnames":[],
+        "networks":[{"name":"ipv4","reachable":true},{"name":"onion","reachable":false}],
+        "localaddresses":[
+            {"address":"1.2.3.4","port":8333,"score":1},
+            {"address":"2001:db8::1","port":18444,"score":4}
+        ]
+    }"#;
+    let (out, _) = netinfo_against(
+        &[("getpeerinfo", "[]"), ("getnetworkinfo", NETWORK)],
+        &["0"],
+    );
+    assert_eq!(
+        out.unwrap(),
+        concat!(
+            "rbitcoin client v",
+            env!("CARGO_PKG_VERSION"),
+            " regtest - server 70016/rbitcoin:0.10.99/\n\n",
+            "         ipv4   total   block\n",
+            "in          0       0\n",
+            "out         0       0       0\n",
+            "total       0       0\n\n",
+            "Local services: \n\n",
+            "Local addresses\n",
+            "1.2.3.4         port   8333    score      1\n",
+            "2001:db8::1     port  18444    score      4",
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn netinfo_names_a_peer_without_a_network() {
+    let (out, _) = netinfo_against(
+        &[
+            (
+                "getpeerinfo",
+                r#"[{"id":0,"inbound":true,"connection_type":"inbound"}]"#,
+            ),
+            ("getnetworkinfo", NETINFO_NETWORK),
+        ],
+        &[],
+    );
+    assert_eq!(out.unwrap_err(), "netinfo: missing network");
+}
+
+#[test]
+fn netinfo_arguments_follow_core() {
+    const HELP: &str = "For more information, run: rbitcoin-cli -netinfo help";
+    assert_eq!(
+        call_cfg(&["rbitcoin-cli", "-netinfo"]).dashboard,
+        Some(Dashboard::Netinfo)
+    );
+    for (args, err) in [
+        (
+            &["rbitcoin-cli", "--netinfo", "x"][..],
+            format!("invalid -netinfo level argument: x\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "getblockcount"][..],
+            format!("invalid -netinfo level argument: getblockcount\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "256"][..],
+            format!("invalid -netinfo level argument: 256\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "-1"][..],
+            format!("invalid -netinfo level argument: -1\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "1", "x"][..],
+            format!("invalid -netinfo outonly argument: x\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "0", "outonly"][..],
+            format!(
+                "invalid -netinfo outonly argument: outonly\nThe outonly argument is only \
+                 valid for a level greater than 0 (the first argument). {HELP}"
+            ),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "1", "o", "extra"][..],
+            "--netinfo takes at most a level and outonly".to_string(),
+        ),
+    ] {
+        assert_eq!(dispatch_call(&call_cfg(args)).unwrap_err(), err, "{args:?}");
+    }
+    for (args, err) in [
+        (
+            &["rbitcoin-cli", "--netinfo=1"][..],
+            "--netinfo takes no value",
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "--getinfo"][..],
+            "--getinfo cannot be combined with --netinfo",
         ),
     ] {
         match parse_args(&os_args(args)) {
