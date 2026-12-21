@@ -1290,17 +1290,21 @@ fn addrinfo_counts_known_addresses_per_network() {
         vec![("getnodeaddresses".to_string(), serde_json::json!([0]))]
     );
 
-    let dir = TmpDir::new();
-    let cfg = call_cfg(&["rbitcoin-cli", "--addrinfo", "--datadir", dir.str()]);
-    let (_, h) = serve_dashboard_mock(
-        UnixListener::bind(dir.join("rpc.sock")).unwrap(),
-        &[("getnodeaddresses", r#"[{"address":"1.2.3.4","port":8333}]"#)],
-    );
-    assert_eq!(
-        dispatch_call(&cfg).unwrap_err(),
-        "addrinfo: missing network"
-    );
-    let _ = h.join();
+    const NO_NETWORK: &[(&str, &str)] = &[("getnodeaddresses", r#"[{"address":"1.2.3.4"}]"#)];
+    const NULL_NETWORK: &[(&str, &str)] = &[(
+        "getnodeaddresses",
+        r#"[{"address":"1.2.3.4","network":null}]"#,
+    )];
+    for (reply, err) in [
+        (NO_NETWORK, "addrinfo: missing network"),
+        (NULL_NETWORK, "addrinfo: network not a string"),
+    ] {
+        let dir = TmpDir::new();
+        let cfg = call_cfg(&["rbitcoin-cli", "--addrinfo", "--datadir", dir.str()]);
+        let (_, h) = serve_dashboard_mock(UnixListener::bind(dir.join("rpc.sock")).unwrap(), reply);
+        assert_eq!(dispatch_call(&cfg).unwrap_err(), err);
+        let _ = h.join();
+    }
 }
 
 /// One dashboard per call, and `--addrinfo` takes no method or parameters.
@@ -1508,6 +1512,10 @@ fn netinfo_arguments_follow_core() {
             &["rbitcoin-cli", "--netinfo", "1", "o", "extra"][..],
             "--netinfo takes at most a level and outonly".to_string(),
         ),
+        (
+            &["rbitcoin-cli", "--netinfo", "help", "extra"][..],
+            "--netinfo help takes no other arguments".to_string(),
+        ),
     ] {
         assert_eq!(dispatch_call(&call_cfg(args)).unwrap_err(), err, "{args:?}");
     }
@@ -1640,18 +1648,55 @@ fn netinfo_details_skip_an_empty_peer_list() {
     );
 }
 
+/// A missing or mistyped reply key is a client error that names the key.
 #[test]
-fn netinfo_details_name_a_peer_without_an_address() {
+fn netinfo_names_a_reply_field_it_cannot_read() {
     let peers = serde_json::json!([{
         "id": 0, "network": "ipv4", "inbound": true, "connection_type": "inbound"
     }]);
-    let network = serde_json::from_str(NETINFO_NETWORK).unwrap();
+    let network: serde_json::Value = serde_json::from_str(NETINFO_NETWORK).unwrap();
     let err = netinfo_report(&peers, &network, Network::Regtest, &["1"], NETINFO_NOW);
     assert_eq!(err.unwrap_err(), "netinfo: missing addr");
     assert!(
         netinfo_report(&peers, &network, Network::Regtest, &[], NETINFO_NOW).is_ok(),
         "level 0 reads only the keys it counts"
     );
+
+    let mut bad_version = network.clone();
+    bad_version["protocolversion"] = serde_json::json!("70016");
+    let mut bad_port = network.clone();
+    bad_port["localaddresses"] =
+        serde_json::json!([{"address": "1.2.3.4", "port": "x", "score": 1}]);
+    for (net, err) in [
+        (bad_version, "netinfo: protocolversion not an integer"),
+        (bad_port, "netinfo: port not an integer"),
+    ] {
+        let got = netinfo_report(
+            &serde_json::json!([]),
+            &net,
+            Network::Regtest,
+            &[],
+            NETINFO_NOW,
+        );
+        assert_eq!(got.unwrap_err(), err);
+    }
+}
+
+/// A peer picks its own user agent: control bytes print escaped, not raw
+/// to the operator's terminal. An absurd timestamp does not panic.
+#[test]
+fn netinfo_details_survive_hostile_peer_fields() {
+    let peers = serde_json::json!([{
+        "id": 7, "network": "ipv4", "inbound": false, "connection_type": "outbound-full-relay",
+        "addr": "1.2.3.4:8333", "subver": "/evil\u{1b}[2J\n:1/", "version": 70016,
+        "conntime": i64::MIN, "lastsend": i64::MIN, "lastrecv": 0,
+        "last_transaction": 0, "last_block": 0,
+        "bip152_hb_to": false, "bip152_hb_from": false
+    }]);
+    let network = serde_json::from_str(NETINFO_NETWORK).unwrap();
+    let out = netinfo_report(&peers, &network, Network::Regtest, &["3"], NETINFO_NOW).unwrap();
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(out.contains(r"70016/evil\u{1b}[2J\n:1/"), "{out:?}");
 }
 
 /// `help` needs no node: the RPC URL points at a port nothing listens on.

@@ -1236,8 +1236,8 @@ fn format_addrinfo(rows: &Value) -> Result<String, String> {
     let rows = ADDRINFO.as_array(rows, "getnodeaddresses")?;
     let mut counts = [0u64; NETWORKS.len()];
     for row in rows {
-        let net = ADDRINFO.get(row, "network")?;
-        if let Some(i) = NETWORKS.iter().position(|n| Some(*n) == net.as_str()) {
+        let net = ADDRINFO.str(row, "network")?;
+        if let Some(i) = NETWORKS.iter().position(|n| *n == net) {
             counts[i] += 1;
         }
     }
@@ -1428,8 +1428,10 @@ pub fn netinfo_opts(args: &[&str]) -> Result<NetinfoOpts, String> {
 }
 
 fn netinfo(cfg: &CliConfig, args: &[&str]) -> Result<String, String> {
-    if let ["help" | "h", ..] = args {
-        return Ok(NETINFO_HELP.to_string());
+    match args {
+        ["help" | "h"] => return Ok(NETINFO_HELP.to_string()),
+        ["help" | "h", ..] => return Err("--netinfo help takes no other arguments".into()),
+        _ => {}
     }
     let opts = netinfo_opts(args)?;
     let peers = rpc_call(connect(cfg)?, cfg, "getpeerinfo", &Value::Array(Vec::new()))?;
@@ -1470,7 +1472,7 @@ pub fn format_netinfo(
     let mut out = format!(
         "rbitcoin client v{}{chain_suffix} - server {}{}{services_suffix}\n\n",
         env!("CARGO_PKG_VERSION"),
-        NETINFO.get(network, "protocolversion")?,
+        NETINFO.i64(network, "protocolversion")?,
         NETINFO.str(network, "subversion")?,
     );
     if opts.level > 0 {
@@ -1537,7 +1539,7 @@ impl<'a> NetinfoPeer<'a> {
             version: format!(
                 "{}{}",
                 NETINFO.i64(peer, "version")?,
-                NETINFO.str(peer, "subver")?
+                terminal_safe(NETINFO.str(peer, "subver")?)
             ),
             conn_type: netinfo_conn_type(NETINFO.str(peer, "connection_type")?),
             network,
@@ -1587,12 +1589,27 @@ fn ping_cell(seconds: f64) -> String {
     }
 }
 
-/// Seconds (or minutes) since `t`, blank when `t` is 0.
+/// Seconds (or minutes) since `t`, blank when `t` is 0. Saturates on a
+/// reply time no clock could produce instead of overflowing.
 fn since_cell(now: i64, t: i64, unit: i64) -> String {
     match t {
         0 => String::new(),
-        t => ((now - t) / unit).to_string(),
+        t => (now.saturating_sub(t) / unit).to_string(),
     }
+}
+
+/// Peer-chosen text bound for a terminal: control characters (C0, DEL,
+/// C1) print escaped, so a peer's user agent cannot drive the terminal.
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// The peer table above the counts: inbound first, then lowest minimum
@@ -1843,8 +1860,8 @@ fn write_local_addresses(out: &mut String, local: &[Value]) -> Result<(), String
     for addr in local {
         rows.push((
             NETINFO.str(addr, "address")?,
-            NETINFO.get(addr, "port")?.to_string(),
-            NETINFO.get(addr, "score")?.to_string(),
+            NETINFO.i64(addr, "port")?.to_string(),
+            NETINFO.i64(addr, "score")?.to_string(),
         ));
     }
     let width = rows.iter().map(|(a, _, _)| a.len() + 1).max().unwrap_or(0);
