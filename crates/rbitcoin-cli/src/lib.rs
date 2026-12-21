@@ -1539,20 +1539,9 @@ impl<'a> NetinfoPeer<'a> {
                 NETINFO.i64(peer, "version")?,
                 NETINFO.str(peer, "subver")?
             ),
-            conn_type: match NETINFO.str(peer, "connection_type")? {
-                "outbound-full-relay" => "full",
-                "block-relay-only" => "block",
-                "manual" => "manual",
-                "feeler" => "feeler",
-                "addr-fetch" => "addr",
-                "private-broadcast" => "priv",
-                _ => "",
-            },
+            conn_type: netinfo_conn_type(NETINFO.str(peer, "connection_type")?),
             network,
-            age: match conntime {
-                0 => String::new(),
-                t => ((now - t) / 60).to_string(),
-            },
+            age: since_cell(now, conntime, 60),
             services,
             transport: match transport.as_bytes() {
                 [b'v', c] => char::from(*c),
@@ -1717,6 +1706,24 @@ fn write_peer_list(
         "", "min"
     ));
     Ok(())
+}
+
+/// Core's `ConnectionTypeForNetinfo`: `getpeerinfo.connection_type` to the
+/// `type` column. Inbound and any other type print blank.
+const NETINFO_CONN_TYPES: [(&str, &str); 6] = [
+    ("outbound-full-relay", "full"),
+    ("block-relay-only", "block"),
+    ("manual", "manual"),
+    ("feeler", "feeler"),
+    ("addr-fetch", "addr"),
+    ("private-broadcast", "priv"),
+];
+
+fn netinfo_conn_type(conn_type: &str) -> &'static str {
+    NETINFO_CONN_TYPES
+        .iter()
+        .find(|(name, _)| *name == conn_type)
+        .map_or("", |(_, column)| column)
 }
 
 fn netinfo_network_id(name: &str) -> Option<usize> {
