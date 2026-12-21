@@ -1653,3 +1653,29 @@ fn netinfo_details_name_a_peer_without_an_address() {
         "level 0 reads only the keys it counts"
     );
 }
+
+/// `help` needs no node: the RPC URL points at a port nothing listens on.
+#[test]
+fn netinfo_help_prints_without_a_node() {
+    for word in ["help", "h"] {
+        let cfg = call_cfg(&["rbitcoin-cli", "-rpc-url=127.0.0.1:1", "-netinfo", word]);
+        let out = dispatch_call(&cfg).unwrap();
+        assert!(
+            out.starts_with("-netinfo (level [outonly]) | help\n\n"),
+            "{word}: {out}"
+        );
+        for needle in [
+            "\n                                  1 - Like 0 but preceded by a peers listing",
+            "\n  <->      Direction\n           \"in\"  - inbound",
+            "addrp    Total number of addresses processed",
+            "> rbitcoin-cli -netinfo 4 outonly",
+            "> rbitcoin-cli -netinfo help",
+        ] {
+            assert!(out.contains(needle), "{word}: help must contain {needle}");
+        }
+        assert!(
+            !out.contains(" bitcoin-cli"),
+            "examples name this client: {out}"
+        );
+    }
+}
