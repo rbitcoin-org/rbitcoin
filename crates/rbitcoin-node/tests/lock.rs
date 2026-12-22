@@ -1,12 +1,10 @@
 use rbitcoin_node::config::NodeConfig;
 use rbitcoin_node::error::NodeError;
 use rbitcoin_node::lock::*;
-use std::path::PathBuf;
+use rbitcoin_store::testutil::TempDir;
 
-fn tmp() -> PathBuf {
-    let p = rbitcoin_store::testutil::fresh_path("dirlock");
-    std::fs::create_dir_all(&p).unwrap();
-    p
+fn tmp() -> TempDir {
+    TempDir::labeled("dirlock").unwrap()
 }
 
 #[cfg(unix)]
@@ -42,14 +40,13 @@ fn second_lock_on_same_datadir_is_busy() {
     let _held = lock_node_dirs(&cfg).expect("first lock");
     let err = lock_node_dirs(&cfg).expect_err("second lock");
     match err {
-        NodeError::Locked(ref p) => assert_eq!(*p, dir, "locked {p:?}"),
+        NodeError::Locked(ref p) => assert_eq!(*p, dir.path(), "locked {p:?}"),
         other => panic!("expected Locked, got {other}"),
     }
     assert!(
         format!("{err}").contains("Cannot obtain a lock on directory"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A duplicated fd shares the flock. Dropping the guard must release it,
@@ -64,7 +61,6 @@ fn drop_releases_the_lock_even_if_the_fd_was_duplicated() {
     drop(held);
     lock_node_dirs(&cfg).expect("drop released the flock while the dup is open");
     drop(dup);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -76,5 +72,4 @@ fn lock_does_not_create_core_blocks_dir() {
         !dir.join("blocks").exists(),
         "rbitcoin has no Core blocks/ product"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

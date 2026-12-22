@@ -59,20 +59,15 @@ fn tmp_dir() -> rbitcoin_store::testutil::TempDir {
 }
 
 fn tiny_tx() -> bitcoin::Transaction {
-    bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint::null(),
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::MAX,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(1),
-            script_pubkey: bitcoin::ScriptBuf::new(),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(
+            bitcoin::OutPoint::null(),
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            bitcoin::ScriptBuf::new(),
+        )],
+    )
 }
 
 fn put_live(mp: &mut Mempool, tid: &Txid, fee: u64, weight: u64) -> u32 {

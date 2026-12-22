@@ -244,7 +244,7 @@ fn bip54_rules_are_off_without_the_switch() {
         .find(|tx| tx.base_size() == 64 && tx.input.iter().all(|i| i.witness.is_empty()))
         .expect("a 64-byte transaction without a witness");
     block.txdata.push(small);
-    block.header.merkle_root = block.compute_merkle_root().expect("merkle root");
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     structure(&plain, &block, 1).expect("no size rule");
     let err = structure(&cleanup, &block, 1).unwrap_err();
     assert_eq!(

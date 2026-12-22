@@ -669,13 +669,13 @@ pub(crate) fn fk_slot(first: Fk, fk: Fk) -> Result<u64, StoreError> {
     Ok(id - first)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 std::thread_local! {
     static BODY_PREADS: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
     static LOC_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn note_body_pread(n: u64) {
     BODY_PREADS.with(|slot| {
         if let Some(v) = slot.borrow_mut().as_mut() {
@@ -684,31 +684,31 @@ fn note_body_pread(n: u64) {
     });
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_body_pread(_n: u64) {}
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn note_loc_alloc(n: usize) {
     LOC_ALLOCS.with(|c| c.set(c.get().saturating_add(n as u64)));
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_loc_alloc(_n: usize) {}
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn arm_retained_read_trace() {
     BODY_PREADS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
     LOC_ALLOCS.with(|c| c.set(0));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn take_retained_body_preads() -> Vec<u64> {
     BODY_PREADS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn take_retained_loc_alloc_bytes() -> u64 {
     LOC_ALLOCS.with(|c| c.replace(0))

@@ -14,18 +14,10 @@ fn signet_magic() -> Magic {
     Magic::from(Network::Signet)
 }
 
+/// Short-id table, encode/parse roundtrips, long-form digit acceptance,
+/// zero-checksum blocks, unknown short id, and truncated long command.
 #[test]
-fn short_id_roundtrip_common() {
-    assert_eq!(short_id_for_command("block"), Some(2));
-    assert_eq!(short_id_for_command("ping"), Some(18));
-    assert_eq!(short_id_for_command("version"), None); // long form
-    assert_eq!(command_for_short_id(2), Some("block"));
-    assert_eq!(command_for_short_id(18), Some("ping"));
-}
-
-/// Live IBD + tip-follow + tip-tx command set must map to Core BIP324 short IDs.
-#[test]
-fn short_ids_cover_live_ibd_tip_commands() {
+fn v2_short_ids_encode_parse_and_error_contracts() {
     let live = [
         ("addr", 1u8),
         ("block", 2),
@@ -50,9 +42,19 @@ fn short_ids_cover_live_ibd_tip_commands() {
         assert_eq!(short_id_for_command(cmd), Some(id), "short id for {cmd}");
         assert_eq!(command_for_short_id(id), Some(cmd));
     }
-    // Application handshake uses long form (not short-id).
-    assert!(short_id_for_command("version").is_none());
-    assert!(short_id_for_command("verack").is_none());
+    for long in [
+        "version",
+        "verack",
+        "wtxidrelay",
+        "sendheaders",
+        "sendaddrv2",
+    ] {
+        assert!(short_id_for_command(long).is_none(), "{long} is long form");
+    }
+    for id in 29u8..=36 {
+        assert!(command_for_short_id(id).is_none(), "slot {id} empty");
+    }
+    assert_eq!(command_for_short_id(37), Some("feature"));
     assert_eq!(
         v2_invalid_message_type_log(),
         "v2 peer sent a message type we do not know"
@@ -64,9 +66,6 @@ fn short_ids_cover_live_ibd_tip_commands() {
     );
     assert_eq!(V2_CIPHER_EXPANSION, 20);
     assert_eq!(v2_msg_bytes(3), 23);
-    assert!(short_id_for_command("wtxidrelay").is_none());
-    assert!(short_id_for_command("sendheaders").is_none());
-    assert!(short_id_for_command("sendaddrv2").is_none());
     assert_eq!(
         v2_handshake_timeout_log(0),
         "v2 handshake timed out, disconnecting peer=0"
@@ -79,16 +78,14 @@ fn short_ids_cover_live_ibd_tip_commands() {
         v2_packet_decryption_failure_log(),
         "p2p: v2 packet did not decrypt"
     );
-    // Placeholder slots 29–36 stay empty (unknown short id → protocol error).
-    for id in 29u8..=36 {
-        assert!(command_for_short_id(id).is_none(), "slot {id} empty");
-    }
-    assert_eq!(command_for_short_id(37), Some("feature"));
+
+    check_v2_roundtrips_and_errors();
 }
 
-#[test]
-fn encode_parse_live_short_id_messages() {
+fn check_v2_roundtrips_and_errors() {
+    use bitcoin::blockdata::constants::genesis_block;
     let magic = signet_magic();
+    // Live short-id messages roundtrip with non-zero short-id prefix.
     for payload in [
         NetworkMessage::Ping(1),
         NetworkMessage::Pong(1),
@@ -103,169 +100,142 @@ fn encode_parse_live_short_id_messages() {
         let frame = parse_v2_contents(magic, &contents).unwrap();
         assert_eq!(frame.decode().payload().cmd(), payload.cmd());
     }
-}
 
-#[test]
-fn parse_v2_regtest_named_junk_does_not_panic() {
-    for cmd in ["addrv2", "inv", "getdata"] {
-        let _ = parse_v2_regtest_named(cmd, &[]);
-        let _ = parse_v2_regtest_named(cmd, &[0xff; 64]);
-        let _ = parse_v2_regtest_named(cmd, &[0x00, 0x01, 0x02]);
-    }
-}
+    // Ping short id specifics, long-form verack and sendaddrv2 (with digit).
+    let ping = encode_v2_contents(NetworkMessage::Ping(0xdead_beef)).unwrap();
+    assert_eq!((ping[0], ping.len()), (18, 9));
+    let frame = parse_v2_contents(magic, &ping).unwrap();
+    assert!(frame.is_ping() && frame.ping_nonce() == Some(0xdead_beef));
 
-#[test]
-fn encode_parse_verack_long_form() {
-    let magic = signet_magic();
-    let contents = encode_v2_contents(NetworkMessage::Verack).unwrap();
-    assert_eq!(contents[0], 0);
-    assert_eq!(&contents[1..7], b"verack");
-    let frame = parse_v2_contents(magic, &contents).unwrap();
-    assert!(matches!(frame.decode().payload(), NetworkMessage::Verack));
-}
-
-/// Regression: `sendaddrv2` contains a digit — long-form parse must accept it
-/// (Core IsCommandValid allows printable ASCII). Rejecting digits killed
-/// post-handshake IBD peers that advertise BIP155.
-#[test]
-fn encode_parse_sendaddrv2_long_form_with_digit() {
-    let magic = signet_magic();
-    let contents = encode_v2_contents(NetworkMessage::SendAddrV2).unwrap();
-    assert_eq!(contents[0], 0); // long form
-    assert_eq!(&contents[1..11], b"sendaddrv2");
-    let frame = parse_v2_contents(magic, &contents).expect("digit in command ok");
+    let verack = encode_v2_contents(NetworkMessage::Verack).unwrap();
+    assert_eq!((verack[0], &verack[1..7]), (0, b"verack".as_slice()));
     assert!(matches!(
-        frame.decode().payload(),
+        parse_v2_contents(magic, &verack)
+            .unwrap()
+            .decode()
+            .payload(),
+        NetworkMessage::Verack
+    ));
+    let sav2 = encode_v2_contents(NetworkMessage::SendAddrV2).unwrap();
+    assert_eq!((sav2[0], &sav2[1..11]), (0, b"sendaddrv2".as_slice()));
+    assert!(matches!(
+        parse_v2_contents(magic, &sav2)
+            .expect("digit in command ok")
+            .decode()
+            .payload(),
         NetworkMessage::SendAddrV2
     ));
-}
 
-/// `test_msgtype`: unknown short id logs and is not a hard disconnect.
-#[test]
-fn unknown_short_id_is_invalid_type_not_protocol() {
-    let magic = signet_magic();
-    // short id 99 + compact-size string "d" (Core `msg_unrecognized`).
-    let contents = vec![99u8, 1, b'd'];
-    match parse_v2_contents(magic, &contents) {
-        Err(NetError::InvalidV2Type { contents_len }) => {
-            assert_eq!(contents_len, 3);
-            assert_eq!(v2_msg_bytes(contents_len), 23);
-        }
-        other => panic!("expected InvalidV2Type, got {other:?}"),
-    }
-}
-
-#[test]
-fn encode_parse_ping_short_id() {
-    let magic = signet_magic();
-    let contents = encode_v2_contents(NetworkMessage::Ping(0xdead_beef)).unwrap();
-    assert_eq!(contents[0], 18); // ping short id
-    assert_eq!(contents.len(), 1 + 8);
-    let frame = parse_v2_contents(magic, &contents).unwrap();
-    assert!(frame.is_ping());
-    assert_eq!(frame.ping_nonce(), Some(0xdead_beef));
-}
-
-/// v2 has no checksum; decode must not require sha256d of the payload.
-#[test]
-fn parse_v2_block_zero_checksum_decodes() {
-    use bitcoin::blockdata::constants::genesis_block;
-    let magic = Magic::from(Network::Bitcoin);
+    // v2 has no checksum; block decodes cleanly.
     let genesis = genesis_block(Network::Bitcoin);
     let want = genesis.block_hash();
-    let contents = encode_v2_contents(NetworkMessage::Block(genesis)).unwrap();
-    let frame = parse_v2_contents(magic, &contents).unwrap();
-    match frame.decode().payload() {
-        NetworkMessage::Block(b) => assert_eq!(b.block_hash(), want),
-        other => panic!("expected block, got {other:?}"),
+    let blk = encode_v2_contents(NetworkMessage::Block(genesis)).unwrap();
+    assert!(matches!(
+        parse_v2_contents(Magic::from(Network::Bitcoin), &blk)
+            .unwrap()
+            .decode()
+            .payload(),
+        NetworkMessage::Block(b) if b.block_hash() == want
+    ));
+
+    // Unknown short id, junk fuzz seeds, and truncated long commands.
+    for cmd in ["addrv2", "inv", "getdata"] {
+        for junk in [&[][..], &[0xff; 64][..], &[0x00, 0x01, 0x02][..]] {
+            let _ = parse_v2_regtest_named(cmd, junk);
+        }
+    }
+    assert!(matches!(
+        parse_v2_contents(magic, &[99u8, 1, b'd']),
+        Err(NetError::InvalidV2Type { contents_len: 3 })
+    ));
+    for short in [&[0u8, b'v', b'e'][..], &[0u8; 12][..]] {
+        assert!(matches!(
+            parse_v2_contents(magic, short),
+            Err(NetError::Protocol("truncated v2 long command"))
+        ));
     }
 }
 
-/// Two ends of a tokio duplex complete BIP324 + application ping/pong.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bip324_duplex_ping_pong() {
-    let magic = signet_magic();
-    let magic_b = magic.to_bytes();
-    let (client, server) = duplex(64 * 1024);
+type DuplexHalf = tokio::io::DuplexStream;
 
+async fn handshake_role(
+    stream: DuplexHalf,
+    magic: Magic,
+    role: Role,
+) -> (
+    bip324::futures::ProtocolReader<BufReader<tokio::io::ReadHalf<DuplexHalf>>>,
+    bip324::futures::ProtocolWriter<tokio::io::WriteHalf<DuplexHalf>>,
+) {
+    let (rh, wh) = tokio::io::split(stream);
+    Protocol::new(magic.to_bytes(), role, None, None, BufReader::new(rh), wh)
+        .await
+        .expect("v2 handshake")
+        .into_split()
+}
+
+/// Duplex ping/pong, IBD ciphertext buffer reuse, and v1-peer magic rejection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bip324_duplex_ping_ibd_buf_and_v1_reject() {
+    let magic = signet_magic();
+    let dur = std::time::Duration::from_secs(5);
+
+    // 1. Duplex ping/pong roundtrip.
+    let (client, server) = duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
-        let (rh, wh) = tokio::io::split(server);
-        let reader = BufReader::new(rh);
-        let protocol = Protocol::new(magic_b, Role::Responder, None, None, reader, wh)
-            .await
-            .expect("server handshake");
-        let (mut r, mut w) = protocol.into_split();
+        let (mut r, mut w) = handshake_role(server, magic, Role::Responder).await;
         loop {
             let p = r.read().await.expect("server read");
             if p.packet_type() == PacketType::Genuine {
                 let frame = parse_v2_contents(magic, p.contents()).unwrap();
                 assert!(frame.is_ping());
                 let n = frame.ping_nonce().unwrap();
-                let contents = encode_v2_contents(NetworkMessage::Pong(n)).unwrap();
-                w.write(&Payload::genuine(contents)).await.unwrap();
+                w.write(&Payload::genuine(
+                    encode_v2_contents(NetworkMessage::Pong(n)).unwrap(),
+                ))
+                .await
+                .unwrap();
                 break;
             }
         }
     });
-
-    let client_task = async move {
-        let (rh, wh) = tokio::io::split(client);
-        let reader = BufReader::new(rh);
-        let protocol = Protocol::new(magic_b, Role::Initiator, None, None, reader, wh)
-            .await
-            .expect("client handshake");
-        let (r, mut w) = protocol.into_split();
-        let contents = encode_v2_contents(NetworkMessage::Ping(42)).unwrap();
-        write_v2_contents(&mut w, contents).await.unwrap();
-        let mut reader = V2SessionReader::from_protocol_reader(r);
-        let got = read_v2_contents(&mut reader).await.unwrap();
-        let frame = parse_v2_contents(magic, &got).unwrap();
-        assert!(matches!(frame.decode().payload(), NetworkMessage::Pong(42)));
-        server_task.await.unwrap();
-    };
-
-    tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+    tokio::time::timeout(dur, async {
+        let (r, mut w) = handshake_role(client, magic, Role::Initiator).await;
+        write_v2_contents(
+            &mut w,
+            encode_v2_contents(NetworkMessage::Ping(42)).unwrap(),
+        )
         .await
-        .expect("bip324 duplex timed out");
-}
-
-/// IBD readers keep one 4 MiB ciphertext buffer and decrypt into a payload-sized
-/// vec. Tip-follow readers leave that buffer off and still return a small payload.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ibd_reader_reuses_one_ciphertext_buffer() {
-    let magic = signet_magic();
-    let magic_b = magic.to_bytes();
-    let (client, server) = duplex(64 * 1024);
-
-    let server_task = tokio::spawn(async move {
-        let (rh, wh) = tokio::io::split(server);
-        let reader = BufReader::new(rh);
-        let protocol = Protocol::new(magic_b, Role::Responder, None, None, reader, wh)
+        .unwrap();
+        let got = read_v2_contents(&mut V2SessionReader::from_protocol_reader(r))
             .await
-            .expect("server handshake");
-        let (_r, mut w) = protocol.into_split();
+            .unwrap();
+        assert!(matches!(
+            parse_v2_contents(magic, &got).unwrap().decode().payload(),
+            NetworkMessage::Pong(42)
+        ));
+        server_task.await.unwrap();
+    })
+    .await
+    .expect("bip324 duplex timed out");
+
+    // 2. IBD reader reuses one 4 MiB ciphertext buffer while tip reader keeps it off.
+    let (client, server) = duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let (_r, mut w) = handshake_role(server, magic, Role::Responder).await;
         for n in [1u64, 2, 3] {
-            let contents = encode_v2_contents(NetworkMessage::Pong(n)).unwrap();
-            w.write(&Payload::genuine(contents)).await.unwrap();
+            w.write(&Payload::genuine(
+                encode_v2_contents(NetworkMessage::Pong(n)).unwrap(),
+            ))
+            .await
+            .unwrap();
         }
     });
-
-    let client_task = async move {
-        let (rh, wh) = tokio::io::split(client);
-        let reader = BufReader::new(rh);
-        let protocol = Protocol::new(magic_b, Role::Initiator, None, None, reader, wh)
-            .await
-            .expect("client handshake");
-        let (r, _w) = protocol.into_split();
+    tokio::time::timeout(dur, async {
+        let (r, _w) = handshake_role(client, magic, Role::Initiator).await;
         let mut reader = V2SessionReader::from_protocol_reader(r);
         assert!(reader.ibd_ciphertext_buf().is_none());
-
         let first = read_v2_frame(&mut reader, magic).await.unwrap();
-        assert!(
-            first.payload.capacity() < 64,
-            "tip payload cap {}",
-            first.payload.capacity()
-        );
+        assert!(first.payload.capacity() < 64);
         assert!(matches!(first.decode().payload(), NetworkMessage::Pong(1)));
         assert!(reader.ibd_ciphertext_buf().is_none());
 
@@ -277,67 +247,46 @@ async fn ibd_reader_reuses_one_ciphertext_buffer() {
         );
         for n in [2u64, 3] {
             let frame = read_v2_frame(&mut reader, magic).await.unwrap();
-            assert!(
-                frame.payload.capacity() < 64,
-                "ibd payload cap {}",
-                frame.payload.capacity()
-            );
+            assert!(frame.payload.capacity() < 64);
             assert!(matches!(frame.decode().payload(), NetworkMessage::Pong(got) if *got == n));
             let buf = reader.ibd_ciphertext_buf().unwrap();
-            assert_eq!(buf.len(), IBD_CIPHERTEXT_BUF_LEN);
-            assert_eq!(buf.as_ptr(), ptr);
-            // Pong packet: 1 header, 1 short id, 8 nonce, 16 tag.
-            assert!(
-                buf[..26].iter().any(|&b| b != 0),
-                "scratch must hold this packet's ciphertext"
-            );
+            assert_eq!((buf.len(), buf.as_ptr()), (IBD_CIPHERTEXT_BUF_LEN, ptr));
+            assert!(buf[..26].iter().any(|&b| b != 0));
         }
         server_task.await.unwrap();
-    };
+    })
+    .await
+    .expect("ibd ciphertext scratch timed out");
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
-        .await
-        .expect("ibd ciphertext scratch timed out");
-}
-
-/// V1-looking ellswift slot (network magic in first 4 of 64 bytes) → V1Peer.
-///
-/// bip324 detects this only after a full 64-byte key read — sending fewer
-/// bytes would hang on `read_exact`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v1_peer_rejected() {
-    let magic = signet_magic();
+    // 3. V1-looking ellswift slot (network magic prefix) -> V1Peer.
     let (mut client, server) = duplex(8 * 1024);
-
     let server_task = tokio::spawn(async move {
         let (rh, wh) = tokio::io::split(server);
-        let reader = BufReader::new(rh);
-        Protocol::new(magic.to_bytes(), Role::Responder, None, None, reader, wh).await
+        Protocol::new(
+            magic.to_bytes(),
+            Role::Responder,
+            None,
+            None,
+            BufReader::new(rh),
+            wh,
+        )
+        .await
     });
-
-    // Drain responder's ellswift key first so its write does not block.
     let mut their_key = [0u8; 64];
     client.read_exact(&mut their_key).await.unwrap();
-
-    // Fake "key" whose first 4 bytes are network magic (Core/bip324 V1 probe).
     let mut v1_key = [0u8; 64];
     v1_key[..4].copy_from_slice(&magic.to_bytes());
     client.write_all(&v1_key).await.unwrap();
     client.flush().await.unwrap();
-
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+    let err = match tokio::time::timeout(dur, server_task)
         .await
         .expect("v1 detect timed out")
-        .expect("server task join");
-    let err = match result {
+        .expect("server task join")
+    {
         Ok(_) => panic!("v1-looking peer must fail BIP324 handshake"),
         Err(e) => e,
     };
-    let mapped = map_protocol_error(err);
-    assert!(
-        matches!(mapped, NetError::V1Peer),
-        "expected V1Peer, got {mapped}"
-    );
+    assert!(matches!(map_protocol_error(err), NetError::V1Peer));
 }
 
 /// `p2p_v2_misbehaving.py` EARLY_KEY_RESPONSE: inbound responder must not
@@ -345,12 +294,11 @@ async fn v1_peer_rejected() {
 /// (network magic + `"version\x00\x00\x00\x00\x00"`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbound_holds_ellswift_until_v1_prefix_mismatch() {
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
     use tokio::time::{timeout, Duration};
 
     let magic = Magic::from(Network::Regtest);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         open_v2(
@@ -461,14 +409,13 @@ fn assert_garbage_lengths_vary(direction: &str, mut samples: Vec<usize>) {
 /// peer reads that garbage from us whether we dial out or it dials in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_peer_reads_random_length_garbage_from_us() {
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
 
     let magic = Magic::from(Network::Regtest);
     let mut outbound = Vec::new();
     let mut inbound = Vec::new();
     for _ in 0..4 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let dial_out = tokio::spawn(async move {
             let stream = TcpStream::connect(addr).await.unwrap();
             open_v2(
@@ -484,8 +431,7 @@ async fn v2_peer_reads_random_length_garbage_from_us() {
         outbound.push(garbage_read_by_v2_peer(&mut peer, Role::Responder, magic).await);
         dial_out.await.unwrap().unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let dial_in = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             open_v2(
@@ -505,72 +451,48 @@ async fn v2_peer_reads_random_length_garbage_from_us() {
     assert_garbage_lengths_vary("inbound", inbound);
 }
 
-/// Core `test_size`: reject on the decrypted length prefix — do not wait
-/// for the 4 MiB ciphertext. Only the 3-byte length is written.
+/// Oversized length prefix rejects before body; decoy packets hit the rate hook
+/// and over-window decoys score without aborting the following genuine frame.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn oversized_v2_length_prefix_rejects_before_body() {
+async fn v2_oversized_prefix_and_decoy_rate_hook() {
     use bip324::OutboundCipher;
-    use tokio::io::AsyncWriteExt;
+    use rbitcoin_net::peer::BAN_SCORE_THRESHOLD;
+    use rbitcoin_net::peer_dos::{decoy_stays, PeerRateLimiter, RATE_LIMIT_BAN_SCORE};
 
     let magic = signet_magic();
-    let magic_b = magic.to_bytes();
+    let dur = std::time::Duration::from_secs(5);
+    let encrypt_packet = |cipher: &mut OutboundCipher, plain: &[u8], kind: PacketType| {
+        let mut packet = vec![0u8; OutboundCipher::encryption_buffer_len(plain.len())];
+        cipher.encrypt(plain, &mut packet, kind, None).unwrap();
+        packet
+    };
+
+    // 1. Oversized 3-byte length prefix rejects immediately without body.
     let (client, server) = duplex(8 * 1024);
-
     let server_task = tokio::spawn(async move {
-        let (rh, wh) = tokio::io::split(server);
-        let reader = BufReader::new(rh);
-        let protocol = Protocol::new(magic_b, Role::Responder, None, None, reader, wh)
-            .await
-            .expect("server handshake");
-        let (r, _w) = protocol.into_split();
-        let mut reader = V2SessionReader::from_protocol_reader(r);
-        read_v2_frame(&mut reader, magic).await
+        let (r, _w) = handshake_role(server, magic, Role::Responder).await;
+        read_v2_frame(&mut V2SessionReader::from_protocol_reader(r), magic).await
     });
-
-    let (rh, wh) = tokio::io::split(client);
-    let reader = BufReader::new(rh);
-    let protocol = Protocol::new(magic_b, Role::Initiator, None, None, reader, wh)
-        .await
-        .expect("client handshake");
-    let (_r, w) = protocol.into_split();
+    let (_r, w) = handshake_role(client, magic, Role::Initiator).await;
     let (mut cipher, mut raw_w) = w.into_inner();
     let too_big = MAX_V2_CONTENTS_LEN + 1;
-    let mut packet = vec![0u8; OutboundCipher::encryption_buffer_len(too_big)];
-    let plaintext = vec![0u8; too_big];
-    cipher
-        .encrypt(&plaintext, &mut packet, PacketType::Genuine, None)
-        .expect("encrypt oversized length");
+    let packet = encrypt_packet(&mut cipher, &vec![0u8; too_big], PacketType::Genuine);
     raw_w.write_all(&packet[..3]).await.unwrap();
     raw_w.flush().await.unwrap();
-
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+    let res = tokio::time::timeout(dur, server_task)
         .await
-        .expect("oversize detect timed out")
-        .expect("server task join");
-    match result {
-        Err(NetError::MessageTooLarge(n)) => assert_eq!(n, too_big),
-        other => panic!("expected MessageTooLarge({too_big}), got {other:?}"),
-    }
-}
+        .unwrap()
+        .unwrap();
+    assert!(matches!(res, Err(NetError::MessageTooLarge(n)) if n == too_big));
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn decoy_packet_is_handed_to_the_rate_hook() {
-    use bip324::OutboundCipher;
-    use tokio::io::AsyncWriteExt;
-
-    let magic = signet_magic();
-    let magic_b = magic.to_bytes();
+    // 2. Decoy reaches rate hook; progress reports following ping length.
+    let ping = encode_v2_contents(NetworkMessage::Ping(7)).unwrap();
+    let ping_len = ping.len();
     let (client, server) = duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
-        let (rh, wh) = tokio::io::split(server);
-        let reader = BufReader::new(rh);
-        let protocol = Protocol::new(magic_b, Role::Responder, None, None, reader, wh)
-            .await
-            .expect("server handshake");
-        let (r, _w) = protocol.into_split();
+        let (r, _w) = handshake_role(server, magic, Role::Responder).await;
         let mut reader = V2SessionReader::from_protocol_reader(r);
-        let mut seen = Vec::new();
-        let mut last_progress = 0usize;
+        let (mut seen, mut last_progress) = (Vec::new(), 0usize);
         let frame = read_v2_frame_with_progress(
             &mut reader,
             magic,
@@ -584,65 +506,30 @@ async fn decoy_packet_is_handed_to_the_rate_hook() {
         .expect("genuine frame after decoy");
         (seen, frame.is_ping(), last_progress)
     });
-
-    let (rh, wh) = tokio::io::split(client);
-    let reader = BufReader::new(rh);
-    let protocol = Protocol::new(magic_b, Role::Initiator, None, None, reader, wh)
-        .await
-        .expect("client handshake");
-    let (_r, w) = protocol.into_split();
+    let (_r, w) = handshake_role(client, magic, Role::Initiator).await;
     let (mut cipher, mut raw_w) = w.into_inner();
-    let decoy_plain = vec![0u8; 32];
-    let mut packet = vec![0u8; OutboundCipher::encryption_buffer_len(decoy_plain.len())];
-    cipher
-        .encrypt(&decoy_plain, &mut packet, PacketType::Decoy, None)
-        .expect("encrypt decoy");
-    raw_w.write_all(&packet).await.unwrap();
-    let ping = encode_v2_contents(NetworkMessage::Ping(7)).unwrap();
-    let mut packet = vec![0u8; OutboundCipher::encryption_buffer_len(ping.len())];
-    cipher
-        .encrypt(&ping, &mut packet, PacketType::Genuine, None)
-        .expect("encrypt ping");
-    raw_w.write_all(&packet).await.unwrap();
+    raw_w
+        .write_all(&encrypt_packet(&mut cipher, &[0u8; 32], PacketType::Decoy))
+        .await
+        .unwrap();
+    raw_w
+        .write_all(&encrypt_packet(&mut cipher, &ping, PacketType::Genuine))
+        .await
+        .unwrap();
     raw_w.flush().await.unwrap();
+    let (seen, is_ping, last_progress) = tokio::time::timeout(dur, server_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!seen.is_empty() && is_ping && last_progress == ping_len);
 
-    let (seen, is_ping, last_progress) =
-        tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
-            .await
-            .expect("decoy read timed out")
-            .expect("server task join");
-    assert!(!seen.is_empty(), "a decoy must reach the rate hook");
-    assert!(is_ping, "the genuine packet after the decoy is the ping");
-    let ping_len = encode_v2_contents(NetworkMessage::Ping(7)).unwrap().len();
-    assert_eq!(
-        last_progress, ping_len,
-        "the last progress value is the contents length"
-    );
-}
-
-/// Tip-follow and the IBD reader both call [`rbitcoin_net::peer_dos::decoy_stays`].
-/// One decoy that does not fit scores and the following frame is still read.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn decoy_over_the_window_scores_like_other_frames() {
-    use bip324::OutboundCipher;
-    use rbitcoin_net::peer::BAN_SCORE_THRESHOLD;
-    use rbitcoin_net::peer_dos::{decoy_stays, PeerRateLimiter, RATE_LIMIT_BAN_SCORE};
-    use tokio::io::AsyncWriteExt;
-
-    let magic = signet_magic();
-    let magic_b = magic.to_bytes();
+    // 3. One decoy over window scores and still delivers the following ping.
     let (client, server) = duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
-        let (rh, wh) = tokio::io::split(server);
-        let reader = BufReader::new(rh);
-        let protocol = Protocol::new(magic_b, Role::Responder, None, None, reader, wh)
-            .await
-            .expect("server handshake");
-        let (r, _w) = protocol.into_split();
+        let (r, _w) = handshake_role(server, magic, Role::Responder).await;
         let mut reader = V2SessionReader::from_protocol_reader(r);
-        let mut rate = PeerRateLimiter::new(1, 10_000);
-        let mut score = 0u32;
-        assert!(rate.note(1), "the window is already full");
+        let (mut rate, mut score) = (PeerRateLimiter::new(1, 10_000), 0u32);
+        assert!(rate.note(1), "window already full");
         let frame = read_v2_frame_with_progress(
             &mut reader,
             magic,
@@ -659,52 +546,23 @@ async fn decoy_over_the_window_scores_like_other_frames() {
         .expect("one decoy over the window must not abort the read");
         (score, frame.is_ping())
     });
-
-    let (rh, wh) = tokio::io::split(client);
-    let reader = BufReader::new(rh);
-    let protocol = Protocol::new(magic_b, Role::Initiator, None, None, reader, wh)
-        .await
-        .expect("client handshake");
-    let (_r, w) = protocol.into_split();
+    let (_r, w) = handshake_role(client, magic, Role::Initiator).await;
     let (mut cipher, mut raw_w) = w.into_inner();
-    let decoy_plain = vec![0u8; 32];
-    let mut packet = vec![0u8; OutboundCipher::encryption_buffer_len(decoy_plain.len())];
-    cipher
-        .encrypt(&decoy_plain, &mut packet, PacketType::Decoy, None)
-        .expect("encrypt decoy");
-    raw_w.write_all(&packet).await.unwrap();
-    let ping = encode_v2_contents(NetworkMessage::Ping(7)).unwrap();
-    let mut packet = vec![0u8; OutboundCipher::encryption_buffer_len(ping.len())];
-    cipher
-        .encrypt(&ping, &mut packet, PacketType::Genuine, None)
-        .expect("encrypt ping");
-    raw_w.write_all(&packet).await.unwrap();
-    raw_w.flush().await.unwrap();
-
-    let (score, is_ping) = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+    raw_w
+        .write_all(&encrypt_packet(&mut cipher, &[0u8; 32], PacketType::Decoy))
         .await
-        .expect("decoy overflow read timed out")
-        .expect("server task join");
+        .unwrap();
+    raw_w
+        .write_all(&encrypt_packet(&mut cipher, &ping, PacketType::Genuine))
+        .await
+        .unwrap();
+    raw_w.flush().await.unwrap();
+    let (score, is_ping) = tokio::time::timeout(dur, server_task)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(score, RATE_LIMIT_BAN_SCORE);
-    assert!(
-        is_ping,
-        "the genuine packet after the over-window decoy is the ping"
-    );
-}
-
-#[test]
-fn truncated_v2_long_command_is_protocol() {
-    assert!(matches!(
-        parse_v2_contents(signet_magic(), &[0u8, b'v', b'e']),
-        Err(NetError::Protocol("truncated v2 long command"))
-    ));
-    // Twelve bytes is one short of the long-command header. A threshold of
-    // `1 * 12` treats it as complete and reads past the buffer.
-    let twelve = [0u8; 12];
-    assert!(matches!(
-        parse_v2_contents(signet_magic(), &twelve),
-        Err(NetError::Protocol("truncated v2 long command"))
-    ));
+    assert!(is_ping);
 }
 
 fn v2_fixture_path(name: &str) -> std::path::PathBuf {
@@ -714,65 +572,33 @@ fn v2_fixture_path(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn v2_ping_fixture_matches_encode() {
-    let expected = encode_v2_contents(NetworkMessage::Ping(0xdead_beef)).unwrap();
-    let path = v2_fixture_path("v2_ping.bin");
-    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert_eq!(raw, expected);
-    parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn v2_verack_fixture_matches_encode() {
-    let expected = encode_v2_contents(NetworkMessage::Verack).unwrap();
-    let path = v2_fixture_path("v2_verack.bin");
-    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert_eq!(raw, expected);
-    parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn v2_sendaddrv2_fixture_matches_encode() {
-    let expected = encode_v2_contents(NetworkMessage::SendAddrV2).unwrap();
-    let path = v2_fixture_path("v2_sendaddrv2.bin");
-    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert_eq!(raw, expected);
-    parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn v2_sendcmpct_fixture_matches_encode() {
-    let expected = encode_v2_contents(NetworkMessage::SendCmpct(
-        bitcoin::p2p::message_compact_blocks::SendCmpct {
-            send_compact: true,
-            version: 2,
-        },
-    ))
-    .unwrap();
-    let path = v2_fixture_path("v2_sendcmpct.bin");
-    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert_eq!(raw, expected);
-    parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn v2_getheaders_fixture_matches_encode() {
+fn v2_fixtures_and_regtest_seeds_roundtrip() {
     use bitcoin::hashes::Hash;
-    let expected = encode_v2_contents(NetworkMessage::GetHeaders(
-        bitcoin::p2p::message_blockdata::GetHeadersMessage::new(
-            Vec::new(),
-            bitcoin::BlockHash::from_byte_array([0; 32]),
+    let cases = [
+        ("v2_ping.bin", NetworkMessage::Ping(0xdead_beef)),
+        ("v2_verack.bin", NetworkMessage::Verack),
+        ("v2_sendaddrv2.bin", NetworkMessage::SendAddrV2),
+        (
+            "v2_sendcmpct.bin",
+            NetworkMessage::SendCmpct(bitcoin::p2p::message_compact_blocks::SendCmpct {
+                send_compact: true,
+                version: 2,
+            }),
         ),
-    ))
-    .unwrap();
-    let path = v2_fixture_path("v2_getheaders.bin");
-    let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    assert_eq!(raw, expected);
-    parse_v2_regtest(&raw).unwrap();
-}
-
-#[test]
-fn addrv2_empty_and_inv_one_seeds_parse() {
+        (
+            "v2_getheaders.bin",
+            NetworkMessage::GetHeaders(bitcoin::p2p::message_blockdata::GetHeadersMessage::new(
+                Vec::new(),
+                bitcoin::BlockHash::from_byte_array([0; 32]),
+            )),
+        ),
+    ];
+    for (name, msg) in cases {
+        let path = v2_fixture_path(name);
+        let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        assert_eq!(raw, encode_v2_contents(msg).unwrap(), "{name}");
+        parse_v2_regtest(&raw).unwrap();
+    }
     let addr = v2_fixture_path("addrv2_empty.bin");
     let inv = v2_fixture_path("inv_one.bin");
     let a = std::fs::read(&addr).unwrap_or_else(|e| panic!("read {}: {e}", addr.display()));
@@ -781,10 +607,6 @@ fn addrv2_empty_and_inv_one_seeds_parse() {
     parse_v2_regtest_named("addrv2", &a).unwrap();
     parse_v2_regtest_named("inv", &i).unwrap();
     parse_v2_regtest_named("getdata", &i).unwrap();
-}
-
-#[test]
-fn parse_v2_regtest_rejects_empty_and_unknown_short_id() {
     assert!(parse_v2_regtest(&[]).is_err());
     assert!(parse_v2_regtest(&[99u8, 1, b'd']).is_err());
 }
@@ -887,7 +709,7 @@ fn encode_v2_payload_keeps_a_short_message_on_the_caller() {
     )
     .unwrap();
     assert_eq!(short, encode_v2_contents(NetworkMessage::Verack).unwrap());
-    let one = genesis_block(Network::Regtest).header;
+    let one = rbitcoin_consensus::testutil::regtest_genesis().header;
     let headers = poll_until(
         Box::pin(encode_v2_payload(NetworkMessage::Headers(vec![one; 8]))),
         short_limit,
@@ -922,7 +744,10 @@ fn encode_v2_payload_keeps_a_short_message_on_the_caller() {
     let got = poll_until(heavy, Duration::from_secs(2)).unwrap();
     assert_eq!(
         got,
-        encode_v2_contents(NetworkMessage::Block(genesis_block(Network::Regtest))).unwrap()
+        encode_v2_contents(NetworkMessage::Block(
+            rbitcoin_consensus::testutil::regtest_genesis()
+        ))
+        .unwrap()
     );
 }
 

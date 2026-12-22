@@ -13,9 +13,9 @@ libfuzzer-sys = "0.4"
 rbitcoin-consensus = { path = "../crates/rbitcoin-consensus", default-features = false }
 rbitcoin-net = { path = "../crates/rbitcoin-net" }
 rbitcoin-electrum = { path = "../crates/rbitcoin-electrum" }
-rbitcoin-query = { path = "../crates/rbitcoin-query" }
+rbitcoin-query = { path = "../crates/rbitcoin-query", features = ["testutil"] }
 rbitcoin-primitives = { path = "../crates/rbitcoin-primitives" }
-rbitcoin-store = { path = "../crates/rbitcoin-store" }
+rbitcoin-store = { path = "../crates/rbitcoin-store", features = ["testutil"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 bitcoinconsensus = "0.106.0"
 bitcoin = { version = "0.32.102", default-features = true }

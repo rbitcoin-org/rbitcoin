@@ -1,0 +1,1 @@
+- **Tests**: Consolidated fast (<0.05s) micro-tests in `crates/rbitcoin-net/tests/peer/mod.rs` into shared-fixture journeys with extracted `test_version_msg`, `register_test_peer`, `beat_with`, `pending_cmpct_stub`, and `send_getheaders_reply` helpers, reducing redundant hub/mempool/runtime setup while preserving all assertions and attributes.

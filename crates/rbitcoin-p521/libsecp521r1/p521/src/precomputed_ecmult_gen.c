@@ -4,6 +4,9 @@
 #if defined(EXHAUSTIVE_TEST_ORDER)
 p521_ge_storage p521_ecmult_gen_prec_table[COMB_BLOCKS][COMB_POINTS];
 #else
+#if COMB_BLOCKS != 11 || COMB_TEETH != 6
+#error "precomputed_ecmult_gen.c was generated for COMB_BLOCKS=11 COMB_TEETH=6; regenerate the table to use other values"
+#endif
 const p521_ge_storage p521_ecmult_gen_prec_table[COMB_BLOCKS][COMB_POINTS] = {
     {
         {P521_FE_STORAGE_CONST(0x4bU,0xf031fd5dU,0x66a311e4U,0xb2792aeaU,0xbb7abd3fU,0x4541a76dU,0x4125155cU,0x353cf8d9U,0xe62f5affU,0xf4387b41U,0x1c702933U,0xdb753babU,0x3ead6640U,0xb84cbdb6U,0xcba8b04eU,0x4a13cf08U,0x12367e02U),P521_FE_STORAGE_CONST(0x70U,0x813798daU,0x42c16f9fU,0x2f2410e4U,0xdbbcf741U,0xfa08cc2cU,0xe783e1fbU,0xb1005cb0U,0x5d8f5f1cU,0x88fb8ba6U,0xa2f66ad2U,0x1911d1e0U,0x66121b35U,0x6d8b75dbU,0x7c1f83fbU,0xb6b0117U,0xd8cdfb97U)},

@@ -7,6 +7,8 @@
 pub mod session;
 #[doc(hidden)]
 pub mod template;
+#[cfg(feature = "testutil")]
+#[doc(hidden)]
 pub mod testutil;
 #[doc(hidden)]
 pub mod transport;

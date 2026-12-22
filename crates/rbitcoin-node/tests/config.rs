@@ -872,8 +872,7 @@ fn shrincsnet_settings_from_the_operator_docs() {
         .split("```")
         .nth(1)
         .expect("SHRINCSnet settings block");
-    let dir = std::env::temp_dir().join(format!("rbitcoin-shrincsnet-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("shrincsnet").unwrap();
     let conf = dir.join("bitcoin.conf");
     std::fs::write(&conf, block).unwrap();
     let mut cfg = NodeConfig::default().with_datadir(dir.join("data"));
@@ -890,7 +889,6 @@ fn shrincsnet_settings_from_the_operator_docs() {
     assert!(p.p2mr_active_at(1850));
     assert_eq!(cfg.listen.connect_dns, ["shrincsnet.com:38333"]);
     assert!(cfg.listen.has_pinned_connect());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -58,9 +58,9 @@ fn assert_rpc_headers(hub: &std::sync::Arc<rbitcoin_net::ChainHub>, blocks: u32,
 #[tokio::test(flavor = "multi_thread")]
 async fn ibd_header_height_survives_resume() {
     use bitcoin::hashes::Hash;
-    use rbitcoin_consensus::{ChainParams, Milestone};
+
     use rbitcoin_ibd::ibd::{apply_headers_event, header_walk, IbdWorkState};
-    use rbitcoin_net::ChainHub;
+
     use rbitcoin_node::health::{router, NodeStatus, Phase};
     use rbitcoin_primitives::Network;
     use rbitcoin_query::Query;
@@ -87,8 +87,7 @@ async fn ibd_header_height_survives_resume() {
     let status = NodeStatus::new(Network::Regtest, false);
     status.chain.set(Arc::clone(&hub)).ok().unwrap();
     status.enter(Phase::CatchUp);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let app = router(Arc::clone(&status), true);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let m = super::get_soon(addr, "/metrics").await;
@@ -134,10 +133,8 @@ async fn ibd_header_height_survives_resume() {
         let _blocking = rbitcoin_net::reactor::BlockingRegion::enter();
         hub.query.flush().unwrap();
         drop(hub);
-        let hub = Arc::new(ChainHub::new(
+        let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
             Query::open_or_create_tiny(path).unwrap(),
-            ChainParams::regtest(),
-            Milestone::NONE,
         ));
         hub.clock
             .set_mock(i64::from(hub.tip_header().unwrap().time) + 172_800);
@@ -186,7 +183,7 @@ async fn ibd_header_height_survives_resume() {
             .unwrap();
         rejected.header.time = hub.tip_header().unwrap().time + 1;
         rejected.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(vec![0]);
-        rejected.header.merkle_root = rejected.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut rejected);
         rbitcoin_consensus::grind_regtest_pow(&mut rejected.header);
         let rejected_hash = rejected.block_hash();
         assert!(!hub.knows_header(&rejected_hash));

@@ -1,25 +1,14 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::script::Script;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, Sequence, Transaction};
-use bitcoin::{OutPoint, TxIn, TxOut, Witness};
+use bitcoin::Amount;
+use bitcoin::{OutPoint, TxOut};
 use rbitcoin_consensus::script::interpreter::*;
 
 fn eval_md(script_bytes: &[u8], md: bool) -> Result<(), String> {
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let script = Script::from_bytes(script_bytes);
     let mut ctx = EvalContext::new(&tx, 0, Amount::from_sat(50_000), script, SigVersion::Base);
     ctx.minimal_data = md;
@@ -75,20 +64,10 @@ fn nonminimal_scriptnum_rejects_when_flag_on() {
 
 #[test]
 fn production_default_minimal_data_off() {
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let script = Script::from_bytes(&[0x51]);
     let ctx = EvalContext::new(&tx, 0, Amount::from_sat(1), script, SigVersion::Base);
     assert!(!ctx.minimal_data);
@@ -100,20 +79,10 @@ fn production_default_minimal_data_off() {
 fn dersig_hard_fails_invalid_encoding() {
     // Push 0xff + OP_0 + CHECKSIG
     let script = vec![0x01, 0xff, 0x00, 0xac];
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let sc = Script::from_bytes(&script);
     let ctx_on = EvalContext::new_with_flags(
         &tx,
@@ -197,20 +166,10 @@ fn nullfail_hard_fails_nonzero_bad_sig() {
     script.extend_from_slice(&sig);
     script.push(0x00); // empty/invalid pubkey as OP_0
     script.push(0xac); // CHECKSIG
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let sc = Script::from_bytes(&script);
     let mut ctx = EvalContext::new_with_flags(
         &tx,

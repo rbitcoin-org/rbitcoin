@@ -19,7 +19,6 @@ fn append_and_get_roundtrip() {
     let t2 = TxidBody::open(&dir).unwrap();
     assert_eq!(t2.count(), 2);
     assert_eq!(t2.get(Fk(2)).unwrap(), b);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Held pool session must fill identity pages via `pread_batch_on_session`
@@ -40,7 +39,6 @@ fn page_grouped_on_pool_session_pushes_sqes() {
     assert_eq!(pages, 1);
     assert_eq!(map.get(&1), Some(&a));
     assert_eq!(map.get(&2), Some(&b));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -59,7 +57,6 @@ fn page_grouped_poisoned_held_session_is_fail_closed() {
         err.to_string().contains("poisoned") || err.to_string().contains("io_uring"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -102,7 +99,6 @@ fn truncate_get_many_logical_and_errors() {
         Err(StoreError::Corrupt(_))
     ));
     t.append_batch(2, &[]).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Page-grouped multi-get matches serial `get` for dense + sparse fks and
@@ -145,8 +141,6 @@ fn get_many_page_grouped_matches_serial_and_caps_pages() {
     let (empty_map, p0) = t.get_many_page_grouped(&[Fk(9999), Fk(0)]).unwrap();
     assert!(empty_map.is_empty());
     assert_eq!(p0, 0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -162,7 +156,6 @@ fn get_range_typed_rows_and_past_count() {
     assert!(t.get_range(3, 1).unwrap().is_empty());
     assert!(matches!(t.get_range(1, 4), Err(StoreError::NotFound)));
     assert!(matches!(t.get_range(0, 1), Err(StoreError::NotFound)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The last published id is a hit. `id >= count` and `id == count` are not.
@@ -173,7 +166,6 @@ fn txid_pin_read_at_last_id() {
     let a = [9u8; 32];
     t.append_batch(0, &[a]).unwrap();
     assert_eq!(t.get_read_at(Fk(1)).unwrap(), a);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A short `get` is unexpected EOF from the fallback read, not a zero id
@@ -191,5 +183,4 @@ fn txid_pin_short_pread_is_unexpected_eof() {
     file.set_len(32).unwrap();
     let err = t.get(Fk(1)).unwrap_err();
     assert_eq!(err.into_io().kind(), std::io::ErrorKind::UnexpectedEof);
-    let _ = std::fs::remove_dir_all(&dir);
 }

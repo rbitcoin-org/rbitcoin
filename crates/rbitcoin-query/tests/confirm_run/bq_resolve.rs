@@ -4,10 +4,7 @@ use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version as TxVersion;
 use bitcoin::Block;
-use bitcoin::{
-    Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
-    TxMerkleNode, TxOut, Txid, Witness,
-};
+use bitcoin::{Amount, BlockHash, CompactTarget, Transaction, TxMerkleNode, TxOut, Txid};
 use rbitcoin_consensus::mine_empty_regtest;
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_primitives::Height;
@@ -88,7 +85,7 @@ fn resolve_wave_selected_at(
 /// Genesis connected, then `n` empty blocks on the body queue. Returns their
 /// heights.
 fn queue_empty_chain(q: &Query, params: &ChainParams, n: u32) -> Vec<u32> {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(q, params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let mut prev = genesis.block_hash();
     let mut time = genesis.header.time;
@@ -107,7 +104,7 @@ fn queue_empty_chain(q: &Query, params: &ChainParams, n: u32) -> Vec<u32> {
 /// block 2 spends. A wave reads identity only, so the spend need not be
 /// mature.
 fn queue_parent_and_child(q: &Query, params: &ChainParams) -> (Block, [u8; 32]) {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(q, params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let parent = b1.txdata[0].compute_txid();
@@ -133,7 +130,7 @@ fn resolve_and_take(q: &Query, params: &ChainParams, heights: &[u32]) -> BqResol
 /// Genesis connected, then `n` blocks each spending genesis coinbase on the
 /// body queue. Returns `(genesis, blocks)`.
 fn queue_genesis_spends(q: &Query, params: &ChainParams, n: u32) -> (Block, Vec<Block>) {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(q, params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let g_cb = genesis.txdata[0].compute_txid();
     let mut prev = genesis.block_hash();
@@ -163,22 +160,17 @@ fn spend_op_true(prev: Txid, vout: u32, value: Amount) -> Transaction {
     Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: prev, vout },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, vout)],
         output: vec![TxOut {
             value,
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     }
 }
 
 #[test]
 fn wire_input_count_and_push_resolve_keys_contracts() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let count_inputs = |b: &Block| -> u32 {
         b.txdata
             .iter()
@@ -205,34 +197,13 @@ fn wire_input_count_and_push_resolve_keys_contracts() {
 
     let params = ChainParams::regtest();
     let prev = Txid::from_byte_array([0x11u8; 32]);
-    let spend = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: prev,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: prev,
-                    vout: 1,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
+    let spend = rbitcoin_consensus::testutil::tx_v1(
+        vec![
+            rbitcoin_consensus::testutil::tx_in_max(prev, 0),
+            rbitcoin_consensus::testutil::tx_in_max(prev, 1),
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let height = params.btc.bip34_height;
     let block = Block {
         header: Header {
@@ -302,7 +273,7 @@ fn same_and_earlier_wave_creates_skip_tiponly_until_snapshot() {
 
     // 1. Same-wave h=1 create is not TipOnly need; archived genesis still is.
     let (_path, q) = tmp_query();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let g_cb = genesis.txdata[0].compute_txid();
     let b1 = super::mine(
@@ -638,7 +609,7 @@ fn a_forced_tag_collision_reads_the_parent_from_tx_head_and_warns() {
 
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
@@ -920,7 +891,7 @@ fn resolve_wave_nine_heights_promoted_and_claimed_skips() {
 
     // 2. Promoted height is still emitted in a wave.
     let (_path, q) = tmp_query();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     q.block_queue_enqueue(1, b1.block_hash().to_byte_array(), 1, &serialize(&b1))
@@ -1150,7 +1121,7 @@ fn stamp_uses_inflight_across_unconfirmed_and_torn_fence() {
     use rbitcoin_query::InFlight;
     use rbitcoin_store::{OutputRecord, TxRecord};
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let make_pin = |txid| {
         rbitcoin_query::CreatePinInner::records(
             TxRecord {
@@ -1183,7 +1154,7 @@ fn stamp_uses_inflight_across_unconfirmed_and_torn_fence() {
     q.store()
         .confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             Height(1),
             rbitcoin_primitives::Fk(2),
         )
@@ -1200,7 +1171,7 @@ fn stamp_uses_inflight_across_unconfirmed_and_torn_fence() {
     assert!(log.get_create_fk(&txid2).is_some());
     q.store()
         .confirmed
-        .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(1))
+        .disconnect_tip(&rbitcoin_store::ClassCWrite::new(), Height(1))
         .unwrap();
     assert_eq!(q.tip_height(), Some(Height(0)));
     assert_inflight_stamps_parent(&q, &params, &genesis, txid2, fk, &log);
@@ -1298,7 +1269,7 @@ fn wave_and_txid_batch_cancellation_contracts() {
 
     // 2. Cancellable txid batch matches one-shot when uncancelled and checks cancel once before shot.
     let (_path, q) = tmp_query();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let mut txids = vec![genesis.txdata[0].compute_txid().to_byte_array()];
     let mut prev = genesis.block_hash();

@@ -5,34 +5,25 @@
 //! not change the backend of the rest of the suite.
 #![cfg(debug_assertions)]
 
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, Txid};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_net::tx_relay::MempoolHub;
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{accept_and_connect_block, Query};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-fn tmp() -> std::path::PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("rbitcoin-shrebuild-{n}-{seq}"))
+fn tmp() -> rbitcoin_store::testutil::TempDir {
+    rbitcoin_store::testutil::TempDir::labeled("shrebuild").unwrap()
 }
 
 /// A regtest store with `n` mature coinbases paying `OP_TRUE`.
-fn pad(n: u32) -> (std::path::PathBuf, Arc<Query>, Vec<Txid>) {
+fn pad(n: u32) -> (rbitcoin_store::testutil::TempDir, Arc<Query>, Vec<Txid>) {
     let dir = tmp();
     let q = Query::open_or_create_tiny(&dir).unwrap();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let (_tip, _t, cbs) = rbitcoin_query::pad_empty_from(
         &q,
@@ -49,20 +40,10 @@ fn pad(n: u32) -> (std::path::PathBuf, Arc<Query>, Vec<Txid>) {
 
 /// Spend `prev` to one `OP_TRUE` output of `value`.
 fn spend_vout(prev: OutPoint, value: u64) -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: prev,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(prev)],
+        vec![rbitcoin_consensus::testutil::op_true_out(value)],
+    )
 }
 
 /// Open rebuilds the mempool scripthash index. A pool input without a stored
@@ -85,7 +66,7 @@ fn open_fails_on_a_store_read_error_in_the_scripthash_rebuild() {
     let fk = q.tip_header_fk().unwrap().expect("tip header");
     let rec = q.get_header(fk).unwrap();
     let tip = bitcoin::BlockHash::from_byte_array(rec.hash);
-    let paid = ScriptBuf::from_bytes(vec![0x51]);
+    let paid = rbitcoin_consensus::testutil::op_true_script();
     let mut confirmed = spend_vout(
         OutPoint {
             txid: cbs[0],
@@ -201,6 +182,5 @@ fn open_fails_on_a_store_read_error_in_the_scripthash_rebuild() {
     assert_eq!(rows(&hub, &paid), vec![known_id]);
     drop(hub);
     drop(q);
-    let _ = std::fs::remove_dir_all(&mp);
     let _ = std::fs::remove_dir_all(&store);
 }

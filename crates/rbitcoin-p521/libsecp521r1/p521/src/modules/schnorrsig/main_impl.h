@@ -30,7 +30,7 @@ int secp521r1_schnorrsig_sign(const secp521r1_context *ctx, unsigned char *sig13
     p521_scalar sk, k, e, s;
     p521_ge pk, R;
     p521_gej Rj;
-    unsigned char pk_enc[66], r_enc[66], masked[66], nonce_buf[66];
+    unsigned char pk_enc[66], r_enc[66], masked[66], nonce_buf[66], sig_buf[132];
     p521_shake256 st;
     int ret = 1;
 
@@ -65,16 +65,21 @@ int secp521r1_schnorrsig_sign(const secp521r1_context *ctx, unsigned char *sig13
         p521_schnorr_challenge(&e, r_enc, pk_enc, msg, msglen);
         p521_scalar_mul(&s, &e, &sk);
         p521_scalar_add(&s, &s, &k);
-        memcpy(sig132, r_enc, 66);
-        p521_scalar_get_b66(sig132 + 66, &s);
-        secp521r1_declassify(ctx, sig132, 132);
+        /* Stage candidate locally so caller memory never sees an unverified signature. */
+        memcpy(sig_buf, r_enc, 66);
+        p521_scalar_get_b66(sig_buf + 66, &s);
+        secp256k1_memclear_explicit(r_enc, sizeof(r_enc));
+        secp521r1_declassify(ctx, sig_buf, 132);
 
         /* Fault-attack countermeasure: verify produced signature before returning! */
         {
             secp521r1_pubkey pk_pub;
             secp521r1_pubkey_save(&pk_pub, &pk);
             secp521r1_declassify(ctx, &pk_pub, sizeof(pk_pub));
-            ret = secp521r1_schnorrsig_verify(ctx, sig132, msg, msglen, &pk_pub);
+            ret = secp521r1_schnorrsig_verify(ctx, sig_buf, msg, msglen, &pk_pub);
+        }
+        if (ret) {
+            memcpy(sig132, sig_buf, 132);
         }
     }
     if (!ret) {
@@ -92,6 +97,7 @@ int secp521r1_schnorrsig_sign(const secp521r1_context *ctx, unsigned char *sig13
     secp256k1_memclear_explicit(nonce_buf, sizeof(nonce_buf));
     secp256k1_memclear_explicit(pk_enc, sizeof(pk_enc));
     secp256k1_memclear_explicit(r_enc, sizeof(r_enc));
+    secp256k1_memclear_explicit(sig_buf, sizeof(sig_buf));
     return ret;
 }
 
@@ -128,7 +134,7 @@ int secp521r1_adaptor_presign(const secp521r1_context *ctx, unsigned char *presi
     p521_scalar sk, k, e, z;
     p521_ge pk, T, R;
     p521_gej Rj;
-    unsigned char pk_enc[66], t_enc[66], r_enc[66], masked[66], nonce_buf[66];
+    unsigned char pk_enc[66], t_enc[66], r_enc[66], masked[66], nonce_buf[66], presig_buf[132];
     p521_shake256 st;
     int ret = 1;
 
@@ -178,14 +184,18 @@ int secp521r1_adaptor_presign(const secp521r1_context *ctx, unsigned char *presi
         p521_schnorr_challenge(&e, r_enc, pk_enc, msg, msglen);
         p521_scalar_mul(&z, &e, &sk);
         p521_scalar_add(&z, &z, &k);
-        memcpy(presig132, r_enc, 66);
-        p521_scalar_get_b66(presig132 + 66, &z);
-        secp521r1_declassify(ctx, presig132, 132);
+        /* Stage candidate locally so caller memory never sees an unverified pre-signature. */
+        memcpy(presig_buf, r_enc, 66);
+        p521_scalar_get_b66(presig_buf + 66, &z);
+        secp521r1_declassify(ctx, presig_buf, 132);
         {
             secp521r1_pubkey pk_pub;
             secp521r1_pubkey_save(&pk_pub, &pk);
             secp521r1_declassify(ctx, &pk_pub, sizeof(pk_pub));
-            ret = secp521r1_adaptor_preverify(ctx, presig132, msg, msglen, &pk_pub, adaptor_point);
+            ret = secp521r1_adaptor_preverify(ctx, presig_buf, msg, msglen, &pk_pub, adaptor_point);
+        }
+        if (ret) {
+            memcpy(presig132, presig_buf, 132);
         }
     }
     if (!ret) {
@@ -205,6 +215,7 @@ int secp521r1_adaptor_presign(const secp521r1_context *ctx, unsigned char *presi
     secp256k1_memclear_explicit(pk_enc, sizeof(pk_enc));
     secp256k1_memclear_explicit(t_enc, sizeof(t_enc));
     secp256k1_memclear_explicit(r_enc, sizeof(r_enc));
+    secp256k1_memclear_explicit(presig_buf, sizeof(presig_buf));
     return ret;
 }
 
@@ -250,6 +261,7 @@ int secp521r1_adaptor_preverify(const secp521r1_context *ctx, const unsigned cha
 
 int secp521r1_adaptor_adapt(const secp521r1_context *ctx, unsigned char *sig132, const unsigned char *presig132, const unsigned char *adaptor_secret66) {
     p521_scalar z, t, s;
+    p521_ge R;
     int overflow = 0;
     int valid;
 
@@ -258,6 +270,13 @@ int secp521r1_adaptor_adapt(const secp521r1_context *ctx, unsigned char *sig132,
     ARG_CHECK(presig132 != NULL);
     ARG_CHECK(adaptor_secret66 != NULL);
 
+    /* Validate public nonce commitment R as a well-formed packed66 point
+     * (runs variable-time sqrt on public R), matching preverify/verify. */
+    if (!p521_eckey_pubkey_parse_packed(&R, presig132)) {
+        memset(sig132, 0, 132);
+        return 0;
+    }
+    p521_ge_clear(&R);
     p521_scalar_set_b66(&z, presig132 + 66, &overflow);
     valid = (int)(!overflow) & p521_scalar_set_b66_seckey(&t, adaptor_secret66);
     /* Note: in Schnorr (BIP 340 / libp521/v4), 0 <= s < n (including s == 0) is valid. */
@@ -275,7 +294,7 @@ int secp521r1_adaptor_adapt(const secp521r1_context *ctx, unsigned char *sig132,
 
 int secp521r1_adaptor_extract(const secp521r1_context *ctx, unsigned char *adaptor_secret66, const unsigned char *sig132, const unsigned char *presig132, const secp521r1_pubkey *adaptor_point) {
     p521_scalar s, z, t;
-    p521_ge T;
+    p521_ge T, R;
     int ov1 = 0, ov2 = 0;
     int ok, r_eq;
     unsigned char diff = 0;
@@ -301,6 +320,20 @@ int secp521r1_adaptor_extract(const secp521r1_context *ctx, unsigned char *adapt
     secp521r1_declassify(ctx, &r_eq, sizeof(r_eq));
     if (!r_eq) {
         return 0;
+    }
+    /* Matched nonce commitment R is public; declassify a local copy before
+     * variable-time packed66 parsing (sqrt). */
+    {
+        unsigned char r66[66];
+        int r_ok;
+        memcpy(r66, presig132, 66);
+        secp521r1_declassify(ctx, r66, 66);
+        r_ok = p521_eckey_pubkey_parse_packed(&R, r66);
+        p521_ge_clear(&R);
+        secp256k1_memclear_explicit(r66, sizeof(r66));
+        if (!r_ok) {
+            return 0;
+        }
     }
     p521_scalar_set_b66(&s, sig132 + 66, &ov1);
     p521_scalar_set_b66(&z, presig132 + 66, &ov2);

@@ -15,13 +15,13 @@ fn a_store_that_passes_the_flush_is_the_slot_on_disk() {
         std::fs::create_dir_all(&dir).unwrap();
         let table =
             Arc::new(ArrayTable::create(dir.join("slots.body"), TableKind::ArrayLink).unwrap());
-        table.set(&ClassCWrite::for_test(), 0, 5).unwrap();
+        table.set(&ClassCWrite::new(), 0, 5).unwrap();
         let entered = Arc::new(AtomicBool::new(false));
         let sampled = Arc::new(AtomicU64::new(u64::MAX));
         let writing = Arc::clone(&table);
         let entered_w = Arc::clone(&entered);
         let writer = loom::thread::spawn(move || {
-            if writing.set(&ClassCWrite::for_test(), 0, 99).is_ok() {
+            if writing.set(&ClassCWrite::new(), 0, 99).is_ok() {
                 entered_w.store(true, Ordering::Relaxed);
             }
         });
@@ -76,16 +76,12 @@ fn a_note_during_the_grouped_publish_stays_dirty() {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let table = Arc::new(ConfirmedTable::create(&dir).unwrap());
-            let write = ClassCWrite::for_test();
+            let write = ClassCWrite::new();
             table.set(&write, Height(0), Fk(5)).unwrap();
             table.flush().unwrap();
             table.set(&write, Height(0), Fk(6)).unwrap();
             let writing = Arc::clone(&table);
-            let writer = big(move || {
-                writing
-                    .set(&ClassCWrite::for_test(), Height(0), Fk(99))
-                    .is_ok()
-            });
+            let writer = big(move || writing.set(&ClassCWrite::new(), Height(0), Fk(99)).is_ok());
             let flushing = Arc::clone(&table);
             let flusher = big(move || flushing.flush().unwrap());
             let stored = writer.join().unwrap();

@@ -815,7 +815,7 @@ impl AddressHead {
     }
 
     /// Rewrite every occupied slot without its tag, as a meta v1 head wrote it.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn strip_tags_for_test(&self) -> Result<(), StoreError> {
         let rel_mask = (1u32 << self.layout.bits) - 1;
         for s in self.slots().iter() {

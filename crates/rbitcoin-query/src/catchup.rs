@@ -445,7 +445,7 @@ impl Query {
         loop {
             n = n.saturating_add(self.backfill_sh_creates_from_class_a()?);
             if self.sh_covers_tip() {
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, feature = "testutil"))]
                 if let Some(hook) = sh_backfill_on_ready_hook() {
                     hook(self);
                 }
@@ -479,7 +479,7 @@ impl Query {
             let last = self.store.txs.settled_count();
             // `include_hwm` names creates through `last`; they reach the device first.
             self.store.txs.sync_class_a_named(last)?;
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             if let Some(hook) = sh_backfill_after_sample_hook() {
                 hook(self);
             }
@@ -557,39 +557,39 @@ impl Query {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static SH_BACKFILL_AFTER_SAMPLE: std::cell::Cell<Option<fn(&Query)>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static SH_BACKFILL_ON_READY: std::cell::Cell<Option<fn(&Query)>> =
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn sh_backfill_on_ready_hook() -> Option<fn(&Query)> {
     SH_BACKFILL_ON_READY.with(|c| c.take())
 }
 
 /// One-shot hook after a Class A tail chase has observed a tip-ready sample.
 /// Tests confirm another create in the gap before the caller checks again.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_sh_backfill_on_ready_for_test(hook: Option<fn(&Query)>) {
     SH_BACKFILL_ON_READY.with(|c| c.set(hook));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn sh_backfill_after_sample_hook() -> Option<fn(&Query)> {
     SH_BACKFILL_AFTER_SAMPLE.with(|c| c.take())
 }
 
 /// One-shot hook invoked after a Class A tail backfill samples `txs.settled_count()`.
 /// Tests use it to confirm another create in that window.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_sh_backfill_after_sample_for_test(hook: Option<fn(&Query)>) {
     SH_BACKFILL_AFTER_SAMPLE.with(|c| c.set(hook));

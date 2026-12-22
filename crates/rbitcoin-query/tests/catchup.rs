@@ -901,19 +901,6 @@ fn direct_without_shindex_leaves_the_index_flag_off() {
     assert!(!q.sh_run_enabled());
 }
 
-fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
-    std::fs::create_dir_all(dst).unwrap();
-    for ent in std::fs::read_dir(src).unwrap() {
-        let ent = ent.unwrap();
-        let to = dst.join(ent.file_name());
-        if ent.file_type().unwrap().is_dir() {
-            copy_dir(&ent.path(), &to);
-        } else {
-            std::fs::copy(ent.path(), &to).unwrap();
-        }
-    }
-}
-
 fn disk_seal(q: &Query) -> Option<u32> {
     rbitcoin_store::integrity::TipSeal::load(q.store.path())
         .ok()
@@ -953,7 +940,7 @@ fn ibd_seals_a_burst_of_batches_once() {
     );
 
     let killed = rbitcoin_query::testutil::TempDir::labeled("ibd-tip-pace-killed").unwrap();
-    copy_dir(q.store.path(), killed.path());
+    rbitcoin_store::testutil::copy_store_tree(q.store.path(), killed.path());
     let reopened = Query::open_or_create_tiny(killed.path()).unwrap();
     assert_eq!(
         reopened.tip_height(),

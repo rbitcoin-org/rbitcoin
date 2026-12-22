@@ -229,7 +229,8 @@ per peer so Tor isolates circuits.
 (and packages) are not INV'd on standing peers.
 
 After mempool accept the node opens a short-lived SOCKS circuit (fresh isolation
-credentials) and BIP324-handshakes one or two AddrMan peers. It offers the tx
+credentials), or for an I2P peer a new transient SAM session, and
+BIP324-handshakes one or two AddrMan peers. It offers the tx
 with `inv`, sends `tx` when the peer asks with `getdata`, then `ping`, and
 disconnects on the matching `pong`. Without that `pong` the send to that peer
 counts as failed.
@@ -238,7 +239,8 @@ Each transaction draws its own peers, as Core's private broadcast does: a
 network at random, then a peer in it at random, so two of your transactions do
 not share recipients by rule. An IPv4/IPv6 peer is only reached through
 `--proxy`, never directly: with `--onion` alone, only onion peers get the tx.
-I2P and CJDNS peers are never used.
+An I2P peer is used only with `--i2p-sam`, through its own transient session, so
+the node's I2P address is never the source. CJDNS peers are never used.
 
 That handshake sends Bitcoin Core's private-broadcast VERSION, the same from
 every sender: no service bits, time 0, no addresses, user agent
@@ -628,6 +630,8 @@ below. Core functional tests still grep `UpdateTip: …` via the debug.log map
 | `tip: perf` | DEBUG | One JSON object every ~5s: follow peers, blocks this window, mempool accept/reject + wall µs, inv/getdata/announce, Esplora/Electrum req counts + avg/max µs, historical block serve (`serve_n`, `serve_bytes`, `serve_tx`, `serve_avg_us`, `serve_max_us`), and SV2 (`sv2_checks`, `sv2_builds`, `sv2_build_avg_us`, `sv2_build_max_us`; zeros without `--sv2-tp-listen`) |
 | `tip: accept` | DEBUG | One JSON object per accepted tip block: `_ns` timings for wall/load/script/class_a/class_c/spend/strong/tip/lookup/structural/drain/mp_strip/pres/bf, `bf_lag`, `sh_lag`, and an `sh` object (not emitted on reject) |
 | `tip: best=` | INFO | New best hash/height after connect |
+| `mempool: slow compact on accept` | INFO | Only when an accept compacts the pool first and that takes at least 3 s (`SLOW_ACCEPT_COMPACT_LOG`): `ms=` `live=` `rebuilt=`. The accept holds the pool write lock for that time, and reads wait on it. `rebuilt=true` means the compaction fell back to reloading the graph |
+| `mempool: compact rebuilds the pool graph from disk` | WARN | A pool compaction whose store rewrite failed, or whose live rows were not the graph's entries, reloads the graph from the store instead of renumbering its slots. The reason follows the colon. Not expected in normal operation |
 | `cmpct reconstruct` | INFO | Per compact reconstruct: fill sources (`prefill`/`mempool`/`extra`/`orphan`) and `fetched=` `blocktxn` count/bytes. `fetched=0/0` means no getblocktxn round-trip. Getdata fallback: `getdata missing=` |
 | `node: tip=…` | DEBUG | Same height change plus `follow_live` (use `tip: best=` at info) |
 | `txrelay: getdata wtx` | TRACE | One line per peer `MSG_WTX` getdata (counts are on `tip: perf`) |

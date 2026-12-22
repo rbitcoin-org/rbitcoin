@@ -4,16 +4,9 @@ use rbitcoin_store::head_resolve_denserels::*;
 use rbitcoin_store::height_fence::HeightFence;
 use rbitcoin_store::tx_table::TxTable;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-fn tmp(name: &str) -> PathBuf {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("rbitcoin-head-res-{name}-{id}"));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
+fn tmp(name: &str) -> rbitcoin_store::testutil::TempDir {
+    rbitcoin_store::testutil::TempDir::labeled(name).unwrap()
 }
 
 fn fill_table(dir: &std::path::Path, n: u8) -> (TxTable, Vec<[u8; 32]>) {
@@ -44,7 +37,7 @@ fn fill_table(dir: &std::path::Path, n: u8) -> (TxTable, Vec<[u8; 32]>) {
     (t, txids)
 }
 
-fn seed_table(n: u8) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
+fn seed_table(n: u8) -> (rbitcoin_store::testutil::TempDir, TxTable, Vec<[u8; 32]>) {
     let dir = tmp("seed");
     let (t, txids) = fill_table(&dir, n);
     (dir, t, txids)
@@ -52,7 +45,7 @@ fn seed_table(n: u8) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
 
 /// `n` creates (1-based fks). 4 B idx slots + 16 B file header → ~1020
 /// slots on page 0, so `n ≥ 1100` spans two OS pages.
-fn seed_table_n(n: u32) -> (PathBuf, TxTable, Vec<[u8; 32]>) {
+fn seed_table_n(n: u32) -> (rbitcoin_store::testutil::TempDir, TxTable, Vec<[u8; 32]>) {
     let dir = tmp("seed-n");
     let t = TxTable::create_tiny(&dir).unwrap();
     let mut items = Vec::new();
@@ -206,7 +199,7 @@ fn diagnose_narrow_mask_lists_each_fk_once() {
 /// Uring machine returns same (fk, body_range) as sequential pread path.
 #[test]
 fn uring_fk_and_range_matches_pread() {
-    let (dir, t, txids) = seed_table(40);
+    let (_dir, t, txids) = seed_table(40);
     let pread = resolve_fk_and_range_pread(&t, &txids, None, false, &|| false).unwrap();
     // Public entry (uring when available, else pread) must match pure pread.
     let via = resolve_fk_and_range_batch(&t, &txids).unwrap();
@@ -221,7 +214,6 @@ fn uring_fk_and_range_matches_pread() {
             assert_eq!(t.body_range(*fk).unwrap(), range.txout);
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// After drain, TipOnly hits durable head (write-behind is load-owned).
@@ -258,7 +250,6 @@ fn uring_pending_write_behind_does_not_nest_tls() {
     assert_eq!(fk, fks[0]);
     assert_eq!(t.body_range(fk).unwrap(), range.txout);
     assert!(range.txout.1 > 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Single-segment store: every winner is sealed_age 0 (open/tip).
@@ -266,7 +257,7 @@ fn uring_pending_write_behind_does_not_nest_tls() {
 /// Multi-age mapping is covered by `head_resolve_stats::sealed_age_for_fk_*`.
 #[test]
 fn resolve_winners_in_the_open_segment_are_age_zero() {
-    let (dir, t, txids) = seed_table(16);
+    let (_dir, t, txids) = seed_table(16);
     assert_eq!(
         t.head.segment_count(),
         1,
@@ -288,7 +279,6 @@ fn resolve_winners_in_the_open_segment_are_age_zero() {
             );
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Older fence-connected create wins over a newer unconnected duplicate,
@@ -379,7 +369,6 @@ fn tip_fence_keeps_older_connected_across_sealed_segments() {
     assert_eq!(tip[1].1.map(|(f, _)| f), Some(newest_fk));
     let any = resolve_fk_and_range_batch_with_tip(&t, &fence, &[dup_tid], false).unwrap();
     assert_eq!(any[0].1.map(|(f, _)| f), Some(Fk(1)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -405,12 +394,11 @@ fn miss_and_deepest_create_wins() {
     let got = resolve_fk_and_range_batch(&t, &[txid, [0xff; 32]]).unwrap();
     assert_eq!(got[0].1.map(|(f, _)| f), Some(fk2));
     assert_eq!(got[1].1, None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn loc_batch_matches_serial_body_range() {
-    let (dir, t, txids) = seed_table_n(1100);
+    let (_dir, t, txids) = seed_table_n(1100);
     let first = Fk(1);
     let near = Fk(2);
     let far = Fk(1100);
@@ -427,12 +415,11 @@ fn loc_batch_matches_serial_body_range() {
     assert_eq!(got[0].1, Some((first, batch[0].unwrap())));
     assert_eq!(got[1].1, Some((near, batch[1].unwrap())));
     assert_eq!(got[2].1, Some((far, batch[2].unwrap())));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn loc_fill_does_not_use_held_probe_session() {
-    let (dir, t, txids) = seed_table(4);
+    let (_dir, t, txids) = seed_table(4);
     let mut sess = rbitcoin_store::uring_session::UringSession::try_open(32).unwrap_or_else(|_| {
         rbitcoin_store::uring_session::UringSession::try_open_kind(
             rbitcoin_store::uring_session::SessionKind::Pool,
@@ -459,12 +446,11 @@ fn loc_fill_does_not_use_held_probe_session() {
     }
     let via = resolve_fk_and_range_batch(&t, &[txids[0]]).unwrap();
     assert!(via[0].1.is_some());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn attach_loc_missing_after_identity_is_corrupt() {
-    let (dir, t, txids) = seed_table(2);
+    let (_dir, t, txids) = seed_table(2);
     match attach_loc_to_identity(
         &t,
         &[txids[0]],
@@ -477,5 +463,4 @@ fn attach_loc_missing_after_identity_is_corrupt() {
         }
         other => panic!("expected loc-range Corrupt, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -85,18 +85,13 @@ fn bare_tx(fee_out: u64) -> Transaction {
     Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([1u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            bitcoin::Txid::from_byte_array([1u8; 32]),
+            0,
+        )],
         output: vec![TxOut {
             value: bitcoin::Amount::from_sat(fee_out),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]), // OP_TRUE — dust-ish / nonstd OK under Libre
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(), // OP_TRUE — dust-ish / nonstd OK under Libre
         }],
     }
 }
@@ -208,10 +203,7 @@ fn vsize_fee_zero_and_libre_gates() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: bitcoin::Amount::from_sat(50),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50)],
     };
     assert_eq!(
         check_libre_shape(&cb, 100),

@@ -45,7 +45,7 @@ fn electrum_maturity() -> &'static ElectrumMaturity {
         std::fs::create_dir_all(&store).unwrap();
         let q = Query::open_or_create_tiny(&store).unwrap();
         let params = ChainParams::regtest();
-        let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let genesis = rbitcoin_consensus::testutil::regtest_genesis();
         rbitcoin_query::accept_and_connect_block(
             &q,
             &params,
@@ -78,13 +78,9 @@ fn open_electrum_maturity(dir: &TempDir) -> (Query, bitcoin::BlockHash, u32, Vec
     let pad = electrum_maturity();
     let store = dir.path().join("store");
     std::fs::create_dir_all(&store).unwrap();
-    copy_store(pad.keep.path().join("store").as_path(), &store);
+    rbitcoin_store::testutil::copy_store_tree(pad.keep.path().join("store").as_path(), &store);
     let q = Query::open_or_create_tiny(&store).unwrap();
     (q, pad.tip, pad.tip_time, pad.coinbases.clone())
-}
-
-fn copy_store(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
 }
 
 async fn pin_wallet_protocol_1_6(stream: &mut TcpStream) {
@@ -259,23 +255,7 @@ async fn pin_silentpayments_1_6(stream: &mut TcpStream) {
     assert!(bad.get("error").is_some(), "{bad}");
 }
 
-/// One JSON line, read a byte at a time. A `BufReader` that lives for one
-/// call takes every line already in the socket and drops all but the first.
-async fn read_json_line<R: tokio::io::AsyncRead + Unpin>(stream: &mut R, label: &str) -> Value {
-    let mut line = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match stream.read_u8().await? {
-                b'\n' => return Ok::<_, std::io::Error>(()),
-                b => line.push(b),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("electrum {label}: read_line timed out"))
-    .unwrap_or_else(|e| panic!("electrum {label}: io {e}"));
-    serde_json::from_slice(&line).unwrap_or_else(|e| panic!("electrum {label}: {e}"))
-}
+use rbitcoin_test::electrum::{electrum_rpc as rpc, read_json_line, send_rpc};
 
 /// A subscribe answer and its notification can both be in the socket before
 /// the client reads. The second read must still return the second line.
@@ -295,18 +275,6 @@ async fn read_json_line_keeps_the_line_already_behind_it() {
         read_json_line(&mut client, "notification").await,
         json!({"method": "note"})
     );
-}
-
-async fn send_rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) {
-    let req = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
-    let mut line = serde_json::to_string(&req).unwrap();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).await.unwrap();
-}
-
-async fn rpc(stream: &mut TcpStream, id: u64, method: &str, params: Value) -> Value {
-    send_rpc(stream, id, method, params).await;
-    read_json_line(stream, &format!("rpc {method}")).await
 }
 
 fn dotted_at_least(version: &str, min: &[u64]) -> bool {
@@ -408,27 +376,7 @@ fn http_header_value(text: &str, name: &str) -> Option<String> {
         .map(|(_, v)| v.trim().to_string())
 }
 
-async fn http_get_raw(addr: SocketAddr, path: &str) -> (u16, String, String) {
-    let mut stream = TcpStream::connect(addr).await.expect("esplora connect");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    (status, text, body)
-}
+use rbitcoin_test::http::http_get_full as http_get_raw;
 
 async fn assert_esplora_asof_hides_later_spend(
     addr: SocketAddr,
@@ -512,27 +460,19 @@ async fn mempool_status_matches_history_row_order(
     chain: &rbitcoin_test::MatureRegtestChain,
 ) {
     use bitcoin::hashes::{sha256, Hash as _};
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 
     let coinbase = &chain.blocks[2].txdata[0];
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: coinbase.compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: spk,
-        }],
-    };
+    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            coinbase.compute_txid(),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 1_000,
+            spk,
+        )],
+    );
     hub.admit(&tx).expect("mempool accept");
     let sh = electrum_scripthash_hex(&[0x51]);
     let hist = rpc(
@@ -1135,10 +1075,8 @@ async fn electrum_server_version_history_balance() {
 /// `create_fk`s from the touch set must fail this.
 #[test]
 fn block_touch_sees_spend_only_heights() {
-    use bitcoin::absolute::LockTime;
     use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
     use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_store::script_hash;
@@ -1146,23 +1084,16 @@ fn block_touch_sees_spend_only_heights() {
     let dir = TempDir::new().unwrap();
     let params = ChainParams::regtest();
     let (q, tip, tip_time, coinbase_txids) = open_electrum_maturity(&dir);
-    let spend = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: coinbase_txids[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            coinbase_txids[0],
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 1_000,
+            ScriptBuf::from_bytes(vec![0x52]),
+        )],
+    );
     let blk = rbitcoin_consensus::mine_regtest_paying(
         tip,
         tip_time + 600,
@@ -1233,10 +1164,9 @@ fn electrum_mempool_notify_follows_funding_and_rbf() {
 }
 
 async fn electrum_mempool_notify_follows_funding_and_rbf_on() {
-    use bitcoin::absolute::LockTime;
     use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    use bitcoin::{OutPoint, Transaction, TxOut};
     use rbitcoin_net::MempoolHub;
 
     let dir = TempDir::new().unwrap();
@@ -1278,21 +1208,13 @@ async fn electrum_mempool_notify_follows_funding_and_rbf_on() {
     .await;
     assert_eq!(v["result"], json!({"funder_height": 1}), "{v}");
 
-    let spend = |outputs: Vec<TxOut>| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: coin,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: outputs,
+    let spend = |outputs: Vec<TxOut>| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_rbf(coin)],
+            outputs,
+        )
     };
-    let pays = |spk: &ScriptBuf, sat: u64| TxOut {
-        value: Amount::from_sat(sat),
-        script_pubkey: spk.clone(),
-    };
+    let pays = |spk: &ScriptBuf, sat: u64| rbitcoin_consensus::testutil::tx_out(sat, spk.clone());
     let coin_spent_by = |spender: &Transaction| {
         json!({
             "jsonrpc": "2.0",
@@ -1436,10 +1358,9 @@ fn assert_lag_op_and_sh(
 }
 
 async fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs_on() {
-    use bitcoin::absolute::LockTime;
     use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    use bitcoin::OutPoint;
     use rbitcoin_net::{MempoolAnnounce, MempoolHub};
 
     let dir = TempDir::new().unwrap();
@@ -1493,19 +1414,11 @@ async fn electrum_mempool_lag_reconciles_scripthash_and_outpoint_subs_on() {
 
     q.set_api_read_budget(1);
     let budget = q.api_read_budget();
-    let spend = |spk: &ScriptBuf, sat: u64| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: watched_op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(sat),
-            script_pubkey: spk.clone(),
-        }],
+    let spend = |spk: &ScriptBuf, sat: u64| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_rbf(watched_op)],
+            vec![rbitcoin_consensus::testutil::tx_out(sat, spk.clone())],
+        )
     };
 
     let first = spend(&watched_spk, 49_9999_0000);
@@ -1606,32 +1519,25 @@ fn electrum_tip_restatuses_spent_and_freed_outpoints() {
 }
 
 async fn electrum_tip_restatuses_spent_and_freed_outpoints_on() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, OutPoint, Transaction};
     use rbitcoin_net::MempoolHub;
 
     let dir = TempDir::new().unwrap();
     let params = ChainParams::regtest();
     let (q, tip, tip_time, coinbase_txids) = open_electrum_maturity(&dir);
     let q = Arc::new(q);
-    let spend = |op: OutPoint, outs: usize| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(if outs == 1 { 8_0000_0000 } else { 9_0000_0000 }),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            };
-            outs
-        ],
+    let spend = |op: OutPoint, outs: usize| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_rbf(op)],
+            vec![
+                rbitcoin_consensus::testutil::op_true_out(if outs == 1 {
+                    8_0000_0000
+                } else {
+                    9_0000_0000
+                });
+                outs
+            ],
+        )
     };
     let connect = |prev: bitcoin::BlockHash, h: u32, txs: Vec<Transaction>| {
         let block =
@@ -1972,11 +1878,10 @@ async fn electrum_scripthash_sub_cap_unsubscribe_frees_slot() {
 
 #[tokio::test]
 async fn electrum_leftover_mempool_does_not_double_count() {
-    use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::Amount;
     use rbitcoin_consensus::Milestone;
     use rbitcoin_net::MempoolHub;
     use rbitcoin_primitives::Height;
@@ -1990,23 +1895,13 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     mp.set_relay_enabled(true);
     let spk = ScriptBuf::from_bytes(vec![0x52]);
     let value = 50_0000_0000 - 1_000;
-    let parent = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: coinbase_txids[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: spk.clone(),
-        }],
-    };
+    let parent = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            coinbase_txids[0],
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(value, spk.clone())],
+    );
     mp.admit(&parent).expect("accept");
     mp.set_relay_enabled(false);
 
@@ -2014,7 +1909,7 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         tip,
         tip_time + 600,
         102,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![parent.clone()],
     );
     accept_and_connect_block(q_arc.as_ref(), &params, Height(102), &blk, Milestone::NONE).unwrap();
@@ -2091,23 +1986,13 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         hex_msg.contains("hex") || hex_msg.contains("Invalid"),
         "non-hex broadcast with hub: {bad_hex}"
     );
-    let miss = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([0x11; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let miss = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            bitcoin::Txid::from_byte_array([0x11; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let miss_hex = bitcoin::consensus::encode::serialize_hex(&miss);
     let bad_tx = rpc(
         &mut stream,
@@ -2175,20 +2060,12 @@ async fn electrum_leftover_mempool_does_not_double_count() {
 
     mp.set_relay_enabled(true);
     let cb2 = q_arc.reconstruct_block_at_height(Height(2)).unwrap().txdata[0].compute_txid();
-    let pkg = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb2, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let pkg = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cb2, 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(
+            50_0000_0000 - 1_000,
+        )],
+    );
     let pkg_hex = bitcoin::consensus::encode::serialize_hex(&pkg);
     let packed = rpc(
         &mut stream,
@@ -2276,20 +2153,12 @@ async fn electrum_leftover_mempool_does_not_double_count() {
     );
 
     let cb3 = q_arc.reconstruct_block_at_height(Height(3)).unwrap().txdata[0].compute_txid();
-    let pkg2 = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb3, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let pkg2 = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(cb3, 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(
+            50_0000_0000 - 1_000,
+        )],
+    );
     let pkg2_hex = bitcoin::consensus::encode::serialize_hex(&pkg2);
     let child_refused = rpc(
         &mut stream,
@@ -2342,10 +2211,7 @@ async fn electrum_leftover_mempool_does_not_double_count() {
 
 #[tokio::test]
 async fn electrum_testmempoolaccept_rows() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, Transaction};
     use rbitcoin_net::MempoolHub;
 
     let dir = TempDir::new().unwrap();
@@ -2354,19 +2220,11 @@ async fn electrum_testmempoolaccept_rows() {
     let q_arc = Arc::new(q);
     let mp = MempoolHub::open(dir.path().join("mempool"), Arc::clone(&q_arc)).unwrap();
     mp.set_relay_enabled(true);
-    let spend = |prev: OutPoint, value: u64| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: prev,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+    let spend = |prev: OutPoint, value: u64| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_rbf(prev)],
+            vec![rbitcoin_consensus::testutil::op_true_out(value)],
+        )
     };
     let coin = OutPoint {
         txid: coinbase_txids[0],
@@ -2678,11 +2536,9 @@ async fn http_post_raw(addr: SocketAddr, path: &str, body: &[u8]) -> (u16, Strin
 #[allow(clippy::cognitive_complexity)] // one pad, Electrum TCP + Esplora HTTP asof
 #[tokio::test]
 async fn electrum_and_esplora_asof_hides_later_spend() {
-    use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
     use rbitcoin_consensus::Milestone;
     use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
@@ -2696,60 +2552,40 @@ async fn electrum_and_esplora_asof_hides_later_spend() {
     let value = 50_0000_0000 - 1_000 - p2wpkh_sats;
     let mut p2wpkh = vec![0x00, 0x14];
     p2wpkh.extend_from_slice(&[0x11; 20]);
-    let create = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: coinbase_txids[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: create_spk.clone(),
-            },
-            TxOut {
-                value: Amount::from_sat(p2wpkh_sats),
-                script_pubkey: ScriptBuf::from_bytes(p2wpkh),
-            },
+    let create = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            coinbase_txids[0],
+            0,
+        )],
+        vec![
+            rbitcoin_consensus::testutil::tx_out(value, create_spk.clone()),
+            rbitcoin_consensus::testutil::tx_out(p2wpkh_sats, ScriptBuf::from_bytes(p2wpkh)),
         ],
-    };
+    );
     let create_blk = rbitcoin_consensus::mine_regtest_paying(
         tip,
         tip_time + 600,
         102,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![create.clone()],
     );
     accept_and_connect_block(&q, &params, Height(102), &create_blk, Milestone::NONE).unwrap();
 
-    let spend = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: create.compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x53]),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            create.compute_txid(),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            value - 1_000,
+            ScriptBuf::from_bytes(vec![0x53]),
+        )],
+    );
     let spend_blk = rbitcoin_consensus::mine_regtest_paying(
         create_blk.block_hash(),
         create_blk.header.time + 600,
         103,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![spend.clone()],
     );
     accept_and_connect_block(&q, &params, Height(103), &spend_blk, Milestone::NONE).unwrap();
@@ -2758,7 +2594,7 @@ async fn electrum_and_esplora_asof_hides_later_spend() {
         create_blk.block_hash(),
         spend_blk.header.time.wrapping_add(1),
         103,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![spend.clone()],
     );
     assert_ne!(
@@ -3265,7 +3101,7 @@ async fn electrum_and_esplora_asof_hides_later_spend() {
         create_blk.header.prev_blockhash,
         create_blk.header.time.wrapping_add(1),
         102,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![create.clone()],
     );
     assert_ne!(sibling.block_hash(), create_blk.block_hash());
@@ -3332,7 +3168,7 @@ async fn electrum_and_esplora_asof_hides_later_spend() {
         bitcoin::BlockHash::from_byte_array(grand.hash),
         sibling.header.time.wrapping_add(1),
         101,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         Vec::new(),
     );
     accept_and_connect_block(&q, &params, Height(101), &alt, Milestone::NONE).unwrap();
@@ -3419,7 +3255,7 @@ async fn electrum_empty_chain_headers_subscribe_and_empty_scripthash() {
 async fn electrum_tweaks_subscribe_streams_then_done() {
     use bitcoin::hashes::{hash160, Hash};
     use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
     use rbitcoin_consensus::{tweak_from_tx, Milestone};
     use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
@@ -3430,7 +3266,7 @@ async fn electrum_tweaks_subscribe_streams_then_done() {
     let dir = TempDir::new().unwrap();
     let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let (fk0, rec0) = q.header_at_height(Height::GENESIS).unwrap().unwrap();
 
@@ -3554,15 +3390,15 @@ async fn electrum_tweaks_subscribe_streams_then_done() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[&[0u8; 64][..], &ser[..]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(p2tr.clone()),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            49_0000_0000,
+            ScriptBuf::from_bytes(p2tr.clone()),
+        )],
     };
-    let engine_prev = vec![TxOut {
-        value: Amount::from_sat(50_0000_0000),
-        script_pubkey: ScriptBuf::from_bytes(p2wpkh),
-    }];
+    let engine_prev = vec![rbitcoin_consensus::testutil::tx_out(
+        50_0000_0000,
+        ScriptBuf::from_bytes(p2wpkh),
+    )];
     let expect = tweak_from_tx(&engine_tx, &engine_prev).unwrap();
     let mut disp = spend_txid;
     disp.reverse();
@@ -3709,29 +3545,6 @@ async fn electrum_max_connections_rejects_extra_client() {
         }
     }
     drop(held);
-    handle.shutdown().await;
-}
-
-#[tokio::test]
-async fn electrum_idle_timeout_disconnects_quiet_client() {
-    use tokio::io::AsyncReadExt;
-    let dir = TempDir::new().unwrap();
-    let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
-    let params = ChainParams::regtest();
-    let q = Arc::new(q);
-    let (tip_tx, _) = broadcast::channel(4);
-    let mut cfg = ElectrumConfig::for_params("127.0.0.1:0".parse().unwrap(), &params);
-    cfg.limits.idle_timeout = Duration::from_millis(80);
-    let handle = run_electrum(cfg, q, params, tip_tx, None)
-        .await
-        .expect("listen");
-    let mut stream = TcpStream::connect(handle.local_addr).await.unwrap();
-    let mut buf = [0u8; 16];
-    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-    match read {
-        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {}
-        Ok(Ok(n)) => panic!("idle client must be closed, got {n} bytes"),
-    }
     handle.shutdown().await;
 }
 

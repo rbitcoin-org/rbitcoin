@@ -53,7 +53,13 @@ static void p521_fe_impl_normalize(p521_fe *r) {
     }
 
     VERIFY_CHECK((t[20] >> 22) == 0);
-    x = (t[20] >> 21) | (uint32_t)((int)(t[20] == P521_FE_TOPM) & (int)(m == P521_FE_M));
+    /* Pure bit-arithmetic + volatile reload (defense against Clang branch synthesis;
+     * adapted from earonesty/libsecp521r1, Copyright (c) 2026 Erik Aronesty, MIT
+     * license; see p521/LICENSES/earonesty-libsecp521r1-MIT.txt). */
+    {
+        volatile uint32_t vx = (t[20] + ((m + 1UL) >> 25)) >> 21;
+        x = vx;
+    }
 
     t[0] += x;
     for (i = 0; i < 20; i++) {
@@ -121,9 +127,15 @@ static int p521_fe_impl_normalizes_to_zero(const p521_fe *r) {
         z1 &= t[i];
     }
     {
+        uint32_t dp = (z1 ^ P521_FE_M) | (t[20] ^ P521_FE_TOPM);
+        uint32_t iz, ip;
+        volatile uint32_t vr;
         int ret;
         z0 |= t[20];
-        ret = (int)(z0 == 0) | ((int)(z1 == P521_FE_M) & (int)(t[20] == P521_FE_TOPM));
+        iz = ((z0 | ((uint32_t)0 - z0)) >> 31) ^ (uint32_t)1;
+        ip = ((dp | ((uint32_t)0 - dp)) >> 31) ^ (uint32_t)1;
+        vr = iz | ip;
+        ret = (int)vr;
         secp256k1_memclear_explicit(t, sizeof(t));
         return ret;
     }
@@ -145,9 +157,11 @@ SECP256K1_INLINE static void p521_fe_impl_add_int(p521_fe *r, int a) {
 
 SECP256K1_INLINE static int p521_fe_impl_is_zero(const p521_fe *a) {
     uint32_t acc = 0;
+    volatile uint32_t vr;
     int i;
     for (i = 0; i < 21; i++) acc |= a->n[i];
-    return acc == 0;
+    vr = ((acc | ((uint32_t)0 - acc)) >> 31) ^ (uint32_t)1;
+    return (int)vr;
 }
 
 SECP256K1_INLINE static int p521_fe_impl_is_odd(const p521_fe *a) {
@@ -294,6 +308,8 @@ static void p521_fe_impl_to_storage(p521_fe_storage *r, const p521_fe *a) {
 static void p521_fe_impl_from_storage(p521_fe *r, const p521_fe_storage *a) {
     uint64_t acc = 0;
     int bits = 0, w = 0, i;
+    /* Storage holds a 521-bit value: only the low 9 bits of the top word may be set. */
+    VERIFY_CHECK((a->n[16] >> 9) == 0);
     for (i = 0; i < 20; i++) {
         if (bits < 25) {
             acc |= ((uint64_t)a->n[w++]) << bits;

@@ -1,7 +1,7 @@
 //! Store-backed silent-payment tweak reads.
 #![cfg(test)]
 use bitcoin::hashes::Hash;
-use bitcoin::{Amount, ScriptBuf, TxOut};
+use bitcoin::ScriptBuf;
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::index_writebehind::{build_indexes_released, prepare_live_indexes};
 use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, StoreError, TxRecord};
@@ -130,7 +130,7 @@ fn live_connect_seals_tweaks_and_reorg_truncates() {
     let params = ChainParams::regtest();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     prepare_live_indexes(&q).unwrap();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     assert_eq!(q.sptweaks_next_height(), Some(Height(1)));
     let thin0 = q.load_thin_tweaks(Height(0)).unwrap().expect("indexed");
@@ -160,7 +160,7 @@ fn live_connect_seals_tweaks_builder_leaves_them() {
     let params = ChainParams::regtest();
     q.set_sptweaks_enabled(true, Height(0)).unwrap();
     prepare_live_indexes(&q).unwrap();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
@@ -253,10 +253,10 @@ fn pin_tweaks_agree_and_thin_serve_skips_fat_witness(
     assert_eq!(naive.len(), 2, "the OP_TRUE spend is not eligible");
     let fks = q.block_tx_fks(Height(1)).unwrap();
     let wire_a = q.reconstruct_tx(fks[0]).unwrap();
-    let engine_prev = [TxOut {
-        value: Amount::from_sat(20_0000_0000),
-        script_pubkey: ScriptBuf::from_bytes(keys.p2wpkh.clone()),
-    }];
+    let engine_prev = [rbitcoin_consensus::testutil::tx_out(
+        20_0000_0000,
+        ScriptBuf::from_bytes(keys.p2wpkh.clone()),
+    )];
     let engine = tweak_from_tx(&wire_a, &engine_prev).unwrap();
     assert_eq!(naive[&a].tweak, engine.tweak);
     assert_eq!(naive[&a].output_pubkeys, engine.output_pubkeys);

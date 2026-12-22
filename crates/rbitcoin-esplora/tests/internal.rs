@@ -1,11 +1,14 @@
 use crate::Admit;
-use bitcoin::absolute::LockTime;
 use bitcoin::Txid;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{ScriptBuf, Transaction, Witness};
+use rbitcoin_consensus::testutil::{
+    op_true_out, op_true_script, regtest_genesis, tx_in_rbf, tx_out, tx_v2,
+};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_esplora::internal::*;
 use rbitcoin_esplora::server::{run_esplora, EsploraConfig, EsploraListen};
 use rbitcoin_net::MempoolHub;
+use rbitcoin_query::testutil::TempDir;
 use serde_json::{json, Value};
 
 use rbitcoin_primitives::Height;
@@ -14,6 +17,11 @@ use rbitcoin_query::Query;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+fn ok_json_arr(st: u16, resp: &str) -> Vec<Value> {
+    assert_eq!(st, 200, "{resp}");
+    serde_json::from_str(resp).unwrap()
+}
 
 #[test]
 fn join_cached_objects_skips_none() {
@@ -37,24 +45,14 @@ fn cache_json_str_does_not_store_empty_on_err() {
 }
 
 fn spend_true(cb: Txid, fee: u64, spk: ScriptBuf) -> Transaction {
-    Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - fee),
-            script_pubkey: spk,
-        }],
-    }
+    tx_v2(
+        vec![tx_in_rbf(cb, 0)],
+        vec![tx_out(50_0000_0000 - fee, spk)],
+    )
 }
 
 struct Pad {
-    dir: rbitcoin_query::testutil::TempDir,
+    dir: TempDir,
     q: Arc<Query>,
     hub: Arc<MempoolHub>,
     cbs: Vec<Txid>,
@@ -64,7 +62,7 @@ struct Pad {
 fn pad_hub(label: &str, n_cb: u32) -> Pad {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let (_tip, _time, cbs) = rbitcoin_query::pad_empty_from(
         &q,
@@ -163,20 +161,17 @@ async fn run_unix(
 /// relayed as mempool/electrs relays it.
 async fn maxfeerate_query_cases(sock: &std::path::Path, body: &[u8]) {
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.00000001", body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr[0]["allowed"], false, "{resp}");
     assert_eq!(arr[0]["reject-reason"], "max-fee-exceeded");
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0", body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr[0]["allowed"], true, "{resp}");
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=-1", body).await;
     assert_eq!(st, 400, "{resp}");
     assert!(resp.contains("Invalid maxfeerate"), "{resp}");
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.99999999", body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr[0]["allowed"], true, "{resp}");
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=1", body).await;
     assert_eq!(st, 400, "{resp}");
@@ -196,8 +191,7 @@ async fn test_package_dry_run(sock: &std::path::Path, pad: &Pad, parent: &Transa
     let child = spend_true(parent.compute_txid(), 2_000, spk.clone());
     let body = serde_json::to_vec(&json!([&hex, serialize_hex(&child)])).unwrap();
     let (st, resp) = http_post_unix(sock, "/txs/test", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr.len(), 2, "{resp}");
     assert!(
         arr.iter().all(|row| row["allowed"] == true),
@@ -211,8 +205,7 @@ async fn test_package_dry_run(sock: &std::path::Path, pad: &Pad, parent: &Transa
     let rival = spend_true(pad.cbs[0], 3_000, spk);
     let body = serde_json::to_vec(&json!([&hex, serialize_hex(&rival)])).unwrap();
     let (st, resp) = http_post_unix(sock, "/txs/test", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert!(
         arr.iter().all(
             |row| row["package-error"] == "conflict-in-package" && row.get("allowed").is_none()
@@ -247,8 +240,7 @@ async fn test_then_broadcast(sock: &std::path::Path, pad: &Pad, txs: &[Transacti
 
     let body = serde_json::to_vec(&json!([&hex])).unwrap();
     let (st, resp) = http_post_unix(sock, "/txs/test", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr[0]["allowed"], true, "{resp}");
     assert!(
         !pad.hub.contains(&txs[0].compute_txid()),
@@ -339,7 +331,7 @@ async fn internal_mempool_pages(sock: &std::path::Path) {
 
 /// The public dialect `/block/:hash/txs/summary` is on the unix listener too.
 async fn unix_block_txs_summary(sock: &std::path::Path, pad: &Pad) {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = regtest_genesis();
     let cb = genesis.txdata[0].compute_txid().to_string();
     let (st, sum) = http_get_unix(sock, &format!("/block/{}/txs/summary", pad.genesis)).await;
     assert_eq!(st, 200, "{sum}");
@@ -355,8 +347,7 @@ async fn internal_txs_and_block_txs(sock: &std::path::Path, pad: &Pad, mem: &str
     let unknown = "00".repeat(32);
     let body = serde_json::to_vec(&json!([conf, mem, unknown])).unwrap();
     let (st, resp) = http_post_unix(sock, "/internal/txs", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr.len(), 2, "{resp}");
     let (st, resp) = http_post_unix(sock, "/internal/txs", br#"["zz"]"#).await;
     assert_eq!(st, 400, "{resp}");
@@ -366,8 +357,7 @@ async fn internal_txs_and_block_txs(sock: &std::path::Path, pad: &Pad, mem: &str
 
     let body = serde_json::to_vec(&json!([conf, mem])).unwrap();
     let (st, resp) = http_post_unix(sock, "/internal/mempool/txs", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr.len(), 1, "confirmed omitted: {resp}");
 
     let g = pad.genesis.to_string();
@@ -395,8 +385,7 @@ async fn outspends_by_txid_outpoint_and_query(sock: &std::path::Path, pad: &Pad)
     let unknown = "ff".repeat(32);
     let body = serde_json::to_vec(&json!([spent, unknown])).unwrap();
     let (st, resp) = http_post_unix(sock, "/internal/txs/outspends/by-txid", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr.len(), 2, "same-length slots");
     assert_eq!(arr[0][0]["spent"], true);
     assert!(arr[0][0].get("vin").is_some(), "{resp}");
@@ -405,16 +394,14 @@ async fn outspends_by_txid_outpoint_and_query(sock: &std::path::Path, pad: &Pad)
     let past = format!("{spent}:4294967295");
     let body = serde_json::to_vec(&json!([op, "bad", past])).unwrap();
     let (st, resp) = http_post_unix(sock, "/internal/txs/outspends/by-outpoint", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr.len(), 3);
     assert_eq!(arr[0]["spent"], true);
     assert_eq!(arr[1]["spent"], false);
     assert_eq!(arr[2], json!({"spent": false}), "vout past the outputs");
 
     let (st, resp) = http_get_unix(sock, &format!("/txs/outspends?txids={spent},{unknown}")).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0][0]["spent"], true);
     assert_eq!(arr[1], json!([]));
@@ -423,8 +410,7 @@ async fn outspends_by_txid_outpoint_and_query(sock: &std::path::Path, pad: &Pad)
         .collect::<Vec<_>>()
         .join(",");
     let (st, resp) = http_get_unix(sock, &format!("/txs/outspends?txids={exactly}")).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr.len(), 50, "{resp}");
     let too_many = (0..51)
         .map(|_| "aa".repeat(32))
@@ -442,14 +428,9 @@ fn mine_fan_tx(pad: &Pad, nout: u32) -> Txid {
 
 /// [`mine_fan_tx`] spending coinbase `cb` of the pad.
 fn mine_fan_tx_from(pad: &Pad, cb: usize, nout: u32) -> Txid {
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = op_true_script();
     let mut fan = spend_true(pad.cbs[cb], 0, spk.clone());
-    fan.output = (0..nout)
-        .map(|_| TxOut {
-            value: Amount::from_sat(10_000),
-            script_pubkey: spk.clone(),
-        })
-        .collect();
+    fan.output = (0..nout).map(|_| tx_out(10_000, spk.clone())).collect();
     mine_txs(pad, vec![fan.clone()]);
     fan.compute_txid()
 }
@@ -457,23 +438,10 @@ fn mine_fan_tx_from(pad: &Pad, cb: usize, nout: u32) -> Txid {
 /// Spend each of `outs` of the OP_TRUE fan `fan` (10,000 sats each) to one
 /// OP_TRUE output, paying `fee`.
 fn spend_fan(fan: Txid, outs: &[u32], fee: u64) -> Transaction {
-    Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: outs
-            .iter()
-            .map(|&vout| TxIn {
-                previous_output: OutPoint { txid: fan, vout },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            })
-            .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(10_000 * outs.len() as u64 - fee),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
+    tx_v2(
+        outs.iter().map(|&vout| tx_in_rbf(fan, vout)).collect(),
+        vec![op_true_out(10_000 * outs.len() as u64 - fee)],
+    )
 }
 
 /// Mine `txs` in one block on the tip. Returns its height.
@@ -494,7 +462,7 @@ fn mine_txs(pad: &Pad, txs: Vec<Transaction>) -> u32 {
         bitcoin::BlockHash::from_byte_array(rec.hash),
         time,
         h,
-        ScriptBuf::from_bytes(vec![0x51]),
+        op_true_script(),
         txs,
         bits,
     );
@@ -521,7 +489,7 @@ async fn tx_outspends_answers_a_large_fanout_whole_or_paged() {
     let pooled = spend_fan(fan_txid, &[2], 1_000);
     pad.hub.admit(&pooled).expect("mempool spend");
 
-    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let sock_dir = TempDir::for_socket().expect("temp dir");
     let (handle, sock) = run_unix(
         sock_dir.path(),
         Arc::clone(&pad.q),
@@ -704,7 +672,7 @@ fn repeat_ids(id: &str, n: usize) -> Vec<String> {
 async fn outspends_bounds_total_entries() {
     let pad = pad_hub("outspends-cap", 1);
     let fan = mine_fan_tx(&pad, 5_001).to_string();
-    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let sock_dir = TempDir::for_socket().expect("temp dir");
     let (handle, sock) = run_unix(
         sock_dir.path(),
         Arc::clone(&pad.q),
@@ -756,20 +724,7 @@ async fn outspends_bounds_total_entries() {
         let fan_id: Txid = fan.parse().unwrap();
         let mut pooled = Vec::new();
         for vout in 0..=rbitcoin_esplora::handlers::MEMPOOL_TX_PAGE as u32 + 1 {
-            let tx = Transaction {
-                version: bitcoin::transaction::Version::TWO,
-                lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint { txid: fan_id, vout },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(9_000),
-                    script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-                }],
-            };
+            let tx = tx_v2(vec![tx_in_rbf(fan_id, vout)], vec![op_true_out(9_000)]);
             pad.hub
                 .admit(&tx)
                 .expect("a spend of the fan enters the pool");
@@ -829,14 +784,14 @@ async fn esplora_txs_test_reports_cores_package_errors() {
     use bitcoin::consensus::encode::serialize_hex;
 
     let pad = pad_hub("txs-test-core", 3);
-    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let sock_dir = TempDir::for_socket().expect("temp dir");
     let (handle, sock) = run_unix(
         sock_dir.path(),
         Arc::clone(&pad.q),
         Some(Arc::clone(&pad.hub)),
     )
     .await;
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = op_true_script();
     let test = |txs: &[&Transaction]| {
         let hexes: Vec<String> = txs.iter().map(|tx| serialize_hex(*tx)).collect();
         let body = serde_json::to_vec(&hexes).unwrap();
@@ -886,7 +841,7 @@ async fn esplora_txs_test_reports_cores_package_errors() {
 async fn test_rounds_vsize_up(sock: &std::path::Path, pad: &Pad) {
     use bitcoin::consensus::encode::serialize_hex;
 
-    let witness_script = ScriptBuf::from_bytes(vec![0x51]);
+    let witness_script = op_true_script();
     let parent = spend_true(
         pad.cbs[3],
         1_000,
@@ -894,19 +849,14 @@ async fn test_rounds_vsize_up(sock: &std::path::Path, pad: &Pad) {
     );
     let (st, resp) = http_post_unix(sock, "/tx", serialize_hex(&parent).as_bytes()).await;
     assert_eq!(st, 200, "{resp}");
-    let mut child = spend_true(
-        parent.compute_txid(),
-        2_000,
-        ScriptBuf::from_bytes(vec![0x51]),
-    );
+    let mut child = spend_true(parent.compute_txid(), 2_000, op_true_script());
     child.input[0].witness = Witness::from_slice(&[witness_script.as_bytes()]);
     let weight = child.weight().to_wu();
     assert_ne!(weight % 4, 0, "the fixture needs a weight that rounds");
 
     let body = serde_json::to_vec(&json!([serialize_hex(&child)])).unwrap();
     let (st, resp) = http_post_unix(sock, "/txs/test", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     let vsize = weight.div_ceil(4);
     let rate_btc = |sat: u64| ((sat * 1000 / vsize) as f64) / 100_000_000.0;
     assert_eq!(arr[0]["allowed"], true, "{resp}");
@@ -925,8 +875,7 @@ async fn test_rounds_vsize_up(sock: &std::path::Path, pad: &Pad) {
     let child_id = child.compute_txid();
     pad.hub.prioritise_tx(child_id, 50_000);
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.001", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(
         arr[0]["allowed"], true,
         "maxfeerate checks base fee: {resp}"
@@ -944,8 +893,7 @@ async fn test_rounds_vsize_up(sock: &std::path::Path, pad: &Pad) {
 
     pad.hub.prioritise_tx(child_id, -50_900);
     let (st, resp) = http_post_unix(sock, "/txs/test", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(arr[0]["allowed"], true, "{resp}");
     assert_eq!(
         arr[0]["fees"]["base"],
@@ -959,8 +907,7 @@ async fn test_rounds_vsize_up(sock: &std::path::Path, pad: &Pad) {
     );
 
     let (st, resp) = http_post_unix(sock, "/txs/test?maxfeerate=0.00005", &body).await;
-    assert_eq!(st, 200, "{resp}");
-    let arr: Vec<Value> = serde_json::from_str(&resp).unwrap();
+    let arr = ok_json_arr(st, &resp);
     assert_eq!(
         arr[0]["allowed"], false,
         "maxfeerate checks base fee: {resp}"
@@ -977,7 +924,7 @@ async fn esplora_unix_internal() {
     use std::os::unix::fs::PermissionsExt;
 
     let pad = pad_hub("unix-internal", 4);
-    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let sock_dir = TempDir::for_socket().expect("temp dir");
     let (handle, sock) = run_unix(
         sock_dir.path(),
         Arc::clone(&pad.q),
@@ -993,7 +940,7 @@ async fn esplora_unix_internal() {
     assert_eq!(st, 200, "{body}");
     assert_eq!(body, pad.q.tip_height().unwrap().0.to_string());
 
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = op_true_script();
     let txs: Vec<Transaction> = (0..3)
         .map(|i| spend_true(pad.cbs[i], 1_000 + i as u64, spk.clone()))
         .collect();
@@ -1017,7 +964,7 @@ async fn mempool_removed_lists_rows_on_the_unix_listener() {
     use bitcoin::consensus::encode::serialize_hex;
 
     let pad = pad_hub("mempool-removed", 1);
-    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let sock_dir = TempDir::for_socket().expect("temp dir");
     let (handle, sock) = run_unix(
         sock_dir.path(),
         Arc::clone(&pad.q),
@@ -1034,7 +981,7 @@ async fn mempool_removed_lists_rows_on_the_unix_listener() {
         json!({"oldest": 1, "removed": []})
     );
 
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let spk = op_true_script();
     let first = spend_true(pad.cbs[0], 1_000, spk.clone());
     let bump = spend_true(pad.cbs[0], 50_000, spk);
     for tx in [&first, &bump] {
@@ -1306,7 +1253,7 @@ async fn internal_history_lifts_the_cap(
 /// routes still refuse on the socket and on TCP, and TCP has no such route.
 async fn internal_totals_lift_the_cap(sock: &std::path::Path, pad: &Pad) {
     let q = &pad.q;
-    let p2wsh = ScriptBuf::new_p2wsh(&ScriptBuf::from_bytes(vec![0x51]).wscript_hash());
+    let p2wsh = ScriptBuf::new_p2wsh(&op_true_script().wscript_hash());
     mine_paying(q, &p2wsh, 3, Vec::new());
     let addr = bitcoin::Address::from_script(&p2wsh, bitcoin::Network::Regtest)
         .unwrap()
@@ -1441,7 +1388,7 @@ async fn bulk_routes_skip_a_reorged_out_tx_until_the_mempool_holds_it() {
     let pad = pad_hub("bulk-reorged-out", 1);
     let fan_txid = mine_fan_tx(&pad, 3);
     let fan = fan_txid.to_string();
-    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let sock_dir = TempDir::for_socket().expect("temp dir");
     let (handle, sock) = run_unix(
         sock_dir.path(),
         Arc::clone(&pad.q),
@@ -1499,7 +1446,7 @@ async fn bulk_routes_answer_503_for_an_unlisted_row_while_a_reorg_holds_the_pool
     let pad = pad_hub("bulk-reorg-window", 1);
     let fan_txid = mine_fan_tx(&pad, 3);
     let fan = fan_txid.to_string();
-    let sock_dir = rbitcoin_query::testutil::TempDir::for_socket().expect("temp dir");
+    let sock_dir = TempDir::for_socket().expect("temp dir");
     let (handle, sock) = run_unix(
         sock_dir.path(),
         Arc::clone(&pad.q),

@@ -50,7 +50,7 @@ fn fd_only_append_publishes_its_value() {
         let writer = loom::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                slots_w.set(&ClassCWrite::for_test(), 1, 99).unwrap();
+                slots_w.set(&ClassCWrite::new(), 1, 99).unwrap();
             })
             .unwrap();
         let reader = loom::thread::spawn(move || {
@@ -76,15 +76,15 @@ fn fd_only_get_during_truncate_is_absent_or_present() {
         let made = dir.clone();
         let slots = wide(move || {
             let slots = std::sync::Arc::new(open_fd_only(&made, 2));
-            slots.set(&ClassCWrite::for_test(), 0, 11).unwrap();
-            slots.set(&ClassCWrite::for_test(), 1, 22).unwrap();
+            slots.set(&ClassCWrite::new(), 0, 11).unwrap();
+            slots.set(&ClassCWrite::new(), 1, 22).unwrap();
             slots
         });
         let slots_w = std::sync::Arc::clone(&slots);
         let truncator = loom::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                slots_w.truncate(&ClassCWrite::for_test(), 0).unwrap();
+                slots_w.truncate(&ClassCWrite::new(), 0).unwrap();
             })
             .unwrap();
         let reader = loom::thread::spawn(move || match slots.get_sample(1) {
@@ -113,7 +113,7 @@ fn fd_only_sample_is_one_generation() {
         let slots = wide(move || {
             let slots = std::sync::Arc::new(open_fd_only(&made, 3));
             for (index, value) in [(0, 1), (1, 2), (2, 3)] {
-                slots.set(&ClassCWrite::for_test(), index, value).unwrap();
+                slots.set(&ClassCWrite::new(), index, value).unwrap();
             }
             slots
         });
@@ -121,8 +121,8 @@ fn fd_only_sample_is_one_generation() {
         let writer = loom::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                slots_w.truncate(&ClassCWrite::for_test(), 1).unwrap();
-                slots_w.set(&ClassCWrite::for_test(), 1, 20).unwrap();
+                slots_w.truncate(&ClassCWrite::new(), 1).unwrap();
+                slots_w.set(&ClassCWrite::new(), 1, 20).unwrap();
             })
             .unwrap();
         let reader = loom::thread::spawn(move || match slots.get_sample(1).unwrap() {
@@ -147,7 +147,7 @@ fn fd_only_pair_sample_is_one_generation() {
         let slots = wide(move || {
             let slots = std::sync::Arc::new(open_fd_only(&made, 3));
             for (index, value) in [(0, 1), (1, 2), (2, 3)] {
-                slots.set(&ClassCWrite::for_test(), index, value).unwrap();
+                slots.set(&ClassCWrite::new(), index, value).unwrap();
             }
             slots
         });
@@ -155,9 +155,9 @@ fn fd_only_pair_sample_is_one_generation() {
         let writer = loom::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                slots_w.truncate(&ClassCWrite::for_test(), 1).unwrap();
-                slots_w.set(&ClassCWrite::for_test(), 1, 20).unwrap();
-                slots_w.set(&ClassCWrite::for_test(), 2, 30).unwrap();
+                slots_w.truncate(&ClassCWrite::new(), 1).unwrap();
+                slots_w.set(&ClassCWrite::new(), 1, 20).unwrap();
+                slots_w.set(&ClassCWrite::new(), 2, 30).unwrap();
             })
             .unwrap();
         let reader = loom::thread::spawn(move || match slots.get_pair_sample([1, 2]).unwrap() {

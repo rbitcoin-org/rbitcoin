@@ -158,7 +158,7 @@ pub struct ShDegraded {
     auto: AtomicBool,
     readers: Arc<ShReaders>,
     build: ShBuildOwner,
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     fail_rebuilds: AtomicUsize,
 }
 
@@ -172,7 +172,7 @@ impl Default for ShDegraded {
             auto: AtomicBool::new(true),
             readers: Arc::new(ShReaders::default()),
             build: ShBuildOwner::default(),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             fail_rebuilds: AtomicUsize::new(0),
         }
     }
@@ -230,14 +230,14 @@ impl Query {
     }
 
     /// Fail the next `n` rebuild passes at their start, as a broken disk would.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn inject_sh_rebuild_failures_for_test(&self, n: usize) {
         self.sh_degraded.fail_rebuilds.store(n, Ordering::SeqCst);
     }
 
     /// Injected failures not yet consumed.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn sh_rebuild_failures_left_for_test(&self) -> usize {
         self.sh_degraded.fail_rebuilds.load(Ordering::SeqCst)
@@ -263,7 +263,7 @@ impl Query {
             if !announced {
                 announced = true;
                 drop(g);
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, feature = "testutil"))]
                 sh_stage_hook("drain_wait", self);
                 continue;
             }
@@ -291,7 +291,7 @@ impl Query {
             if !announced {
                 announced = true;
                 drop(busy);
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, feature = "testutil"))]
                 sh_stage_hook("build_wait", self);
                 busy = o.busy.lock().unwrap_or_else(|e| e.into_inner());
                 continue;
@@ -620,7 +620,7 @@ impl Query {
         }
         rbitcoin_log::warn!("scripthash index: rebuild start (wipe, then Class A collect + pack)");
         let t0 = std::time::Instant::now();
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if take_injected_failure(&self.sh_degraded.fail_rebuilds) {
             return Err(StoreError::Corrupt("injected rebuild failure"));
         }
@@ -629,10 +629,10 @@ impl Query {
             let _appender = self.sh.appender.lock().unwrap();
             self.wipe_sh_for_rebuild()?;
         }
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         rebuild_test_hook("after_wipe", self)?;
         self.finalize_sh_unsorted_cancellable(cancel)?;
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         rebuild_test_hook("after_collect", self)?;
         {
             let _commit = self.lock_tip_commit()?;
@@ -659,7 +659,7 @@ impl Query {
             self.sh_bump_generation();
             self.sh_degraded.flag.store(false, Ordering::Release);
             drop(appender);
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             sh_stage_hook("serving", self);
             if let Err(e) = self.clear_sh_degraded_marker() {
                 // Kept: the next open wipes a healthy index, which is safe.
@@ -679,16 +679,16 @@ impl Query {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 type RebuildHook = Box<dyn FnMut(&str, &Query) -> Result<(), QueryError>>;
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static REBUILD_HOOK: std::cell::RefCell<Option<RebuildHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn rebuild_test_hook(stage: &str, q: &Query) -> Result<(), QueryError> {
     // Taken out while it runs so a hook that re-enters cannot double-borrow.
     if let Some(mut h) = REBUILD_HOOK.with(|c| c.borrow_mut().take()) {
@@ -711,14 +711,14 @@ fn rebuild_test_hook(stage: &str, q: &Query) -> Result<(), QueryError> {
 /// the strong bits are not yet cleared) also ignores it, and so does
 /// `"serving"` (the rebuild has just admitted readers again). It still holds
 /// the tip commit lock there, so that hook may only read.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_sh_rebuild_hook_for_test(hook: Option<RebuildHook>) {
     REBUILD_HOOK.with(|c| *c.borrow_mut() = hook);
 }
 
 /// Run the test hook at `stage` where its result is not wanted.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub(crate) fn sh_stage_hook(stage: &str, q: &Query) {
     let _ = rebuild_test_hook(stage, q);
 }
@@ -767,7 +767,7 @@ pub fn spawn_sh_rebuild_supervisor(
 /// Consume one armed injected failure, if any (test-only fault arm). Written as a
 /// compare-exchange loop because `fetch_update` is deprecated on the forward
 /// compiler and `try_update` is not available at the product MSRV.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_injected_failure(arm: &std::sync::atomic::AtomicUsize) -> bool {
     let mut cur = arm.load(Ordering::SeqCst);
     while cur > 0 {

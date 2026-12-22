@@ -18,6 +18,8 @@ mutants = ["dep:mutants"]
 # Skip file flushes in `suite` (`cargo test --workspace --features
 # skip-flushes`, TESTING.md).
 skip-flushes = []
+# Test-only helpers and hooks. Kept off in release builds.
+testutil = []
 
 [dependencies]
 # Attribute only. cargo-mutants reads it; it does not change compiled code.
@@ -37,13 +39,16 @@ serde_json = { workspace = true }
 # proc_pid_rusage: resident size for `ibd: sizes` / `tip: perf`.
 libc = "0.2"
 
+[dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
+rbitcoin-ibd = { path = ".", features = ["testutil"] }
+rbitcoin-net = { workspace = true, features = ["testutil"] }
+rbitcoin-query = { workspace = true, features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
-
-[[test]]
-name = "confirm_feed_wait"
-path = "tests/confirm_feed_wait.rs"
 
 [lints]
 workspace = true

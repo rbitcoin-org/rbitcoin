@@ -7,7 +7,7 @@ use rbitcoin_query::Query;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -307,7 +307,7 @@ pub struct RpcActive {
     /// Callers blocked on the API store-read budget. `dispatch` lists a
     /// method only after that permit is held, so this is the earlier signal.
     /// Debug builds only: tests wait on it.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub store_budget_waiters: Arc<AtomicUsize>,
 }
 

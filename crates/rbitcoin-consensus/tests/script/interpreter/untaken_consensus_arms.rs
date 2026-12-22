@@ -1,10 +1,9 @@
 use bitcoin::script::Script;
-use bitcoin::{Amount, Sequence, Transaction};
+use bitcoin::{Amount, Transaction};
 use std::borrow::Cow;
 
 use bitcoin::absolute::LockTime;
-use bitcoin::script::ScriptBuf;
-use bitcoin::{OutPoint, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, TxOut};
 use rbitcoin_consensus::script::interpreter::*;
 
 fn tx_with_inputs(n: usize) -> Transaction {
@@ -12,16 +11,11 @@ fn tx_with_inputs(n: usize) -> Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: LockTime::ZERO,
         input: (0..n)
-            .map(|_| TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            })
+            .map(|_| rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null()))
             .collect(),
         output: vec![TxOut {
             value: Amount::ZERO,
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     }
 }

@@ -1,0 +1,17 @@
+crates/rbitcoin-electrum/src/server.rs	1
+crates/rbitcoin-esplora/src/internal.rs	1
+crates/rbitcoin-ibd/src/ibd/mod.rs	4
+crates/rbitcoin-ibd/src/ibd/reorg.rs	2
+crates/rbitcoin-net/src/chain.rs	1
+crates/rbitcoin-net/src/tip_accept.rs	2
+crates/rbitcoin-query/src/catchup.rs	2
+crates/rbitcoin-query/src/chain_view.rs	1
+crates/rbitcoin-query/src/connect.rs	1
+crates/rbitcoin-query/src/lib.rs	3
+crates/rbitcoin-query/src/scripthash.rs	4
+crates/rbitcoin-query/src/sh_degraded.rs	3
+crates/rbitcoin-rpc/src/txoutset.rs	2
+crates/rbitcoin-store/src/address_head.rs	1
+crates/rbitcoin-store/src/chain.rs	1
+crates/rbitcoin-store/src/segmented_head.rs	1
+crates/rbitcoin-store/src/tx_table/mod.rs	1

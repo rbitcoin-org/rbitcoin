@@ -17,6 +17,8 @@ mutants = []
 # Skip file flushes in `suite` (`cargo test --workspace --features
 # skip-flushes`, TESTING.md).
 skip-flushes = []
+# Test-only TDP client (`testutil` module). Kept off in release builds.
+testutil = []
 
 
 [dependencies]
@@ -36,7 +38,11 @@ template_distribution_sv2 = { workspace = true }
 socket2 = { workspace = true }
 
 [dev-dependencies]
-rbitcoin-query = { workspace = true }
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
+rbitcoin-net = { workspace = true, features = ["testutil"] }
+rbitcoin-sv2 = { path = ".", features = ["testutil"] }
+rbitcoin-query = { workspace = true, features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

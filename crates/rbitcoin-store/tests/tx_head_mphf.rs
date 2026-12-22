@@ -1,25 +1,16 @@
 use rbitcoin_store::bdz::BdzMphf;
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::tx_head_mphf::*;
-use std::path::PathBuf;
 
 use rbitcoin_store::uring_session::{IoCtx, SessionKind, UringSession};
 
-fn tmp(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "rbitcoin-tx-mphf-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
+fn tmp(name: &str) -> rbitcoin_store::testutil::TempDir {
+    rbitcoin_store::testutil::TempDir::labeled(name).unwrap()
 }
 
 #[test]
 fn index_batch_held_session_submits_g_pages() {
     let dir = tmp("held");
-    std::fs::create_dir_all(&dir).unwrap();
     let keys: Vec<u64> = (0..200u64).map(|i| i * 17 + 3).collect();
     let ram = BdzMphf::build(&keys).unwrap();
     let p = dir.join("t.mphf");
@@ -31,7 +22,6 @@ fn index_batch_held_session_submits_g_pages() {
     let batch = fd.index_batch(&keys[..8], &mut ctx).unwrap();
     session.drain_all().unwrap();
     assert_eq!(batch, serial);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Held-session leftover `KIND_BULK_PREAD` must not be harvested as a BDZ
@@ -44,7 +34,7 @@ fn index_batch_held_session_aborts_on_foreign_kind_leftover() {
     use std::io::Write;
     const CHILD: &str = "RBITCOIN_BDZ_HELD_LEFTOVER_CHILD";
     if let Some(dir) = std::env::var_os(CHILD) {
-        let dir = PathBuf::from(dir);
+        let dir = std::path::PathBuf::from(dir);
         let keys: Vec<u64> = (0..200u64).map(|i| i * 17 + 3).collect();
         let ram = BdzMphf::build(&keys).unwrap();
         let p = dir.join("t.mphf");
@@ -82,7 +72,6 @@ fn index_batch_held_session_aborts_on_foreign_kind_leftover() {
         std::process::exit(0);
     }
     let dir = tmp("held-leftover");
-    std::fs::create_dir_all(&dir).unwrap();
     let exe = std::env::current_exe().expect("current_exe");
     let out = std::process::Command::new(exe)
         .args([
@@ -94,7 +83,6 @@ fn index_batch_held_session_aborts_on_foreign_kind_leftover() {
         .env("RBITCOIN_IO", "pool")
         .output()
         .expect("child test");
-    let _ = std::fs::remove_dir_all(&dir);
     if out.status.code() == Some(77) {
         return;
     }
@@ -108,7 +96,6 @@ fn index_batch_held_session_aborts_on_foreign_kind_leftover() {
 #[test]
 fn tx_head_mphf_open_is_header_only() {
     let dir = tmp("open");
-    std::fs::create_dir_all(&dir).unwrap();
     let base = dir.join("000000");
     let pairs: Vec<(u64, u32)> = (1..64u32)
         .map(|i| (u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15), i))
@@ -124,7 +111,6 @@ fn tx_head_mphf_open_is_header_only() {
         .read_rels_batch(&slots, &mut rbitcoin_store::IoCtx::none())
         .unwrap();
     assert_eq!(rels[0][0], pairs[0].1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -152,7 +138,6 @@ fn group_assigned_pairs_unique_and_bip30_newest() {
 #[test]
 fn tx_head_mphf_unlinks_leftover_rel_and_bip30_mlt() {
     let dir = tmp("leftover-rel");
-    std::fs::create_dir_all(&dir).unwrap();
     let base = dir.join("000000");
     let key = 0xB1B0_u64;
     let pairs = vec![(key, 1u32), (0x2222, 2), (key, 3)];
@@ -173,24 +158,20 @@ fn tx_head_mphf_unlinks_leftover_rel_and_bip30_mlt() {
             .unwrap()[0],
         vec![3, 1]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn write_mlt_renames_an_explicit_empty_image() {
     let dir = tmp("mlt-empty");
-    std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("base.mlt");
     write_mlt(&path, &std::collections::HashMap::new()).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), 0u32.to_le_bytes());
     assert!(read_mlt(&dir.join("missing.mlt")).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn mlt_reads_slot_rels_and_refuses_a_short_header() {
     let dir = tmp("mlt-fields");
-    std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("base.mlt");
     let mut m = std::collections::HashMap::new();
     m.insert(0x0102_0304u32, vec![0x1111_1111u32, 0x2222_2222]);
@@ -210,5 +191,4 @@ fn mlt_reads_slot_rels_and_refuses_a_short_header() {
         Err(StoreError::Corrupt(msg)) => assert!(msg.contains("truncated"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

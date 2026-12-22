@@ -4,11 +4,9 @@
 //! transaction that asks for more hashing than a standard spend can need is
 //! refused. Inputs that never hash earn no credit. The consensus check never
 //! applies the budget.
-use bitcoin::absolute::LockTime;
 use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
 use rbitcoin_consensus::script::interpreter::{
     LegacyPreimageSizes, MAX_UNCONFIRMED_LEGACY_SIGHASH_BYTES,
 };
@@ -63,25 +61,16 @@ fn input(i: usize, script_sig: Vec<u8>) -> TxIn {
 /// work. A `pad` under 1,000 keeps that many outputs, so the count crosses the
 /// compact-size boundaries a caller asks for.
 fn shell(inputs: Vec<TxIn>, pad: usize) -> Transaction {
-    let out = |len: usize| TxOut {
-        value: Amount::from_sat(1_000),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51; len]),
+    let out = |len: usize| {
+        rbitcoin_consensus::testutil::tx_out(1_000, ScriptBuf::from_bytes(vec![0x51; len]))
     };
     let mut output = vec![out(1); 1 + pad % 1_000];
     output.extend((0..pad / 1_000).map(|_| out(9_989)));
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: inputs,
-        output,
-    }
+    rbitcoin_consensus::testutil::tx_v2(inputs, output)
 }
 
 fn txout(script: &ScriptBuf) -> TxOut {
-    TxOut {
-        value: Amount::from_sat(10_000),
-        script_pubkey: script.clone(),
-    }
+    rbitcoin_consensus::testutil::tx_out(10_000, script.clone())
 }
 
 /// Bytes one whole-transaction legacy preimage serializes for input `i`:
@@ -299,7 +288,10 @@ fn inputs_that_never_hash_cannot_pay_for_22_script_inputs() {
     );
     let spk = ScriptBuf::from_bytes(spk);
     let mut prevouts = vec![txout(&spk); script_inputs];
-    prevouts.extend(vec![txout(&ScriptBuf::from_bytes(vec![0x51])); credit]);
+    prevouts.extend(vec![
+        txout(&rbitcoin_consensus::testutil::op_true_script());
+        credit
+    ]);
     let hashed = (script_inputs * 100) as u64 * preimage_len(&tx, 0, spk.as_bytes());
     assert!(tx.weight().to_wu() < 400_000);
     assert_eq!(hashed, 228_868_200);
@@ -475,9 +467,8 @@ fn the_memo_is_bounded_and_a_miss_is_charged() {
 #[test]
 fn the_charge_is_the_serialized_preimage_length_for_every_hash_type() {
     use bitcoin::sighash::EncodeSigningDataResult;
-    let wide_out = |len: usize, value: u64| TxOut {
-        value: Amount::from_sat(value),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51; len]),
+    let wide_out = |len: usize, value: u64| {
+        rbitcoin_consensus::testutil::tx_out(value, ScriptBuf::from_bytes(vec![0x51; len]))
     };
     let mut small = shell((0..3).map(|i| input(i, vec![0x51; i * 7])).collect(), 0);
     small.output.push(wide_out(40, 5));

@@ -274,8 +274,7 @@ async fn onion_seednode_reaches_socks_from_operator_config() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = rbitcoin_store::testutil::TempDir::new().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let onion = "vqfiycyhxoh44hciaznjyeasgevc7n3ht6sbo5ifbdazxyflq6xoidid.onion";
     let mut cfg = tiny_regtest(dir.path());
     cfg.apply_kv("milestone", "0").unwrap();
@@ -482,7 +481,7 @@ fn tip_follow_wake_stale_reorg_and_blockmintxfee() {
         assert_eq!(tip_follow_checks_stale(kind), want, "{kind:?}");
     }
 
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let ev = TipEvent {
         height: 5,
         hash: genesis.block_hash(),
@@ -1099,8 +1098,7 @@ async fn regtest_proxy_start_does_not_wait_for_seeds() {
 /// `InitError` bind messages (`feature_port.py`, `NetworkErrorString`).
 #[tokio::test]
 async fn p2p_bind_errors_match_core_init_error_text() {
-    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let taken = held.local_addr().unwrap();
+    let (_held, taken) = rbitcoin_net::testutil::bind_std_loopback();
     let want = format!(
         "Error: Unable to bind to {taken} on this computer. rbitcoin is probably already running."
     );
@@ -1593,10 +1591,8 @@ async fn run_p2p_refused_connect_flushes_book_and_dials_proxy() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("rbitcoin-run-p2p-proxy-{nanos}"));
-    let proxy_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let proxy = proxy_l.local_addr().unwrap();
-    let target_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let connect = target_l.local_addr().unwrap();
+    let (proxy_l, proxy) = rbitcoin_net::testutil::bind_std_loopback();
+    let (target_l, connect) = rbitcoin_net::testutil::bind_std_loopback();
     let proxy_hit = Arc::new(AtomicBool::new(false));
     let target_hit = Arc::new(AtomicBool::new(false));
     let proxy_flag = Arc::clone(&proxy_hit);
@@ -2034,11 +2030,7 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
     std::fs::remove_file(q.store().path().join("seqsigwit.keep/0.ssw")).unwrap();
 
     let shutdown = Shutdown::new();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     flush_store_for_exit(&hub, &shutdown);
     assert!(shutdown.result().is_err(), "a failed store flush exited 0");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2645,18 +2637,15 @@ async fn dns_seeds_wait_for_known_peers_first() {
 /// request held in its handler makes the next request wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_esplora_applies_max_inflight() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_esplora::server::EsploraListen;
-    use rbitcoin_net::{ChainHub, MempoolHub};
+    use rbitcoin_net::MempoolHub;
     use rbitcoin_primitives::Network;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
     let dir = scratch_dir("esplora-max-inflight");
-    let hub = Arc::new(ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        ChainParams::regtest(),
-        Milestone::NONE,
     ));
     let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
     // The stalled request takes the slot, then waits on the one store
@@ -2745,17 +2734,15 @@ async fn start_esplora_applies_max_inflight() {
 
 #[tokio::test]
 async fn wallet_listeners_stay_unbound_when_not_ready() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
+    use rbitcoin_consensus::ChainParams;
     use rbitcoin_esplora::server::EsploraListen;
-    use rbitcoin_net::{ChainHub, MempoolHub};
+    use rbitcoin_net::MempoolHub;
     use rbitcoin_primitives::Network;
     use std::sync::atomic::AtomicU8;
 
     let dir = scratch_dir("wallet-listeners-gate");
-    let hub = Arc::new(ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        ChainParams::regtest(),
-        Milestone::NONE,
     ));
     let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&hub.query)).unwrap();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -4373,8 +4360,7 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
 
     let dir = scratch_dir("sigterm-deferred-wallet-i2p");
     plant_regtest_genesis(&dir);
-    let sam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sam_addr = sam_listener.local_addr().unwrap();
+    let (sam_listener, sam_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let (forward_tx, mut forward_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let sam_task = tokio::spawn(async move {
         let mut conns = tokio::task::JoinSet::new();
@@ -4509,11 +4495,7 @@ async fn sigterm_ends_deferred_wallet_i2p_forward() {
 fn trim_prealloc_at_tip_releases_slab_headroom() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("node-tip-trim").unwrap();
     let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     let four = 4 * 1024 * 1024u64;
     hub.query

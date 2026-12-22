@@ -82,6 +82,7 @@ static void p521_shake256_initialize(p521_shake256 *st) {
 static void p521_shake256_write(p521_shake256 *st, const unsigned char *data, size_t len) {
     size_t i;
     VERIFY_CHECK(!st->finalized);
+    VERIFY_CHECK(st->pos < P521_SHAKE256_RATE);
     for (i = 0; i < len; i++) {
         st->s[st->pos >> 3] ^= ((uint64_t)data[i]) << ((st->pos & 7U) << 3);
         st->pos++;
@@ -94,6 +95,7 @@ static void p521_shake256_write(p521_shake256 *st, const unsigned char *data, si
 
 static void p521_shake256_finalize(p521_shake256 *st) {
     VERIFY_CHECK(!st->finalized);
+    VERIFY_CHECK(st->pos < P521_SHAKE256_RATE);
     /* SHAKE256 domain separation suffix 0x1F and multi-rate padding final bit 0x80. */
     st->s[st->pos >> 3] ^= ((uint64_t)0x1fU) << ((st->pos & 7U) << 3);
     st->s[(P521_SHAKE256_RATE - 1) >> 3] ^= ((uint64_t)0x80U) << (((P521_SHAKE256_RATE - 1) & 7U) << 3);
@@ -105,6 +107,7 @@ static void p521_shake256_finalize(p521_shake256 *st) {
 static void p521_shake256_squeeze(p521_shake256 *st, unsigned char *out, size_t len) {
     size_t i;
     VERIFY_CHECK(st->finalized);
+    VERIFY_CHECK(st->pos <= P521_SHAKE256_RATE);
     for (i = 0; i < len; i++) {
         if (st->pos == P521_SHAKE256_RATE) {
             p521_keccak_f1600(st->s);

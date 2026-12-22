@@ -1,0 +1,1 @@
+- **Tests**: Consolidated fast (`<0.05s`) micro-tests across `crates/rbitcoin-net/tests/peer_header_dos_journey.rs`, `peer_tip_announce_journey.rs`, `peer_hostile_journey.rs`, and `chain.rs` into shared-fixture journeys with extracted helper functions while keeping all `>=0.05s` tests standalone.

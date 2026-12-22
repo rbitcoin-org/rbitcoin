@@ -2,7 +2,7 @@ use bitcoin::absolute::LockTime;
 use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version;
-use bitcoin::{Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{ScriptBuf, Sequence, Transaction, TxIn, Txid, Witness};
 use rbitcoin_mempool::error::MempoolError;
 use rbitcoin_mempool::packed::*;
 use rbitcoin_primitives::{write_compact_size, Fk};
@@ -29,10 +29,7 @@ fn sample_tx(annex: bool) -> Transaction {
             sequence: Sequence::MAX,
             witness,
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_000)],
     }
 }
 
@@ -91,7 +88,7 @@ fn packed_vin_flags_and_exact_tail_roundtrip() {
     let got = decode_packed_live(&packed).unwrap();
     assert_eq!(serialize(&got.tx), serialize(&bare));
 
-    bare.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+    bare.input[0].script_sig = rbitcoin_consensus::testutil::op_true_script();
     bare.input[0].sequence = Sequence::ZERO;
     let txid = bare.compute_txid();
     let wtxid = bare.compute_wtxid();
@@ -136,7 +133,7 @@ fn encode_tail(script: bool, witness: bool) -> Vec<u8> {
     tx.input[0].script_sig = ScriptBuf::new();
     tx.input[0].sequence = Sequence::ZERO;
     if script {
-        tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+        tx.input[0].script_sig = rbitcoin_consensus::testutil::op_true_script();
     }
     if witness {
         let mut w = Witness::new();

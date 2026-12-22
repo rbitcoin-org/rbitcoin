@@ -1,10 +1,5 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{
-    Amount, Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
-    TxOut, Txid, Witness,
-};
+use bitcoin::{Block, CompactTarget, TxMerkleNode, Txid};
 use rbitcoin_consensus::{ChainParams, ConsensusError, Milestone};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::confirm_run::lookup::*;
@@ -29,23 +24,13 @@ fn spend_block(prev: [u8; 32]) -> Block {
             bits: CompactTarget::from_consensus(0x207f_ffff),
             nonce: 0,
         },
-        txdata: vec![Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::from_byte_array(prev),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        }],
+        txdata: vec![rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(
+                Txid::from_byte_array(prev),
+                0,
+            )],
+            vec![rbitcoin_consensus::testutil::op_true_out(1)],
+        )],
     }
 }
 
@@ -140,7 +125,7 @@ fn stamp_uses_caller_pres() {
 
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let pres: Arc<[TxPrecompute]> = b1
@@ -190,7 +175,7 @@ fn stamp_skips_header_ensure_when_pipeline_carries_fk() {
 
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let hash = b1.block_hash().to_byte_array();
@@ -256,7 +241,7 @@ fn wire_lookup_uses_carried_header_hash() {
 
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let hash = b1.block_hash().to_byte_array();
@@ -318,7 +303,7 @@ fn stamp_does_not_bind_carried_fk_when_store_hash_differs() {
 
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let genesis_fk = q
         .get_header_by_hash(&genesis.block_hash().to_byte_array())
@@ -363,7 +348,7 @@ fn stamp_rejects_carried_header_length_mismatch() {
 
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let hash = b1.block_hash().to_byte_array();

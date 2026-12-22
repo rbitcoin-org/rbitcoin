@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 fn following() -> ReadySnapshot {
     ReadySnapshot {
@@ -422,8 +422,7 @@ async fn tcp_still_open(sock: &mut TcpStream) -> bool {
 }
 
 async fn serve(app: Router) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     addr
 }

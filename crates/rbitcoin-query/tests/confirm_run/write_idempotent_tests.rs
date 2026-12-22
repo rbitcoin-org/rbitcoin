@@ -1,9 +1,15 @@
-use rbitcoin_consensus::{ChainParams, Milestone};
+use std::sync::Arc;
 
+use bitcoin::hashes::Hash;
+use bitcoin::CompactTarget;
+use rbitcoin_consensus::{ChainParams, Milestone};
+use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::confirm_run::{
-    confirm_archive_kind, write_batch_vs_tip, write_height_needed, ConfirmArchiveKind,
-    WriteBatchVsTip,
+    confirm_archive_kind, pin_for_wire_batch, write_batch_vs_tip, write_height_needed,
+    ConfirmArchiveKind, ParentPinStamp, Prepared, WriteBatchVsTip,
 };
+use rbitcoin_query::{ArchiveWritePlan, BatchParents, CreatePin, CreatePinInner};
+use rbitcoin_store::{InputParent, InputRecord, OutputRecord, TxRecord};
 
 fn tmp_query() -> (rbitcoin_query::testutil::TempDir, rbitcoin_query::Query) {
     rbitcoin_query::testutil::tiny_query_labeled("write-idemp")
@@ -61,10 +67,7 @@ fn head_insert_join_restore_empty_ok() {
 #[allow(clippy::cognitive_complexity)] // one fixture, many error arms
 #[test]
 fn script_ok_append_contiguous_and_gap() {
-    use bitcoin::CompactTarget;
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::{Prepared, ScriptOkBatch};
-    use std::sync::Arc;
 
     fn empty_prepared(h: u32, hash_byte: u8) -> Prepared {
         Prepared {
@@ -89,7 +92,7 @@ fn script_ok_append_contiguous_and_gap() {
             prepared: vec![empty_prepared(h, h as u8)],
             wire_bytes: block.total_size(),
             wire_blocks: vec![Arc::new(block)],
-            batch_parents: rbitcoin_query::BatchParents::new(),
+            batch_parents: BatchParents::new(),
             archive_plan: None,
             index_seal: rbitcoin_query::confirm_run::index::IndexSeal::default(),
             trust_script_warns: Vec::new(),
@@ -138,7 +141,7 @@ fn script_ok_append_contiguous_and_gap() {
             epoch: 0,
             prepared: vec![],
             wire_blocks: vec![],
-            batch_parents: rbitcoin_query::BatchParents::new(),
+            batch_parents: BatchParents::new(),
             archive_plan: None,
             index_seal: rbitcoin_query::confirm_run::index::IndexSeal::default(),
             trust_script_warns: Vec::new(),
@@ -152,7 +155,7 @@ fn script_ok_append_contiguous_and_gap() {
         epoch: 0,
         prepared: vec![],
         wire_blocks: vec![],
-        batch_parents: rbitcoin_query::BatchParents::new(),
+        batch_parents: BatchParents::new(),
         archive_plan: None,
         index_seal: rbitcoin_query::confirm_run::index::IndexSeal::default(),
         trust_script_warns: Vec::new(),
@@ -178,9 +181,9 @@ fn script_ok_append_contiguous_and_gap() {
 
     // archive_plan merge: Some+Some concatenates; mixed polarity is leftover.
     let mut with_plan = batch_one(70);
-    with_plan.archive_plan = Some(rbitcoin_query::ArchiveWritePlan::empty());
+    with_plan.archive_plan = Some(ArchiveWritePlan::empty());
     let mut next = batch_one(71);
-    next.archive_plan = Some(rbitcoin_query::ArchiveWritePlan::empty());
+    next.archive_plan = Some(ArchiveWritePlan::empty());
     assert!(with_plan.append_contiguous(next).is_ok());
     assert!(with_plan.archive_plan.is_some());
     let mut only_other = batch_one(72);
@@ -193,7 +196,7 @@ fn script_ok_append_contiguous_and_gap() {
     assert!(with_plan.archive_plan.is_some());
     let mut no_plan = batch_one(80);
     let mut has = batch_one(81);
-    has.archive_plan = Some(rbitcoin_query::ArchiveWritePlan::empty());
+    has.archive_plan = Some(ArchiveWritePlan::empty());
     let err = no_plan
         .append_contiguous(has)
         .expect_err("None+Some polarity");
@@ -238,11 +241,11 @@ fn three_stage_write_filter_and_scripts_surface() {
         epoch: 0,
         prepared: Vec::new(),
         wire_blocks: Vec::new(),
-        batch_parents: rbitcoin_query::BatchParents::new(),
+        batch_parents: BatchParents::new(),
         script_preverified: ScriptPreverified::new(),
         archive_plan: None,
         index_want: rbitcoin_query::confirm_run::index::IndexWant::default(),
-        stats: std::sync::Arc::new(rbitcoin_query::ConfirmStats::default()),
+        stats: Arc::new(rbitcoin_query::ConfirmStats::default()),
         trust_peer: false,
         trust_warns: Vec::new(),
         wire_bytes: 0,
@@ -251,17 +254,17 @@ fn three_stage_write_filter_and_scripts_surface() {
     assert!(batch.is_empty());
     assert_eq!(batch.approx_wire_bytes(), 0);
     assert_eq!(batch.parent_count(), 0);
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let mut metered = LoadedBatch {
         epoch: 0,
         prepared: Vec::new(),
         wire_bytes: genesis.total_size(),
-        wire_blocks: vec![std::sync::Arc::new(genesis)],
-        batch_parents: rbitcoin_query::BatchParents::new(),
+        wire_blocks: vec![Arc::new(genesis)],
+        batch_parents: BatchParents::new(),
         script_preverified: ScriptPreverified::new(),
         archive_plan: None,
         index_want: rbitcoin_query::confirm_run::index::IndexWant::default(),
-        stats: std::sync::Arc::new(rbitcoin_query::ConfirmStats::default()),
+        stats: Arc::new(rbitcoin_query::ConfirmStats::default()),
         trust_peer: false,
         trust_warns: Vec::new(),
         holds: Vec::new(),
@@ -278,7 +281,7 @@ fn three_stage_write_filter_and_scripts_surface() {
             input_count: 0,
             output_count: 1,
         },
-        vec![(0, rbitcoin_store::OutputRecord::unspent(1, vec![0x51]))],
+        vec![(0, op_true_out(1))],
         vec![0],
         Some(false),
         None,
@@ -342,11 +345,11 @@ fn empty_loaded_batch() -> rbitcoin_query::confirm_run::LoadedBatch {
         epoch: 0,
         prepared: Vec::new(),
         wire_blocks: Vec::new(),
-        batch_parents: rbitcoin_query::BatchParents::new(),
+        batch_parents: BatchParents::new(),
         script_preverified: rbitcoin_query::confirm_run::ScriptPreverified::new(),
         archive_plan: None,
         index_want: rbitcoin_query::confirm_run::index::IndexWant::default(),
-        stats: std::sync::Arc::new(rbitcoin_query::ConfirmStats::default()),
+        stats: Arc::new(rbitcoin_query::ConfirmStats::default()),
         trust_peer: false,
         trust_warns: Vec::new(),
         wire_bytes: 0,
@@ -362,7 +365,7 @@ fn a_batch_holds_its_decoded_charges_until_the_write_drops_it() {
     use rbitcoin_query::process_mem_stats::{HeapCharge, HeapGauge};
     static GAUGE: HeapGauge = HeapGauge::new();
     let mut loaded = empty_loaded_batch();
-    loaded.holds = vec![std::sync::Arc::new(HeapCharge::new(&GAUGE, 500))];
+    loaded.holds = vec![Arc::new(HeapCharge::new(&GAUGE, 500))];
     let out = rbitcoin_query::confirm_run::scripts::outcome_from(
         loaded,
         0,
@@ -380,7 +383,6 @@ fn a_batch_holds_its_decoded_charges_until_the_write_drops_it() {
 #[test]
 fn drive_script_waves_parks_while_workers_are_busy() {
     use rbitcoin_consensus::script_pool::{spawn_detached, steal_test_gate};
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::scripts::drive_script_waves_with;
     use rbitcoin_query::confirm_run::Prepared;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -455,7 +457,7 @@ fn drive_script_waves_parks_while_workers_are_busy() {
         fees: 0,
         check_scripts: true,
         time: 0,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+        bits: CompactTarget::from_consensus(0x207f_ffff),
         hash: [1; 32],
         txids: Vec::new(),
         prev_mtp: 0,
@@ -547,8 +549,6 @@ fn prepared_at(
     jobs: Vec<rbitcoin_consensus::block::ScriptCheckJob>,
     check_scripts: bool,
 ) -> rbitcoin_query::confirm_run::Prepared {
-    use bitcoin::CompactTarget;
-    use rbitcoin_primitives::{Fk, Height};
     rbitcoin_query::confirm_run::Prepared {
         height: Height(height),
         header_fk: Fk(1),
@@ -575,11 +575,11 @@ fn loaded_at(
         epoch: 0,
         prepared: vec![prepared_at(height, hash, jobs, check_scripts)],
         wire_blocks: Vec::new(),
-        batch_parents: rbitcoin_query::BatchParents::new(),
+        batch_parents: BatchParents::new(),
         script_preverified: rbitcoin_query::confirm_run::ScriptPreverified::new(),
         archive_plan: None,
         index_want: rbitcoin_query::confirm_run::index::IndexWant::default(),
-        stats: std::sync::Arc::new(rbitcoin_query::ConfirmStats::default()),
+        stats: Arc::new(rbitcoin_query::ConfirmStats::default()),
         trust_peer: false,
         trust_warns: Vec::new(),
         wire_bytes: 0,
@@ -588,35 +588,22 @@ fn loaded_at(
 }
 
 fn bad_p2pkh_job() -> rbitcoin_consensus::block::ScriptCheckJob {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::hashes::Hash;
     use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
-    let prevouts = vec![TxOut {
-        value: Amount::from_sat(50_0000_0000),
-        script_pubkey: ScriptBuf::from_bytes(vec![
+
+    let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+        50_0000_0000,
+        ScriptBuf::from_bytes(vec![
             0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88,
             0xac,
         ]),
-    }];
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([9; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    )];
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([9; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
+    );
     let tid = tx.compute_txid().to_byte_array();
     rbitcoin_consensus::block::ScriptCheckJob::with_txid(
         tid,
@@ -702,12 +689,11 @@ fn script_jobs_shrink_after_take() {
 #[test]
 fn tip_plus_one_after_trailing_null_heal_is_not_notfound() {
     use rbitcoin_consensus::mine_empty_regtest;
-    use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_query::pad_empty_from;
     let (path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let (tip, tip_time, _) = pad_empty_from(
         &q,
@@ -752,8 +738,6 @@ fn tip_plus_one_after_trailing_null_heal_is_not_notfound() {
 
 #[test]
 fn expected_bits_extending_height0_and_no_retarget() {
-    use bitcoin::CompactTarget;
-    use rbitcoin_primitives::Height;
     use rbitcoin_query::confirm_run::expected_bits_extending;
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
@@ -781,11 +765,11 @@ fn expected_bits_extending_height0_and_no_retarget() {
         epoch: 0,
         prepared: Vec::new(),
         wire_blocks: Vec::new(),
-        batch_parents: rbitcoin_query::BatchParents::new(),
+        batch_parents: BatchParents::new(),
         script_preverified: ScriptPreverified::new(),
         archive_plan: None,
         index_want: rbitcoin_query::confirm_run::index::IndexWant::default(),
-        stats: std::sync::Arc::new(rbitcoin_query::ConfirmStats::default()),
+        stats: Arc::new(rbitcoin_query::ConfirmStats::default()),
         trust_peer: false,
         trust_warns: Vec::new(),
         wire_bytes: 0,
@@ -801,12 +785,8 @@ fn expected_bits_extending_height0_and_no_retarget() {
     // check_bip34 wrong encoding
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::Hash;
     use bitcoin::script::ScriptBuf;
-    use bitcoin::{
-        Amount, Block, BlockHash, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, TxOut,
-        Witness,
-    };
+    use bitcoin::{Block, BlockHash, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, Witness};
     let cb = Transaction {
         version: bitcoin::transaction::Version::ONE,
         lock_time: LockTime::ZERO,
@@ -816,10 +796,7 @@ fn expected_bits_extending_height0_and_no_retarget() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let block = Block {
         header: Header {
@@ -847,8 +824,6 @@ fn expected_bits_extending_height0_and_no_retarget() {
 /// Ship path must resolve period-start via confirmed **or** header plan.
 #[test]
 fn expected_bits_extending_uses_header_plan_when_period_start_above_tip() {
-    use bitcoin::CompactTarget;
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::expected_bits_extending;
     use rbitcoin_store::HeaderRecord;
     let (_path, q) = tmp_query();
@@ -911,13 +886,10 @@ fn expected_bits_extending_uses_header_plan_when_period_start_above_tip() {
 /// Mempool-preverified txids skip script_wave verify (tip follow).
 #[test]
 fn script_wave_skips_preverified_txids() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::hashes::Hash;
     use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    use bitcoin::{Amount, CompactTarget, TxOut};
     use rbitcoin_consensus::block::ScriptCheckJob;
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::{
         confirm_scripts_phase, LoadedBatch, Prepared, ScriptPreverified,
     };
@@ -931,23 +903,13 @@ fn script_wave_skips_preverified_txids() {
             0xac,
         ]),
     }];
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([9; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([9; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_0000_0000)],
+    );
     let tid = tx.compute_txid().to_byte_array();
     let mut pre = ScriptPreverified::new();
     pre.insert(tid);
@@ -976,11 +938,11 @@ fn script_wave_skips_preverified_txids() {
         epoch: 0,
         prepared: vec![prepared],
         wire_blocks: vec![],
-        batch_parents: rbitcoin_query::BatchParents::new(),
+        batch_parents: BatchParents::new(),
         script_preverified: pre,
         archive_plan: None,
         index_want: rbitcoin_query::confirm_run::index::IndexWant::default(),
-        stats: std::sync::Arc::new(rbitcoin_query::ConfirmStats::default()),
+        stats: Arc::new(rbitcoin_query::ConfirmStats::default()),
         trust_peer: false,
         trust_warns: Vec::new(),
         wire_bytes: 0,
@@ -996,7 +958,6 @@ fn tiny_query() -> (rbitcoin_query::testutil::TempDir, rbitcoin_query::Query) {
 }
 
 fn fill_edges_from_packed(plan: &mut rbitcoin_query::ArchiveWritePlan) {
-    use rbitcoin_primitives::Fk;
     use rbitcoin_query::SpendEdge;
     if !plan.edges.is_empty() {
         return;
@@ -1028,8 +989,8 @@ fn fill_edges_from_packed(plan: &mut rbitcoin_query::ArchiveWritePlan) {
     }
 }
 
-fn rec_tx(b: u8, n_out: u32) -> rbitcoin_store::TxRecord {
-    rbitcoin_store::TxRecord {
+fn rec_tx(b: u8, n_out: u32) -> TxRecord {
+    TxRecord {
         txid: [b; 32],
         version: 1,
         locktime: 0,
@@ -1038,35 +999,63 @@ fn rec_tx(b: u8, n_out: u32) -> rbitcoin_store::TxRecord {
     }
 }
 
+fn op_true_out(val: u64) -> OutputRecord {
+    OutputRecord::unspent(val, vec![0x51])
+}
+
+fn pin_one(b: u8, val: u64) -> CreatePin {
+    CreatePinInner::records(rec_tx(b, 1), vec![op_true_out(val)])
+}
+
+fn cb_in(tag: u8) -> Vec<InputRecord> {
+    vec![InputRecord::coinbase(u32::MAX, vec![tag], vec![])]
+}
+
+fn prevout_in(prev_txid: [u8; 32], create_fk: Fk, vout: u32) -> InputRecord {
+    InputRecord {
+        prev_txid,
+        parent: InputParent::Prevout { create_fk, vout },
+        sequence: u32::MAX,
+        script_sig: vec![],
+        witness: vec![],
+    }
+}
+
+fn prep_one(
+    height: u32,
+    header_fk: Fk,
+    tx_fks: Vec<Fk>,
+    spends: Vec<([u8; 32], u32, Fk, Fk, u32)>,
+    hash: u8,
+) -> Prepared {
+    Prepared {
+        height: Height(height),
+        header_fk,
+        tx_fks,
+        jobs: vec![],
+        spends,
+        fees: 0,
+        check_scripts: false,
+        time: 1,
+        bits: CompactTarget::from_consensus(0x207f_ffff),
+        hash: [hash; 32],
+        txids: Vec::new(),
+        prev_mtp: 0,
+    }
+}
+
 /// One store: pin/ensure error strings + denserels/abs + freeze + same-batch.
 #[test]
 fn pin_and_ensure_journey() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::confirm_run::{
-        ensure_spend_abs_layouts, pin_for_wire_batch, post_commit, ParentPinStamp, Prepared,
-    };
-    use rbitcoin_query::{ArchiveWritePlan, BatchParents};
-    use rbitcoin_store::{InputRecord, OutputRecord};
+    use rbitcoin_query::confirm_run::{ensure_spend_abs_layouts, post_commit};
 
     let (_path, q) = tiny_query();
 
     let missing_parent = Fk(999_999);
     let mut plan = ArchiveWritePlan::empty();
     plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            rec_tx(0xAA, 1),
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
-        vec![InputRecord {
-            prev_txid: [0xBB; 32],
-            parent: rbitcoin_store::InputParent::Prevout {
-                create_fk: missing_parent,
-                vout: 0,
-            },
-            sequence: u32::MAX,
-            script_sig: vec![],
-            witness: vec![],
-        }],
+        pin_one(0xAA, 1),
+        vec![prevout_in([0xBB; 32], missing_parent, 0)],
     )];
     plan.planned_fks = vec![Fk(1)];
     let mut stamp = ParentPinStamp::take_from_plan(&mut plan);
@@ -1080,20 +1069,13 @@ fn pin_and_ensure_journey() {
         "unexpected err: {msg}"
     );
 
-    let prepared_miss = [Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: vec![Fk(10)],
-        jobs: vec![],
-        spends: vec![([9u8; 32], 0, Fk(10), Fk(999_999), 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [3u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let prepared_miss = [prep_one(
+        1,
+        Fk(1),
+        vec![Fk(10)],
+        vec![([9u8; 32], 0, Fk(10), Fk(999_999), 0)],
+        3u8,
+    )];
     let bp = BatchParents::new();
 
     let err = ensure_spend_abs_layouts(&bp, &prepared_miss)
@@ -1112,8 +1094,8 @@ fn pin_and_ensure_journey() {
     .expect("empty annotate list does not consult BatchParents");
 
     let parent_tx = rec_tx(0x11, 1);
-    let parent_outs = vec![OutputRecord::unspent(50, vec![0x51])];
-    let parent_ins = vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])];
+    let parent_outs = vec![op_true_out(50)];
+    let parent_ins = cb_in(0x01);
     let pfk = q
         .store()
         .put_tx_full_batch_indexed(
@@ -1125,24 +1107,9 @@ fn pin_and_ensure_journey() {
     let (spent_off, spent_len) = q.store().tx_spent_range(pfk).unwrap();
     let parent_id = pfk.get().unwrap();
 
-    let spend_ins = vec![InputRecord {
-        prev_txid: parent_tx.txid,
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk: pfk,
-            vout: 0,
-        },
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
+    let spend_ins = vec![prevout_in(parent_tx.txid, pfk, 0)];
     let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            rec_tx(0x22, 1),
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
-        spend_ins.clone(),
-    )];
+    plan.packed = vec![(pin_one(0x22, 1), spend_ins.clone())];
     plan.planned_fks = vec![Fk(2)];
     plan.external_parents.insert(
         parent_id,
@@ -1161,13 +1128,7 @@ fn pin_and_ensure_journey() {
     );
 
     let mut plan2 = ArchiveWritePlan::empty();
-    plan2.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            rec_tx(0x22, 1),
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
-        spend_ins.clone(),
-    )];
+    plan2.packed = vec![(pin_one(0x22, 1), spend_ins.clone())];
     plan2.planned_fks = vec![Fk(2)];
     plan2.external_parents.insert(
         parent_id,
@@ -1190,20 +1151,13 @@ fn pin_and_ensure_journey() {
         Vec::new(),
     );
     assert!(!bp.has_abs_layout(pfk));
-    let prepared = [Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: vec![Fk(2)],
-        jobs: vec![],
-        spends: vec![([0x11u8; 32], 0, Fk(2), pfk, 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [4u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let prepared = [prep_one(
+        1,
+        Fk(1),
+        vec![Fk(2)],
+        vec![([0x11u8; 32], 0, Fk(2), pfk, 0)],
+        4u8,
+    )];
 
     let err = ensure_spend_abs_layouts(&bp, &prepared)
         .expect_err("pinned hole without lookup stamp is Corrupt");
@@ -1215,26 +1169,19 @@ fn pin_and_ensure_journey() {
     );
 
     let cold_tx = rec_tx(0x33, 1);
-    let cold_outs = vec![OutputRecord::unspent(50, vec![0x51])];
-    let cold_ins = vec![InputRecord::coinbase(u32::MAX, vec![0x02], vec![])];
+    let cold_outs = vec![op_true_out(50)];
+    let cold_ins = cb_in(0x02);
     let cfk = q
         .store()
         .put_tx_full_batch_indexed(&[(cold_tx.clone(), cold_ins, cold_outs)], true)
         .unwrap()[0];
-    let prepared_cold = [Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: vec![Fk(3)],
-        jobs: vec![],
-        spends: vec![([0x33u8; 32], 0, Fk(3), cfk, 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [5u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let prepared_cold = [prep_one(
+        1,
+        Fk(1),
+        vec![Fk(3)],
+        vec![([0x33u8; 32], 0, Fk(3), cfk, 0)],
+        5u8,
+    )];
     let bp_cold = BatchParents::new();
 
     let err = ensure_spend_abs_layouts(&bp_cold, &prepared_cold)
@@ -1247,13 +1194,7 @@ fn pin_and_ensure_journey() {
     );
 
     let mut plan3 = ArchiveWritePlan::empty();
-    plan3.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            rec_tx(0x22, 1),
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
-        spend_ins,
-    )];
+    plan3.packed = vec![(pin_one(0x22, 1), spend_ins)];
     plan3.planned_fks = vec![Fk(2)];
     plan3.external_parents.insert(
         parent_id,
@@ -1282,29 +1223,8 @@ fn pin_and_ensure_journey() {
 
     let mut plan4 = ArchiveWritePlan::empty();
     plan4.packed = vec![
-        (
-            rbitcoin_query::CreatePinInner::records(
-                rec_tx(0x32, 1),
-                vec![OutputRecord::unspent(1, vec![0x51])],
-            ),
-            vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-        ),
-        (
-            rbitcoin_query::CreatePinInner::records(
-                rec_tx(0x33, 1),
-                vec![OutputRecord::unspent(1, vec![0x51])],
-            ),
-            vec![InputRecord {
-                prev_txid: [0x32; 32],
-                parent: rbitcoin_store::InputParent::Prevout {
-                    create_fk: Fk(2),
-                    vout: 0,
-                },
-                sequence: u32::MAX,
-                script_sig: vec![],
-                witness: vec![],
-            }],
-        ),
+        (pin_one(0x32, 1), cb_in(0x01)),
+        (pin_one(0x33, 1), vec![prevout_in([0x32; 32], Fk(2), 0)]),
     ];
     plan4.planned_fks = vec![Fk(2), Fk(3)];
     let mut stamp4 = ParentPinStamp::take_from_plan(&mut plan4);
@@ -1320,7 +1240,7 @@ fn pin_and_ensure_journey() {
     bp_ghost.insert_owned(
         ghost,
         rec_tx(0x42, 1),
-        vec![(0, OutputRecord::unspent(1, vec![0x51]))],
+        vec![(0, op_true_out(1))],
         vec![0],
         Some(true),
         None,
@@ -1328,20 +1248,13 @@ fn pin_and_ensure_journey() {
     );
     assert!(bp_ghost.contains(ghost));
     assert!(!bp_ghost.has_abs_layout(ghost));
-    let prepared_ghost = [Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: vec![Fk(4)],
-        jobs: vec![],
-        spends: vec![([0x42u8; 32], 0, Fk(4), ghost, 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [6u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let prepared_ghost = [prep_one(
+        1,
+        Fk(1),
+        vec![Fk(4)],
+        vec![([0x42u8; 32], 0, Fk(4), ghost, 0)],
+        6u8,
+    )];
 
     let err = ensure_spend_abs_layouts(&bp_ghost, &prepared_ghost)
         .expect_err("pin without spent.idx cannot invent abs");
@@ -1356,40 +1269,22 @@ fn pin_and_ensure_journey() {
 /// Same-batch child spend: abs from append RAM loc + packed pin, no create.loc pread.
 #[test]
 fn fill_same_batch_abs_from_append_loc_ram() {
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::{
-        ensure_spend_abs_layouts, fill_planned_create_layout_after_commit, Prepared,
+        ensure_spend_abs_layouts, fill_planned_create_layout_after_commit,
     };
-    use rbitcoin_query::BatchParents;
-    use rbitcoin_store::{InputRecord, OutputRecord};
 
     let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x32, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
-    let child_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x33, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
-    let parent_ins = vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])];
-    let child_ins = vec![InputRecord {
-        prev_txid: [0x32; 32],
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk: Fk(1),
-            vout: 0,
-        },
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
+    let parent_pin = pin_one(0x32, 1);
+    let child_pin = pin_one(0x33, 1);
+    let parent_ins = cb_in(0x01);
+    let child_ins = vec![prevout_in([0x32; 32], Fk(1), 0)];
 
     let (fks, loc) = q
         .store()
         .put_tx_full_batch_from_pins(
             &[
-                (std::sync::Arc::clone(&parent_pin), parent_ins),
-                (std::sync::Arc::clone(&child_pin), child_ins),
+                (Arc::clone(&parent_pin), parent_ins),
+                (Arc::clone(&child_pin), child_ins),
             ],
             false,
         )
@@ -1401,27 +1296,20 @@ fn fill_same_batch_abs_from_append_loc_ram() {
     assert_eq!(loc[0].spent, q.store().tx_spent_range(fks[0]).unwrap());
     assert_eq!(loc[0].n_out, 1);
 
-    let prepared = [Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: fks.clone(),
-        jobs: vec![],
-        spends: vec![([0x32u8; 32], 0, fks[1], fks[0], 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [7u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let prepared = [prep_one(
+        1,
+        Fk(1),
+        fks.clone(),
+        vec![([0x32u8; 32], 0, fks[1], fks[0], 0)],
+        7u8,
+    )];
     let mut bp = BatchParents::new();
     fill_planned_create_layout_after_commit(
         &q,
         &mut bp,
         &fks,
         &loc,
-        &[std::sync::Arc::clone(&parent_pin), child_pin],
+        &[Arc::clone(&parent_pin), child_pin],
         &prepared,
     )
     .expect("same-batch fill from append RAM");
@@ -1440,30 +1328,20 @@ fn fill_same_batch_abs_from_append_loc_ram() {
 
     let mut multi_tx = rec_tx(0x44, 1);
     multi_tx.input_count = 2;
-    let multi_pin = rbitcoin_query::CreatePinInner::records(
-        multi_tx,
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
+    let multi_pin = CreatePinInner::records(multi_tx, vec![op_true_out(1)]);
     let multi_fk = Fk(50);
     let multi_loc = rbitcoin_store::CreateLocPair {
         txout: (10, 8),
         spent: (20, 8),
         n_out: 1,
     };
-    let multi_prepared = [Prepared {
-        height: Height(1),
-        header_fk: Fk(1),
-        tx_fks: vec![multi_fk],
-        jobs: vec![],
-        spends: vec![([0x44u8; 32], 0, Fk(51), multi_fk, 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [9u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let multi_prepared = [prep_one(
+        1,
+        Fk(1),
+        vec![multi_fk],
+        vec![([0x44u8; 32], 0, Fk(51), multi_fk, 0)],
+        9u8,
+    )];
     let mut bp_multi = BatchParents::new();
     fill_planned_create_layout_after_commit(
         &q,
@@ -1485,34 +1363,27 @@ fn fill_same_batch_abs_from_append_loc_ram() {
     let mut bp_later = BatchParents::new();
     bp_later.insert_create_pin(
         fks[0],
-        std::sync::Arc::clone(&parent_pin),
+        Arc::clone(&parent_pin),
         vec![0],
         None,
         None,
         Vec::new(),
     );
     assert!(!bp_later.has_abs_layout(fks[0]));
-    let later = [Prepared {
-        height: Height(2),
-        header_fk: Fk(2),
-        tx_fks: vec![Fk(3)],
-        jobs: vec![],
-        spends: vec![([0x32u8; 32], 0, Fk(3), fks[0], 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [8u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let later = [prep_one(
+        2,
+        Fk(2),
+        vec![Fk(3)],
+        vec![([0x32u8; 32], 0, Fk(3), fks[0], 0)],
+        8u8,
+    )];
 
     fill_planned_create_layout_after_commit(&q, &mut bp_later, &[], &[], &[], &later)
         .expect("just-written fill from write loc RAM");
     let mut bp_kept = BatchParents::new();
     bp_kept.insert_create_pin(
         fks[0],
-        std::sync::Arc::clone(&parent_pin),
+        Arc::clone(&parent_pin),
         vec![0],
         None,
         None,
@@ -1546,106 +1417,96 @@ fn fill_same_batch_abs_from_append_loc_ram() {
     );
 }
 
-#[test]
-fn structural_scratch_second_block_does_not_replay_first_slots() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::Hash;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut,
-        Witness,
+fn seed_structural_parent(
+    two_outs: bool,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    rbitcoin_query::Query,
+    Fk,
+    BatchParents,
+) {
+    let (path, q) = tiny_query();
+    let (outs, vouts) = if two_outs {
+        (
+            vec![op_true_out(1), OutputRecord::unspent(1, vec![0x52])],
+            vec![0, 1],
+        )
+    } else {
+        (vec![op_true_out(1)], vec![0])
     };
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::block_pipeline::{
-        structural_validate_spends, RunCreateHeight, StructuralScratch,
-    };
-    use rbitcoin_query::BatchParents;
-    use rbitcoin_store::{InputRecord, OutputRecord};
-
-    let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x41, 2),
-        vec![
-            OutputRecord::unspent(1, vec![0x51]),
-            OutputRecord::unspent(1, vec![0x52]),
-        ],
-    );
+    let parent_pin = CreatePinInner::records(rec_tx(0x41, vouts.len() as u32), outs);
     let (fks, loc) = q
         .store()
-        .put_tx_full_batch_from_pins(
-            &[(
-                std::sync::Arc::clone(&parent_pin),
-                vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-            )],
-            false,
-        )
+        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x01))], false)
         .unwrap();
     let mut bp = BatchParents::new();
     bp.insert_create_pin(
         fks[0],
         parent_pin,
-        vec![0, 1],
+        vouts,
         Some(false),
         Some(loc[0].txout),
         Vec::new(),
     );
     bp.set_spent_range_only(fks[0], loc[0].spent);
+    let w = rbitcoin_store::ClassCWrite::new();
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(100), fks[0], 1)
+        .put_range(&w, Fk(100), fks[0], 1)
         .unwrap();
-    q.store()
-        .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(100))
-        .unwrap();
+    q.store().confirmed.set(&w, Height(0), Fk(100)).unwrap();
     q.store().rebuild_height_fence().unwrap();
+    (path, q, fks[0], bp)
+}
+
+fn structural_spend_block(vout: u32, cb_byte: u8, time: u32, nonce: u32) -> bitcoin::Block {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::{Header, Version};
+    use bitcoin::script::ScriptBuf;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{Block, BlockHash, OutPoint, Sequence, Transaction, TxIn, Witness};
+
     let coinbase = Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::from_bytes(vec![0x00, 0x01]),
+            script_sig: ScriptBuf::from_bytes(vec![cb_byte, 0x01]),
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     };
+    let child = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([0x41; 32]),
+            vout,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let mut block = Block {
         header: Header {
             version: Version::from_consensus(4),
             prev_blockhash: BlockHash::from_byte_array([0u8; 32]),
             merkle_root: bitcoin::TxMerkleNode::from_byte_array([0u8; 32]),
-            time: 1_300_000_000,
+            time,
             bits: CompactTarget::from_consensus(0x207f_ffff),
-            nonce: 0,
+            nonce,
         },
-        txdata: vec![
-            coinbase,
-            Transaction {
-                version: TxVersion::ONE,
-                lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint {
-                        txid: bitcoin::Txid::from_byte_array([0x41; 32]),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(1),
-                    script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-                }],
-            },
-        ],
+        txdata: vec![coinbase, child],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
+    block
+}
+
+#[test]
+fn structural_scratch_second_block_does_not_replay_first_slots() {
+    use rbitcoin_query::block_pipeline::{
+        structural_validate_spends, RunCreateHeight, StructuralScratch,
+    };
+
+    let (_path, q, parent_fk, bp) = seed_structural_parent(true);
+    let block = structural_spend_block(0, 0x00, 1_300_000_000, 0);
     let params = ChainParams::regtest();
     let ctx = rbitcoin_consensus::block::ValidationContext::at(&params, Height(1), Milestone::NONE);
     let mut pending = rbitcoin_query::block_pipeline::BatchSpent::default();
@@ -1654,7 +1515,7 @@ fn structural_scratch_second_block_does_not_replay_first_slots() {
     let mut scratch = StructuralScratch::default();
     let run = RunCreateHeight::Spans(Vec::new());
     for vout in [0u32, 1] {
-        let spends = vec![([0x41u8; 32], vout, Fk(9), fks[0], 0)];
+        let spends = vec![([0x41u8; 32], vout, Fk(9), parent_fk, 0)];
         let abs_jobs = bp
             .spend_abs_jobs(
                 spends
@@ -1686,7 +1547,7 @@ fn structural_scratch_second_block_does_not_replay_first_slots() {
     assert_eq!(scratch.slots.abs_edges.len(), 2);
     assert_eq!(scratch.slots.known.len(), 2);
     assert_ne!(scratch.slots.abs_edges[0].0, scratch.slots.abs_edges[1].0);
-    let (off, _) = q.store().tx_spent_range(fks[0]).unwrap();
+    let (off, _) = q.store().tx_spent_range(parent_fk).unwrap();
     assert_eq!(
         scratch.slots.abs_edges[0].0,
         rbitcoin_store::spent_abs(off, 0)
@@ -1710,30 +1571,15 @@ fn meta_prefetch_slice_rejects_a_shifted_offset() {
 /// Spend index off must not write or count annotate slots structural already filled.
 #[test]
 fn post_commit_spend_index_off_leaves_slots_unwritten() {
-    use rbitcoin_primitives::Fk;
     use rbitcoin_query::block_pipeline::AnnotateSlots;
     use rbitcoin_query::confirm_run::post_commit;
-    use rbitcoin_store::OutputRecord;
     use std::sync::atomic::Ordering;
 
     let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x61, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
+    let parent_pin = pin_one(0x61, 1);
     let (fks, _loc) = q
         .store()
-        .put_tx_full_batch_from_pins(
-            &[(
-                std::sync::Arc::clone(&parent_pin),
-                vec![rbitcoin_store::InputRecord::coinbase(
-                    u32::MAX,
-                    vec![0x01],
-                    vec![],
-                )],
-            )],
-            false,
-        )
+        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x01))], false)
         .unwrap();
     let create_fk = fks[0];
     let (off, _) = q.store().tx_spent_range(create_fk).unwrap();
@@ -1755,32 +1601,16 @@ fn post_commit_spend_index_off_leaves_slots_unwritten() {
 /// `keep_until = started_hi` and intervening writes must not drop loc.
 #[test]
 fn fill_just_written_survives_until_last_started_write() {
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::{
-        ensure_spend_abs_layouts, fill_planned_create_layout_after_commit, Prepared,
+        ensure_spend_abs_layouts, fill_planned_create_layout_after_commit,
     };
-    use rbitcoin_query::BatchParents;
-    use rbitcoin_store::OutputRecord;
 
     let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x32, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
+    let parent_pin = pin_one(0x32, 1);
 
     let (fks, loc) = q
         .store()
-        .put_tx_full_batch_from_pins(
-            &[(
-                std::sync::Arc::clone(&parent_pin),
-                vec![rbitcoin_store::InputRecord::coinbase(
-                    u32::MAX,
-                    vec![0x01],
-                    vec![],
-                )],
-            )],
-            false,
-        )
+        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x01))], false)
         .unwrap();
     q.set_lookup_started_hi(q.lookup_taken_gen(), Some(496));
     q.note_write_create_loc(&fks, &loc, 360);
@@ -1793,26 +1623,19 @@ fn fill_just_written_survives_until_last_started_write() {
     let mut bp = BatchParents::new();
     bp.insert_create_pin(
         fks[0],
-        std::sync::Arc::clone(&parent_pin),
+        Arc::clone(&parent_pin),
         vec![0],
         None,
         None,
         Vec::new(),
     );
-    let child = [Prepared {
-        height: Height(496),
-        header_fk: Fk(2),
-        tx_fks: vec![Fk(3)],
-        jobs: vec![],
-        spends: vec![([0x32u8; 32], 0, Fk(3), fks[0], 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [9u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let child = [prep_one(
+        496,
+        Fk(2),
+        vec![Fk(3)],
+        vec![([0x32u8; 32], 0, Fk(3), fks[0], 0)],
+        9u8,
+    )];
 
     fill_planned_create_layout_after_commit(&q, &mut bp, &[], &[], &[], &child)
         .expect("child fill from write loc until last-started write");
@@ -1829,32 +1652,17 @@ fn fill_just_written_survives_until_last_started_write() {
 /// unset). Write TLS fills abs. No `create.loc` pread.
 #[test]
 fn fill_stamp_spent_hole_from_write_tls() {
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::{
-        ensure_spend_abs_layouts, fill_planned_create_layout_after_commit, Prepared,
+        ensure_spend_abs_layouts, fill_planned_create_layout_after_commit,
     };
-    use rbitcoin_query::{stamp_external_parents, BatchParentIds, BatchParents, InFlight};
-    use rbitcoin_store::OutputRecord;
+    use rbitcoin_query::{stamp_external_parents, BatchParentIds, InFlight};
 
     let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x32, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
+    let parent_pin = pin_one(0x32, 1);
 
     let (fks, loc) = q
         .store()
-        .put_tx_full_batch_from_pins(
-            &[(
-                std::sync::Arc::clone(&parent_pin),
-                vec![rbitcoin_store::InputRecord::coinbase(
-                    u32::MAX,
-                    vec![0x01],
-                    vec![],
-                )],
-            )],
-            false,
-        )
+        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x01))], false)
         .unwrap();
     let mut inflight = InFlight::new();
     inflight.note_pins([(fks[0], &parent_pin)], Some(360));
@@ -1875,26 +1683,19 @@ fn fill_stamp_spent_hole_from_write_tls() {
     let mut bp = BatchParents::new();
     bp.insert_create_pin(
         fks[0],
-        std::sync::Arc::clone(&parent_pin),
+        Arc::clone(&parent_pin),
         vec![0],
         None,
         None,
         Vec::new(),
     );
-    let child = [Prepared {
-        height: Height(133_433),
-        header_fk: Fk(2),
-        tx_fks: vec![Fk(3)],
-        jobs: vec![],
-        spends: vec![([0x32u8; 32], 0, Fk(3), fks[0], 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [9u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let child = [prep_one(
+        133_433,
+        Fk(2),
+        vec![Fk(3)],
+        vec![([0x32u8; 32], 0, Fk(3), fks[0], 0)],
+        9u8,
+    )];
 
     fill_planned_create_layout_after_commit(&q, &mut bp, &[], &[], &[], &child)
         .expect("child fill from write TLS after stamp spent hole");
@@ -1905,27 +1706,14 @@ fn fill_stamp_spent_hole_from_write_tls() {
 /// prune and disk loc truncate. Pin copies stamp range; ensure needs no TLS.
 #[test]
 fn pin_and_ensure_from_pin_loc_without_tls() {
-    use rbitcoin_primitives::{Fk, Height};
-    use rbitcoin_query::confirm_run::{
-        ensure_spend_abs_layouts, pin_for_wire_batch, ParentPinStamp, Prepared,
-    };
-    use rbitcoin_query::{stamp_external_parents, ArchiveWritePlan, InFlight};
-    use rbitcoin_store::{InputRecord, OutputRecord};
+    use rbitcoin_query::confirm_run::ensure_spend_abs_layouts;
+    use rbitcoin_query::{stamp_external_parents, InFlight};
 
     let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x41, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
+    let parent_pin = pin_one(0x41, 1);
     let (fks, loc) = q
         .store()
-        .put_tx_full_batch_from_pins(
-            &[(
-                std::sync::Arc::clone(&parent_pin),
-                vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-            )],
-            false,
-        )
+        .put_tx_full_batch_from_pins(&[(Arc::clone(&parent_pin), cb_in(0x01))], false)
         .unwrap();
     parent_pin.set_loc(loc[0]);
     q.store().txs.create_loc_truncate_to_count(0).unwrap();
@@ -1948,24 +1736,9 @@ fn pin_and_ensure_from_pin_loc_without_tls() {
     let ident = st.idents.get(&id).expect("ident");
     assert_eq!(ident.spent, Some(loc[0].spent));
 
-    let spend_ins = vec![InputRecord {
-        prev_txid: parent_pin.tx().txid,
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk: fks[0],
-            vout: 0,
-        },
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
+    let spend_ins = vec![prevout_in(parent_pin.tx().txid, fks[0], 0)];
     let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            rec_tx(0x42, 1),
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
-        spend_ins,
-    )];
+    plan.packed = vec![(pin_one(0x42, 1), spend_ins)];
     plan.planned_fks = vec![Fk(2)];
     plan.external_parents = st.idents;
     fill_edges_from_packed(&mut plan);
@@ -1973,20 +1746,13 @@ fn pin_and_ensure_from_pin_loc_without_tls() {
 
     let (parents, _) = pin_for_wire_batch(&q, Some(&plan), &mut stamp, &[], &[], Some(&inflight))
         .expect("pin from CreatePin outs + stamp loc");
-    let child = [Prepared {
-        height: Height(2),
-        header_fk: Fk(2),
-        tx_fks: vec![Fk(2)],
-        jobs: vec![],
-        spends: vec![(parent_pin.tx().txid, 0, Fk(2), fks[0], 0)],
-        fees: 0,
-        check_scripts: false,
-        time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
-        hash: [8u8; 32],
-        txids: Vec::new(),
-        prev_mtp: 0,
-    }];
+    let child = [prep_one(
+        2,
+        Fk(2),
+        vec![Fk(2)],
+        vec![(parent_pin.tx().txid, 0, Fk(2), fks[0], 0)],
+        8u8,
+    )];
     ensure_spend_abs_layouts(&parents, &child).expect("abs from pin loc");
 }
 
@@ -1994,40 +1760,18 @@ fn pin_and_ensure_from_pin_loc_without_tls() {
 /// is a lookup miss, not a load loc rescue.
 #[test]
 fn pin_creates_only_ibd_skeleton_miss_is_lookup_stage_miss() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
     use rbitcoin_query::{ArchiveWritePlan, ParentIdent};
-    use rbitcoin_store::{InputRecord, OutputRecord};
 
     let (_path, q) = tiny_query();
     let parent_tx = rec_tx(0x51, 1);
     q.store()
         .put_tx_full_batch_indexed(
-            &[(
-                parent_tx.clone(),
-                vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-                vec![OutputRecord::unspent(1, vec![0x51])],
-            )],
+            &[(parent_tx.clone(), cb_in(0x01), vec![op_true_out(1)])],
             true,
         )
         .unwrap();
     let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            rec_tx(0x52, 1),
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
-        vec![InputRecord {
-            prev_txid: parent_tx.txid,
-            parent: rbitcoin_store::InputParent::Prevout {
-                create_fk: Fk(1),
-                vout: 0,
-            },
-            sequence: u32::MAX,
-            script_sig: vec![],
-            witness: vec![],
-        }],
-    )];
+    plan.packed = vec![(pin_one(0x52, 1), vec![prevout_in(parent_tx.txid, Fk(1), 0)])];
     plan.planned_fks = vec![Fk(2)];
     plan.external_parents
         .insert(1, ParentIdent::new(parent_tx.txid));
@@ -2043,63 +1787,23 @@ fn pin_creates_only_ibd_skeleton_miss_is_lookup_stage_miss() {
 /// Wire pin: in-flight outs shorter than need → cold miss → hard invariant.
 #[test]
 fn pin_for_wire_incomplete_outs_is_invariant_error() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
-    use rbitcoin_query::ArchiveWritePlan;
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
     let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
     let parent_id = 77u64;
     let parent_fk = Fk(parent_id);
-    let spend_tx = TxRecord {
-        txid: [0xCCu8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let spend_ins = vec![InputRecord {
-        prev_txid: [0xDDu8; 32],
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk: parent_fk,
-            vout: 0,
-        },
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
-    let mut plan = ArchiveWritePlan {
-        packed: vec![(
-            rbitcoin_query::CreatePinInner::records(
-                spend_tx,
-                vec![OutputRecord::unspent(1, vec![0x51])],
-            ),
-            spend_ins,
-        )],
-        planned_fks: vec![Fk(2)],
-        per_header_ranges: vec![],
-        edges: Default::default(),
-        batch_creates: vec![],
-        external_parents: Default::default(),
-        external_parent_vouts: Default::default(),
-        external_from_head: Vec::new(),
-        batch_pin: vec![],
-        index_tx: false,
-        body_est: 0,
-        tx_fees: Vec::new(),
-        tx_sizes: Vec::new(),
-    };
+    let spend_tx = rec_tx(0xCCu8, 1);
+    let spend_ins = vec![prevout_in([0xDDu8; 32], parent_fk, 0)];
+    let mut plan = ArchiveWritePlan::empty();
+    plan.packed = vec![(
+        CreatePinInner::records(spend_tx, vec![op_true_out(1)]),
+        spend_ins,
+    )];
+    plan.planned_fks = vec![Fk(2)];
     // In-flight "parent" with **empty** outs → live.len() != need → cold path;
     // no Class A body either → end pin contract fails.
-    let parent_tx = TxRecord {
-        txid: [0xDDu8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 0,
-    };
-    let pin = rbitcoin_query::CreatePinInner::records(parent_tx, Vec::new());
+    let parent_tx = rec_tx(0xDDu8, 0);
+    let pin = CreatePinInner::records(parent_tx, Vec::new());
     let mut inflight = rbitcoin_query::InFlight::new();
     inflight.note_pins([(Fk(parent_id), &pin)], None);
 
@@ -2118,7 +1822,6 @@ fn pin_for_wire_incomplete_outs_is_invariant_error() {
 /// After wire pin, freeze drops ranges+txids; BatchParents keep sparse outs.
 #[test]
 fn parent_pin_stamp_take_from_plan_moves_maps() {
-    use rbitcoin_query::confirm_run::ParentPinStamp;
     use rbitcoin_query::{ArchiveWritePlan, ParentIdent, U64Map};
 
     let mut idents = U64Map::default();
@@ -2132,21 +1835,8 @@ fn parent_pin_stamp_take_from_plan_moves_maps() {
             pin: None,
         },
     );
-    let mut plan = ArchiveWritePlan {
-        packed: vec![],
-        planned_fks: vec![],
-        per_header_ranges: vec![],
-        edges: Default::default(),
-        batch_creates: vec![],
-        external_parents: idents,
-        external_parent_vouts: Default::default(),
-        external_from_head: Vec::new(),
-        batch_pin: vec![],
-        index_tx: false,
-        body_est: 0,
-        tx_fees: Vec::new(),
-        tx_sizes: Vec::new(),
-    };
+    let mut plan = ArchiveWritePlan::empty();
+    plan.external_parents = idents;
     let stamp = ParentPinStamp::take_from_plan(&mut plan);
     assert!(plan.external_parents.is_empty());
     assert_eq!(stamp.body_range(7), Some((8, 16)));
@@ -2161,23 +1851,9 @@ fn parent_pin_stamp_take_from_plan_moves_maps() {
 /// Pin moves stamp parent_vouts (no clone); stamp is empty after.
 #[test]
 fn pin_takes_stamp_parent_vouts() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
-    use rbitcoin_query::ArchiveWritePlan;
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
     let (_path, q) = tmp_query();
-    let parent_tx = TxRecord {
-        txid: [0x11u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let parent = (
-        parent_tx.clone(),
-        vec![InputRecord::coinbase(u32::MAX, vec![0x11], vec![])],
-        vec![OutputRecord::unspent(50, vec![0x51])],
-    );
+    let parent_tx = rec_tx(0x11u8, 1);
+    let parent = (parent_tx.clone(), cb_in(0x11), vec![op_true_out(50)]);
     let fks = q
         .store()
         .txs
@@ -2187,28 +1863,7 @@ fn pin_takes_stamp_parent_vouts() {
     let parent_id = pfk.get().unwrap();
     let range = q.store().txs.body_range(pfk).unwrap();
     let mut plan = ArchiveWritePlan::empty();
-    plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            TxRecord {
-                txid: [0x22u8; 32],
-                version: 1,
-                locktime: 0,
-                input_count: 1,
-                output_count: 1,
-            },
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
-        vec![InputRecord {
-            prev_txid: parent_tx.txid,
-            parent: rbitcoin_store::InputParent::Prevout {
-                create_fk: pfk,
-                vout: 0,
-            },
-            sequence: u32::MAX,
-            script_sig: vec![],
-            witness: vec![],
-        }],
-    )];
+    plan.packed = vec![(pin_one(0x22u8, 1), vec![prevout_in(parent_tx.txid, pfk, 0)])];
     plan.planned_fks = vec![Fk(2)];
     let spent = q.store().tx_spent_range(pfk).unwrap();
     plan.external_parents.insert(
@@ -2232,54 +1887,21 @@ fn pin_takes_stamp_parent_vouts() {
 /// Cross-height same-pack CreatePin must pin without cloning parent scripts.
 #[test]
 fn pin_for_wire_create_pin_shares_script_bytes() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
     use rbitcoin_query::{ArchiveWritePlan, CreatePin};
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-    use std::sync::Arc;
 
     let (_path, q) = tmp_query();
     let script = vec![0x51u8; 4096];
-    let parent_tx = TxRecord {
-        txid: [0x41u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let pin: CreatePin = rbitcoin_query::CreatePinInner::records(
-        parent_tx.clone(),
-        vec![OutputRecord::unspent(50, script)],
-    );
+    let parent_tx = rec_tx(0x41u8, 1);
+    let pin: CreatePin =
+        CreatePinInner::records(parent_tx.clone(), vec![OutputRecord::unspent(50, script)]);
     let expect = pin.out_parts(0).expect("vout 0").1.as_ptr();
-    let child_tx = TxRecord {
-        txid: [0x42u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
+    let child_tx = rec_tx(0x42u8, 1);
     let mut plan = ArchiveWritePlan::empty();
     plan.packed = vec![
+        (Arc::clone(&pin), cb_in(0x01)),
         (
-            Arc::clone(&pin),
-            vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-        ),
-        (
-            rbitcoin_query::CreatePinInner::records(
-                child_tx,
-                vec![OutputRecord::unspent(1, vec![0x51])],
-            ),
-            vec![InputRecord {
-                prev_txid: parent_tx.txid,
-                parent: rbitcoin_store::InputParent::Prevout {
-                    create_fk: Fk(1),
-                    vout: 0,
-                },
-                sequence: u32::MAX,
-                script_sig: vec![],
-                witness: vec![],
-            }],
+            CreatePinInner::records(child_tx, vec![op_true_out(1)]),
+            vec![prevout_in(parent_tx.txid, Fk(1), 0)],
         ),
     ];
     plan.planned_fks = vec![Fk(1), Fk(2)];
@@ -2309,17 +1931,15 @@ fn pin_for_wire_create_pin_shares_script_bytes() {
 #[test]
 fn write_encodes_seqsigwit_from_wire() {
     use rbitcoin_consensus::mine_empty_regtest;
-    use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_query::confirm_run::{
         confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
         confirm_write_phase, ScriptPreverified,
     };
-    use std::sync::Arc;
 
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let items = [(Height(1), Arc::new(b1), None)];
@@ -2354,40 +1974,18 @@ fn write_encodes_seqsigwit_from_wire() {
 /// C1: pin reads plan.edges; packed ins may be empty.
 #[test]
 fn pin_plan_edges_without_packed_ins() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
     use rbitcoin_query::{ArchiveWritePlan, CreatePin, SpendEdge};
-    use rbitcoin_store::{OutputRecord, TxRecord};
-    use std::sync::Arc;
     let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
-    let parent_tx = TxRecord {
-        txid: [0x11u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let pin: CreatePin = rbitcoin_query::CreatePinInner::records(
-        parent_tx.clone(),
-        vec![OutputRecord::unspent(50, vec![0x51])],
-    );
-    let child_tx = TxRecord {
-        txid: [0x42u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
+    let parent_tx = rec_tx(0x11u8, 1);
+    let pin: CreatePin = CreatePinInner::records(parent_tx.clone(), vec![op_true_out(50)]);
+    let child_tx = rec_tx(0x42u8, 1);
     let mut plan = ArchiveWritePlan::empty();
     plan.packed = vec![
         (Arc::clone(&pin), vec![]),
         (
-            rbitcoin_query::CreatePinInner::records(
-                child_tx,
-                vec![OutputRecord::unspent(1, vec![0x51])],
-            ),
+            CreatePinInner::records(child_tx, vec![op_true_out(1)]),
             vec![],
         ),
     ];
@@ -2417,23 +2015,9 @@ fn pin_plan_edges_without_packed_ins() {
 
 #[test]
 fn pin_plan_empty_edges_is_invariant() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
-    use rbitcoin_query::ArchiveWritePlan;
-    use rbitcoin_store::{OutputRecord, TxRecord};
-    use std::sync::Arc;
     let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
-    let pin = rbitcoin_query::CreatePinInner::records(
-        TxRecord {
-            txid: [0x11u8; 32],
-            version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        vec![OutputRecord::unspent(50, vec![0x51])],
-    );
+    let pin = pin_one(0x11u8, 50);
     let mut plan = ArchiveWritePlan::empty();
     plan.packed = vec![(Arc::clone(&pin), vec![])];
     plan.planned_fks = vec![Fk(1)];
@@ -2451,29 +2035,19 @@ fn pin_plan_empty_edges_is_invariant() {
 /// Need a high vout from a multi-out parent (need-vouts only, not full n_out).
 #[test]
 fn pin_sparse_need_high_vout_only() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
     use rbitcoin_query::{ArchiveWritePlan, CreatePin};
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-    use std::sync::Arc;
 
     let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
-    let parent_tx = TxRecord {
-        txid: [0x33u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 4,
-    };
+    let parent_tx = rec_tx(0x33u8, 4);
     let parent_outs = vec![
         OutputRecord::unspent(1, vec![0x00]),
         OutputRecord::unspent(2, vec![0x01]),
         OutputRecord::unspent(3, vec![0x02]),
         OutputRecord::unspent(4, vec![0xaa]),
     ];
-    let parent_ins = vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])];
+    let parent_ins = cb_in(0x01);
     let pfk = q
         .store()
         .txs
@@ -2482,50 +2056,22 @@ fn pin_sparse_need_high_vout_only() {
     let range = q.store().tx_body_range(pfk).unwrap();
     let parent_id = pfk.get().unwrap();
 
-    let spend_tx = TxRecord {
-        txid: [0x44u8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let spend_ins = vec![InputRecord {
-        prev_txid: parent_tx.txid,
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk: pfk,
-            vout: 3,
-        },
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
-    let spend_pin: CreatePin = rbitcoin_query::CreatePinInner::records(
-        spend_tx,
-        vec![OutputRecord::unspent(1, vec![0x51])],
+    let spend_tx = rec_tx(0x44u8, 1);
+    let spend_ins = vec![prevout_in(parent_tx.txid, pfk, 3)];
+    let spend_pin: CreatePin = CreatePinInner::records(spend_tx, vec![op_true_out(1)]);
+    let mut plan = ArchiveWritePlan::empty();
+    plan.packed = vec![(Arc::clone(&spend_pin), spend_ins)];
+    plan.planned_fks = vec![Fk(2)];
+    plan.external_parents.insert(
+        parent_id,
+        rbitcoin_query::ParentIdent::with_loc(
+            parent_tx.txid,
+            range,
+            q.store().tx_spent_range(pfk).unwrap(),
+            4,
+        ),
     );
-    let mut plan = ArchiveWritePlan {
-        packed: vec![(Arc::clone(&spend_pin), spend_ins)],
-        planned_fks: vec![Fk(2)],
-        per_header_ranges: vec![],
-        edges: Default::default(),
-        batch_creates: vec![],
-        external_parents: {
-            let mut m = rbitcoin_query::U64Map::default();
-            let spent = q.store().tx_spent_range(pfk).unwrap();
-            m.insert(
-                parent_id,
-                rbitcoin_query::ParentIdent::with_loc(parent_tx.txid, range, spent, 4),
-            );
-            m
-        },
-        external_parent_vouts: Default::default(),
-        external_from_head: Vec::new(),
-        batch_pin: vec![Arc::clone(&spend_pin)],
-        index_tx: false,
-        body_est: 0,
-        tx_fees: Vec::new(),
-        tx_sizes: Vec::new(),
-    };
+    plan.batch_pin = vec![Arc::clone(&spend_pin)];
     let mut parent_pin = ParentPinStamp::take_from_plan(&mut plan);
     fill_edges_from_packed(&mut plan);
     let (parents, _) = pin_for_wire_batch(&q, Some(&plan), &mut parent_pin, &[], &[], None)
@@ -2545,11 +2091,6 @@ fn pin_sparse_need_high_vout_only() {
 /// Range-fill this window is `PIN_NEW`, not `PIN_CACHE_BODY` / `warm.already`.
 #[test]
 fn pin_range_fill_does_not_count_as_cache_hit() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
-    use rbitcoin_query::ArchiveWritePlan;
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-
     let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
@@ -2565,7 +2106,7 @@ fn pin_range_fill_does_not_count_as_cache_hit() {
                 input_count: 1,
                 output_count: 1,
             },
-            vec![InputRecord::coinbase(u32::MAX, vec![tag], vec![])],
+            cb_in(tag),
             vec![OutputRecord::unspent(1000 + tag as u64, vec![0x51, tag])],
         )
     };
@@ -2585,23 +2126,11 @@ fn pin_range_fill_does_not_count_as_cache_hit() {
         output_count: 1,
     };
     let spend_ins: Vec<InputRecord> = (0..3)
-        .map(|i| InputRecord {
-            prev_txid: items[i].0.txid,
-            parent: rbitcoin_store::InputParent::Prevout {
-                create_fk: fks[i],
-                vout: 0,
-            },
-            sequence: u32::MAX,
-            script_sig: vec![],
-            witness: vec![],
-        })
+        .map(|i| prevout_in(items[i].0.txid, fks[i], 0))
         .collect();
     let mut plan = ArchiveWritePlan::empty();
     plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            spend_tx,
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
+        CreatePinInner::records(spend_tx, vec![op_true_out(1)]),
         spend_ins,
     )];
     plan.planned_fks = vec![Fk(100)];
@@ -2636,11 +2165,7 @@ fn pin_range_fill_does_not_count_as_cache_hit() {
 /// / `warm.already`, not `PIN_NEW` / range-fill.
 #[test]
 fn pin_stamp_outs_is_cache_not_new() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
     use rbitcoin_query::{ArchiveWritePlan, CreatePin};
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-    use std::sync::Arc;
 
     let (_path, q) = tmp_query();
 
@@ -2654,33 +2179,14 @@ fn pin_stamp_outs_is_cache_not_new() {
         output_count: 1,
     };
     let parent_out = OutputRecord::unspent(50, vec![0x51, 0xaa]);
-    let pin: CreatePin =
-        rbitcoin_query::CreatePinInner::records(parent_tx.clone(), vec![parent_out.clone()]);
+    let pin: CreatePin = CreatePinInner::records(parent_tx.clone(), vec![parent_out.clone()]);
     let pfk = Fk(7);
 
-    let spend_tx = TxRecord {
-        txid: [0x5cu8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let spend_ins = vec![InputRecord {
-        prev_txid: tid,
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk: pfk,
-            vout: 0,
-        },
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
+    let spend_tx = rec_tx(0x5cu8, 1);
+    let spend_ins = vec![prevout_in(tid, pfk, 0)];
     let mut plan = ArchiveWritePlan::empty();
     plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            spend_tx,
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
+        CreatePinInner::records(spend_tx, vec![op_true_out(1)]),
         spend_ins,
     )];
     plan.planned_fks = vec![Fk(100)];
@@ -2715,11 +2221,6 @@ fn pin_stamp_outs_is_cache_not_new() {
 /// Identity-only stamp (no outs) still cold-fills by stamped range.
 #[test]
 fn pin_recent_identity_without_outs_still_range_fills() {
-    use rbitcoin_primitives::Fk;
-    use rbitcoin_query::confirm_run::{pin_for_wire_batch, ParentPinStamp};
-    use rbitcoin_query::ArchiveWritePlan;
-    use rbitcoin_store::{InputRecord, OutputRecord, TxRecord};
-
     let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
 
@@ -2733,7 +2234,7 @@ fn pin_recent_identity_without_outs_still_range_fills() {
             input_count: 1,
             output_count: 1,
         },
-        vec![InputRecord::coinbase(u32::MAX, vec![0x42], vec![])],
+        cb_in(0x42),
         vec![OutputRecord::unspent(50, vec![0x51, 0x42])],
     );
     let fks = q
@@ -2743,29 +2244,11 @@ fn pin_recent_identity_without_outs_still_range_fills() {
         .unwrap();
     let range = q.store().tx_body_range(fks[0]).unwrap();
 
-    let spend_tx = TxRecord {
-        txid: [0x5du8; 32],
-        version: 1,
-        locktime: 0,
-        input_count: 1,
-        output_count: 1,
-    };
-    let spend_ins = vec![InputRecord {
-        prev_txid: tid,
-        parent: rbitcoin_store::InputParent::Prevout {
-            create_fk: fks[0],
-            vout: 0,
-        },
-        sequence: u32::MAX,
-        script_sig: vec![],
-        witness: vec![],
-    }];
+    let spend_tx = rec_tx(0x5du8, 1);
+    let spend_ins = vec![prevout_in(tid, fks[0], 0)];
     let mut plan = ArchiveWritePlan::empty();
     plan.packed = vec![(
-        rbitcoin_query::CreatePinInner::records(
-            spend_tx,
-            vec![OutputRecord::unspent(1, vec![0x51])],
-        ),
+        CreatePinInner::records(spend_tx, vec![op_true_out(1)]),
         spend_ins,
     )];
     plan.planned_fks = vec![Fk(100)];
@@ -2798,22 +2281,14 @@ fn pin_recent_identity_without_outs_still_range_fills() {
 /// via shipped lookup→load (body denserels by range; no load head/idx).
 #[test]
 fn store_start_states_lookup_load_confirm() {
-    use bitcoin::block::{Header, Version};
-    use bitcoin::blockdata::transaction::{
-        OutPoint, Transaction, TxIn, TxOut, Version as TxVersion,
-    };
-    use bitcoin::hashes::Hash;
-    use bitcoin::locktime::absolute::LockTime;
-    use bitcoin::CompactTarget;
-    use bitcoin::{Amount, Block, BlockHash, ScriptBuf, Sequence, TxMerkleNode, Witness};
-    use rbitcoin_primitives::Height;
+    use bitcoin::blockdata::transaction::Transaction;
+    use bitcoin::{Amount, Block, BlockHash, ScriptBuf};
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_query::confirm_run::{
         confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
         confirm_write_phase, ScriptPreverified,
     };
     use rbitcoin_query::testutil::commit_class_a_block;
-    use std::sync::Arc;
 
     let (_path, q) = tmp_query();
     q.set_spend_index(true);
@@ -2824,98 +2299,27 @@ fn store_start_states_lookup_load_confirm() {
     fn coinbase(height: u32) -> Transaction {
         let mut ss = rbitcoin_consensus::bip34_height_script(height);
         ss.push(bitcoin::opcodes::all::OP_CHECKSIG.to_u8());
-        let script = ScriptBuf::from_bytes(ss);
-        Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: script,
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        }
-    }
-    fn mine_cb(prev: BlockHash, time: u32, h: u32) -> Block {
-        let bits = CompactTarget::from_consensus(0x207f_ffff);
-        let mut block = Block {
-            header: Header {
-                version: Version::from_consensus(4),
-                prev_blockhash: prev,
-                merkle_root: TxMerkleNode::from_byte_array([0; 32]),
-                time,
-                bits,
-                nonce: 0,
-            },
-            txdata: vec![coinbase(h)],
-        };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
-        let target = bitcoin::Target::from_compact(bits);
-        for nonce in 0..u32::MAX {
-            block.header.nonce = nonce;
-            if block.header.validate_pow(target).is_ok() {
-                break;
-            }
-        }
-        block
+        let mut tx = super::coinbase(height);
+        tx.input[0].script_sig = ScriptBuf::from_bytes(ss);
+        tx
     }
     fn mine_with(prev: BlockHash, time: u32, h: u32, extra: Vec<Transaction>) -> Block {
-        let bits = CompactTarget::from_consensus(0x207f_ffff);
         let mut txs = vec![coinbase(h)];
         txs.extend(extra);
-        let mut block = Block {
-            header: Header {
-                version: Version::from_consensus(4),
-                prev_blockhash: prev,
-                merkle_root: TxMerkleNode::from_byte_array([0; 32]),
-                time,
-                bits,
-                nonce: 0,
-            },
-            txdata: txs,
-        };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
-        let target = bitcoin::Target::from_compact(bits);
-        for nonce in 0..u32::MAX {
-            block.header.nonce = nonce;
-            if block.header.validate_pow(target).is_ok() {
-                break;
-            }
-        }
-        block
-    }
-    fn spend(prev: bitcoin::Txid, vout: u32, val: Amount) -> Transaction {
-        Transaction {
-            version: TxVersion::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint { txid: prev, vout },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: val,
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        }
+        super::mine_txs(prev, time, txs)
     }
 
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
     let mut tip = genesis.block_hash();
     let mut tip_time = genesis.header.time;
-    let b1 = mine_cb(tip, tip_time + 600, 1);
+    let b1 = mine_with(tip, tip_time + 600, 1, Vec::new());
     let c1 = b1.txdata[0].compute_txid();
     accept_and_connect_block(&q, &params, Height(1), &b1, ms).unwrap();
     tip = b1.block_hash();
     tip_time = b1.header.time;
     for h in 2..=maturity + 1 {
-        let b = mine_cb(tip, tip_time + 600, h);
+        let b = mine_with(tip, tip_time + 600, h, Vec::new());
         accept_and_connect_block(&q, &params, Height(h), &b, ms).unwrap();
         tip = b.block_hash();
         tip_time = b.header.time;
@@ -2927,7 +2331,7 @@ fn store_start_states_lookup_load_confirm() {
         tip,
         tip_time + 600,
         h_s0,
-        vec![spend(c1, 0, Amount::from_sat(49_0000_0000))],
+        vec![super::spend_one(c1, Amount::from_sat(49_0000_0000))],
     );
     {
         let arcs = [(Height(h_s0), Arc::new(b_s0.clone()), None)];
@@ -2963,7 +2367,7 @@ fn store_start_states_lookup_load_confirm() {
 
     // S1: already-archived (plan=None) — lookup stamps parent pin; load by range.
     let h_s1 = h_s0 + 1;
-    let b_s1 = mine_cb(tip, tip_time + 600, h_s1);
+    let b_s1 = mine_with(tip, tip_time + 600, h_s1, Vec::new());
     commit_class_a_block(&q, &params, &b_s1).unwrap();
     assert_eq!(q.tip_height().map(|h| h.0), Some(h_s0));
     {
@@ -2985,10 +2389,20 @@ fn store_start_states_lookup_load_confirm() {
 
     // One-shot mixed need-body + already-bodied must fail closed (split into two calls).
     let h_have = h_s1 + 1;
-    let b_have = mine_cb(b_s1.block_hash(), b_s1.header.time + 600, h_have);
+    let b_have = mine_with(
+        b_s1.block_hash(),
+        b_s1.header.time + 600,
+        h_have,
+        Vec::new(),
+    );
     commit_class_a_block(&q, &params, &b_have).unwrap();
     let h_need = h_have + 1;
-    let b_need = mine_cb(b_have.block_hash(), b_have.header.time + 600, h_need);
+    let b_need = mine_with(
+        b_have.block_hash(),
+        b_have.header.time + 600,
+        h_need,
+        Vec::new(),
+    );
     let mixed_arcs = [
         (Height(h_have), Arc::new(b_have.clone()), None),
         (Height(h_need), Arc::new(b_need.clone()), None),
@@ -3020,10 +2434,8 @@ fn store_start_states_lookup_load_confirm() {
 fn wire_lookup_empty_and_noncontiguous() {
     use rbitcoin_consensus::ConsensusError;
     use rbitcoin_consensus::{genesis_block, ChainParams};
-    use rbitcoin_primitives::Height;
     use rbitcoin_query::confirm_run::confirm_wire_lookup_stamp;
     use rbitcoin_query::ConfirmError;
-    use std::sync::Arc;
 
     let (_path, q) = tmp_query();
     let params = ChainParams::regtest();
@@ -3045,16 +2457,13 @@ fn wire_lookup_empty_and_noncontiguous() {
 /// Direct write skips SH FkMap; Class A idx holds the body range.
 #[test]
 fn direct_write_skips_create_pin_map_idx_without_recent() {
-    use bitcoin::hashes::Hash;
     use rbitcoin_consensus::mine_empty_regtest;
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
     let (_path, q) = tmp_query();
     q.enter_direct_index_mode().unwrap();
     q.set_lookup_started_hi(q.lookup_taken_gen(), Some(32));
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let tid = b1.txdata[0].compute_txid().to_byte_array();
@@ -3072,21 +2481,18 @@ fn direct_write_skips_create_pin_map_idx_without_recent() {
 #[allow(clippy::cognitive_complexity)] // one-shot and stamp-then-load share one fixture
 fn one_shot_load_matches_stamp_then_load_from_plan() {
     use rbitcoin_consensus::mine_empty_regtest;
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_primitives::Height;
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_query::confirm_run::{
         confirm_wire_load_from_plan, confirm_wire_load_phase, confirm_wire_lookup_stamp,
         ScriptPreverified,
     };
-    use std::sync::Arc;
 
     fn open_q(_tag: &str) -> (rbitcoin_query::testutil::TempDir, rbitcoin_query::Query) {
         tmp_query()
     }
 
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     let b2 = mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
     let run = [(Height(1), b1.clone()), (Height(2), b2.clone())];
@@ -3179,19 +2585,13 @@ fn one_shot_load_matches_stamp_then_load_from_plan() {
 /// collapses to one job. A null create fk is skipped.
 #[test]
 fn collect_spend_abs_after_fill_is_one_walk() {
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::{collect_spend_abs_after_fill, Prepared};
-    use rbitcoin_query::BatchParents;
-    use rbitcoin_store::OutputRecord;
 
     let mut bp = BatchParents::new();
     bp.insert_owned(
         Fk(1),
         rec_tx(0x11, 2),
-        vec![
-            (0, OutputRecord::unspent(1, vec![0x51])),
-            (1, OutputRecord::unspent(1, vec![0x51])),
-        ],
+        vec![(0, op_true_out(1)), (1, op_true_out(1))],
         vec![0, 1],
         Some(false),
         None,
@@ -3200,7 +2600,7 @@ fn collect_spend_abs_after_fill_is_one_walk() {
     // One spent slot: vout 0 is in range, vout 1 is not.
     bp.set_spent_range_only(Fk(1), (1000, OutputRecord::SPENT_SLOT_LEN as u64));
 
-    let bits = bitcoin::CompactTarget::from_consensus(0x207f_ffff);
+    let bits = CompactTarget::from_consensus(0x207f_ffff);
     let prepared_ok = [Prepared {
         height: Height(1),
         header_fk: Fk(1),
@@ -3258,102 +2658,11 @@ fn collect_spend_abs_after_fill_is_one_walk() {
 /// batch's annotate slots or pack-local double-spend set.
 #[test]
 fn structural_run_clears_reused_scratch_between_batches() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::Hash;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut,
-        Witness,
-    };
-    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::confirm_run::collect_spend_abs_after_fill;
     use rbitcoin_query::confirm_run::phases::{structural_run, StructuralReuse};
-    use rbitcoin_query::confirm_run::{collect_spend_abs_after_fill, Prepared};
-    use rbitcoin_query::BatchParents;
-    use rbitcoin_store::{InputRecord, OutputRecord};
-    use std::sync::Arc;
 
-    let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x41, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
-    let (fks, loc) = q
-        .store()
-        .put_tx_full_batch_from_pins(
-            &[(
-                std::sync::Arc::clone(&parent_pin),
-                vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-            )],
-            false,
-        )
-        .unwrap();
-    let mut bp = BatchParents::new();
-    bp.insert_create_pin(
-        fks[0],
-        parent_pin,
-        vec![0],
-        Some(false),
-        Some(loc[0].txout),
-        Vec::new(),
-    );
-    bp.set_spent_range_only(fks[0], loc[0].spent);
-    q.store()
-        .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(100), fks[0], 1)
-        .unwrap();
-    q.store()
-        .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(100))
-        .unwrap();
-    q.store().rebuild_height_fence().unwrap();
-
-    let coinbase = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::from_bytes(vec![0x00, 0x01]),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let mut block = Block {
-        header: Header {
-            version: Version::from_consensus(4),
-            prev_blockhash: BlockHash::from_byte_array([0u8; 32]),
-            merkle_root: bitcoin::TxMerkleNode::from_byte_array([0u8; 32]),
-            time: 1_300_000_000,
-            bits: CompactTarget::from_consensus(0x207f_ffff),
-            nonce: 0,
-        },
-        txdata: vec![
-            coinbase,
-            Transaction {
-                version: TxVersion::ONE,
-                lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint {
-                        txid: bitcoin::Txid::from_byte_array([0x41; 32]),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(1),
-                    script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-                }],
-            },
-        ],
-    };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    let (_path, q, parent_fk, bp) = seed_structural_parent(false);
+    let block = structural_spend_block(0, 0x00, 1_300_000_000, 0);
     let params = ChainParams::regtest();
     let bits = CompactTarget::from_consensus(0x207f_ffff);
     let prepared = [Prepared {
@@ -3361,7 +2670,7 @@ fn structural_run_clears_reused_scratch_between_batches() {
         header_fk: Fk(100),
         tx_fks: vec![Fk(9)],
         jobs: vec![],
-        spends: vec![([0x41; 32], 0, Fk(9), fks[0], 0)],
+        spends: vec![([0x41; 32], 0, Fk(9), parent_fk, 0)],
         fees: 0,
         check_scripts: false,
         time: 1_300_000_000,
@@ -3378,7 +2687,7 @@ fn structural_run_clears_reused_scratch_between_batches() {
         .scratch
         .slots
         .push((999, Fk(1), 0, Fk(8), 0), (Fk::NULL, 0, 0));
-    reuse.pending.insert(([0x41; 32], 0u32), fks[0]);
+    reuse.pending.insert(([0x41; 32], 0u32), parent_fk);
 
     let run = |reuse: &mut StructuralReuse| {
         structural_run(
@@ -3410,114 +2719,22 @@ fn structural_run_clears_reused_scratch_between_batches() {
 /// and a later spend of an outpoint already spent in that write is rejected.
 #[test]
 fn structural_run_reads_spend_meta_once_per_write() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::block::{Header, Version};
-    use bitcoin::hashes::Hash;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut,
-        Witness,
-    };
     use rbitcoin_consensus::ConsensusError;
-    use rbitcoin_primitives::{Fk, Height};
+    use rbitcoin_query::confirm_run::collect_spend_abs_after_fill;
     use rbitcoin_query::confirm_run::phases::{structural_run, StructuralReuse};
-    use rbitcoin_query::confirm_run::{collect_spend_abs_after_fill, Prepared};
-    use rbitcoin_query::BatchParents;
     use rbitcoin_query::ConfirmError;
-    use rbitcoin_store::{InputRecord, OutputRecord};
-    use std::sync::Arc;
 
-    let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x41, 2),
-        vec![
-            OutputRecord::unspent(1, vec![0x51]),
-            OutputRecord::unspent(1, vec![0x52]),
-        ],
-    );
-    let (fks, loc) = q
-        .store()
-        .put_tx_full_batch_from_pins(
-            &[(
-                std::sync::Arc::clone(&parent_pin),
-                vec![InputRecord::coinbase(u32::MAX, vec![0x01], vec![])],
-            )],
-            false,
-        )
-        .unwrap();
-    let mut bp = BatchParents::new();
-    bp.insert_create_pin(
-        fks[0],
-        parent_pin,
-        vec![0, 1],
-        Some(false),
-        Some(loc[0].txout),
-        Vec::new(),
-    );
-    bp.set_spent_range_only(fks[0], loc[0].spent);
-    q.store()
-        .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(100), fks[0], 1)
-        .unwrap();
-    q.store()
-        .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(100))
-        .unwrap();
-    q.store().rebuild_height_fence().unwrap();
-
+    let (_path, q, parent_fk, bp) = seed_structural_parent(true);
     let params = ChainParams::regtest();
     let bits = CompactTarget::from_consensus(0x207f_ffff);
     let one_block = |height: u32, vout: u32, coinbase_byte: u8, hash: u8| {
-        let coinbase = Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::from_bytes(vec![coinbase_byte, 0x01]),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
-        let child = Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array([0x41; 32]),
-                    vout,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
-        let mut block = Block {
-            header: Header {
-                version: Version::from_consensus(4),
-                prev_blockhash: BlockHash::from_byte_array([0u8; 32]),
-                merkle_root: bitcoin::TxMerkleNode::from_byte_array([0u8; 32]),
-                time: 1_300_000_000 + height,
-                bits,
-                nonce: height,
-            },
-            txdata: vec![coinbase, child],
-        };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        let block = structural_spend_block(vout, coinbase_byte, 1_300_000_000 + height, height);
         let prepared = Prepared {
             height: Height(height),
             header_fk: Fk(100 + u64::from(height)),
             tx_fks: vec![Fk(9 + u64::from(height))],
             jobs: vec![],
-            spends: vec![([0x41; 32], vout, Fk(9 + u64::from(height)), fks[0], 0)],
+            spends: vec![([0x41; 32], vout, Fk(9 + u64::from(height)), parent_fk, 0)],
             fees: 0,
             check_scripts: false,
             time: 1_300_000_000 + height,
@@ -3654,7 +2871,6 @@ fn spindle_mark_records_only_while_armed() {
 
 #[test]
 fn finish_post_commit_notes_the_head_join() {
-    use rbitcoin_primitives::Fk;
     use rbitcoin_query::confirm_run::finish_post_commit_hashes;
 
     let (_path, q) = tmp_query();
@@ -3672,9 +2888,7 @@ fn finish_post_commit_notes_the_head_join() {
 
 #[test]
 fn datadir_hdd_submits_head_after_annotate() {
-    use bitcoin::hashes::Hash;
     use rbitcoin_consensus::mine_empty_regtest;
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::accept_and_connect_block;
     use rbitcoin_query::confirm_run::write::{
         spindle_trace_arm, spindle_trace_clear, spindle_trace_snapshot,
@@ -3683,13 +2897,12 @@ fn datadir_hdd_submits_head_after_annotate() {
         confirm_scripts_phase, confirm_wire_load_from_plan, confirm_wire_lookup_stamp,
         confirm_write_phase, finish_post_commit_hashes, ScriptPreverified,
     };
-    use std::sync::Arc;
 
     for hdd in [false, true] {
         let (_path, q) = tmp_query();
         q.store().set_datadir_hdd(hdd);
         let params = ChainParams::regtest();
-        let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let genesis = rbitcoin_consensus::testutil::regtest_genesis();
         accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
         let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
         let items = [(Height(1), Arc::new(b1.clone()), None)];
@@ -3738,8 +2951,6 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
     params: &ChainParams,
     b1: &bitcoin::Block,
 ) {
-    use bitcoin::hashes::Hash;
-    use rbitcoin_primitives::Height;
     use rbitcoin_query::chain_view::forget_height_of_hash_on_call;
     use rbitcoin_query::confirm_run::write::{annotate_pending_spends, rewrite_spend_heights};
     use rbitcoin_query::confirm_run::{
@@ -3748,7 +2959,6 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
     };
     use rbitcoin_query::ConfirmError;
     use rbitcoin_store::{ClassCWrite, HeaderRecord, StoreError};
-    use std::sync::Arc;
 
     let b2 = rbitcoin_consensus::mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
     let items2 = [(Height(2), Arc::new(b2.clone()), None)];
@@ -3818,7 +3028,7 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
     let hfk2 = q
         .ensure_header(&hdr2)
         .expect("insert header without header_txs");
-    let write = ClassCWrite::for_test();
+    let write = ClassCWrite::new();
     q.store()
         .confirmed
         .set_many(&write, &[(Height(2), hfk2)])
@@ -3851,45 +3061,22 @@ fn assert_annotate_pending_spends_requires_active_header_txs(
 /// length off planned is corrupt.
 #[test]
 fn fill_planned_layout_skips_null_fks_and_refuses_length_mismatch() {
-    use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::confirm_run::{fill_planned_create_layout_after_commit, Prepared};
-    use rbitcoin_query::BatchParents;
-    use rbitcoin_store::OutputRecord;
 
     let (_path, q) = tiny_query();
-    let parent_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x32, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
-    let child_pin = rbitcoin_query::CreatePinInner::records(
-        rec_tx(0x33, 1),
-        vec![OutputRecord::unspent(1, vec![0x51])],
-    );
+    let parent_pin = pin_one(0x32, 1);
+    let child_pin = pin_one(0x33, 1);
     let (fks, loc) = q
         .store()
         .put_tx_full_batch_from_pins(
             &[
-                (
-                    std::sync::Arc::clone(&parent_pin),
-                    vec![rbitcoin_store::InputRecord::coinbase(
-                        u32::MAX,
-                        vec![0x01],
-                        vec![],
-                    )],
-                ),
-                (
-                    std::sync::Arc::clone(&child_pin),
-                    vec![rbitcoin_store::InputRecord::coinbase(
-                        u32::MAX,
-                        vec![0x02],
-                        vec![],
-                    )],
-                ),
+                (Arc::clone(&parent_pin), cb_in(0x01)),
+                (Arc::clone(&child_pin), cb_in(0x02)),
             ],
             false,
         )
         .unwrap();
-    let packed = [std::sync::Arc::clone(&parent_pin), child_pin];
+    let packed = [Arc::clone(&parent_pin), child_pin];
     let loc_ok = loc.clone();
     let prep = |spends| Prepared {
         height: Height(1),
@@ -3900,7 +3087,7 @@ fn fill_planned_layout_skips_null_fks_and_refuses_length_mismatch() {
         fees: 0,
         check_scripts: false,
         time: 1,
-        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+        bits: CompactTarget::from_consensus(0x207f_ffff),
         hash: [7u8; 32],
         txids: Vec::new(),
         prev_mtp: 0,

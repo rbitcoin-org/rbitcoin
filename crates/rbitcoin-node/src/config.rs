@@ -201,7 +201,7 @@ impl ListenOpts {
     pub fn isolated_proxies(&self) -> rbitcoin_net::NetProxies {
         rbitcoin_net::NetProxies {
             dialer: rbitcoin_net::Dialer::with_proxies(self.proxy, self.onion, true),
-            i2p_sam: None,
+            i2p_sam: self.i2p_sam,
         }
     }
 

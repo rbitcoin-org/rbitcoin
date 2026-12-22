@@ -49,10 +49,6 @@ async fn start_node_inbound(dir: &TempDir, max_inbound: usize) -> P2PNode {
     .expect("listen")
 }
 
-fn copy_store_tree(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
-}
-
 fn tip_hash_of(q: &Query) -> BlockHash {
     let h = q.tip_height().expect("tip");
     let (_, rec) = q.header_at_height(h).unwrap().unwrap();
@@ -113,7 +109,7 @@ fn padded_query_pad() -> &'static PaddedQueryPad {
 fn open_padded_query(dir: &TempDir) -> Query {
     let dest = dir.path().join("store");
     std::fs::create_dir_all(&dest).unwrap();
-    copy_store_tree(&padded_query_pad().keep.path().join("store"), &dest);
+    rbitcoin_store::testutil::copy_store_tree(&padded_query_pad().keep.path().join("store"), &dest);
     let q = Query::open_or_create_tiny(&dest).unwrap();
     q.set_block_filter_index(true).unwrap();
     assert_eq!(q.basic_filter_hwm().unwrap(), Some(1));
@@ -189,89 +185,10 @@ async fn sync_ibd(node: &P2PNode, peer: SocketAddr) -> u32 {
     .expect("ibd sync")
 }
 
-fn any_port() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
-}
-
-/// The address `run_p2p` bound for `name`, from `{datadir}/run/{name}.addr`.
-/// A bind-then-drop reserve races another test onto the same port.
-async fn published_listener(datadir: &std::path::Path, name: &str) -> SocketAddr {
-    rbitcoin_node::run::wait_published_listener(datadir, name, Duration::from_secs(20)).await
-}
-
-async fn wait_listeners(addrs: &[SocketAddr]) {
-    use tokio::net::TcpStream;
-    // Reserved ports are not published. Retry until the process accepts.
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let mut missing = None;
-        for addr in addrs {
-            if TcpStream::connect(*addr).await.is_err() {
-                missing = Some(*addr);
-                break;
-            }
-        }
-        if missing.is_none() {
-            return;
-        }
-        let addr = missing.expect("missing");
-        if std::time::Instant::now() >= deadline {
-            panic!("connect {addr} after publish");
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn jsonrpc(addr: SocketAddr, method: &str, params: serde_json::Value) -> serde_json::Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
-
-async fn electrum_rpc(
-    addr: SocketAddr,
-    method: &str,
-    params: serde_json::Value,
-) -> serde_json::Value {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpStream;
-    let mut stream = TcpStream::connect(addr).await.expect("electrum connect");
-    let req = serde_json::json!({"id":1,"jsonrpc":"2.0","method":method,"params":params})
-        .to_string()
-        + "\n";
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .await
-        .expect("electrum read");
-    serde_json::from_str(line.trim())
-        .unwrap_or_else(|e| panic!("electrum {method} json: {e} body={line}"))
-}
-
-async fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let mut stream = TcpStream::connect(addr).await.expect("esplora connect");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf);
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    (status, body)
-}
+use rbitcoin_test::electrum::electrum_rpc_once as electrum_rpc;
+use rbitcoin_test::http::http_post;
+use rbitcoin_test::jsonrpc::jsonrpc;
+use rbitcoin_test::listeners::{any_port, published_listener, wait_listeners};
 
 /// Two nodes, seed has genesis+1, peer IBD-syncs the short path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1532,10 +1449,9 @@ fn attach_relay_mempool(node: &P2PNode, dir: &TempDir) {
 /// Outbound feeler: VERSION completes, then the session closes (no live follow).
 async fn pin_feeler_handshake_timeout_after_silence() {
     use bitcoin::p2p::Magic;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let client = TcpStream::connect(addr).await.unwrap();
     let (server, peer) = listener.accept().await.unwrap();
     let _silent = server;
@@ -2250,13 +2166,13 @@ async fn tip_follow_getheaders_catches_missed_blocks() {
 #[tokio::test]
 async fn reorg_to_longer_branch() {
     use bitcoin::bip158::BlockFilter;
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::{AcceptOutcome, ChainHub};
+
+    use rbitcoin_net::AcceptOutcome;
 
     let dir = TempDir::new().unwrap();
     let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
     q.set_block_filter_index(true).unwrap();
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     // Coinbase-only blocks: the reference never looks up a prevout.
     let reference = |b: &bitcoin::Block| {
         BlockFilter::new_script_filter(b, |op| {
@@ -2416,12 +2332,11 @@ async fn reorg_to_longer_branch() {
 /// A mutated child of a held sibling is not `BLOCK_FAILED` either.
 #[test]
 fn badprev_orphan_does_not_blacklist_then_reorg_reconstructs() {
-    use rbitcoin_consensus::{ChainParams, Milestone};
-    use rbitcoin_net::{AcceptOutcome, ChainHub};
+    use rbitcoin_net::AcceptOutcome;
 
     let dir = TempDir::new().unwrap();
     let q = Query::open_or_create_tiny(dir.path().join("store")).unwrap();
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
 
     let genesis = regtest_genesis();
     hub.accept_block(genesis.clone()).unwrap();
@@ -3041,11 +2956,8 @@ async fn pin_blocksonly_electrum_esplora_broadcast(
     electrum_addr: SocketAddr,
     esplora_addr: SocketAddr,
 ) {
-    use bitcoin::absolute::LockTime;
     use bitcoin::consensus::encode::serialize_hex;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
     use serde_json::json;
 
     let junk = electrum_rpc(
@@ -3064,23 +2976,13 @@ async fn pin_blocksonly_electrum_esplora_broadcast(
         "non-hex electrum broadcast: {junk}"
     );
 
-    let miss = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([0x11; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let miss = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            bitcoin::Txid::from_byte_array([0x11; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let miss_hex = serialize_hex(&miss);
     let bad = electrum_rpc(
         electrum_addr,
@@ -3116,28 +3018,16 @@ async fn pin_blocksonly_seeder_tx_disconnects(
     rpc_addr: SocketAddr,
     seed_peers: &rbitcoin_net::PeerHub,
 ) {
-    use bitcoin::absolute::LockTime;
     use bitcoin::p2p::message::NetworkMessage;
-    use bitcoin::script::ScriptBuf;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    use bitcoin::OutPoint;
     use serde_json::json;
     use std::time::Instant;
 
-    let dummy = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let dummy = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     // The node redials its `--connect` peer, so wait for these sessions to
     // end rather than for getpeerinfo to be empty.
     let before = jsonrpc(rpc_addr, "getpeerinfo", json!([])).await;

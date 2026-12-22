@@ -22,7 +22,6 @@ fn map_prefix_excludes_file_tail() {
     let mut ranged = map;
     ranged.set_fingerprint_range(0, 40).unwrap();
     assert!(ranged.set_fingerprint_range(1, 40).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -34,5 +33,4 @@ fn map_prefix_longer_than_file_is_corrupt() {
         Err(StoreError::Corrupt(m)) => assert_eq!(m, "mapped file truncated"),
         other => panic!("expected truncated, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

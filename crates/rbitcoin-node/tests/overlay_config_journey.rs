@@ -212,6 +212,11 @@ fn hidden_services_and_cjdns(c: &mut NodeConfig) {
     c.apply_kv("i2p_accept_incoming", "1").unwrap();
     c.validate().unwrap();
     assert_eq!(c.listen.i2p_sam, Some("127.0.0.1:7656".parse().unwrap()));
+    assert_eq!(
+        c.listen.isolated_proxies().i2p_sam,
+        c.listen.i2p_sam,
+        "isolated broadcast reaches I2P peers through --i2p-sam"
+    );
     let mut quiet = c.clone();
     quiet.apply_kv("listen", "0").unwrap();
     quiet.validate().unwrap();

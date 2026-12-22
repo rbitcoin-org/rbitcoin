@@ -17,13 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-async fn published_listener(datadir: &Path, name: &str) -> SocketAddr {
-    rbitcoin_node::run::wait_published_listener(datadir, name, Duration::from_secs(20)).await
-}
-
-async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
+use rbitcoin_test::jsonrpc::jsonrpc;
+use rbitcoin_test::listeners::published_listener;
 
 async fn handshake(bind_ip: Ipv4Addr, to: SocketAddr, agent: &str) -> V2PlainSession {
     let sock = tokio::net::TcpSocket::new_v4().expect("v4 socket");

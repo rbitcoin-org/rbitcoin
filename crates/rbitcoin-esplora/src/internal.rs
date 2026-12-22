@@ -698,7 +698,7 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
             Ok(v) => v,
             Err(r) => return r,
         };
-        #[cfg(debug_assertions)]
+        #[cfg(all(unix, debug_assertions, feature = "testutil"))]
         outspends_pinned(&st.query);
         let mut out = Vec::with_capacity(arr.len());
         for x in arr {
@@ -728,12 +728,12 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
     .await
 }
 
-#[cfg(all(unix, debug_assertions))]
+#[cfg(all(unix, debug_assertions, feature = "testutil"))]
 static OUTSPENDS_PIN_HOOKS: crate::server::QueryHookSlot = crate::server::QueryHookSlot::new();
 
 /// Run `hook` once, after the next by-outpoint outspends request on this
 /// store has pinned its view and before it reads a slot. Debug builds only.
-#[cfg(all(unix, debug_assertions))]
+#[cfg(all(unix, debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_outspends_pin_hook_for_test(
     query: &rbitcoin_query::Query,
@@ -742,7 +742,7 @@ pub fn set_outspends_pin_hook_for_test(
     OUTSPENDS_PIN_HOOKS.arm(query, hook)
 }
 
-#[cfg(all(unix, debug_assertions))]
+#[cfg(all(unix, debug_assertions, feature = "testutil"))]
 fn outspends_pinned(query: &rbitcoin_query::Query) {
     OUTSPENDS_PIN_HOOKS.fire(query);
 }

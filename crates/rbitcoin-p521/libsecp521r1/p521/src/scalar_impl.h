@@ -152,7 +152,7 @@ static void p521_scalar_clear(p521_scalar *r) {
     secp256k1_memclear_explicit(r, sizeof(*r));
 }
 
-static unsigned int p521_scalar_get_bits_limb32(const p521_scalar *a, unsigned int offset, unsigned int count) {
+static uint32_t p521_scalar_get_bits_limb32(const p521_scalar *a, unsigned int offset, unsigned int count) {
     unsigned int w = offset >> 6;
     unsigned int b = offset & 63U;
     uint64_t val;
@@ -166,10 +166,10 @@ static unsigned int p521_scalar_get_bits_limb32(const p521_scalar *a, unsigned i
     if (b + count > 64 && w + 1 < 9) {
         val |= a->d[w + 1] << (64U - b);
     }
-    return (unsigned int)(val & ((1ULL << count) - 1ULL));
+    return (uint32_t)(val & ((1ULL << count) - 1ULL));
 }
 
-static unsigned int p521_scalar_get_bits_var(const p521_scalar *a, unsigned int offset, unsigned int count) {
+static uint32_t p521_scalar_get_bits_var(const p521_scalar *a, unsigned int offset, unsigned int count) {
     return p521_scalar_get_bits_limb32(a, offset, count);
 }
 

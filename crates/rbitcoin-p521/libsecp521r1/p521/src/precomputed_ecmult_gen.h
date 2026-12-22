@@ -32,6 +32,9 @@ SECP256K1_LOCAL_VAR p521_ge_storage p521_ecmult_gen_prec_table[COMB_BLOCKS][COMB
 #  ifndef COMB_TEETH
 #    define COMB_TEETH 6
 #  endif
+#  if COMB_TEETH < 1 || COMB_TEETH > 8
+#    error "COMB_TEETH must be in the range [1, 8]"
+#  endif
 /* Total comb bit capacity must be >= 521 bits.
  * Default: 11 * 6 * 8 = 528 bits (352 points, ~50 KB, 7 doublings + 88 CT adds). */
 #  define COMB_RANGE ((P521_SC_BITS + COMB_BLOCKS * COMB_TEETH - 1) / (COMB_BLOCKS * COMB_TEETH))

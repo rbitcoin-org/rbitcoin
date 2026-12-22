@@ -1,32 +1,20 @@
-use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version as BlockVersion};
 use bitcoin::hashes::Hash;
-use bitcoin::{Block, OutPoint};
+use bitcoin::Block;
 use rbitcoin_query::testutil::FixtureChain;
 
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::Txid;
 
 #[test]
 fn wire_filter_missing_prevout_is_corrupt() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("filter-missing-prevout");
-    let spend = Transaction {
-        version: Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: Txid::from_byte_array([0x7a; 32]),
-                vout: 1,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            Txid::from_byte_array([0x7a; 32]),
+            1,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let block = Block {
         header: Header {
             version: BlockVersion::ONE,

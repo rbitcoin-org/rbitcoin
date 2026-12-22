@@ -25,8 +25,8 @@ static const p521_scalar p521_scalar_zero = {{0, 0, 0, 0, 0, 0, 0, 0, 0}};
 #endif
 
 static void p521_scalar_clear(p521_scalar *r);
-static unsigned int p521_scalar_get_bits_limb32(const p521_scalar *a, unsigned int offset, unsigned int count);
-static unsigned int p521_scalar_get_bits_var(const p521_scalar *a, unsigned int offset, unsigned int count);
+static uint32_t p521_scalar_get_bits_limb32(const p521_scalar *a, unsigned int offset, unsigned int count);
+static uint32_t p521_scalar_get_bits_var(const p521_scalar *a, unsigned int offset, unsigned int count);
 static void p521_scalar_set_b66(p521_scalar *r, const unsigned char *bin, int *overflow);
 static void p521_scalar_set_b66_wide(p521_scalar *r, const unsigned char *bin);
 static int p521_scalar_set_b66_seckey(p521_scalar *r, const unsigned char *bin);

@@ -58,6 +58,8 @@ pub mod packed;
 mod sequence;
 #[doc(hidden)]
 pub mod store;
+#[cfg(feature = "testutil")]
+#[doc(hidden)]
 pub mod testutil;
 
 pub use accept::{

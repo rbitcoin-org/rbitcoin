@@ -65,7 +65,6 @@ fn read_packed_zero_modulus_or_vertices_is_corrupt() {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("modulus"), "{m}"),
         other => panic!("index with m 0 must be Corrupt, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -280,7 +279,6 @@ fn assigned_packed_fd_matches_ram_and_straddles() {
         pages.len() >= 2,
         "straddle vertex must include both page sides"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -321,7 +319,6 @@ fn assigned_packed_fd_index_batch_matches_ram() {
         .index_batch(&batch_keys, &mut rbitcoin_store::IoCtx::none())
         .unwrap();
     assert_eq!(got, want);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -401,7 +398,6 @@ fn assigned_packed_fd_index_batch_held_matches_ram() {
     };
     session.drain_all().unwrap();
     assert_eq!(got, want);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -487,7 +483,6 @@ fn compact_packed_fd_is_bdz3_and_matches_ram() {
         other => panic!("empty mphf must be Corrupt, got {other:?}"),
     }
     assert!(fd.take_g_page_preads() >= 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -552,7 +547,6 @@ fn packed_header_fields_survive_the_read() {
     let got32 = BdzMphf::read_packed_from(&full).unwrap();
     assert_eq!(got32.n, 2);
     assert_eq!(got32.m, 4);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -594,7 +588,6 @@ fn compact_header_fields_survive_the_read() {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("g length"), "{m}"),
         other => panic!("truncated g+occ must be Corrupt g length, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A second wave of the same pages still reads every page's file bytes.
@@ -637,7 +630,6 @@ fn g_page_waves_reuse_the_page_pool() {
         seen.len()
     };
     assert_eq!(wave(), n_pages as usize);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A directory pread completes with a negative cqe. The stored errno stays positive.

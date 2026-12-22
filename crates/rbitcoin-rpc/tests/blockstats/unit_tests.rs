@@ -40,16 +40,13 @@ fn two_witness_fees_average_as_sum_over_n() {
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version as TxVersion;
     use bitcoin::{
-        Amount, Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn,
-        TxMerkleNode, TxOut, Txid, Witness,
+        Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, Txid,
+        Witness,
     };
     use rbitcoin_primitives::Fk;
     use rbitcoin_store::{HeaderRecord, TxStatRow};
 
-    let prev = TxOut {
-        value: Amount::from_sat(10_000),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    };
+    let prev = rbitcoin_consensus::testutil::op_true_out(10_000);
     let wit = Witness::from_slice(&[vec![1u8].as_slice()]);
     let mk = |value: u64, prev_n: u32| Transaction {
         version: TxVersion::TWO,
@@ -63,24 +60,18 @@ fn two_witness_fees_average_as_sum_over_n() {
             sequence: Sequence::MAX,
             witness: wit.clone(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(value)],
     };
     let cb = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::from_bytes(vec![0x51]),
+            script_sig: rbitcoin_consensus::testutil::op_true_script(),
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_000)],
     };
     let a = mk(7_000, 1);
     let b = mk(9_000, 2);

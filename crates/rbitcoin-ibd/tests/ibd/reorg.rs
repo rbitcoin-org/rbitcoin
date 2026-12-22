@@ -93,7 +93,7 @@ fn past_1024_rewind_caps_for_proved_unproved_and_floor_boundary() {
         .store()
         .confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             rbitcoin_primitives::Height(1),
             rbitcoin_primitives::Fk(9_000),
         )
@@ -148,11 +148,7 @@ fn confirm_past_1024(
     let dir = rbitcoin_query::testutil::TempDir::labeled("ibd-reorg").expect("1,025 copy");
     rbitcoin_store::testutil::copy_store_tree(seed.dir.path(), dir.path());
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open 1,025 copy");
-    let hub = ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     assert_eq!(hub.tip_hash(), Some(seed.tip));
     let side = distinct_sib(mine(seed.gen, time0.saturating_add(100), 1), seed.tip);
     hub.ensure_header(&side.header).unwrap();

@@ -28,7 +28,7 @@ fn shutdown_publishes_the_snapshot() {
     let pairs: Vec<_> = (0..=4u32).map(|h| (Height(h), Fk(1))).collect();
     q.store()
         .confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     q.store().note_spend_snapshot(4);
     let q = Arc::new(q);

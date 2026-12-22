@@ -1213,8 +1213,7 @@ async fn ibd_dial_refuses_discouraged_and_banned_onion_on_any_port() {
 async fn ibd_dial_over_ip_counts_bytes_in_net_totals() {
     use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_addr = listener.local_addr().unwrap();
+    let (listener, peer_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let peer_counters_handle = rbitcoin_net::CountersHandle::detached();
     let peer_counters = peer_counters_handle.counters();
     let responder = tokio::spawn(async move {

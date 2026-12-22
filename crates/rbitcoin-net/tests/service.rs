@@ -167,9 +167,7 @@ fn magic_for_all_networks() {
 
 #[test]
 fn custom_signet_uses_challenge_derived_magic() {
-    use bitcoin::ScriptBuf;
-
-    let challenge = ScriptBuf::from_bytes(vec![0x51]);
+    let challenge = rbitcoin_consensus::testutil::op_true_script();
     let params = ChainParams::custom_signet(challenge, 60).unwrap();
     assert_eq!(
         magic_for_params(&params),
@@ -185,7 +183,7 @@ async fn feeler_does_not_dial_a_discouraged_address() {
     peers.set_mock_now(1_700_000_000);
     let addr = std::net::SocketAddr::from(([1, 2, 3, 4], 8333));
     peers.note_misbehavior_addr(addr.ip());
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("feeler-discouraged");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("feeler-discouraged");
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(200),
         run_outbound_session(
@@ -202,7 +200,6 @@ async fn feeler_does_not_dial_a_discouraged_address() {
         ),
     )
     .await;
-    let _ = std::fs::remove_dir_all(dir.path());
     let err = result
         .expect("a refused feeler returns before the connect")
         .unwrap_err();
@@ -222,8 +219,7 @@ async fn feeler_banned_during_connect_never_handshakes() {
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
+    let (proxy, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let at_gate = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (gate_seen, gate_release) = (Arc::clone(&at_gate), Arc::clone(&release));
@@ -273,7 +269,7 @@ async fn feeler_banned_during_connect_never_handshakes() {
     });
 
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("feeler-ban-race");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("feeler-ban-race");
     let far = SocketAddr::from(([127, 0, 0, 1], 8333));
     let feeler = {
         let peers = Arc::clone(&peers);
@@ -315,7 +311,6 @@ async fn feeler_banned_during_connect_never_handshakes() {
         .expect("the gate never reported")
         .expect("the gate closed early");
     assert!(!spoke, "the feeler sent a version to a banned target");
-    let _ = std::fs::remove_dir_all(dir.path());
     gate.abort();
 }
 
@@ -352,7 +347,7 @@ async fn tor_only_hostname_dial_is_checked_against_the_resolved_address() {
             )
             .unwrap();
     }
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tor-only-host-ban");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("tor-only-host-ban");
     // The Tor proxy address is never contacted for a clearnet name.
     let dialer = rbitcoin_net::socks::Dialer::with_proxies(
         None,
@@ -378,7 +373,6 @@ async fn tor_only_hostname_dial_is_checked_against_the_resolved_address() {
         ),
     )
     .await;
-    let _ = std::fs::remove_dir_all(dir.path());
     let err = match result.expect("the dial did not return") {
         Ok(_) => panic!("a banned resolved address must refuse the dial"),
         Err(e) => e,
@@ -403,8 +397,7 @@ async fn tor_only_hostname_dial_is_checked_against_the_resolved_address() {
 async fn proxied_dns_seed_dials_by_name_through_socks() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let socks = tokio::spawn(async move {
         let (mut s, _) = listener.accept().await.unwrap();
         let mut greeting = [0u8; 2];
@@ -436,7 +429,7 @@ async fn proxied_dns_seed_dials_by_name_through_socks() {
         (String::from_utf8(host).unwrap(), u16::from_be_bytes(port))
     });
     let peers = rbitcoin_net::peers::PeerHub::new();
-    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("proxied-dns-seed");
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("proxied-dns-seed");
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         run_outbound_session(
@@ -456,7 +449,6 @@ async fn proxied_dns_seed_dials_by_name_through_socks() {
         ),
     )
     .await;
-    let _ = std::fs::remove_dir_all(dir.path());
     assert!(
         result
             .expect("the session ends when the proxy closes")
@@ -475,20 +467,11 @@ async fn service_listen_shutdown() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-p2p-listen-shutdown-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("p2p-listen-shutdown");
 
     let node = P2PNode::start(
         "127.0.0.1:0".parse().unwrap(),
-        Query::open_or_create_tiny(&dir).unwrap(),
+        q,
         ChainParams::regtest(),
         Milestone::NONE,
         rbitcoin_net::REDIAL_INTERVAL_TEST,
@@ -505,7 +488,7 @@ async fn service_listen_shutdown() {
 
     let mut node = P2PNode::start_with_dialer(
         "127.0.0.1:0".parse().unwrap(),
-        Query::open_or_create_tiny(&dir).unwrap(),
+        Query::open_or_create_tiny(_dir.path()).unwrap(),
         ChainParams::regtest(),
         Milestone::NONE,
         "/rbitcoin:0.1.0(onion)/".into(),
@@ -576,16 +559,12 @@ async fn service_listen_shutdown() {
         "shutdown waited past the grace: {elapsed:?}"
     );
     tokio::time::resume();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2p_outbound_only_dials_without_listener() {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-outbound-only-{n}"));
+    let _dir = rbitcoin_store::testutil::TempDir::labeled("outbound-only").unwrap();
+    let dir = _dir.path();
     std::fs::create_dir_all(dir.join("seed")).unwrap();
     std::fs::create_dir_all(dir.join("follow")).unwrap();
     let qa = Query::open_or_create_tiny(dir.join("seed")).unwrap();
@@ -639,7 +618,6 @@ async fn p2p_outbound_only_dials_without_listener() {
     }
     seeder.shutdown().await;
     follower.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(linked, "outbound-only follower must handshake the seeder");
 }
 
@@ -650,13 +628,7 @@ async fn p2p_outbound_only_dials_without_listener() {
 async fn outbound_row_keeps_conntime_through_handshake() {
     use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
 
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-outbound-conntime-{n}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let q = Query::open_or_create_tiny(&dir).unwrap();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("outbound-conntime");
     let node = P2PNode::start_outbound_only(
         q,
         ChainParams::regtest(),
@@ -668,8 +640,7 @@ async fn outbound_row_keeps_conntime_through_handshake() {
     )
     .await
     .unwrap();
-    let far = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let far_addr = far.local_addr().unwrap();
+    let (far, far_addr) = rbitcoin_net::testutil::bind_loopback().await;
     const T0: u64 = 1_700_000_000;
     node.peers.set_mock_now(T0);
     node.peers
@@ -707,7 +678,6 @@ async fn outbound_row_keeps_conntime_through_handshake() {
     .unwrap();
     let done = watch.await.unwrap();
     node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
     let done = done.expect("handshaken outbound row");
     assert_eq!(done.id, connecting.id);
     assert_eq!(done.conntime, T0, "the handshaken row keeps conntime");
@@ -721,13 +691,7 @@ async fn listen_onion_loopback_inbound_handshake() {
     use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
     use tokio::net::TcpStream;
 
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-listen-onion-hs-{n}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let q = Query::open_or_create_tiny(&dir).unwrap();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("listen-onion-hs");
     let node = P2PNode::start_with_dialer(
         "127.0.0.1:0".parse().unwrap(),
         q,
@@ -776,7 +740,6 @@ async fn listen_onion_loopback_inbound_handshake() {
     .unwrap();
     let inbound = watch.await.unwrap();
     node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
     let inbound = inbound.expect("loopback client must show as inbound in getpeerinfo");
     assert_eq!(inbound.id, connecting.id);
     assert_eq!(inbound.conntime, T0, "the handshaken row keeps conntime");
@@ -852,8 +815,7 @@ async fn onion_bind_admission_skips_group_cooldown() {
 /// dial again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redial_skips_a_connect_target_still_dialling() {
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
+    let (proxy, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let accepts = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&accepts);
     let wake = Arc::new(tokio::sync::Notify::new());
@@ -866,15 +828,10 @@ async fn redial_skips_a_connect_target_still_dialling() {
             held.push(sock);
         }
     });
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-redial-in-flight-{n}"));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("redial-in-flight");
     let connect_bound = Duration::from_millis(500);
     let node = P2PNode::start_outbound_only(
-        Query::open_or_create_tiny(&dir).unwrap(),
+        q,
         ChainParams::regtest(),
         Milestone::NONE,
         "/rbitcoin:0.1.0(redial)/".into(),
@@ -940,7 +897,6 @@ async fn redial_skips_a_connect_target_still_dialling() {
     }
     stall.abort();
     drop(node);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `--proxy` name goes through SOCKS like an IP peer, so its connect gets
@@ -948,8 +904,7 @@ async fn redial_skips_a_connect_target_still_dialling() {
 /// answers frees the dial when that bound runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxied_name_connect_gets_the_socks_bound() {
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
+    let (proxy, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let wake = Arc::new(tokio::sync::Notify::new());
     let wake_accept = Arc::clone(&wake);
     let stall = tokio::spawn(async move {
@@ -959,17 +914,12 @@ async fn proxied_name_connect_gets_the_socks_bound() {
             wake_accept.notify_one();
         }
     });
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-proxied-name-bound-{n}"));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("proxied-name-bound");
     let connect_bound = Duration::from_millis(300);
     let dialer =
         rbitcoin_net::socks::Dialer::socks(proxy_addr, false).with_connect_floor(connect_bound);
     let node = P2PNode::start_outbound_only(
-        Query::open_or_create_tiny(&dir).unwrap(),
+        q,
         ChainParams::regtest(),
         Milestone::NONE,
         "/rbitcoin:0.1.0(name-bound)/".into(),
@@ -999,7 +949,6 @@ async fn proxied_name_connect_gets_the_socks_bound() {
     }
     stall.abort();
     drop(node);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A silent inbound peer, and one that sends a byte every few hundred
@@ -1009,16 +958,10 @@ async fn proxied_name_connect_gets_the_socks_bound() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listener_cap_silent_inbound_releases_the_slot() {
     use tokio::io::AsyncWriteExt;
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-inbound-deadline-{n}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("inbound-deadline");
     let node = P2PNode::start_with_agent(
         "127.0.0.1:0".parse().unwrap(),
-        Query::open_or_create_tiny(&dir).unwrap(),
+        q,
         ChainParams::regtest(),
         Milestone::NONE,
         "/rbitcoin:0.1.0(deadline)/".into(),
@@ -1093,7 +1036,6 @@ async fn listener_cap_silent_inbound_releases_the_slot() {
     }
     drop(parked);
     node.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A node started with `hold_inbound` binds its listener but accepts
@@ -1251,8 +1193,7 @@ async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
     use tokio::sync::{watch, Semaphore};
     use tokio::time::timeout;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let onion = listener.local_addr().unwrap();
+    let (listener, onion) = rbitcoin_net::testutil::bind_loopback().await;
     let (dir, hub) = tiny_regtest_hub_labeled("onion-shared-inbound-slot");
     let peers = PeerHub::new();
     peers.set_net_perms(NetPermTable {
@@ -1350,14 +1291,9 @@ fn inbound_handshake_limit_cannot_exceed_sixty_seconds() {
 
 #[tokio::test]
 async fn shutdown_finishes_without_the_dial_grace() {
-    let n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("rbitcoin-shutdown-grace-{n}"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("shutdown-grace");
     let node = P2PNode::start_outbound_only(
-        Query::open_or_create_tiny(&dir).unwrap(),
+        q,
         ChainParams::regtest(),
         Milestone::NONE,
         "/rbitcoin:test/".into(),
@@ -1374,7 +1310,6 @@ async fn shutdown_finishes_without_the_dial_grace() {
         elapsed < Duration::from_millis(200),
         "dial and retry must observe shutdown, took {elapsed:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Neighborhood of `P2PNode::user_agent` and `wait_height`: the start
@@ -2178,11 +2113,9 @@ async fn ban_added_during_dial_blocks_session_publication() {
     use std::net::{Ipv4Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let far = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let far_addr = far.local_addr().unwrap();
+    let (far, far_addr) = rbitcoin_net::testutil::bind_loopback().await;
 
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
+    let (proxy, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let at_gate = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (gate_seen, gate_release) = (Arc::clone(&at_gate), Arc::clone(&release));

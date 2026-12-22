@@ -4,6 +4,7 @@ mod electrum_sh_journey;
 mod json_cpu;
 mod server;
 mod silent_scan;
+mod source_cap;
 mod tweaks;
 
 /// Admit as an unattributed relay through

@@ -63,6 +63,7 @@ static void p521_gej_double(p521_gej *r, const p521_gej *a);
 static void p521_gej_double_var(p521_gej *r, const p521_gej *a, p521_fe *rzr);
 static void p521_gej_add_var(p521_gej *r, const p521_gej *a, const p521_gej *b, p521_fe *rzr);
 static void p521_gej_add_ge(p521_gej *r, const p521_gej *a, const p521_ge *b);
+static void p521_gej_add_ge_incomplete(p521_gej *r, const p521_gej *a, const p521_ge *b);
 static void p521_gej_add_ge_var(p521_gej *r, const p521_gej *a, const p521_ge *b, p521_fe *rzr);
 static void p521_gej_add_zinv_var(p521_gej *r, const p521_gej *a, const p521_ge *b, const p521_fe *bzinv);
 static void p521_gej_clear(p521_gej *r);

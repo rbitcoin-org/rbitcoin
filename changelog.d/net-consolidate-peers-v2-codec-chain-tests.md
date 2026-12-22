@@ -1,0 +1,1 @@
+- Consolidate fast micro-tests across `rbitcoin-net` (`peers.rs`, `v2.rs`, `codec.rs`, and `chain.rs`) using shared helpers and table-driven cases without serializing slow tests or touching `listen::`, `peer/mod.rs`, or `tx_relay.rs`.

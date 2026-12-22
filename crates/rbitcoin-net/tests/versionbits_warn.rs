@@ -59,7 +59,7 @@ fn put_chain(q: &Query, n: u32, signal: impl Fn(u32) -> bool, salt: u8, mask: u3
         prev_fk = q.put_header(&rec).unwrap();
         q.store()
             .confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), prev_fk)
+            .set(&rbitcoin_store::ClassCWrite::new(), Height(h), prev_fk)
             .unwrap();
         prev_hash = hash;
     }

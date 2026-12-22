@@ -3,6 +3,7 @@ rbitcoin_store::skip_flushes_before_main!();
 mod handlers;
 mod internal;
 mod server;
+mod source_cap;
 mod tx_json;
 
 /// Admit as an unattributed relay through

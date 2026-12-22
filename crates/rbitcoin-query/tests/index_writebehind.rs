@@ -734,7 +734,7 @@ fn commit_filters_through(q: &Query, end: u32) {
 #[test]
 fn plan_window_stops_when_the_tx_count_fills() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-wb-txcap");
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     let mut prev = Fk::NULL;
     let mut prev_hash = None;
     for h in 0..=6u32 {

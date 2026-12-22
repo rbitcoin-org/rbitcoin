@@ -17,6 +17,8 @@ mutants = []
 # Skip file flushes in `suite` (`cargo test --workspace --features
 # skip-flushes`, TESTING.md).
 skip-flushes = []
+# Test-only hub helper (`tiny_regtest_hub_labeled`). Kept off in release builds.
+testutil = ["rbitcoin-query/testutil"]
 
 
 [dependencies]
@@ -43,6 +45,11 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
+rbitcoin-net = { path = ".", features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
+rbitcoin-query = { workspace = true, features = ["testutil"] }
+rbitcoin-mempool = { workspace = true, features = ["testutil"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -53,9 +60,10 @@ libc = "0.2"
 name = "suite"
 path = "tests/suite.rs"
 
+# Own tiny binary so Windows ci-os-smoke skips compiling the full net suite.
 [[test]]
-name = "finish_join"
-path = "tests/finish_join.rs"
+name = "listen"
+path = "tests/listen.rs"
 
 [[test]]
 name = "listener_fd"
@@ -64,10 +72,6 @@ path = "tests/listener_fd.rs"
 [[test]]
 name = "sh_rebuild_read_errors"
 path = "tests/sh_rebuild_read_errors.rs"
-
-[[test]]
-name = "source_cap"
-path = "tests/source_cap.rs"
 
 [lints]
 workspace = true

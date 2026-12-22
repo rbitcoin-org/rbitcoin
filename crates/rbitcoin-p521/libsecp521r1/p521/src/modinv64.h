@@ -22,7 +22,8 @@ typedef struct {
 } p521_modinv64_signed62;
 
 typedef struct {
-    /* The modulus in signed62 notation; must be odd and < 2^P521_FE_BITS (as
+    /* The modulus in signed62 notation; must be odd, >= 2^496 (required by
+     * p521_modinv64_normalize_62) and < 2^P521_FE_BITS (as
      * P521_MODINV64_CT_ITERS is calibrated for bit length <= P521_FE_BITS). */
     p521_modinv64_signed62 modulus;
 

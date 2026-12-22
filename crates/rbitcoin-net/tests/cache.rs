@@ -1,6 +1,6 @@
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash;
-use bitcoin::{Block, BlockHash, CompactTarget, Transaction, TxMerkleNode};
+use bitcoin::{Block, BlockHash, CompactTarget, TxMerkleNode};
 
 use rbitcoin_net::cache::*;
 
@@ -20,12 +20,7 @@ fn block_at(prev: BlockHash, nonce: u32) -> Block {
     };
     Block {
         header,
-        txdata: vec![Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![],
-            output: vec![],
-        }],
+        txdata: vec![rbitcoin_consensus::testutil::tx_v2(vec![], vec![])],
     }
 }
 

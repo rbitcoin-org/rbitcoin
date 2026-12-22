@@ -1,0 +1,1 @@
+- **Tests**: Extracted shared table/store/body/log/record helpers and hoisted repeated local imports across `crates/rbitcoin-store/tests/tx_table/mod.rs`, `scripthash.rs`, `spend_delta.rs`, and `integrity.rs`, consolidating fast (`<0.05s`) clusters while keeping all `>=0.05s` tests and platform-filtered smoke tests standalone.

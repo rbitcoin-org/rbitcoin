@@ -6,8 +6,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::script::ScriptBuf;
 use bitcoin::{
-    Amount, Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode,
-    TxOut, Witness,
+    Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, Witness,
 };
 use rbitcoin_net::compact::*;
 use std::borrow::Borrow;
@@ -83,10 +82,7 @@ fn coinbase() -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     }
 }
 
@@ -103,10 +99,7 @@ fn spend(n: u8) -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![n]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
     }
 }
 
@@ -496,7 +489,7 @@ fn mined_h1_two_tx_hsi() -> HeaderAndShortIds {
         genesis.block_hash(),
         genesis.header.time + 600,
         1,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![spend(1)],
     );
     HeaderAndShortIds::from_block(&block, 0x11, 2, &[]).unwrap()

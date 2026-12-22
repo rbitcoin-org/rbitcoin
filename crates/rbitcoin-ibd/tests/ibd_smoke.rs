@@ -35,7 +35,7 @@ async fn start_node(dir: &std::path::Path) -> P2PNode {
 }
 
 fn seed_chain(node: &P2PNode, blocks: u32) {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     node.ingest_block(genesis.clone()).unwrap();
     let mut tip = genesis.block_hash();
     let mut time = genesis.header.time;
@@ -153,7 +153,7 @@ async fn received_drain_failure_blocks_catch_up_and_other_writers() {
             tokio::task::yield_now().await;
         }
         // Another source offers the next block while IBD winds down.
-        let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+        let genesis = rbitcoin_consensus::testutil::regtest_genesis();
         let offered = peer.ingest_block(mine(genesis.block_hash(), genesis.header.time + 600, 1));
         assert!(
             matches!(offered, Err(rbitcoin_net::NetError::CatchUpOwnsChain)),
@@ -179,7 +179,6 @@ async fn received_drain_failure_blocks_catch_up_and_other_writers() {
 /// later body is still queued in received-tip-read mode.
 #[tokio::test(flavor = "current_thread")]
 async fn engine_fault_halt_beats_undrained_when_a_queued_body_remains() {
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
     use rbitcoin_consensus::mine_regtest_paying;
     use rbitcoin_net::NetError;
     use rbitcoin_query::pad_empty_from;
@@ -187,24 +186,16 @@ async fn engine_fault_halt_beats_undrained_when_a_queued_body_remains() {
     let seed_dir = tmp_dir("halt-seed");
     let peer_dir = tmp_dir("halt-peer");
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let spend = |prev| Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_0000_0000),
-            script_pubkey: spk.clone(),
-        }],
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let spend = |prev| {
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                49_0000_0000,
+                spk.clone(),
+            )],
+        )
     };
 
     let last = params.coinbase_maturity() + 1;
@@ -578,7 +569,7 @@ async fn ibd_notes_a_body_queue_row_above_the_tip() {
     let peer = start_node(&peer_dir).await;
     peer.hub.ensure_genesis().unwrap();
     let gen = peer.hub.tip_hash().unwrap();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let block = mine(gen, genesis.header.time + 600, 1);
     let fk = peer.hub.ensure_header_fk(&block.header).unwrap();
     let raw = bitcoin::consensus::encode::serialize(&block);

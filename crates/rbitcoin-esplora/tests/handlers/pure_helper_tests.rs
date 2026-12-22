@@ -172,7 +172,7 @@ fn outspend_json_spent_includes_vin() {
     q.store()
         .header_txs
         .put_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             view.header_fk,
             create_fk,
             2,
@@ -181,7 +181,7 @@ fn outspend_json_spent_includes_vin() {
     q.store()
         .strong_tx
         .set_strong(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             spend_fk,
             view.header_fk,
         )

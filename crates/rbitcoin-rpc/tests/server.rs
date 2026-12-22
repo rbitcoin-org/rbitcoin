@@ -10,8 +10,11 @@ use rbitcoin_rpc::server::*;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 async fn start_rpc(
     cfg: RpcConfig,
@@ -47,6 +50,22 @@ async fn start_rpc(
     run_rpc(cfg, mempool, regtest, peers, chain, addrman).await
 }
 
+fn open_regtest_hub(path: &std::path::Path) -> rbitcoin_net::ChainHub {
+    rbitcoin_net::testutil::regtest_hub(Query::open_or_create_tiny(path).unwrap())
+}
+
+async fn start_basic_rpc(dir: &std::path::Path) -> RpcHandle {
+    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
+    let cfg = regtest_rpc(dir);
+    start_rpc(cfg, q, None, None, None, None, None)
+        .await
+        .unwrap()
+}
+
+fn op_true_script() -> bitcoin::ScriptBuf {
+    bitcoin::ScriptBuf::from_bytes(vec![0x51])
+}
+
 fn auth_header(auth: &RpcAuth) -> String {
     format!("Bearer {}", auth.token)
 }
@@ -77,16 +96,13 @@ fn regtest_rpc(dir: &std::path::Path) -> RpcConfig {
 
 /// `run_rpc` stores the bound address before the accept task is polled.
 async fn connect_tcp(addr: SocketAddr) -> tokio::net::TcpStream {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         match tokio::net::TcpStream::connect(addr).await {
             Ok(stream) => return stream,
             Err(err) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "connect {addr}: {err}"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                assert!(Instant::now() < deadline, "connect {addr}: {err}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
     }
@@ -97,9 +113,9 @@ async fn wait_for_store_budget(ctx: &rbitcoin_rpc::methods::RpcContext) {
         let active = ctx.active.lock().unwrap_or_else(|err| err.into_inner());
         Arc::clone(&active.store_budget_waiters)
     };
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    timeout(Duration::from_secs(2), async {
         while waiters.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -107,9 +123,9 @@ async fn wait_for_store_budget(ctx: &rbitcoin_rpc::methods::RpcContext) {
 }
 
 async fn wait_for_template_prev(mp: &MempoolHub) {
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    timeout(Duration::from_secs(2), async {
         while mp.template_prev_waiters() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -146,7 +162,6 @@ async fn post_rpc(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let body = serde_json::json!({
         "jsonrpc": "1.0",
         "id": "test",
@@ -222,7 +237,6 @@ async fn long_socket_path_fallback_and_bind_error() {
 /// `getblockchaininfo`), 401 auth gates, and `--rest` on vs off (200 vs 404).
 #[tokio::test]
 async fn rpc_smoke_tcp_auth_and_rest_gates() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let send_raw = |addr: SocketAddr, raw: Vec<u8>| async move {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream.write_all(&raw).await.unwrap();
@@ -346,7 +360,6 @@ async fn post_rpc_json_body(
 /// second scan is refused with `-32603` before touching the store read budget.
 #[tokio::test]
 async fn busy_txoutsetinfo_rejects_before_store_budget_and_after_param_check() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (ctx, _dir) = http_wait_ctx();
     ctx.query.set_api_read_budget(1);
     let budget = ctx.query.api_read_budget();
@@ -387,8 +400,8 @@ async fn busy_txoutsetinfo_rejects_before_store_budget_and_after_param_check() {
             "id": 1,
         })
     );
-    let (_, bytes) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    let (_, bytes) = timeout(
+        Duration::from_secs(2),
         post_rpc_bytes(
             &state,
             br#"{"jsonrpc":"1.0","id":1,"method":"gettxoutsetinfo","params":[]}"#,
@@ -441,7 +454,6 @@ async fn post_raw(
     auth: &RpcAuth,
     body: &[u8],
 ) -> (u16, Option<serde_json::Value>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let auth_h = auth_header(auth);
     let req = format!(
         "POST / HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth_h}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -514,11 +526,7 @@ fn assert_json_line(raw: &[u8], expect: &str) {
 #[tokio::test]
 async fn jsonrpc_http_body_matches_core_line() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-nl").expect("temp dir");
-    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let cfg = regtest_rpc(dir.path());
-    let handle = start_rpc(cfg, q, None, None, None, None, None)
-        .await
-        .unwrap();
+    let handle = start_basic_rpc(dir.path()).await;
     let addr = tcp_addr(&handle);
     let auth = &handle.auth;
 
@@ -622,11 +630,7 @@ async fn jsonrpc_http_body_matches_core_line() {
 #[tokio::test]
 async fn jsonrpc_v2_batch_and_http_codes() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-v2").expect("temp dir");
-    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let cfg = regtest_rpc(dir.path());
-    let handle = start_rpc(cfg, q, None, None, None, None, None)
-        .await
-        .unwrap();
+    let handle = start_basic_rpc(dir.path()).await;
 
     let batch = serde_json::json!([
         {"jsonrpc":"2.0","id":1,"method":"getblockcount"},
@@ -712,13 +716,8 @@ async fn jsonrpc_v2_batch_and_http_codes() {
 
 #[tokio::test]
 async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
-    use std::time::Duration;
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-unread-body").expect("temp dir");
-    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let cfg = regtest_rpc(dir.path());
-    let handle = start_rpc(cfg, q, None, None, None, None, None)
-        .await
-        .unwrap();
+    let handle = start_basic_rpc(dir.path()).await;
     let addr = tcp_addr(&handle);
     let good = auth_header(&handle.auth);
 
@@ -748,8 +747,6 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
     // answer. One byte more is answered at once and the connection closes. The
     // client stalls after its last byte, so nothing is left unread either way.
     {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let refused = |len: usize, close: &str| {
             let mut req = format!(
                 "POST / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nTransfer-Encoding: chunked\r\n{close}\r\n{len:x}\r\n"
@@ -764,8 +761,7 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
             .await
             .unwrap();
         let mut early = [0u8; 1];
-        let before_end =
-            tokio::time::timeout(Duration::from_millis(300), at_cap.read(&mut early)).await;
+        let before_end = timeout(Duration::from_millis(300), at_cap.read(&mut early)).await;
         assert!(before_end.is_err(), "answered before the body ended");
         at_cap.write_all(b"\r\n0\r\n\r\n").await.unwrap();
         let answer = read_answer(&mut at_cap).await;
@@ -843,8 +839,6 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
     // A broken body is 400 and a stalled one is 408, the status an authorized
     // request gets, whatever the handler answered.
     {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let mut bad_chunk = tokio::net::TcpStream::connect(addr).await.unwrap();
         bad_chunk
             .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n")
@@ -911,7 +905,7 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
             .await
             .unwrap();
         let mut answer = Vec::new();
-        tokio::time::timeout(Duration::from_secs(60), stalled.read_to_end(&mut answer))
+        timeout(Duration::from_secs(60), stalled.read_to_end(&mut answer))
             .await
             .expect("408 at the deadline")
             .expect("read answer");
@@ -926,23 +920,19 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
 async fn read_answer(stream: &mut tokio::net::TcpStream) -> String {
     use tokio::io::AsyncReadExt;
     let mut answer = Vec::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        stream.read_to_end(&mut answer),
-    )
-    .await
-    .expect("answer")
-    .expect("read answer");
+    timeout(Duration::from_secs(2), stream.read_to_end(&mut answer))
+        .await
+        .expect("answer")
+        .expect("read answer");
     String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// The first response bytes, read before any body is sent.
 async fn answer_before_body(addr: SocketAddr, head: &str) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     stream.write_all(head.as_bytes()).await.unwrap();
     let mut buf = vec![0u8; 512];
-    let n = tokio::time::timeout(std::time::Duration::from_millis(400), stream.read(&mut buf))
+    let n = timeout(Duration::from_millis(400), stream.read(&mut buf))
         .await
         .expect("answer before any body bytes")
         .unwrap();
@@ -951,14 +941,9 @@ async fn answer_before_body(addr: SocketAddr, head: &str) -> String {
 
 #[tokio::test]
 async fn oversized_bearer_body_is_413_and_small_body_still_runs() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::{timeout, Duration};
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-body-cap").expect("temp dir");
-    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let cfg = regtest_rpc(dir.path());
-    let handle = start_rpc(cfg, q, None, None, None, None, None)
-        .await
-        .unwrap();
+    let handle = start_basic_rpc(dir.path()).await;
     let (st, body) = post_raw(
         tcp_addr(&handle),
         &handle.auth,
@@ -1029,10 +1014,7 @@ fn over_one_mebibyte_block(hub: &Arc<rbitcoin_net::ChainHub>) -> bitcoin::Block 
             } else {
                 each
             };
-            TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: spk.clone(),
-            }
+            rbitcoin_consensus::testutil::tx_out(value, spk.clone())
         })
         .collect();
     let mut coinbase = regtest_coinbase(1, Amount::from_sat(subsidy), spk);
@@ -1052,11 +1034,11 @@ fn over_one_mebibyte_block(hub: &Arc<rbitcoin_net::ChainHub>) -> bitcoin::Block 
         },
         txdata: vec![coinbase],
     };
-    funding.header.merkle_root = funding.compute_merkle_root().expect("funding merkle");
+    rbitcoin_consensus::testutil::seal_merkle(&mut funding);
     grind_regtest_pow(&mut funding.header);
     let txid = funding.txdata[0].compute_txid();
     hub.accept_block(funding).expect("fund the padded spends");
-    hub.mine(99, ScriptBuf::from_bytes(vec![0x51]), Vec::new())
+    hub.mine(99, op_true_script(), Vec::new())
         .expect("mature the coinbase");
     assert_eq!(
         hub.tip_height(),
@@ -1083,10 +1065,7 @@ fn over_one_mebibyte_block(hub: &Arc<rbitcoin_net::ChainHub>) -> bitcoin::Block 
                 witness: witness.clone(),
             })
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(subsidy),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(subsidy)],
     };
     let block = mine_regtest_paying(
         hub.tip_hash().expect("mature tip"),
@@ -1095,7 +1074,7 @@ fn over_one_mebibyte_block(hub: &Arc<rbitcoin_net::ChainHub>) -> bitcoin::Block 
             .time
             .saturating_add(1),
         101,
-        ScriptBuf::from_bytes(vec![0x51]),
+        op_true_script(),
         vec![spend],
     );
     let raw_len = bitcoin::consensus::encode::serialize(&block).len();
@@ -1134,17 +1113,13 @@ async fn write_http<S>(stream: &mut S, head: &str, body: &[u8]) -> String
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     stream.write_all(head.as_bytes()).await.expect("write head");
     stream.write_all(body).await.expect("write body");
     let mut buf = Vec::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        stream.read_to_end(&mut buf),
-    )
-    .await
-    .expect("HTTP reply")
-    .expect("read reply");
+    timeout(Duration::from_secs(60), stream.read_to_end(&mut buf))
+        .await
+        .expect("HTTP reply")
+        .expect("read reply");
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -1164,10 +1139,8 @@ where
 #[tokio::test]
 async fn large_block_submit_and_proposal_clear_http_413() {
     let dir = rbitcoin_store::testutil::TempDir::for_socket().expect("temp dir");
-    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     hub.ensure_genesis().unwrap();
     let block = over_one_mebibyte_block(&hub);
@@ -1330,18 +1303,12 @@ async fn large_block_submit_and_proposal_clear_http_413() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn waitforblock_positional_hash_returns_current_tip() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wait-pos").expect("dir");
-    let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = open_regtest_hub(&dir.join("store"));
     hub.ensure_genesis().unwrap();
     let hub = Arc::new(hub);
     let query = Arc::clone(&hub.query);
@@ -1363,7 +1330,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         "method": "waitforblock",
         "params": [hash]
     });
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let (st, body) = post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()).await;
     assert_eq!(st, 200, "{body:?}");
     let body = body.expect("json");
@@ -1373,7 +1340,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     );
     assert_eq!(body["result"]["hash"], hash, "{body}");
     assert!(
-        t0.elapsed() < std::time::Duration::from_secs(1),
+        t0.elapsed() < Duration::from_secs(1),
         "positional waitforblock slept {:?}",
         t0.elapsed()
     );
@@ -1383,9 +1350,9 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         "method": "waitfornewblock",
         "params": [0]
     });
-    let t1 = std::time::Instant::now();
-    let (st, body) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    let t1 = Instant::now();
+    let (st, body) = timeout(
+        Duration::from_secs(2),
         post_raw(
             tcp_addr(&handle),
             &handle.auth,
@@ -1398,7 +1365,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     let body = body.expect("json");
     assert_eq!(body["result"]["hash"], hash, "{body}");
     assert!(
-        t1.elapsed() < std::time::Duration::from_secs(1),
+        t1.elapsed() < Duration::from_secs(1),
         "waitfornewblock with timeout 0 slept {:?}",
         t1.elapsed()
     );
@@ -1409,9 +1376,9 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         "method": "waitforblock",
         "params": [missing, 50]
     });
-    let t2 = std::time::Instant::now();
-    let (st, body) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    let t2 = Instant::now();
+    let (st, body) = timeout(
+        Duration::from_secs(2),
         post_raw(
             tcp_addr(&handle),
             &handle.auth,
@@ -1422,7 +1389,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     .expect("short waitforblock must hit its deadline");
     assert_eq!(st, 200, "{body:?}");
     assert!(
-        t2.elapsed() < std::time::Duration::from_secs(1),
+        t2.elapsed() < Duration::from_secs(1),
         "missing-hash waitforblock ignored the deadline: {:?}",
         t2.elapsed()
     );
@@ -1432,9 +1399,9 @@ async fn waitforblock_positional_hash_returns_current_tip() {
         "method": "getblocktemplate",
         "params": [{"rules": ["segwit"], "longpollid": "0000000000000000000000000000000000000000000000000000000000000000"}]
     });
-    let t3 = std::time::Instant::now();
-    let (st, body) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    let t3 = Instant::now();
+    let (st, body) = timeout(
+        Duration::from_secs(2),
         post_raw(tcp_addr(&handle), &handle.auth, gbt.to_string().as_bytes()),
     )
     .await
@@ -1443,7 +1410,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     let body = body.expect("json");
     assert!(body["result"]["height"].is_number(), "{body}");
     assert!(
-        t3.elapsed() < std::time::Duration::from_secs(1),
+        t3.elapsed() < Duration::from_secs(1),
         "stale getblocktemplate longpoll slept {:?}",
         t3.elapsed()
     );
@@ -1452,19 +1419,19 @@ async fn waitforblock_positional_hash_returns_current_tip() {
     // height and same-tip waitfornewblock sleep for their timeout.
     for (id, height) in [(6, serde_json::json!(0)), (7, serde_json::json!(-1))] {
         let req = serde_json::json!({"jsonrpc": "1.0", "id": id, "method": "waitforblockheight", "params": [height, 2_000]});
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         let (st, body) =
             post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()).await;
         assert_eq!(st, 200, "{body:?}");
         assert_eq!(body.unwrap()["result"]["height"], 0);
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(1),
+            t.elapsed() < Duration::from_secs(1),
             "met height {height} slept {:?}",
             t.elapsed()
         );
     }
     let over_i32 = serde_json::json!({"jsonrpc": "1.0", "id": 8, "method": "waitforblockheight", "params": [4_294_967_296_u64, 2_000]});
-    let t_over = std::time::Instant::now();
+    let t_over = Instant::now();
     let (_st, body) = post_raw(
         tcp_addr(&handle),
         &handle.auth,
@@ -1479,7 +1446,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
             .contains("out of range"),
         "{body}"
     );
-    assert!(t_over.elapsed() < std::time::Duration::from_secs(1));
+    assert!(t_over.elapsed() < Duration::from_secs(1));
 
     for (label, req) in [
         (
@@ -1491,19 +1458,18 @@ async fn waitforblock_positional_hash_returns_current_tip() {
             serde_json::json!({"jsonrpc": "1.0", "id": 10, "method": "waitfornewblock", "params": [160]}),
         ),
     ] {
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         let (st, body) =
             post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()).await;
         let dt = t.elapsed();
         assert_eq!(st, 200, "{label}: {body:?}");
         assert!(
-            dt >= std::time::Duration::from_millis(100),
+            dt >= Duration::from_millis(100),
             "{label} returned early: {dt:?}"
         );
     }
     published_tip_wakes_waitfornewblock(&handle, &hub).await;
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A short deadline still returns the JSON-RPC tip, not an empty 408.
@@ -1511,12 +1477,7 @@ async fn waitforblock_positional_hash_returns_current_tip() {
 #[tokio::test]
 async fn long_poll_deadline_returns_the_tip() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wait-cap").expect("dir");
-    let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = open_regtest_hub(&dir.join("store"));
     hub.ensure_genesis().unwrap();
     let hub = Arc::new(hub);
     let query = Arc::clone(&hub.query);
@@ -1534,9 +1495,9 @@ async fn long_poll_deadline_returns_the_tip() {
         "method": "waitforblock",
         "params": [missing, timeout_ms]
     });
-    let started = std::time::Instant::now();
-    let (st, body) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
+    let started = Instant::now();
+    let (st, body) = timeout(
+        Duration::from_secs(3),
         post_raw(tcp_addr(&handle), &handle.auth, req.to_string().as_bytes()),
     )
     .await
@@ -1549,11 +1510,11 @@ async fn long_poll_deadline_returns_the_tip() {
         "deadline returns the tip, got {body}"
     );
     assert!(
-        elapsed >= std::time::Duration::from_millis(100),
+        elapsed >= Duration::from_millis(100),
         "waitforblock returned before its deadline: {elapsed:?}"
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(2),
+        elapsed < Duration::from_secs(2),
         "waitforblock slept past a short deadline: {elapsed:?}"
     );
     let addr = tcp_addr(&handle);
@@ -1567,7 +1528,7 @@ async fn long_poll_deadline_returns_the_tip() {
         )
         .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    timeout(Duration::from_secs(2), async {
         loop {
             let info = post_rpc(addr, &handle.auth, "getrpcinfo", serde_json::json!([]))
                 .await
@@ -1580,13 +1541,13 @@ async fn long_poll_deadline_returns_the_tip() {
             {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("long-poll starts");
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
     tokio::time::resume();
     tokio::task::yield_now().await;
     assert!(
@@ -1594,9 +1555,9 @@ async fn long_poll_deadline_returns_the_tip() {
         "read timeout interrupted a complete RPC request"
     );
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
     tokio::time::resume();
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+    let reply = timeout(Duration::from_secs(2), waiter)
         .await
         .expect("long-poll deadline returns")
         .unwrap()
@@ -1605,7 +1566,6 @@ async fn long_poll_deadline_returns_the_tip() {
     assert!(reply["error"].is_null(), "{reply}");
     published_tip_wakes_waitfornewblock(&handle, &hub).await;
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The tip, not the deadline, ends the wait: the deadline is a minute out.
@@ -1618,7 +1578,7 @@ async fn published_tip_wakes_waitfornewblock(
     let waiter = tokio::spawn(async move {
         post_rpc(addr, &auth, "waitfornewblock", serde_json::json!([60_000])).await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    timeout(Duration::from_secs(2), async {
         loop {
             let info = post_rpc(addr, &handle.auth, "getrpcinfo", serde_json::json!([]))
                 .await
@@ -1631,14 +1591,14 @@ async fn published_tip_wakes_waitfornewblock(
             {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("waitfornewblock parks before the tip");
-    hub.mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), Vec::new())
+    hub.mine(1, op_true_script(), Vec::new())
         .expect("publish a tip");
-    let body = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+    let body = timeout(Duration::from_secs(10), waiter)
         .await
         .expect("published tip wakes waitfornewblock before its deadline")
         .unwrap()
@@ -1662,12 +1622,7 @@ struct StaleTip {
 /// Regtest, genesis published, then one block on top.
 async fn stale_tip_node(label: &str) -> StaleTip {
     let dir = rbitcoin_store::testutil::TempDir::labeled(label).expect("dir");
-    let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = open_regtest_hub(&dir.join("store"));
     hub.ensure_genesis().unwrap();
     let hub = Arc::new(hub);
     let query = Arc::clone(&hub.query);
@@ -1683,7 +1638,7 @@ async fn stale_tip_node(label: &str) -> StaleTip {
     .await
     .unwrap();
     let last_seen = tip_hash(&handle).await;
-    hub.mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), Vec::new())
+    hub.mine(1, op_true_script(), Vec::new())
         .expect("publish a tip");
     let tip = tip_hash(&handle).await;
     StaleTip {
@@ -1729,7 +1684,7 @@ async fn waitfornewblock_current_tip_cases() {
         assert_eq!(reply["result"]["hash"], node.tip, "{label}: {reply}");
         assert_eq!(reply["result"]["height"], 1, "{label}: {reply}");
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(1_000),
+            start.elapsed() < Duration::from_millis(1_000),
             "{label} slept {:?}",
             start.elapsed()
         );
@@ -1747,7 +1702,7 @@ async fn waitfornewblock_current_tip_cases() {
         )
         .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    timeout(Duration::from_secs(2), async {
         loop {
             let info = post_rpc(addr, &node.handle.auth, "getrpcinfo", serde_json::json!([]))
                 .await
@@ -1760,13 +1715,13 @@ async fn waitfornewblock_current_tip_cases() {
             {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("an uppercase current_tip naming the tip parks the wait");
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
     tokio::time::resume();
     tokio::task::yield_now().await;
     assert!(
@@ -1774,9 +1729,9 @@ async fn waitfornewblock_current_tip_cases() {
         "an uppercase current_tip naming the tip returned before the deadline"
     );
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    tokio::time::advance(Duration::from_secs(31)).await;
     tokio::time::resume();
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+    let reply = timeout(Duration::from_secs(2), waiter)
         .await
         .expect("the deadline returns the tip")
         .unwrap()
@@ -1790,8 +1745,6 @@ async fn waitfornewblock_current_tip_cases() {
 /// a connection slot with keep-alive.
 #[tokio::test]
 async fn unauthorized_reply_closes_the_connection() {
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = rbitcoin_store::testutil::TempDir::for_socket().expect("dir");
     let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
     let handle = start_rpc(
@@ -1821,14 +1774,13 @@ async fn unauthorized_reply_closes_the_connection() {
         .await
         .unwrap();
     let mut reply = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), denied.read_to_end(&mut reply))
+    timeout(Duration::from_secs(5), denied.read_to_end(&mut reply))
         .await
         .expect("a 401 closes the connection")
         .unwrap();
     let reply = String::from_utf8_lossy(&reply);
     assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A client that stops reading a large reply loses the connection after the
@@ -1836,8 +1788,6 @@ async fn unauthorized_reply_closes_the_connection() {
 /// that trickles below the minimum rate is cut too.
 #[tokio::test]
 async fn unread_rpc_reply_hits_the_write_deadline() {
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const BODY: usize = 64 * 1024;
     let app = axum::Router::new().route("/", axum::routing::get(|| async { vec![0u8; BODY] }));
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(());
@@ -1858,7 +1808,7 @@ async fn unread_rpc_reply_hits_the_write_deadline() {
     let mut head = [0u8; 12];
     client.read_exact(&mut head).await.unwrap();
     assert_eq!(&head, b"HTTP/1.1 200", "the reply started");
-    tokio::time::timeout(Duration::from_secs(5), served)
+    timeout(Duration::from_secs(5), served)
         .await
         .expect("an unread reply held the connection")
         .expect("the server task did not panic");
@@ -1891,11 +1841,11 @@ async fn unread_rpc_reply_hits_the_write_deadline() {
         }
         total
     });
-    let total = tokio::time::timeout(Duration::from_secs(10), reader)
+    let total = timeout(Duration::from_secs(10), reader)
         .await
         .expect("reader")
         .expect("read task");
-    tokio::time::timeout(Duration::from_secs(5), served)
+    timeout(Duration::from_secs(5), served)
         .await
         .expect("a trickled reply held the connection")
         .expect("the server task did not panic");
@@ -1907,15 +1857,8 @@ async fn unread_rpc_reply_hits_the_write_deadline() {
 
 #[tokio::test]
 async fn stalled_rpc_connections_expire_and_free_capacity() {
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = rbitcoin_store::testutil::TempDir::for_socket().expect("dir");
-    let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = open_regtest_hub(&dir.join("store"));
     hub.ensure_genesis().unwrap();
     let query = Arc::clone(&hub.query);
     let socket_path = cfg!(unix).then(|| dir.join("rpc.sock"));
@@ -1952,7 +1895,7 @@ async fn stalled_rpc_connections_expire_and_free_capacity() {
     }
     let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
     let mut buf = [0u8; 8];
-    let read = tokio::time::timeout(std::time::Duration::from_secs(2), extra.read(&mut buf)).await;
+    let read = timeout(Duration::from_secs(2), extra.read(&mut buf)).await;
     assert!(
         matches!(read, Ok(Ok(0)) | Ok(Err(_))),
         "an accept past the cap must be dropped, got {read:?}"
@@ -1975,7 +1918,7 @@ async fn stalled_rpc_connections_expire_and_free_capacity() {
             .await
             .unwrap();
         socket.write_all(request).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), read_keepalive_reply(&mut socket))
+        timeout(Duration::from_secs(5), read_keepalive_reply(&mut socket))
             .await
             .expect("the unix socket answers while TCP is full");
     }
@@ -1985,7 +1928,7 @@ async fn stalled_rpc_connections_expire_and_free_capacity() {
     tokio::time::resume();
     for (i, stream) in held.iter_mut().enumerate() {
         let mut response = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
             .await
             .unwrap_or_else(|_| panic!("stalled connection {i} did not expire"))
             .expect("expired connection closes cleanly");
@@ -2014,14 +1957,13 @@ async fn stalled_rpc_connections_expire_and_free_capacity() {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::time::resume();
-        let read = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf))
+        let read = timeout(Duration::from_secs(2), socket.read(&mut buf))
             .await
             .expect("unix keep-alive expires")
             .unwrap();
         assert_eq!(read, 0);
     }
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2033,14 +1975,8 @@ fn waitfor_does_not_hold_the_blocking_pool() {
         .build()
         .unwrap();
     rt.block_on(async {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wait-pool").expect("dir");
-        let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
-        let hub = rbitcoin_net::ChainHub::new(
-            q,
-            rbitcoin_consensus::ChainParams::regtest(),
-            rbitcoin_consensus::Milestone::NONE,
-        );
+            let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wait-pool").expect("dir");
+        let hub = open_regtest_hub(&dir.join("store"));
         hub.ensure_genesis().unwrap();
         let query = Arc::clone(&hub.query);
         let cfg = regtest_rpc(dir.path());
@@ -2070,7 +2006,7 @@ fn waitfor_does_not_hold_the_blocking_pool() {
             let mut buf = Vec::new();
             let _ = stream.read_to_end(&mut buf).await;
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let parked = handle
                 .active
@@ -2083,15 +2019,15 @@ fn waitfor_does_not_hold_the_blocking_pool() {
                 break;
             }
             assert!(
-                !waiter.is_finished() && std::time::Instant::now() < deadline,
+                !waiter.is_finished() && Instant::now() < deadline,
                 "waitforblock never reached the server"
             );
             tokio::task::yield_now().await;
         }
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(400),
+            t0.elapsed() < Duration::from_millis(400),
             "named waitforblock held the blocking pool for {:?}",
             t0.elapsed()
         );
@@ -2101,16 +2037,13 @@ fn waitfor_does_not_hold_the_blocking_pool() {
         );
         waiter.abort();
         handle.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn received_tip_wait_is_local_to_a_listener_and_ends_on_disconnect() {
-    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
-    use tokio::time::timeout;
 
     let dir = rbitcoin_store::testutil::TempDir::for_socket().unwrap();
     let (ctx, _store) = http_wait_ctx();
@@ -2177,16 +2110,13 @@ async fn received_tip_wait_is_local_to_a_listener_and_ends_on_disconnect() {
 #[tokio::test]
 async fn received_tip_wait_fail_closed_and_concurrent_clients() {
     use serde_json::json;
-    use std::time::Duration;
-    use tokio::time::timeout;
 
     // 1. Fails closed without a published tip; recovers once seeded.
     {
         let (ctx, _dir) = http_wait_ctx();
         let hub = &ctx.chain;
         hub.enable_rpc_wait_received_blocks();
-        hub.mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
-            .unwrap();
+        hub.mine(1, op_true_script(), vec![]).unwrap();
         ctx.query.clear_published_tip();
         assert_eq!(ctx.query.tip_height().unwrap().0, 1);
         let methods = ["getblockcount", "getbestblockhash"];
@@ -2212,10 +2142,7 @@ async fn received_tip_wait_fail_closed_and_concurrent_clients() {
 
     // 2. Allows concurrent waiting clients on one listener without holding work_queue.
     {
-        let (ctx, _dir) = http_wait_ctx();
-        let hub = &ctx.chain;
-        hub.enable_rpc_wait_received_blocks();
-        let readers = hub.register_ibd_tip_readers().unwrap();
+        let (ctx, _dir, readers) = http_wait_readers();
         let mut app = gbt_app(Arc::clone(&ctx));
         app.work_queue = Arc::new(Semaphore::new(1));
         let deadline = Duration::from_secs(5);
@@ -2286,14 +2213,10 @@ async fn received_tip_wait_fail_closed_and_concurrent_clients() {
 
 #[tokio::test(start_paused = true)]
 async fn received_tip_wait_deadline_includes_sampling_and_readmission() {
-    use std::time::Duration;
     use tokio::time::{advance, timeout};
 
     for stall in ["tip-accept", "work", "store"] {
-        let (ctx, _dir) = http_wait_ctx();
-        let hub = &ctx.chain;
-        hub.enable_rpc_wait_received_blocks();
-        let readers = hub.register_ibd_tip_readers().unwrap();
+        let (ctx, _dir, readers) = http_wait_readers();
         ctx.query.set_api_read_budget(1);
         let budget = ctx.query.api_read_budget();
         let mut app = gbt_app(Arc::clone(&ctx));
@@ -2348,10 +2271,7 @@ async fn received_tip_wait_deadline_includes_sampling_and_readmission() {
             .unwrap_or_else(|_| panic!("tip read exceeded deadline at {stall}"))
             .unwrap();
         drop((lane, work, disk));
-        let bytes = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = resp_json(response, 8192).await;
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["error"]["code"], -1);
         assert_eq!(
@@ -2365,14 +2285,9 @@ async fn received_tip_wait_deadline_includes_sampling_and_readmission() {
 
 #[tokio::test]
 async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() {
-    use std::time::Duration;
-    use tokio::time::timeout;
-
     let (ctx, _dir) = http_wait_ctx();
     let hub = &ctx.chain;
-    let old_tip = hub
-        .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
-        .unwrap()[0];
+    let old_tip = hub.mine(1, op_true_script(), vec![]).unwrap()[0];
     hub.enable_rpc_wait_received_blocks();
     ctx.query.set_api_read_budget(1);
     let budget = ctx.query.api_read_budget();
@@ -2412,10 +2327,7 @@ async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() 
     for request in [best, count] {
         let response = timeout(deadline, request).await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = resp_json(response, 8192).await;
         results.push(reply["result"].clone());
     }
     assert_eq!(
@@ -2427,8 +2339,6 @@ async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() 
 #[tokio::test]
 async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available() {
     use serde_json::json;
-    use std::time::Duration;
-    use tokio::time::timeout;
 
     let (ctx, _dir) = http_wait_ctx();
     ctx.query.set_api_read_budget(1);
@@ -2486,10 +2396,7 @@ async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available(
         let response = timeout(deadline, read).await.unwrap().unwrap();
         readers.finish();
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = resp_json(response, 8192).await;
         if req.is_array() {
             assert_eq!(reply[0]["id"], 3);
             assert_eq!(reply[1]["id"], 2);
@@ -2504,16 +2411,11 @@ async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available(
 #[tokio::test]
 async fn received_tip_wait_batch_busy_errors_and_notifications() {
     use serde_json::json;
-    use std::time::Duration;
-    use tokio::time::timeout;
     let deadline = Duration::from_secs(5);
 
     // 1. Busy listener refuses only the contended batch items; notifications stay 204.
     {
-        let (ctx, _dir) = http_wait_ctx();
-        let hub = &ctx.chain;
-        hub.enable_rpc_wait_received_blocks();
-        let readers = hub.register_ibd_tip_readers().unwrap();
+        let (ctx, _dir, readers) = http_wait_readers();
         let mut app = gbt_app(Arc::clone(&ctx));
         app.work_queue = Arc::new(Semaphore::new(1));
         let _others = app
@@ -2555,10 +2457,7 @@ async fn received_tip_wait_batch_busy_errors_and_notifications() {
 
     // 2. Aborted wait preserves batch parameter errors, notifications, and unaffected siblings.
     {
-        let (ctx, _dir) = http_wait_ctx();
-        let hub = &ctx.chain;
-        hub.enable_rpc_wait_received_blocks();
-        let readers = hub.register_ibd_tip_readers().unwrap();
+        let (ctx, _dir, readers) = http_wait_readers();
         let batch = json!([
             {"jsonrpc":"2.0", "method":"getblockcount", "params":{"unknown":true}, "id":1},
             {"jsonrpc":"2.0", "method":"getbestblockhash", "id":2},
@@ -2585,14 +2484,8 @@ async fn received_tip_wait_batch_busy_errors_and_notifications() {
 
 #[tokio::test]
 async fn long_poll_does_not_hold_the_work_queue() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wait-queue").expect("dir");
-    let q = Query::open_or_create_tiny(dir.join("store")).unwrap();
-    let hub = rbitcoin_net::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = open_regtest_hub(&dir.join("store"));
     hub.ensure_genesis().unwrap();
     let query = Arc::clone(&hub.query);
     let mut cfg = regtest_rpc(dir.path());
@@ -2621,8 +2514,8 @@ async fn long_poll_does_not_hold_the_work_queue() {
     // Not a getrpcinfo probe: it would take the one work-queue slot and
     // could turn the waiter away with a 503.
     wait_for_active_call(&handle.active, "waitfornewblock", true).await;
-    let (st, body) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    let (st, body) = timeout(
+        Duration::from_secs(2),
         post_raw(
             tcp_addr(&handle),
             &handle.auth,
@@ -2637,40 +2530,39 @@ async fn long_poll_does_not_hold_the_work_queue() {
         !waiter.is_finished(),
         "waitfornewblock returned before the queue probe"
     );
-    tokio::time::timeout(std::time::Duration::from_millis(500), handle.shutdown())
+    timeout(Duration::from_millis(500), handle.shutdown())
         .await
         .expect("closing the listener must not await the long-poll deadline");
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     let mut buf = [0; 1];
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_millis(500), idle.read(&mut buf))
+        timeout(Duration::from_millis(500), idle.read(&mut buf))
             .await
             .expect("idle connection closes during shutdown")
             .unwrap(),
         0
     );
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    tokio::time::advance(Duration::from_secs(6)).await;
     tokio::time::resume();
-    let (st, body) = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+    let (st, body) = timeout(Duration::from_secs(2), waiter)
         .await
         .expect("in-flight reply finishes after listener shutdown")
         .expect("client receives a complete HTTP response");
     assert_eq!(st, 200, "{body:?}");
     assert_eq!(body.expect("long-poll tip")["result"]["height"], 0);
     tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(25)).await;
+    tokio::time::advance(Duration::from_secs(25)).await;
     tokio::time::resume();
     let mut response = String::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    timeout(
+        Duration::from_secs(2),
         stalled.read_to_string(&mut response),
     )
     .await
     .expect("stalled body still expires during shutdown")
     .unwrap();
     assert!(response.starts_with("HTTP/1.1 408"), "{response}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Work queue occupancy: one batch POST counts as one occupancy, and an empty
@@ -2724,12 +2616,9 @@ async fn rpc_work_queue_batch_occupancy_and_empty_503() {
             &br#"{"jsonrpc":"1.0","id":1,"method":"getbestblockhash"}"#[..],
             &br#"{"jsonrpc":"1.0","id":1,"method":"waitfornewblock","params":[5000]}"#[..],
         ] {
-            let (st, bytes) = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                post_rpc_bytes(&state, body),
-            )
-            .await
-            .expect("503 must not wait on the store budget");
+            let (st, bytes) = timeout(Duration::from_secs(2), post_rpc_bytes(&state, body))
+                .await
+                .expect("503 must not wait on the store budget");
             assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(&bytes[..], b"Work queue depth exceeded\n");
         }
@@ -2796,10 +2685,10 @@ async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
         let rb = state.rest_reply_bytes.clone();
         let unwritten = rb.body(vec![0]).await.expect("budget free");
         let large = tokio::spawn(get(state.clone()));
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while rb.available() > 0 && !large.is_finished() {
             assert!(tokio::time::Instant::now() < deadline, "reply never queued");
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(!large.is_finished());
         assert_eq!(get(state).await.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -2901,7 +2790,7 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
         .try_acquire_owned()
         .expect("slot free during the long-poll");
     ctx.chain
-        .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), Vec::new())
+        .mine(1, op_true_script(), Vec::new())
         .expect("publish a tip");
     wait_for_active_call(&ctx.active, "waitfornewblock", false).await;
     for _ in 0..10 {
@@ -2912,7 +2801,7 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
         "batch must wait for work-queue slot after long-poll"
     );
     drop(held);
-    let (st, v) = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+    let (st, v) = timeout(Duration::from_secs(5), waiter)
         .await
         .expect("batch finishes after slot is free")
         .expect("rpc task");
@@ -2971,12 +2860,12 @@ async fn rest_and_rpc_wait_at_their_store_budget_ceilings() {
             }
         });
         wait_for_store_budget(&ctx).await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!req.is_finished(), "{surface:?} read at its ceiling");
         assert_eq!(budget.available(), 1, "the budget has room");
         assert_eq!(budget.waiting(surface), 1);
         drop(hold);
-        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), req)
+        let resp = timeout(Duration::from_secs(5), req)
             .await
             .expect("surface finishes")
             .unwrap();
@@ -2993,13 +2882,13 @@ async fn rest_and_rpc_wait_at_their_store_budget_ceilings() {
 /// store permit is held, including a batch of calls that also skip the store.
 #[tokio::test]
 async fn getblockcount_finishes_while_the_store_permit_is_held() {
-    let (ctx, dir) = http_wait_ctx();
+    let (ctx, _dir) = http_wait_ctx();
     ctx.query.set_api_read_budget(1);
     let budget = ctx.query.api_read_budget();
     let hold = budget.acquire(rbitcoin_query::ApiSurface::Electrum).await;
     let state = gbt_app(Arc::clone(&ctx));
-    let one = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    let one = timeout(
+        Duration::from_secs(2),
         rpc_post(
             State(state.clone()),
             axum::extract::Request::new(Body::from(
@@ -3010,8 +2899,8 @@ async fn getblockcount_finishes_while_the_store_permit_is_held() {
     .await
     .expect("getblockcount waited on a store permit");
     assert_eq!(one.status(), StatusCode::OK);
-    let batch = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+    let batch = timeout(
+        Duration::from_secs(2),
         rpc_post(
             State(state.clone()),
             axum::extract::Request::new(Body::from(
@@ -3041,13 +2930,12 @@ async fn getblockcount_finishes_while_the_store_permit_is_held() {
     );
     assert_eq!(budget.available(), 0);
     drop(hold);
-    let mixed_response = tokio::time::timeout(std::time::Duration::from_secs(2), mixed_call)
+    let mixed_response = timeout(Duration::from_secs(2), mixed_call)
         .await
         .expect("mixed batch finishes after the permit")
         .expect("join");
     assert_eq!(mixed_response.status(), StatusCode::OK);
     assert_eq!(budget.available(), 1);
-    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// One store permit: the second read waits on the async task. A parked
@@ -3062,7 +2950,7 @@ fn store_budget_wait_does_not_need_a_pool_thread() {
         .build()
         .expect("runtime");
     rt.block_on(async {
-        let (ctx, dir) = http_wait_ctx();
+        let (ctx, _dir) = http_wait_ctx();
         ctx.query.set_api_read_budget(1);
         let budget = ctx.query.api_read_budget();
         let hold = budget.acquire(rbitcoin_query::ApiSurface::Electrum).await;
@@ -3090,9 +2978,9 @@ fn store_budget_wait_does_not_need_a_pool_thread() {
         );
         assert_eq!(budget.available(), 0);
         drop(hold);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        timeout(Duration::from_secs(2), async {
             while budget.available() != 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -3107,13 +2995,12 @@ fn store_budget_wait_does_not_need_a_pool_thread() {
             "the store read still needs the parked pool thread"
         );
         let _ = gate_tx.send(());
-        let response = tokio::time::timeout(std::time::Duration::from_secs(2), call)
+        let response = timeout(Duration::from_secs(2), call)
             .await
             .expect("read finishes once the pool thread is free")
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
         let _ = parked.await;
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3151,10 +3038,8 @@ async fn long_poll_single_and_batched_do_not_hold_the_store_budget() {
     ];
     for (label, req_body) in cases {
         let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-wait-budget").expect("dir");
-        let hub = rbitcoin_net::ChainHub::new(
+        let hub = rbitcoin_net::testutil::regtest_hub(
             Query::open_or_create_tiny(dir.join("store")).unwrap(),
-            rbitcoin_consensus::ChainParams::regtest(),
-            rbitcoin_consensus::Milestone::NONE,
         );
         hub.ensure_genesis().unwrap();
         let query = Arc::clone(&hub.query);
@@ -3171,8 +3056,8 @@ async fn long_poll_single_and_batched_do_not_hold_the_store_budget() {
                 async move { post_raw(addr, &auth, req_body.to_string().as_bytes()).await },
             );
         wait_for_active_call(&handle.active, "waitfornewblock", true).await;
-        let (st, body) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        let (st, body) = timeout(
+            Duration::from_secs(2),
             post_raw(
                 tcp_addr(&handle),
                 &handle.auth,
@@ -3241,10 +3126,8 @@ fn gbt_prev_ctx() -> (
     Arc<MempoolHub>,
 ) {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-gbt-prev").expect("temp dir");
-    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     hub.ensure_genesis().unwrap();
     let mp = MempoolHub::open_with_weight(
@@ -3332,7 +3215,7 @@ fn template_selection_does_not_hold_the_store_permit() {
     // the blocking thread can leave.
     let _clear = Clear(Arc::clone(&gate));
     rt.block_on(async {
-        let (ctx, dir, _mp) = gbt_prev_ctx();
+        let (ctx, _dir, _mp) = gbt_prev_ctx();
         ctx.query.set_api_read_budget(1);
         let gbt_state = gbt_app(Arc::clone(&ctx));
         let body = serde_json::json!({
@@ -3348,14 +3231,13 @@ fn template_selection_does_not_hold_the_store_permit() {
             )
             .await
         });
-        let entered =
-            std::thread::spawn(move || gate.wait_entered(std::time::Duration::from_secs(2)))
-                .join()
-                .expect("gate wait");
+        let entered = std::thread::spawn(move || gate.wait_entered(Duration::from_secs(2)))
+            .join()
+            .expect("gate wait");
         assert!(entered, "template selection did not start");
         let hash_state = gbt_app(Arc::clone(&ctx));
-        let hash = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        let hash = timeout(
+            Duration::from_secs(2),
             rpc_post(
                 State(hash_state),
                 axum::extract::Request::new(Body::from(
@@ -3371,12 +3253,11 @@ fn template_selection_does_not_hold_the_store_permit() {
             "template returned before selection was released"
         );
         _clear.0.release();
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), gbt)
+        let response = timeout(Duration::from_secs(5), gbt)
             .await
             .expect("template finishes after selection")
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3391,7 +3272,7 @@ fn plain_getblocktemplate_samples_template_prev_off_the_pool() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (ctx, dir, mp) = gbt_prev_ctx();
+        let (ctx, _dir, mp) = gbt_prev_ctx();
         ctx.query.set_api_read_budget(1);
         let (holder, release) = hold_template_prev(Arc::clone(&mp));
         let gbt_state = gbt_app(Arc::clone(&ctx));
@@ -3414,8 +3295,8 @@ fn plain_getblocktemplate_samples_template_prev_off_the_pool() {
             "template returned while template_prev was held"
         );
         let count_state = gbt_app(Arc::clone(&ctx));
-        let count = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        let count = timeout(
+            Duration::from_secs(2),
             rpc_post(
                 State(count_state),
                 axum::extract::Request::new(Body::from(
@@ -3426,21 +3307,20 @@ fn plain_getblocktemplate_samples_template_prev_off_the_pool() {
         .await
         .expect("getblockcount while template_prev is held");
         assert_eq!(count.status(), StatusCode::OK);
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(400),
+            t0.elapsed() < Duration::from_millis(400),
             "plain getblocktemplate held the blocking pool for {:?}",
             t0.elapsed()
         );
         release.send(()).unwrap();
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), gbt)
+        let response = timeout(Duration::from_secs(5), gbt)
             .await
             .expect("template finishes after the hold")
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
         holder.join().unwrap();
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3455,7 +3335,7 @@ fn gbt_longpoll_poll_does_not_hold_pool_or_budget() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (ctx, dir, mp) = gbt_prev_ctx();
+        let (ctx, _dir, mp) = gbt_prev_ctx();
         ctx.query.set_api_read_budget(1);
         let tip = rbitcoin_rpc::methods::tip_hash_height(&ctx).unwrap().0;
         let updates = mp.template_updates();
@@ -3483,8 +3363,8 @@ fn gbt_longpoll_poll_does_not_hold_pool_or_budget() {
             "long-poll returned while the tip was held"
         );
         let count_state = gbt_app(Arc::clone(&ctx));
-        let count = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        let count = timeout(
+            Duration::from_secs(2),
             rpc_post(
                 State(count_state),
                 axum::extract::Request::new(Body::from(
@@ -3495,27 +3375,23 @@ fn gbt_longpoll_poll_does_not_hold_pool_or_budget() {
         .await
         .expect("getblockcount while a template long-poll is blocked on template_prev");
         assert_eq!(count.status(), StatusCode::OK);
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(400),
+            t0.elapsed() < Duration::from_millis(400),
             "template long-poll held the blocking pool for {:?}",
             t0.elapsed()
         );
         ctx.stop.store(true, Ordering::SeqCst);
         release.send(()).unwrap();
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+        let response = timeout(Duration::from_secs(5), waiter)
             .await
             .expect("long-poll finishes after stop")
             .expect("join");
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024)
-            .await
-            .expect("body");
-        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let v = resp_json(response, 8 * 1024).await;
         assert_eq!(v["error"]["message"], "Shutting down", "{v}");
         holder.join().unwrap();
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3530,7 +3406,7 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let (ctx, dir, mp) = gbt_prev_ctx();
+        let (ctx, _dir, mp) = gbt_prev_ctx();
         let hub = Arc::clone(&ctx.chain);
         assert!(
             hub.attach_mempool(Arc::clone(&mp)).is_ok(),
@@ -3568,7 +3444,7 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
             tip.block_hash(),
             tip.time.saturating_add(600),
             hub.tip_height().expect("height").saturating_add(1),
-            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+            op_true_script(),
             vec![],
         );
         let new_hash = block.block_hash();
@@ -3579,21 +3455,17 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
         let stamped = mp.template_prev().expect("new stripped tip");
         assert_ne!(stamped, old, "connect records the new template tip");
         drop(permit);
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), gbt)
+        let response = timeout(Duration::from_secs(5), gbt)
             .await
             .expect("template finishes after the permit")
             .expect("join");
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .expect("body");
-        let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let v = resp_json(response, 1024 * 1024).await;
         assert_eq!(
             v["result"]["previousblockhash"].as_str(),
             Some(new_hash.to_string().as_str()),
             "{v}"
         );
-        let _ = std::fs::remove_dir_all(dir.path());
     });
 }
 
@@ -3601,11 +3473,7 @@ fn getblocktemplate_rebuilds_when_the_tip_moves_during_the_permit_wait() {
 #[tokio::test]
 async fn jsonrpc_envelope_junk_and_auth() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-env").expect("temp dir");
-    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
-    let cfg = regtest_rpc(dir.path());
-    let handle = start_rpc(cfg, q, None, None, None, None, None)
-        .await
-        .unwrap();
+    let handle = start_basic_rpc(dir.path()).await;
     let addr = tcp_addr(&handle);
     let auth = &handle.auth;
 
@@ -3677,7 +3545,6 @@ async fn jsonrpc_envelope_junk_and_auth() {
     assert_eq!(body.unwrap()["result"], 0);
 
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let bad = b"POST / HTTP/1.1\r\nHost: x\r\nAuthorization: Basic dGVzdHVzZXI6d3Jvbmc=\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
     stream.write_all(bad).await.unwrap();
     let mut buf = Vec::new();
@@ -3700,7 +3567,6 @@ async fn jsonrpc_envelope_junk_and_auth() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 async fn http_verb(
@@ -3710,7 +3576,6 @@ async fn http_verb(
     auth: &RpcAuth,
     body: &[u8],
 ) -> (u16, Option<serde_json::Value>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let auth_h = auth_header(auth);
     let req = format!(
         "{verb} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {auth_h}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3739,15 +3604,7 @@ async fn http_verb(
 
 async fn post_with_authorization(addr: SocketAddr, authorization: &str) -> String {
     let body = br#"{"jsonrpc":"1.0","id":"1","method":"getblockcount","params":[]}"#;
-    request_body_after(
-        addr,
-        "POST",
-        "/",
-        authorization,
-        body,
-        std::time::Duration::ZERO,
-    )
-    .await
+    request_body_after(addr, "POST", "/", authorization, body, Duration::ZERO).await
 }
 
 /// `pause` sits between the headers and the body, so the body lands after the
@@ -3760,8 +3617,6 @@ async fn request_body_after(
     body: &[u8],
     pause: std::time::Duration,
 ) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let request = format!(
         "{verb} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -3790,10 +3645,8 @@ async fn tcp_accepts_bearer_and_opted_in_core_cookie_basic() {
         )
         .unwrap();
     }
-    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     let query = Arc::clone(&hub.query);
     let without_cookie = regtest_rpc(dir.path());
@@ -4014,7 +3867,6 @@ async fn unix_socket_needs_no_http_auth() {
         "POST / HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
     stream.write_all(req.as_bytes()).await.unwrap();
     stream.write_all(body).await.unwrap();
@@ -4048,14 +3900,14 @@ async fn wait_for_listing(
     method: &str,
     previous: Option<std::time::Instant>,
 ) -> std::time::Instant {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    timeout(Duration::from_secs(10), async {
         loop {
             if let Some(at) = listed_since(active, method) {
                 if previous != Some(at) {
                     return at;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -4070,22 +3922,22 @@ async fn wait_for_settled_listing(
     method: &str,
     previous: std::time::Instant,
 ) -> std::time::Instant {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    timeout(Duration::from_secs(10), async {
         let mut current = None;
-        let mut since = std::time::Instant::now();
+        let mut since = Instant::now();
         loop {
             match listed_since(active, method) {
                 Some(at) if at != previous => {
                     if current != Some(at) {
                         current = Some(at);
-                        since = std::time::Instant::now();
-                    } else if since.elapsed() >= std::time::Duration::from_millis(50) {
+                        since = Instant::now();
+                    } else if since.elapsed() >= Duration::from_millis(50) {
                         return at;
                     }
                 }
                 _ => current = None,
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -4106,9 +3958,9 @@ pub(crate) async fn wait_for_active_call(
             .iter()
             .any(|(m, _)| m == method)
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    timeout(Duration::from_secs(10), async {
         while seen() != listed {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -4122,6 +3974,17 @@ fn http_wait_ctx() -> (
     http_wait_ctx_on(Network::Regtest)
 }
 
+fn http_wait_readers() -> (
+    Arc<rbitcoin_rpc::methods::RpcContext>,
+    rbitcoin_store::testutil::TempDir,
+    rbitcoin_net::chain::IbdTipReaders,
+) {
+    let (ctx, dir) = http_wait_ctx();
+    ctx.chain.enable_rpc_wait_received_blocks();
+    let readers = ctx.chain.register_ibd_tip_readers().unwrap();
+    (ctx, dir, readers)
+}
+
 fn http_wait_ctx_on(
     network: Network,
 ) -> (
@@ -4129,10 +3992,8 @@ fn http_wait_ctx_on(
     rbitcoin_store::testutil::TempDir,
 ) {
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-http-wait").expect("temp dir");
-    let hub = Arc::new(rbitcoin_net::ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     ));
     hub.ensure_genesis().unwrap();
     let mp = MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&hub.query), 300_000_000)
@@ -4187,10 +4048,10 @@ async fn http_wait_active_command_and_stop_flag() {
             break;
         }
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(2),
+            t0.elapsed() < Duration::from_secs(2),
             "waitfornewblock never showed as active: {names:?}"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     ctx.stop.store(true, Ordering::SeqCst);
     assert_eq!(waiter.await.unwrap(), vec![true]);
@@ -4221,7 +4082,7 @@ async fn http_wait_active_command_and_stop_flag() {
         let t = Instant::now();
         assert_eq!(satisfy_http_wait(&ctx, &req).await, vec![true], "{label}");
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(1),
+            t.elapsed() < Duration::from_secs(1),
             "stop must end {label} before its deadline"
         );
     }
@@ -4294,10 +4155,10 @@ async fn http_gbt_logs_request_line_once() {
             break;
         }
         assert!(
-            t0.elapsed() < std::time::Duration::from_secs(2),
+            t0.elapsed() < Duration::from_secs(2),
             "getblocktemplate longpoll never parked"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(!waiter.is_finished(), "the longpoll id has not changed");
     let mut lines = rbitcoin_log::take_logs();
@@ -4343,7 +4204,7 @@ async fn accept_loop_shutdown_signal_and_cap_reject_logging() {
         shutdown.store(true, Ordering::SeqCst);
         tx.send(()).unwrap();
         tokio::task::yield_now().await;
-        let joined = tokio::time::timeout(std::time::Duration::ZERO, task).await;
+        let joined = timeout(Duration::ZERO, task).await;
         tokio::time::resume();
         joined
             .expect("accept loop stayed in the 50 ms shutdown poll")
@@ -4353,8 +4214,7 @@ async fn accept_loop_shutdown_signal_and_cap_reject_logging() {
     // 2. Burst of accepts past the cap logs fewer reject lines than connections.
     {
         const N: usize = 8;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, _) = tokio::sync::watch::channel(());
         rbitcoin_log::reset_repeated_info();
@@ -4370,9 +4230,7 @@ async fn accept_loop_shutdown_signal_and_cap_reject_logging() {
         for i in 0..N {
             let mut stream = TcpStream::connect(addr).await.unwrap();
             let mut buf = [0u8; 1];
-            let read =
-                tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
-                    .await;
+            let read = timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
             assert!(
                 matches!(read, Ok(Ok(0)) | Ok(Err(_))),
                 "accept {i} past the cap must be dropped, got {read:?}"
@@ -4453,19 +4311,15 @@ async fn earlier_wait_reports_the_tip_from_when_it_finished() {
     let first = wait_for_listing(&watch.active, "waitfornewblock", None).await;
     wait_for_settled_listing(&watch.active, "waitfornewblock", first).await;
     let miner = std::thread::spawn(move || {
-        hub.mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
-            .expect("mine");
+        hub.mine(1, op_true_script(), vec![]).expect("mine");
     });
     miner.join().expect("miner");
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+    let response = timeout(Duration::from_secs(5), call)
         .await
         .expect("the second wait ends when the block connects")
         .expect("join");
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
-        .await
-        .expect("body");
-    let v: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    let v = resp_json(response, 1_000_000).await;
     let arr = v.as_array().expect("batch");
     assert_eq!(
         arr[0]["result"]["hash"], genesis,
@@ -4475,4 +4329,11 @@ async fn earlier_wait_reports_the_tip_from_when_it_finished() {
         arr[1]["result"]["hash"], genesis,
         "the second wait saw the block: {arr:?}"
     );
+}
+
+async fn resp_json(response: axum::response::Response, limit: usize) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), limit)
+        .await
+        .expect("body");
+    serde_json::from_slice(&bytes).expect("json")
 }

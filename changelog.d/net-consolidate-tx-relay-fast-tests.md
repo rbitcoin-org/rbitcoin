@@ -1,0 +1,1 @@
+- **Tests**: Consolidated fast (<0.05s) micro-tests in `crates/rbitcoin-net/tests/tx_relay.rs` into shared-fixture journeys with extracted `stub_tx`, `stub_entry`, `bad_annex_child`, `fat_anchor_script`, and `open_relay_hub` helpers, reducing redundant mempool/store setup while preserving all assertions and attributes.

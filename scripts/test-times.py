@@ -53,7 +53,7 @@ def write_tsv(rows, out):
             f.write(f"{crate}\t{binary}\t{test}\t{secs:.3f}\t{result}\n")
 
 
-def summary(rows, top):
+def summary(rows, top, warn_over=None):
     by_crate = defaultdict(list)
     for row in rows:
         by_crate[row[0]].append(row)
@@ -81,6 +81,17 @@ def summary(rows, top):
     for crate, binary, test, secs, result in sorted(rows, key=lambda r: -r[3])[:top]:
         mark = "" if result == "ok" else f" ({result})"
         lines.append(f"| {secs:.2f} | {crate} | {binary} | `{test}`{mark} |")
+    if warn_over is not None:
+        over = sorted((r for r in rows if r[3] > warn_over), key=lambda r: -r[3])
+        if over:
+            slowest = over[0]
+            lines += [
+                "",
+                f"Tests over {warn_over:.1f}s budget: **{len(over)}** "
+                f"(slowest: `{slowest[0]}::{slowest[2]}` at `{slowest[3]:.2f}s`).",
+            ]
+        else:
+            lines += ["", f"Tests over {warn_over:.1f}s budget: **0**."]
     return "\n".join(lines) + "\n"
 
 
@@ -92,7 +103,7 @@ def cmd_summarize(args):
     write_tsv(rows, args.tsv)
     if args.summary:
         with open(args.summary, "a") as f:
-            f.write(summary(rows, args.top))
+            f.write(summary(rows, args.top, args.warn_over))
     print(f"test-times: {len(rows)} tests -> {args.tsv}")
     return 0
 
@@ -146,6 +157,7 @@ def main():
     s.add_argument("--tsv", required=True)
     s.add_argument("--summary")
     s.add_argument("--top", type=int, default=25)
+    s.add_argument("--warn-over", type=float, default=None)
     d = sub.add_parser("diff")
     d.add_argument("--base", nargs="+", required=True)
     d.add_argument("--head", nargs="+", required=True)

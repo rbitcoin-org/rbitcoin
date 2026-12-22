@@ -121,6 +121,8 @@ pub mod store;
 pub mod store_secret;
 #[doc(hidden)]
 pub mod sync;
+#[cfg(feature = "testutil")]
+#[doc(hidden)]
 pub mod testutil;
 #[doc(hidden)]
 pub mod tx_head_mphf;

@@ -23,7 +23,7 @@ fn slot_length_carries_its_slot() {
         );
         let slots_w = std::sync::Arc::clone(&slots);
         let writer = loom::thread::spawn(move || {
-            slots_w.set(&ClassCWrite::for_test(), 0, 99).unwrap();
+            slots_w.set(&ClassCWrite::new(), 0, 99).unwrap();
         });
         let reader = loom::thread::spawn(move || {
             let (value, len) = slots.get_sample(0).unwrap();
@@ -49,12 +49,12 @@ fn header_pair_is_one_generation() {
         std::fs::create_dir_all(&dir).unwrap();
         let headers = std::sync::Arc::new(HeaderTxsTable::create(&dir).unwrap());
         headers
-            .put_range(&ClassCWrite::for_test(), Fk(1), Fk(10), 4)
+            .put_range(&ClassCWrite::new(), Fk(1), Fk(10), 4)
             .unwrap();
         let headers_w = std::sync::Arc::clone(&headers);
         let writer = loom::thread::spawn(move || {
             headers_w
-                .put_range(&ClassCWrite::for_test(), Fk(1), Fk(50), 9)
+                .put_range(&ClassCWrite::new(), Fk(1), Fk(50), 9)
                 .unwrap();
         });
         let reader = loom::thread::spawn(move || match headers.get_range(Fk(1)).unwrap() {
@@ -84,12 +84,12 @@ fn distant_slot_pair_is_one_chain() {
             .unwrap(),
         );
         for (index, value) in [(0, 1), (1, 2), (2, 3)] {
-            slots.set(&ClassCWrite::for_test(), index, value).unwrap();
+            slots.set(&ClassCWrite::new(), index, value).unwrap();
         }
         let slots_w = std::sync::Arc::clone(&slots);
         let writer = loom::thread::spawn(move || {
-            slots_w.truncate(&ClassCWrite::for_test(), 0).unwrap();
-            slots_w.set(&ClassCWrite::for_test(), 0, 10).unwrap();
+            slots_w.truncate(&ClassCWrite::new(), 0).unwrap();
+            slots_w.set(&ClassCWrite::new(), 0, 10).unwrap();
         });
         let reader = loom::thread::spawn(move || match slots.get_pair_sample([0, 2]).unwrap() {
             ([1, 3], 3) | ([0, 0], 0) | ([10, 0], 1) => {}
@@ -117,12 +117,12 @@ fn slot_pair_is_one_generation() {
             .unwrap(),
         );
         for (index, value) in [(0, 1), (1, 2), (2, 3)] {
-            slots.set(&ClassCWrite::for_test(), index, value).unwrap();
+            slots.set(&ClassCWrite::new(), index, value).unwrap();
         }
         let slots_w = std::sync::Arc::clone(&slots);
         let writer = loom::thread::spawn(move || {
-            slots_w.truncate(&ClassCWrite::for_test(), 1).unwrap();
-            slots_w.set(&ClassCWrite::for_test(), 1, 20).unwrap();
+            slots_w.truncate(&ClassCWrite::new(), 1).unwrap();
+            slots_w.set(&ClassCWrite::new(), 1, 20).unwrap();
         });
         let reader = loom::thread::spawn(move || match slots.get_pair_sample([1, 2]).unwrap() {
             ([2, 3], 3) | ([0, 0], 1) | ([20, 0], 2) => {}

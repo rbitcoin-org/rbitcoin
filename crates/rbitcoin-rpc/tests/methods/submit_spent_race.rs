@@ -6,9 +6,7 @@
 //! side block, `inconclusive`, and never cached invalid.
 
 use super::{block_hex, ctx_from_mature_pad, dispatch, request_task_runtime};
-use bitcoin::absolute::LockTime;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{Block, OutPoint, ScriptBuf, Transaction};
 use rbitcoin_primitives::Height;
 use rbitcoin_rpc::methods::mine::{
     during_next_submit_inputs, finish_submit, prepare_submit, submit_input_reads,
@@ -31,20 +29,10 @@ struct Race {
 }
 
 fn spend(op: OutPoint, value: u64) -> Transaction {
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(op)],
+        vec![rbitcoin_consensus::testutil::op_true_out(value)],
+    )
 }
 
 /// How the competing tip X arrives.

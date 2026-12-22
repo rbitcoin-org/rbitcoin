@@ -33,7 +33,9 @@ EOF
 TSV="$WORK/times.tsv"
 MD="$WORK/summary.md"
 assert_ok "summarize writes a TSV and a summary" \
-  python3 "$PY" summarize "$LOGS" --tsv "$TSV" --summary "$MD"
+  python3 "$PY" summarize "$LOGS" --tsv "$TSV" --summary "$MD" --warn-over 2.0
+assert_ok "summary reports tests over 2.0s budget" \
+  grep -q 'Tests over 2.0s budget: \*\*1\*\*.*accept::slow' "$MD"
 assert_ok "TSV has a header" \
   test "$(head -1 "$TSV")" = "$(printf 'crate\tbinary\ttest\tseconds\tresult')"
 assert_ok "TSV row names the crate, the binary without its hash, and the time" \

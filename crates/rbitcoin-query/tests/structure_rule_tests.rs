@@ -41,7 +41,7 @@ fn check_structure_pres_and_wire_helpers() {
     for data in [b"".as_slice(), &[0u8; 1], &[0xff; 80], b"not-a-block"] {
         let _ = rbitcoin_consensus::block::check_block_wire(data);
     }
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let raw = bitcoin::consensus::encode::serialize(&genesis);
     let _ = rbitcoin_consensus::block::check_block_wire(&raw);
 
@@ -170,10 +170,9 @@ fn check_script_job_arc_sharing() {
     let tid = block.txdata[1].compute_txid().to_byte_array();
     let wire_job = ScriptCheckJob::try_from_parts(
         tid,
-        rbitcoin_consensus::block::JobPrevouts::owned(vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }]),
+        rbitcoin_consensus::block::JobPrevouts::owned(vec![
+            rbitcoin_consensus::testutil::op_true_out(50_0000_0000),
+        ]),
         rbitcoin_consensus::block::JobTx::shared(Arc::clone(&block), 1),
         flags,
     )
@@ -212,31 +211,18 @@ fn coinbase(height: u32) -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     }
 }
 
 fn non_coinbase_spend(n: u8) -> Transaction {
-    Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([n; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([n; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+    )
 }
 
 fn block_with(txs: Vec<Transaction>) -> Block {
@@ -252,7 +238,7 @@ fn block_with(txs: Vec<Transaction>) -> Block {
         txdata: txs,
     };
     if !block.txdata.is_empty() {
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
     }
     block
 }
@@ -320,7 +306,7 @@ fn set_coinbase_pad(block: &mut Block, data_len: usize) {
         Some(i) => block.txdata[0].output[i] = pad,
         None => block.txdata[0].output.push(pad),
     }
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(block);
 }
 
 fn refresh_witness_commitment(block: &mut Block) {
@@ -344,7 +330,7 @@ fn refresh_witness_commitment(block: &mut Block) {
             script_pubkey: ScriptBuf::from_bytes(spk),
         });
     }
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(block);
 }
 
 fn extend_spend_witness_one_byte(block: &mut Block) {
@@ -391,23 +377,16 @@ fn padded_spend(data_len: usize) -> Transaction {
     spk.push(0x4e);
     spk.extend_from_slice(&(data_len as u32).to_le_bytes());
     spk.extend(std::iter::repeat_n(0x61, data_len));
-    Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([7; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([7; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes(spk),
+        )],
+    )
 }
 
 fn rejects_unspent_overwrite(q: &rbitcoin_query::Query, first: &Transaction) {
@@ -516,11 +495,11 @@ fn plant_coinbase_with_outputs(
         .unwrap()[0];
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), fk, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(1), fk, 1)
         .unwrap();
     q.store()
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), Fk(1))
         .unwrap();
     q.store().rebuild_height_fence().unwrap();
     (path, q, first, fk)
@@ -543,7 +522,7 @@ fn plant_bip34_ancestor(q: &rbitcoin_query::Query, hash: [u8; 32]) {
         .collect();
     q.store()
         .confirmed
-        .set_many(&rbitcoin_store::ClassCWrite::for_test(), &pairs)
+        .set_many(&rbitcoin_store::ClassCWrite::new(), &pairs)
         .unwrap();
     q.clear_bip34_ancestor();
 }
@@ -723,26 +702,13 @@ fn check_64_byte_tx_mutation_and_many_outpoints() {
         .map(|i| {
             let mut tid = [0u8; 32];
             tid[..4].copy_from_slice(&i.to_le_bytes());
-            TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(tid),
-                    vout: i,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }
+            rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array(tid), i)
         })
         .collect();
-    let many = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
+    let many = rbitcoin_consensus::testutil::tx_v1(
         input,
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     validate_block_structure(&block_with(vec![coinbase(0), many]), &ctx_h(0))
         .expect("64 unique inputs");
 }
@@ -812,7 +778,7 @@ fn check_bip34_regtest_override_and_cb_length() {
     );
 
     let mut short = coinbase(1);
-    short.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+    short.input[0].script_sig = rbitcoin_consensus::testutil::op_true_script();
     assert_eq!(short.input[0].script_sig.len(), 1);
     assert_bad_block(
         validate_block_structure(&block_with(vec![short]), &ctx_h(1)).unwrap_err(),
@@ -1100,19 +1066,11 @@ fn consensus_subsidy_merkle_milestones_and_value_limits() {
     assert_eq!(money_range_out_sum(max_money), max_money as i64);
     assert!(i64::try_from(max_money).is_ok());
     assert!(i64::try_from(u64::MAX).is_err());
-    let one = |sats: u64| Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(sats),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+    let one = |sats: u64| {
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+            vec![rbitcoin_consensus::testutil::op_true_out(sats)],
+        )
     };
     assert_eq!(assemble_tx_value_out(&one(0), 0, None).unwrap(), 0);
     assert_eq!(
@@ -1340,15 +1298,15 @@ fn check_assemble_pending_creates_and_same_height_meta() {
     let store = query.store();
     store
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), Fk(1))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), Fk(1))
         .unwrap();
     store
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1), 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(1), Fk(1), 1)
         .unwrap();
     store
         .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), Fk(1), Fk(1))
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), Fk(1), Fk(1))
         .unwrap();
     store.rebuild_height_fence().unwrap();
     let mut scratch = StructuralScratch::default();
@@ -1487,41 +1445,21 @@ fn script_job_shares_prevout_script() {
         .expect("pin script");
 
     let same_script = vec![0x51, 0xab];
-    let mid = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(parent_txid),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(40_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(same_script),
-        }],
-    };
+    let mid = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array(parent_txid),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            40_0000_0000,
+            ScriptBuf::from_bytes(same_script),
+        )],
+    );
     let mid_txid = mid.compute_txid();
-    let child = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: mid_txid,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let child = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(mid_txid, 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+    );
     let block = block_with(vec![coinbase(1), mid, child]);
     let wire = std::sync::Arc::new(block);
     let tids: Vec<[u8; 32]> = wire
@@ -1599,28 +1537,15 @@ fn optimistic_assemble_unstamped_parent_is_invariant() {
     use rbitcoin_query::{BatchParents, OutPointSet, SpendEdges};
     let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("assemble-unstamped");
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
     let parent_txid = b1.txdata[0].compute_txid();
-    let spend = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent_txid,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(parent_txid, 0)],
+        vec![rbitcoin_consensus::testutil::op_true_out(50)],
+    );
     let mut block = Block {
         header: Header {
             version: Version::from_consensus(4),
@@ -1632,7 +1557,7 @@ fn optimistic_assemble_unstamped_parent_is_invariant() {
         },
         txdata: vec![coinbase(2), spend],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     let p = Box::leak(Box::new(params));
     let ctx = ValidationContext::at(p, Height(2), Milestone::height(840_000));
     let parents = BatchParents::new();
@@ -1690,7 +1615,7 @@ fn preverified_connect_row_reaches_the_spend_rule() {
 
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("preverified-connect");
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,
@@ -1706,20 +1631,10 @@ fn preverified_connect_row_reaches_the_spend_rule() {
         txid: b1.txdata[0].compute_txid(),
         vout: 0,
     };
-    let spend = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: op,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(op)],
+        vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+    );
     let spend_id = spend.compute_txid().to_byte_array();
     let mut b2 = mine_empty_regtest(b1.block_hash(), b1.header.time + 600, 2);
     b2.txdata.push(spend.clone());
@@ -1820,7 +1735,7 @@ fn genesis_coinbase_is_never_a_coin() {
     use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("genesis-cb-spend");
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let op = OutPoint {
         txid: genesis.txdata[0].compute_txid(),
@@ -1828,20 +1743,10 @@ fn genesis_coinbase_is_never_a_coin() {
     };
     let spend_genesis = |tip: BlockHash, time: u32, h: u32| {
         let mut b = mine_empty_regtest(tip, time + 600, h);
-        b.txdata.push(Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: op,
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        });
+        b.txdata.push(rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_out_max(op)],
+            vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+        ));
         prepare_regtest_candidate(&mut b, tip, time + 600);
         b
     };
@@ -1888,7 +1793,7 @@ fn anchored_milestone_skips_a_failing_p2pkh_script() {
 
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("anchor-skip-p2pkh");
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
 
     let mut spk = vec![0x76, 0xa9, 0x14];
@@ -1919,25 +1824,17 @@ fn anchored_milestone_skips_a_failing_p2pkh_script() {
     let spend = Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: coin_txid,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(coin_txid, 0)],
         output: vec![TxOut {
             value: coin_value - Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     };
     let block = mine_regtest_paying(
         tip,
         time + 600,
         h,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![spend],
     );
     let block_hash = block.block_hash().to_byte_array();
@@ -1993,7 +1890,7 @@ fn spending_an_unspendable_output_is_missing_prevout() {
     use rbitcoin_query::{accept_and_connect_block, pad_empty_from};
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("unspendable-not-a-coin");
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
 
     /// 10_000 bytes, 20 pushes, top of stack truthy. Under the 201-opcode cap,
@@ -2013,23 +1910,13 @@ fn spending_an_unspendable_output_is_missing_prevout() {
         script
     }
     fn pay(sats: u64, script: Vec<u8>) -> TxOut {
-        TxOut {
-            value: Amount::from_sat(sats),
-            script_pubkey: ScriptBuf::from_bytes(script),
-        }
+        rbitcoin_consensus::testutil::tx_out(sats, ScriptBuf::from_bytes(script))
     }
     fn spend_to(txid: bitcoin::Txid, vout: u32, sats: u64) -> Transaction {
-        Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint { txid, vout },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![pay(sats, vec![0x51])],
-        }
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(txid, vout)],
+            vec![pay(sats, vec![0x51])],
+        )
     }
 
     let subsidy = block_subsidy(1, &params) as u64;
@@ -2133,20 +2020,10 @@ fn spending_an_unspendable_output_is_missing_prevout() {
     let anchor_value = subsidy - 4;
     let h = h + 1;
     let same_block = |burn: Vec<u8>| {
-        let parent = Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: cb_txid,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![pay(1, burn), pay(anchor_value - 1, vec![0x51])],
-        };
+        let parent = rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(cb_txid, 0)],
+            vec![pay(1, burn), pay(anchor_value - 1, vec![0x51])],
+        );
         let child = spend_to(parent.compute_txid(), 0, 1);
         vec![parent, child]
     };
@@ -2166,26 +2043,16 @@ fn accept_rejects_a_child_before_its_parent_in_one_block() {
     use rbitcoin_query::accept_and_connect_block;
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("child-before-parent");
     let params = ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);
     accept_and_connect_block(&q, &params, Height(1), &b1, Milestone::NONE).unwrap();
 
     fn spend(prev: OutPoint, sats: u64) -> Transaction {
-        Transaction {
-            version: TxVersion::ONE,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: prev,
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(sats),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        }
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_out_max(prev)],
+            vec![rbitcoin_consensus::testutil::op_true_out(sats)],
+        )
     }
 
     let op = OutPoint {
@@ -2255,10 +2122,9 @@ fn assemble_milestone_pin_still_rejects_bad_blk_sigops() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[&ws]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(
+            50_0000_0000 - 1000,
+        )],
     };
     let b = block_with(vec![coinbase(1), spend]);
     let params = Box::leak(Box::new(ChainParams::regtest()));
@@ -2348,10 +2214,9 @@ fn signet_low_work_fork_runs_scripts(q: &rbitcoin_query::Query) {
             sequence: Sequence::MAX,
             witness: Witness::default(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(
+            50_0000_0000 - 1000,
+        )],
     };
     let b = block_with(vec![coinbase(1), spend]);
     let params = Box::leak(Box::new(ChainParams::signet()));
@@ -2459,16 +2324,16 @@ fn plant_confirmed_spend(
         .unwrap()[0];
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), Fk(2), spender, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), Fk(2), spender, 1)
         .unwrap();
     q.store()
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), Fk(2))
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(1), Fk(2))
         .unwrap();
     q.store().rebuild_height_fence().unwrap();
     q.store()
         .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), spender, Fk(2))
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), spender, Fk(2))
         .unwrap();
     q.store()
         .put_spend_create(create_fk, 0, spender, 0)
@@ -2521,10 +2386,7 @@ fn check_bip30_given_txids_and_unspendable_outputs() {
     let _ = std::fs::remove_dir_all(&path1);
 
     let outputs = vec![
-        TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        },
+        rbitcoin_consensus::testutil::op_true_out(50_0000_0000),
         TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::from_bytes(vec![0x6a, 0x01, 0x42]),
@@ -2568,12 +2430,7 @@ fn check_resolve_prevout_unspendable_scripts() {
         txid: bitcoin::Txid::from_byte_array(txid),
         vout: 0,
     };
-    let dummy_in = TxIn {
-        previous_output: op,
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::MAX,
-        witness: Witness::new(),
-    };
+    let dummy_in = rbitcoin_consensus::testutil::tx_in_out_max(op);
     let block = block_with(vec![coinbase(1)]);
     let try_spend = |script: Vec<u8>, need_script_buf: bool| {
         let mut parents = BatchParents::new();
@@ -2669,7 +2526,7 @@ fn n1_assemble_cold_why_reasons() {
     let (_path, q) = rbitcoin_query::testutil::tiny_query_labeled("n1-cold-why");
     let params = ChainParams::regtest();
     let ms = Milestone::NONE;
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
     let mut tip = genesis.block_hash();
     let mut tip_time = genesis.header.time;
@@ -2688,7 +2545,7 @@ fn n1_assemble_cold_why_reasons() {
             },
             txdata: vec![coinbase(h)],
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         let target = bitcoin::Target::from_compact(bits);
         for nonce in 0..u32::MAX {
             block.header.nonce = nonce;
@@ -2710,12 +2567,7 @@ fn n1_assemble_cold_why_reasons() {
         txid: last_cb,
         vout: 0,
     };
-    let dummy_in = TxIn {
-        previous_output: op,
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::MAX,
-        witness: Witness::new(),
-    };
+    let dummy_in = rbitcoin_consensus::testutil::tx_in_out_max(op);
     let empty_block = block_with(vec![coinbase(4)]);
 
     // Thread-local N1 counters (process-global atomics race under parallel cargo test).
@@ -2928,7 +2780,7 @@ fn already_archived_schema13_pin_identity_tip_follow() {
             },
             txdata: vec![coinbase(h)],
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         let target = bitcoin::Target::from_compact(bits);
         for nonce in 0..u32::MAX {
             block.header.nonce = nonce;
@@ -2953,7 +2805,7 @@ fn already_archived_schema13_pin_identity_tip_follow() {
             },
             txdata: txs,
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         let target = bitcoin::Target::from_compact(bits);
         for nonce in 0..u32::MAX {
             block.header.nonce = nonce;
@@ -2967,20 +2819,15 @@ fn already_archived_schema13_pin_identity_tip_follow() {
         Transaction {
             version: TxVersion::TWO,
             lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint { txid: prev, vout },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
+            input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, vout)],
             output: vec![TxOut {
                 value: val,
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+                script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
             }],
         }
     }
 
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
     let mut tip = genesis.block_hash();
     let mut tip_time = genesis.header.time;

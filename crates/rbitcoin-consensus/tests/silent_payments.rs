@@ -63,15 +63,11 @@ fn classifier_edges() {
     let mut tx = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([9u8; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ZERO,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in(
+            bitcoin::Txid::from_byte_array([9u8; 32]),
+            0,
+            Sequence::ZERO,
+        )],
         output: vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::from_bytes({
@@ -81,15 +77,10 @@ fn classifier_edges() {
             }),
         }],
     };
-    tx.input.push(TxIn {
-        previous_output: OutPoint {
-            txid: bitcoin::Txid::from_byte_array([0u8; 32]),
-            vout: 0,
-        },
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::MAX,
-        witness: Witness::new(),
-    });
+    tx.input.push(rbitcoin_consensus::testutil::tx_in_max(
+        bitcoin::Txid::from_byte_array([0u8; 32]),
+        0,
+    ));
     let hashed = input_hash_mul_a(&tx, &pk);
     tx.input.swap(0, 1);
     assert_eq!(input_hash_mul_a(&tx, &pk), hashed);
@@ -149,10 +140,10 @@ fn tx_from_receiving(given: &Value) -> (Transaction, Vec<TxOut>) {
             witness: wit,
         });
         let prev_hex = v["prevout"]["scriptPubKey"]["hex"].as_str().unwrap();
-        prevouts.push(TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(hex_bytes(prev_hex)),
-        });
+        prevouts.push(rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes(hex_bytes(prev_hex)),
+        ));
     }
     let mut output = Vec::new();
     if let Some(outs) = given["outputs"].as_array() {
@@ -161,31 +152,23 @@ fn tx_from_receiving(given: &Value) -> (Transaction, Vec<TxOut>) {
             assert_eq!(x.len(), 32);
             let mut spk = vec![0x51, 0x20];
             spk.extend_from_slice(&x);
-            output.push(TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(spk),
-            });
+            output.push(rbitcoin_consensus::testutil::tx_out(
+                1,
+                ScriptBuf::from_bytes(spk),
+            ));
         }
     }
     if output.is_empty() {
-        output.push(TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes({
+        output.push(rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes({
                 let mut s = vec![0x51, 0x20];
                 s.extend_from_slice(&[0u8; 32]);
                 s
             }),
-        });
+        ));
     }
-    (
-        Transaction {
-            version: TxVersion::TWO,
-            lock_time: LockTime::ZERO,
-            input,
-            output,
-        },
-        prevouts,
-    )
+    (rbitcoin_consensus::testutil::tx_v2(input, output), prevouts)
 }
 
 #[test]
@@ -270,29 +253,22 @@ fn official_vectors_receiving_tweaks() {
 
 #[test]
 fn skip_witness_v2_input() {
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes({
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes({
                 let mut s = vec![0x51, 0x20];
                 s.extend_from_slice(&[1u8; 32]);
                 s
             }),
-        }],
-    };
+        )],
+    );
     let mut v2 = vec![0x52, 0x14];
     v2.extend_from_slice(&[0u8; 20]);
-    let prev = vec![TxOut {
-        value: Amount::from_sat(1),
-        script_pubkey: ScriptBuf::from_bytes(v2),
-    }];
+    let prev = vec![rbitcoin_consensus::testutil::tx_out(
+        1,
+        ScriptBuf::from_bytes(v2),
+    )];
     assert!(tweak_from_tx(&tx, &prev).is_none());
 }

@@ -12,9 +12,7 @@ use rbitcoin_primitives::Fk;
 
 use bitcoin::script::ScriptBuf;
 use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{
-    Amount, Block, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxOut, Witness,
-};
+use bitcoin::{Block, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, Witness};
 
 fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
     let mut ss = if height == 0 {
@@ -34,10 +32,7 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     };
     let bits = CompactTarget::from_consensus(0x207f_ffff);
     let header = Header {
@@ -52,7 +47,7 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
         header,
         txdata: vec![coinbase],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     let target = Target::from_compact(bits);
     for nonce in 0..u32::MAX {
         block.header.nonce = nonce;

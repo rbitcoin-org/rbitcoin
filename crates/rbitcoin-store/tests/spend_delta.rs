@@ -1,8 +1,24 @@
+use rbitcoin_primitives::Fk;
+use rbitcoin_store::file::{arm_write_trace, take_write_trace, TracedWrite};
 use rbitcoin_store::spend_delta::{
     idx_name, log_name, segment_name, CheckpointReport, Policy, SpendPageLog, SpentBody,
     SPEND_DELTA_COMMIT_NAME, SPEND_DELTA_DIR,
 };
+use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+
+fn sd_log() -> (PathBuf, SpendPageLog) {
+    let d = dir();
+    let log = SpendPageLog::create(&d).unwrap();
+    (d, log)
+}
+
+fn sd_body(bytes: usize) -> (PathBuf, MemBody) {
+    let d = dir();
+    let body = MemBody::new(bytes);
+    (d, body)
+}
 
 fn dir() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,8 +163,7 @@ fn reporting_commit(
 
 #[test]
 fn a_fast_checkpoint_logs_one_info_summary_and_debug_detail() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (_d, log) = sd_log();
     log.note_slots(&[(16, [9u8; 8])]).unwrap();
     rbitcoin_log::capture_logs(true);
     commit(&log, 1, 4096, |_| Ok(true));
@@ -336,8 +351,6 @@ fn uncommitted_gen_rewrite_and_failed_rename_retry() {
 /// record with out-of-order slot offsets refuses a merge with `Corrupt`.
 #[test]
 fn lagging_table_header_opens_and_out_of_order_record_refuses_merge() {
-    use std::io::{Seek, SeekFrom, Write};
-
     let d = dir();
     let a = [9u8; 8];
     {
@@ -555,7 +568,6 @@ fn schema_29_store(d: &std::path::Path) {
 
 /// Put a schema-29 spend slot at byte 16 of `spent.body`.
 fn write_spent_slot(d: &std::path::Path, slot: [u8; 8]) {
-    use std::io::{Seek, SeekFrom, Write};
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .open(d.join("spent.body"))
@@ -582,7 +594,6 @@ fn a_committed_schema_29_page_log_is_refused() {
 
 /// [`schema_29_store`] with `chain` run on the new store first.
 fn schema_29_store_with(d: &std::path::Path, chain: impl FnOnce(&rbitcoin_store::Store)) {
-    use rbitcoin_primitives::Fk;
     use rbitcoin_store::header_table::HeaderRecord;
     use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 
@@ -628,8 +639,6 @@ fn schema_29_store_with(d: &std::path::Path, chain: impl FnOnce(&rbitcoin_store:
 /// refuses open regardless of physical length.
 #[test]
 fn schema_29_upgrade_adoption_failure_and_schema_30_missing_delta() {
-    use std::io::{Seek, SeekFrom, Write};
-
     // 1. Failure after adoption already wrote SCHEMA_VERSION and removed legacy files.
     let (_clean, d) = CleanDir::new();
     schema_29_store(&d);
@@ -706,7 +715,7 @@ fn sealed_chain_with_tip_block_hole(s: &rbitcoin_store::Store) {
     use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_store::header_table::{block_header_hash, HeaderRecord};
 
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     let mut parent = [0u8; 32];
     let mut prev = Fk::NULL;
     for h in 0..20u32 {
@@ -846,8 +855,7 @@ fn checkpoint_keep_filter_scope_and_batched_merge_io() {
         (Some(a), Some(b))
     );
 
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (_d, log) = sd_log();
     let pages = [16u64, 4096 + 16];
     for (i, abs) in pages.iter().enumerate() {
         log.note_slots(&[(*abs, [i as u8 + 1; 8])]).unwrap();
@@ -875,7 +883,6 @@ const EDGE_CAP: u64 = 1_024;
 /// at the edge cap before the checkpoint writes anything.
 #[test]
 fn freeze_releases_an_edge_cap_waiter() {
-    use std::sync::{mpsc, Arc, Condvar, Mutex};
     let d = dir();
     let policy = Policy {
         open_edge_cap: EDGE_CAP,
@@ -920,8 +927,7 @@ fn freeze_releases_an_edge_cap_waiter() {
 /// [`OPEN_EDGE_CAP`]: rbitcoin_store::spend_delta::OPEN_EDGE_CAP
 #[test]
 fn a_window_after_the_cap_fills_past_it_without_growing() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (_d, log) = sd_log();
     let cap = rbitcoin_store::spend_delta::OPEN_EDGE_CAP;
     let note = |from: u64, n: u64| {
         let slots: Vec<(u64, [u8; 8])> = (from..from + n)
@@ -947,8 +953,7 @@ fn a_window_after_the_cap_fills_past_it_without_growing() {
 /// the page directory by its highest named page.
 #[test]
 fn tip_window_small_map_and_directory_ram_metering() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (_d, log) = sd_log();
     for (tip, from) in [(1u32, 0u64), (2, 5_000)] {
         let slots: Vec<(u64, [u8; 8])> = (from..from + 5_000)
             .map(|i| (16 + i * 4096, (i + 1).to_le_bytes()))
@@ -959,8 +964,7 @@ fn tip_window_small_map_and_directory_ram_metering() {
         assert!(ram <= 256 << 10, "{ram}");
     }
 
-    let d2 = dir();
-    let log2 = SpendPageLog::create(&d2).unwrap();
+    let (_d2, log2) = sd_log();
     log2.note_slots(&[(1000 * 4096 + 16, [1u8; 8])]).unwrap();
     commit(&log2, 1, 0, |_| Ok(true));
     let bytes = log2.stats().directory_bytes;
@@ -974,8 +978,7 @@ fn tip_window_small_map_and_directory_ram_metering() {
 /// zero, and that survives a reload.
 #[test]
 fn the_newest_note_wins_across_failed_checkpoints() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (d, log) = sd_log();
     let (a, b) = (16u64, 4096 * 5 + 24);
     let (x, y, z) = ([1u8; 8], [2u8; 8], [3u8; 8]);
     let injected = || Err(rbitcoin_store::error::StoreError::Corrupt("injected"));
@@ -1018,8 +1021,7 @@ fn the_newest_note_wins_across_failed_checkpoints() {
 /// reads them, and a retry publishes them.
 #[test]
 fn a_failed_checkpoint_holds_its_notes_sorted() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (_d, log) = sd_log();
     let n = 100_000u64;
     let slots: Vec<(u64, [u8; 8])> = (0..n)
         .map(|i| (16 + i * 4096 * 3 + (i % 7) * 8, (i + 1).to_le_bytes()))
@@ -1050,8 +1052,7 @@ fn a_failed_checkpoint_holds_its_notes_sorted() {
 /// notes reads zero (no note, and no fold wrote its page).
 #[test]
 fn sealed_notes_far_from_slot_zero_read_back() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (_d, log) = sd_log();
     let start = 4096 * 1_000_003 + 8;
     let slots: Vec<(u64, [u8; 8])> = (0..1000u64)
         .map(|i| (start + i * 4096 * 3 + (i % 7) * 8, (i + 1).to_le_bytes()))
@@ -1219,8 +1220,7 @@ fn churn(d: &std::path::Path, body: &mut MemBody, durable: Option<u32>) -> Spend
 /// and leftover segment files past the active segment do not block rolls.
 #[test]
 fn delta_directory_layout_dead_segment_unlink_and_leftover_roll() {
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (d, log) = sd_log();
     log.note_slots(&[(16, [1u8; 8])]).unwrap();
     commit(&log, 1, 4096, |_| Ok(true));
     let top: Vec<String> = std::fs::read_dir(&d)
@@ -1270,8 +1270,7 @@ fn delta_directory_layout_dead_segment_unlink_and_leftover_roll() {
 /// marker, and nothing folds while the durable marker is `None` or `Some(0)`.
 #[test]
 fn old_segments_fold_under_budget_and_wait_for_durable_marker() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let log = churn(&d, &mut body, Some(u32::MAX));
     let stats = log.stats();
     assert!(stats.fold_records > 0 && stats.segments >= 2, "{stats:?}");
@@ -1298,8 +1297,7 @@ fn old_segments_fold_under_budget_and_wait_for_durable_marker() {
     assert!(log.stats().written() > 0);
 
     for durable in [None, Some(0)] {
-        let d = dir();
-        let mut body = MemBody::new((PAGES * 4096) as usize);
+        let (d, mut body) = sd_body((PAGES * 4096) as usize);
         let log = churn(&d, &mut body, durable);
         assert_eq!(log.stats().fold_records, 0, "durable {durable:?}");
         assert!(body.bytes.iter().all(|&b| b == 0));
@@ -1327,8 +1325,7 @@ fn fold_file_pages(d: &std::path::Path) -> Vec<u64> {
 /// pages are in `fold`, and open copies them again.
 #[test]
 fn a_torn_fold_is_copied_again_at_open() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let only_body = [0xa5u8; 8];
     for page in 0..PAGES {
         let at = (page * 4096 + 24) as usize;
@@ -1392,8 +1389,7 @@ fn unrenamed_fold_unnamed_segments_and_interrupted_first_open() {
     assert!(body.bytes.iter().all(|&b| b == 0));
 
     // 2. Unnamed stray segment is unlinked at open while committed slots remain.
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (d, log) = sd_log();
     log.note_slots(&[(16, [3u8; 8])]).unwrap();
     commit(&log, 1, 4096, |_| Ok(true));
     drop(log);
@@ -1424,8 +1420,7 @@ fn unrenamed_fold_unnamed_segments_and_interrupted_first_open() {
 /// segments, and a floor of one, only the marker keeps the recent segment.
 #[test]
 fn fold_takes_only_records_sealed_at_or_below_the_marker() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let policy = Policy {
         reclaim_from_segments: 2,
         keep_segments: 1,
@@ -1457,8 +1452,7 @@ fn fold_takes_only_records_sealed_at_or_below_the_marker() {
 #[test]
 fn folded_page_override_published_end_guard_and_reclaim_floors() {
     // 1. Note on a folded page reads over spent.body and reverts on commit rollback.
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let log = churn(&d, &mut body, Some(u32::MAX));
     assert_eq!(log.slot(4096 + 16).unwrap(), None, "page 1 was folded");
     assert_eq!(body.slot(4096 + 16), page_meta(1, 1));
@@ -1539,8 +1533,7 @@ fn fill_without_folding(d: &std::path::Path, policy: Policy, body: &mut MemBody)
 /// at its cap after one segment instead of taking every eligible one.
 #[test]
 fn a_rewritten_page_does_not_hold_its_segment_in_the_fold() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let log = fill_without_folding(&d, SMALL, &mut body);
     log.note_slots(&[(16, page_meta(0, 2))]).unwrap();
     folding_commit(
@@ -1615,8 +1608,7 @@ fn a_sparse_segment_folds_under_budget() {
 /// bytes for the fewest `spent.body` pages.
 #[test]
 fn the_sparsest_segment_folds_first() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     // Four one-slot records to a segment.
     let policy = Policy {
         segment_cap: 16 + 4 * 20,
@@ -1752,8 +1744,7 @@ fn a_mostly_live_segment_is_not_reclaimed() {
 /// still succeeds.
 #[test]
 fn a_fold_file_replays_onto_a_shorter_body() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     for page in 0..PAGES {
         let at = (page * 4096 + 24) as usize;
         body.bytes[at..at + 8].copy_from_slice(&[0xa5u8; 8]);
@@ -1795,8 +1786,7 @@ fn a_fold_file_replays_onto_a_shorter_body() {
 /// selected after reload, naming a segment the log no longer keeps.
 #[test]
 fn a_failed_carry_leaves_no_slot_behind() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let policy = CARRY;
     let log = fill_without_folding(&d, policy, &mut body);
     let commit_path = commit_path(&d);
@@ -1858,8 +1848,7 @@ fn past_the_ceiling_everything_folds() {
             true,
         ),
     ] {
-        let d = dir();
-        let mut body = MemBody::new((PAGES * 4096) as usize);
+        let (d, mut body) = sd_body((PAGES * 4096) as usize);
         let log = fill_without_folding(&d, policy, &mut body);
         log.note_slots(&[(16, page_meta(0, 2))]).unwrap();
         folding_commit(
@@ -1879,8 +1868,7 @@ fn past_the_ceiling_everything_folds() {
 /// time, rather than carrying those past a per-checkpoint cap.
 #[test]
 fn reclaim_folds_in_rounds_and_carries_nothing_it_may_fold() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let policy = Policy {
         fold_round_pages: 1,
         ..SMALL
@@ -2087,8 +2075,7 @@ fn a_checkpoint_that_carries_records_keeps_every_page() {
 /// reads zero, not the slot the page before it held.
 #[test]
 fn a_page_over_zeroes_folds_without_the_page_before_it() {
-    let d = dir();
-    let mut body = MemBody::new(3 * 4096);
+    let (d, mut body) = sd_body(3 * 4096);
     for slot in body.bytes[4096..2 * 4096].as_chunks_mut::<8>().0.iter_mut() {
         slot.copy_from_slice(&SPENT);
     }
@@ -2138,8 +2125,7 @@ fn the_reclaim_threshold_rises_with_the_delta_share() {
     let share = (s.segment_bytes - s.segments * 4096) * 1000 / body_len;
     drop(probe);
     for (limit, reclaimed) in [(500u64, false), (600, true)] {
-        let d = dir();
-        let mut body = MemBody::new(body_len as usize);
+        let (d, mut body) = sd_body(body_len as usize);
         let policy = Policy {
             sparse_permille: 0,
             reclaim_slope: limit / share,
@@ -2211,8 +2197,7 @@ fn a_delta_above_the_threshold_shrinks_under_steady_inflow() {
 /// compose it.
 #[test]
 fn the_fold_decision_reads_no_body_page() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let policy = Policy {
         reclaim_rate: 1000,
         ..CARRY
@@ -2241,8 +2226,7 @@ fn the_fold_decision_reads_no_body_page() {
 fn checkpoint_and_merge_read_write_accounting() {
     // 1. Sealed counts, merge reads, record bytes, and idx entries.
     {
-        let d = dir();
-        let log = SpendPageLog::create(&d).unwrap();
+        let (_d, log) = sd_log();
         let mut body = MemBody::new(0);
         log.note_slots(&[(16, [1u8; 8]), (24, [2u8; 8]), (4096, [3u8; 8])])
             .unwrap();
@@ -2262,8 +2246,7 @@ fn checkpoint_and_merge_read_write_accounting() {
     // 2. Adjacent live records coalesce into one pread; dead middle record splits it.
     let pages = [4096u64, 2 * 4096, 3 * 4096];
     {
-        let d = dir();
-        let log = SpendPageLog::create(&d).unwrap();
+        let (_d, log) = sd_log();
         let mut body = MemBody::new(0);
         log.note_slots(&pages.map(|p| (p + 16, [1u8; 8]))).unwrap();
         reporting_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
@@ -2276,8 +2259,7 @@ fn checkpoint_and_merge_read_write_accounting() {
         }
     }
     {
-        let d = dir();
-        let log = SpendPageLog::create(&d).unwrap();
+        let (_d, log) = sd_log();
         let mut body = MemBody::new(0);
         log.note_slots(&pages.map(|p| (p + 16, [1u8; 8]))).unwrap();
         reporting_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
@@ -2294,8 +2276,7 @@ fn checkpoint_and_merge_read_write_accounting() {
 /// of their live records, matching the lifetime counters.
 #[test]
 fn a_fold_reports_the_segments_it_read_and_the_pages_it_folded() {
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let log = SpendPageLog::create_with(&d, SMALL).unwrap();
     let (mut folded, mut segments, mut read) = (0, 0, 0);
     for page in 0..PAGES {
@@ -2343,8 +2324,7 @@ fn reclaim_reads_only_live_records_skipping_dead_and_rewritten() {
     let notes: Vec<(u64, [u8; 8])> = (0..500u64).map(|rel| (big + rel * 8, [1u8; 8])).collect();
 
     for rewrite_in_same_checkpoint in [false, true] {
-        let d = dir();
-        let mut body = MemBody::new(8 * 4096);
+        let (d, mut body) = sd_body(8 * 4096);
         let log = SpendPageLog::create_with(&d, ROOMY).unwrap();
         log.note_slots(&notes).unwrap();
         log.note_slots(&[(small, [2u8; 8])]).unwrap();
@@ -2386,7 +2366,6 @@ fn delta_files(d: &std::path::Path) -> std::collections::HashMap<PathBuf, u64> {
 /// Zero the 4 KiB blocks of `path` that `[offset, offset + len)` touches,
 /// as far as the file reaches.
 fn tear_blocks(path: &std::path::Path, offset: u64, len: u64) {
-    use std::io::{Seek, SeekFrom, Write};
     let file_len = std::fs::metadata(path).unwrap().len();
     let first = offset / 4096 * 4096;
     let end = (offset + len).div_ceil(4096) * 4096;
@@ -2421,7 +2400,6 @@ fn tear_open_writes(d: &std::path::Path, f: impl FnOnce()) {
 
 #[cfg(debug_assertions)]
 fn tear_writes(d: &std::path::Path, block_rename: bool, f: impl FnOnce()) {
-    use rbitcoin_store::file::{arm_write_trace, take_write_trace, TracedWrite};
     let saved = std::fs::read(commit_path(d)).unwrap();
     let before = delta_files(d);
     if block_rename {
@@ -2511,8 +2489,7 @@ fn torn_writes_keep_every_committed_slot_across_publish_roll_fold_open_and_rebas
 
     // 3. Torn fold checkpoint.
     {
-        let d = dir();
-        let mut body = MemBody::new((PAGES * 4096) as usize);
+        let (d, mut body) = sd_body((PAGES * 4096) as usize);
         let log = churn(&d, &mut body, Some(u32::MAX));
         crash_tearing_writes(&d, || {
             log.note_slots(&[(16, [9u8; 8])]).unwrap();
@@ -2670,8 +2647,7 @@ fn dense_notes(page: u64, count: u64, round: u8) -> Vec<(u64, [u8; 8])> {
 #[test]
 fn dense_page_touch_fold_guards_and_failed_publish_retry() {
     // 1. Dense page folds on touch, writing only the new note to delta.
-    let d = dir();
-    let mut body = MemBody::new(4 * 4096);
+    let (d, mut body) = sd_body(4 * 4096);
     let log = SpendPageLog::create_with(&d, Policy::DEFAULT).unwrap();
     log.adopt_v29(&body).unwrap();
     log.note_slots(&dense_notes(1, 300, 1)).unwrap();
@@ -2704,8 +2680,7 @@ fn dense_page_touch_fold_guards_and_failed_publish_retry() {
         (Some(0), 4 * 4096, 1, 0),
         (Some(u32::MAX), 4096 + 2048, 0, 1),
     ] {
-        let d = dir();
-        let mut body = MemBody::new(len);
+        let (d, mut body) = sd_body(len);
         let log = SpendPageLog::create_with(&d, Policy::DEFAULT).unwrap();
         log.note_slots(&dense_notes(1, 300, 1)).unwrap();
         reporting_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
@@ -2724,8 +2699,7 @@ fn dense_page_touch_fold_guards_and_failed_publish_retry() {
     }
 
     // 3. Failed publish after touch fold stays readable and retries cleanly without marker.
-    let d = dir();
-    let mut body = MemBody::new(4 * 4096);
+    let (d, mut body) = sd_body(4 * 4096);
     let log = SpendPageLog::create_with(&d, Policy::DEFAULT).unwrap();
     log.note_slots(&dense_notes(1, 300, 1)).unwrap();
     reporting_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
@@ -2760,8 +2734,7 @@ fn dense_page_touch_fold_guards_and_failed_publish_retry() {
 #[test]
 fn fold_rounds_open_page_checkpoint_policy_and_written_dir_bytes() {
     // 1. Folds run in rounds of fold_round_pages.
-    let d = dir();
-    let mut body = MemBody::new(8 * 4096);
+    let (d, mut body) = sd_body(8 * 4096);
     let policy = Policy {
         fold_round_pages: 2,
         ..Policy::DEFAULT
@@ -2784,8 +2757,7 @@ fn fold_rounds_open_page_checkpoint_policy_and_written_dir_bytes() {
     }
 
     // 2. Many distinct open pages with few edges do not ask for an early checkpoint.
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (_d, log) = sd_log();
     let notes: Vec<(u64, [u8; 8])> = (0..70_000u64)
         .map(|page| (page * 4096 + 16, [1u8; 8]))
         .collect();
@@ -2812,24 +2784,11 @@ fn fold_rounds_open_page_checkpoint_policy_and_written_dir_bytes() {
     assert_eq!(log.stats().idx_bytes, 16 + 2 * 16 + 3 * 12);
 }
 
-fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        if e.file_type().unwrap().is_dir() {
-            copy_dir(&e.path(), &to.join(e.file_name()));
-        } else {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-        }
-    }
-}
-
 /// A damaged directory refuses open; it never reads as pages without a
 /// record. Each case damages a copy of one store whose directory is a base
 /// with pages and a log of two batches.
 #[test]
 fn a_damaged_directory_refuses_open() {
-    use std::io::{Seek, SeekFrom, Write};
     let d = dir();
     let pub_len = 16 * 4096u64;
     let log = SpendPageLog::create_with(&d, REBASE).unwrap();
@@ -2885,7 +2844,7 @@ fn a_damaged_directory_refuses_open() {
     ];
     for (what, damage) in cases {
         let copy = dir();
-        copy_dir(&d, &copy);
+        rbitcoin_store::testutil::copy_store_tree(&d, &copy);
         damage(&delta_dir(&copy));
         assert!(reload(&copy, pub_len).is_err(), "{what}");
     }
@@ -2897,11 +2856,8 @@ fn a_damaged_directory_refuses_open() {
 #[cfg(debug_assertions)]
 #[test]
 fn debug_publish_header_guard_landed_commit_and_rebase_retention() {
-    use rbitcoin_store::file::{arm_write_trace, take_write_trace, TracedWrite};
-
     // 1. Publish never writes the first 4096-byte header block of an existing segment.
-    let d = dir();
-    let log = SpendPageLog::create(&d).unwrap();
+    let (d, log) = sd_log();
     let before = delta_files(&d);
     arm_write_trace();
     log.note_slots(&[(5 * 4096 + 16, [9u8; 8])]).unwrap();
@@ -3003,8 +2959,7 @@ fn earlier_build_refuses_before_fold_and_sealed_spend_survives_reorg() {
 #[test]
 fn a_folded_page_folds_again_at_half_what_is_left() {
     for (more, folds) in [(126u64, false), (127, true)] {
-        let d = dir();
-        let mut body = MemBody::new((PAGES * 4096) as usize);
+        let (d, mut body) = sd_body((PAGES * 4096) as usize);
         let at = |rel: u64| 4096 + rel * 8;
         let meta = |rel: u64, round: u8| [rel as u8, round, 0, 0, 0, 0, 0, 1];
         let log = SpendPageLog::create_with(&d, Policy::DEFAULT).unwrap();
@@ -3043,8 +2998,7 @@ fn half_page(page: u64, round: u8) -> Vec<(u64, [u8; 8])> {
 #[test]
 fn fold_over_zeroes_torn_safety_and_page_zero_exclusion() {
     // 1. Fold over zeroes never reads body page and overwrites stale uncommitted bytes.
-    let d = dir();
-    let mut body = MemBody::new(8 * 4096);
+    let (d, mut body) = sd_body(8 * 4096);
     let stale = 2 * 4096 + 400 * 8;
     body.bytes[stale as usize..stale as usize + 8].copy_from_slice(&[0xa5; 8]);
     let log = SpendPageLog::create(&d).unwrap();
@@ -3068,8 +3022,7 @@ fn fold_over_zeroes_torn_safety_and_page_zero_exclusion() {
         .exists());
 
     // 2. Torn direct fold over zeroes before commit rename loses no slot on reload.
-    let d = dir();
-    let mut body = MemBody::new(8 * 4096);
+    let (d, mut body) = sd_body(8 * 4096);
     let notes = half_page(2, 1);
     let log = SpendPageLog::create(&d).unwrap();
     log.note_slots(&notes).unwrap();
@@ -3088,8 +3041,7 @@ fn fold_over_zeroes_torn_safety_and_page_zero_exclusion() {
     assert_eq!(log.slot(2 * 4096 + 300 * 8).unwrap(), Some([0u8; 8]));
 
     // 3. Page 0 never folds (holds spent.body header).
-    let d = dir();
-    let mut body = MemBody::new(8 * 4096);
+    let (d, mut body) = sd_body(8 * 4096);
     let p0_notes: Vec<(u64, [u8; 8])> = (2..300u64)
         .map(|rel| (rel * 8, [rel as u8, 1, 0, 0, 0, 0, 0, 1]))
         .collect();
@@ -3110,8 +3062,7 @@ fn fold_over_zeroes_torn_safety_and_page_zero_exclusion() {
 /// cut belong to creates that will take those offsets again.
 #[test]
 fn a_cut_through_a_folded_page_keeps_only_the_slots_below_it() {
-    let d = dir();
-    let mut body = MemBody::new(8 * 4096);
+    let (d, mut body) = sd_body(8 * 4096);
     let log = SpendPageLog::create(&d).unwrap();
     log.note_slots(&half_page(2, 1)).unwrap();
     folding_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
@@ -3148,8 +3099,7 @@ fn a_cut_through_a_folded_page_keeps_only_the_slots_below_it() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_fold_file_that_stays_fails_the_checkpoint() {
-    let d = dir();
-    let mut body = MemBody::new(8 * 4096);
+    let (d, mut body) = sd_body(8 * 4096);
     for page in 1..8u64 {
         let at = (page * 4096 + 4000) as usize;
         body.bytes[at..at + 8].copy_from_slice(&[0xa5; 8]);
@@ -3176,7 +3126,6 @@ fn a_fold_file_that_stays_fails_the_checkpoint() {
 #[test]
 fn checkpoints_that_keep_failing_stop_the_edge_cap_wait() {
     use rbitcoin_store::spend_delta::CHECKPOINT_FAILURES_STOP;
-    use std::sync::{mpsc, Arc, Condvar, Mutex};
     let d = dir();
     let policy = Policy {
         open_edge_cap: EDGE_CAP,
@@ -3230,9 +3179,7 @@ fn checkpoints_that_keep_failing_stop_the_edge_cap_wait() {
 /// [`checkpoints_that_keep_failing_stop_the_edge_cap_wait`] covers the stop.
 #[test]
 fn notes_a_failed_checkpoint_sealed_still_hold_the_edge_cap() {
-    use std::sync::{mpsc, Arc, Condvar, Mutex};
-    let d = dir();
-    let mut body = MemBody::new((PAGES * 4096) as usize);
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     for page in 0..PAGES {
         let at = (page * 4096 + 24) as usize;
         body.bytes[at..at + 8].copy_from_slice(&[0xa5u8; 8]);
@@ -3376,7 +3323,6 @@ fn decoded(raw: [u8; 8]) -> rbitcoin_store::tx_table::SpenderSlot {
 /// the body bytes would not decode.
 #[test]
 fn confirm_spend_meta_reads_delta_records_in_one_bulk() {
-    use rbitcoin_primitives::Fk;
     use rbitcoin_store::spend_delta::{
         arm_delta_record_owner_probe, delta_record_io, delta_record_owner_held,
         reset_delta_record_io,

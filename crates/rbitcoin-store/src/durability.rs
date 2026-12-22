@@ -4,7 +4,7 @@
 //! [`crate::file::TableFile::sync_data_all`], which checks the switch itself.
 //!
 //! A debug test binary may skip them for its whole process with
-//! [`crate::skip_flushes_before_main!`]. In-process tests cannot tell a
+//! `skip_flushes_before_main!`. In-process tests cannot tell a
 //! flushed file from a cached one, and on macOS each flush is `F_FULLFSYNC`,
 //! which drains the whole drive cache: parallel tests queue behind one
 //! another and miss their wall clocks. The switch is
@@ -21,7 +21,7 @@ static SKIP: AtomicBool = AtomicBool::new(false);
 #[cfg(debug_assertions)]
 static FLUSHED: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub(crate) fn skip_in_this_process() {
     SKIP.store(true, Ordering::Relaxed);
 }

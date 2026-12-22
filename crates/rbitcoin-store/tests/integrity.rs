@@ -7,6 +7,22 @@ use rbitcoin_store::store::Store;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 use std::path::PathBuf;
 
+fn int_store() -> (rbitcoin_store::testutil::TempDir, Store) {
+    let dir = tmp("integrity");
+    let s = Store::create_tiny(&dir).unwrap();
+    (dir, s)
+}
+
+fn int_store_w() -> (
+    rbitcoin_store::testutil::TempDir,
+    Store,
+    rbitcoin_store::ClassCWrite,
+) {
+    let (dir, s) = int_store();
+    let write = rbitcoin_store::ClassCWrite::new();
+    (dir, s, write)
+}
+
 #[test]
 fn tempdir_exclusive_dir_and_same_tick_isolation() {
     let root = rbitcoin_store::testutil::TempDir::labeled("exclusive").unwrap();
@@ -92,8 +108,7 @@ fn put_coinbase(s: &Store, salt: u8) -> Fk {
 
 #[test]
 fn clean_header_chain_revalidate_no_shrink() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
+    let (_dir, s) = int_store();
     let mut parent_hash = [0u8; 32];
     let mut prev = Fk::NULL;
     for h in 0u32..4 {
@@ -102,7 +117,7 @@ fn clean_header_chain_revalidate_no_shrink() {
         let fk = s.put_header(&rec).unwrap();
         prev = fk;
         s.confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), fk)
+            .set(&rbitcoin_store::ClassCWrite::new(), Height(h), fk)
             .unwrap();
     }
     s.flush_class_c_tip().unwrap();
@@ -127,31 +142,29 @@ fn clean_header_chain_revalidate_no_shrink() {
         text.contains("store: tip revalidate done height=3"),
         "{text}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn poison_prev_edge_shrinks_tip() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
+    let (_dir, s) = int_store();
     let g = hdr(Fk::NULL, [0u8; 32], 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), g_fk)
         .unwrap();
     let a = hdr(g_fk, g.hash, 1);
     let a_fk = s.put_header(&a).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(1), a_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(1), a_fk)
         .unwrap();
     let b = hdr(a_fk, a.hash, 2);
     let b_fk = s.put_header(&b).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(2), b_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(2), b_fk)
         .unwrap();
     // Steal tip height 2 to point at G (false conf edge).
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(2), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(2), g_fk)
         .unwrap();
     s.flush_class_c_tip().unwrap();
     rbitcoin_store::spend_durable::SpendDurable::new(5, 5)
@@ -172,12 +185,11 @@ fn poison_prev_edge_shrinks_tip() {
         1,
         "a marker above the shrunk tip is clamped"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn tip_seal_roundtrip_unsealed_clamp_and_hash_mismatch() {
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
 
     // Roundtrip keeps all fields.
     let d1 = tmp("integrity");
@@ -203,11 +215,9 @@ fn tip_seal_roundtrip_unsealed_clamp_and_hash_mismatch() {
             seal.generation
         )
     );
-    let _ = std::fs::remove_dir_all(&d1);
 
     // Unsealed extension clamps back to sealed height.
-    let d2 = tmp("integrity");
-    let s = Store::create_tiny(&d2).unwrap();
+    let (_d2, s) = int_store();
     let g = hdr(Fk::NULL, [0u8; 32], 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed.set(&write, Height(0), g_fk).unwrap();
@@ -230,11 +240,9 @@ fn tip_seal_roundtrip_unsealed_clamp_and_hash_mismatch() {
     assert_eq!(s.confirmed.tip_height(), Some(Height(1)));
     assert!(s.revalidate_tip_window_n(6).unwrap().tip_shrunk);
     assert_eq!(s.confirmed.tip_height(), Some(Height(0)));
-    let _ = std::fs::remove_dir_all(&d2);
 
     // Hash mismatch in seal drops the tip block.
-    let d3 = tmp("integrity");
-    let s = Store::create_tiny(&d3).unwrap();
+    let (_d3, s) = int_store();
     let g = hdr(Fk::NULL, [0u8; 32], 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed.set(&write, Height(0), g_fk).unwrap();
@@ -244,23 +252,21 @@ fn tip_seal_roundtrip_unsealed_clamp_and_hash_mismatch() {
     bad.store(s.path()).unwrap();
     assert!(s.revalidate_tip_window_n(6).unwrap().tip_shrunk);
     assert!(s.confirmed.tip_height().is_none());
-    let _ = std::fs::remove_dir_all(&d3);
 }
 
 #[test]
 fn merkle_mismatch_clears_body_and_shrinks() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
+    let (_dir, s) = int_store();
     let g = hdr(Fk::NULL, [0u8; 32], 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), g_fk)
         .unwrap();
     let tx_fk = put_coinbase(&s, 9);
     let txid = s.txs.body_txid(tx_fk).unwrap();
     // Header merkle is salt-based, not txid → S3 fail.
     s.header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), g_fk, tx_fk, 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), g_fk, tx_fk, 1)
         .unwrap();
     // Ensure genesis hash still consistent with its merkle field (no rewrite).
     let _ = txid;
@@ -287,7 +293,6 @@ fn merkle_mismatch_clears_body_and_shrinks() {
     );
     assert!(text.contains("bad=0 reason=merkle root mismatch"), "{text}");
     assert!(!s.header_txs.has_body(g_fk).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -296,7 +301,7 @@ fn open_restores_strong_bits_from_fence() {
     let first_tx;
     {
         let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let write = rbitcoin_store::ClassCWrite::new();
         let mut parent_hash = [0u8; 32];
         let mut prev = Fk::NULL;
         let mut txs = Vec::new();
@@ -329,15 +334,13 @@ fn open_restores_strong_bits_from_fence() {
         "restore must set a fence bit a torn strong flush cleared"
     );
     assert!(s.is_confirmed_strong(first_tx).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 20 trailing null `confirmed[]` slots must become the last real tip in
 /// one revalidate (the 6-height window alone only walks the tail).
 #[test]
 fn trailing_null_confirmed_slots_trimmed_in_one_open() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
+    let (dir, s) = int_store();
     let mut parent_hash = [0u8; 32];
     let mut prev = Fk::NULL;
     for h in 0u32..4 {
@@ -346,7 +349,7 @@ fn trailing_null_confirmed_slots_trimmed_in_one_open() {
         let fk = s.put_header(&rec).unwrap();
         prev = fk;
         s.confirmed
-            .set(&rbitcoin_store::ClassCWrite::for_test(), Height(h), fk)
+            .set(&rbitcoin_store::ClassCWrite::new(), Height(h), fk)
             .unwrap();
     }
     s.headers.flush().unwrap();
@@ -378,16 +381,13 @@ fn trailing_null_confirmed_slots_trimmed_in_one_open() {
         Some(Height(3)),
         "one open must drop the whole null suffix; report={r:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A torn previous-tip block under a later page that landed: the seal clamp
 /// leaves the zeroed run on top, and the tip must drop below it, not onto it.
 #[test]
 fn seal_clamp_exposes_null_run_and_tip_drops_below_it() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     let mut parent_hash = [0u8; 32];
     let mut prev = Fk::NULL;
     for h in 0u32..20 {
@@ -424,16 +424,13 @@ fn seal_clamp_exposes_null_run_and_tip_drops_below_it() {
         s.confirmed.get(tip).unwrap().is_some(),
         "tip is a null slot"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A clamp down to the sealed height must still compare the sealed hash: a
 /// different header there is a block the barrier never sealed.
 #[test]
 fn seal_clamp_to_a_different_block_at_the_sealed_height_drops_it() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (_dir, s, write) = int_store_w();
     let mut parent_hash = [0u8; 32];
     let mut prev = Fk::NULL;
     let mut parent_at_10 = ([0u8; 32], Fk::NULL);
@@ -462,14 +459,13 @@ fn seal_clamp_to_a_different_block_at_the_sealed_height_drops_it() {
 
     let r = s.revalidate_tip_window_n(6).unwrap();
     assert_eq!(s.confirmed.tip_height(), Some(Height(9)), "{r:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Heights `0..len` sealed at the tip, then `confirmed[hole]` nulled and
 /// flushed, with the spend marker three below the tip.
 fn sealed_chain_with_hole(dir: &std::path::Path, len: u32, holes: &[u32]) {
     let s = Store::create_tiny(dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     let mut parent_hash = [0u8; 32];
     let mut prev = Fk::NULL;
     for h in 0..len {
@@ -502,7 +498,6 @@ fn confirmed_hole_cuts_in_tip_block_and_refuses_below() {
         let s = Store::open_tiny(&dir).expect("hole in tip block cuts");
         assert_eq!(s.confirmed.tip_height(), Some(want));
         drop(s);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     let mut run_plus_below: Vec<u32> = (510..=520).collect();
@@ -514,7 +509,6 @@ fn confirmed_hole_cuts_in_tip_block_and_refuses_below() {
             Store::open_tiny(&dir),
             Err(rbitcoin_store::StoreError::Corrupt(r)) if r.contains("confirmed")
         ));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -539,9 +533,8 @@ fn revalidate_empty_zero_window_clean_report_and_body_clear_persist() {
             .is_clean()
     );
 
-    let write = rbitcoin_store::ClassCWrite::for_test();
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
+    let write = rbitcoin_store::ClassCWrite::new();
+    let (_dir, s) = int_store();
     let r = s.revalidate_tip_window_n(6).unwrap();
     assert!(!r.tip_shrunk && r.tip_after.is_none() && s.confirmed.tip_height().is_none());
     let fk = s.put_header(&hdr(Fk::NULL, [0u8; 32], 0)).unwrap();
@@ -550,7 +543,6 @@ fn revalidate_empty_zero_window_clean_report_and_body_clear_persist() {
     s.headers.flush().unwrap();
     let r = s.revalidate_tip_window_n(0).unwrap();
     assert!(!r.tip_shrunk && r.tip_after == Some(0) && s.confirmed.tip_height() == Some(Height(0)));
-    let _ = std::fs::remove_dir_all(&dir);
 
     let d2 = tmp("integrity");
     let g_fk = {
@@ -571,41 +563,32 @@ fn revalidate_empty_zero_window_clean_report_and_body_clear_persist() {
         .header_txs
         .has_body(g_fk)
         .unwrap());
-    let _ = std::fs::remove_dir_all(&d2);
 }
 
 #[test]
 fn genesis_nonzero_prev_fk_and_header_txs_oob_shrink() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
+    let (_dir, s) = int_store();
     let dummy = hdr(Fk::NULL, [0u8; 32], 9);
     let dummy_fk = s.put_header(&dummy).unwrap();
     let g = hdr(dummy_fk, dummy.hash, 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), g_fk)
         .unwrap();
     s.flush_class_c_tip().unwrap();
     s.headers.flush().unwrap();
     let r = s.revalidate_tip_window_n(6).unwrap();
     assert_eq!(r.first_bad_reason, Some("genesis prev_fk non-null"));
     assert!(r.tip_shrunk);
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
+    let (_dir, s) = int_store();
     let g = hdr(Fk::NULL, [0u8; 32], 0);
     let g_fk = s.put_header(&g).unwrap();
     s.confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), g_fk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), g_fk)
         .unwrap();
     s.header_txs
-        .put_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
-            g_fk,
-            Fk(1_000_000),
-            1,
-        )
+        .put_range(&rbitcoin_store::ClassCWrite::new(), g_fk, Fk(1_000_000), 1)
         .unwrap();
     s.flush_class_c_tip().unwrap();
     s.headers.flush().unwrap();
@@ -613,7 +596,6 @@ fn genesis_nonzero_prev_fk_and_header_txs_oob_shrink() {
     let r = s.revalidate_tip_window_n(6).unwrap();
     assert_eq!(r.first_bad_reason, Some("header_txs range OOB"));
     assert!(r.bodies_cleared >= 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Revalidate window bounds: `-checkblocks=0` walks from genesis, shrinking
@@ -623,7 +605,7 @@ fn genesis_nonzero_prev_fk_and_header_txs_oob_shrink() {
 fn revalidate_window_bounds_checkblocks_zero_and_spend_marker_widening() {
     let build_poisoned = |dir: &std::path::Path, poison_h: u32, marker: Option<u32>| -> Store {
         let s = Store::create_tiny(dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let write = rbitcoin_store::ClassCWrite::new();
         let (mut parent_hash, mut prev, mut genesis_fk) = ([0u8; 32], Fk::NULL, Fk::NULL);
         for h in 0u32..10 {
             let rec = hdr(prev, parent_hash, h as u8);
@@ -658,7 +640,6 @@ fn revalidate_window_bounds_checkblocks_zero_and_spend_marker_widening() {
         (r0.tip_shrunk, r0.first_bad_reason, r0.first_bad_height),
         (true, Some("prev_fk != confirmed parent"), Some(1))
     );
-    let _ = std::fs::remove_dir_all(&d1);
 
     // Poison at first height of window (4) shrinks to height 3.
     let d2 = tmp("integrity");
@@ -668,7 +649,6 @@ fn revalidate_window_bounds_checkblocks_zero_and_spend_marker_widening() {
         (r.first_bad_height, s.confirmed.tip_height()),
         (Some(4), Some(Height(3)))
     );
-    let _ = std::fs::remove_dir_all(&d2);
 
     // Marker at 0 or missing marker widens past the 6-block window to height 1.
     for marker in [Some(0), None] {
@@ -681,7 +661,6 @@ fn revalidate_window_bounds_checkblocks_zero_and_spend_marker_widening() {
         }
         let r = s.revalidate_tip_window_n(6).unwrap();
         assert_eq!((r.first_bad_height, r.tip_shrunk), (Some(1), true));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -747,9 +726,7 @@ fn on_disk_hwm(path: &std::path::Path) -> u64 {
 /// so the next create at the same offsets reads unspent.
 #[test]
 fn a_spend_of_a_cut_create_does_not_mark_the_create_that_reuses_its_slot() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     s.flush_class_c_tip().unwrap();
     let (rec, ins, outs) = coinbase(8);
@@ -778,7 +755,6 @@ fn a_spend_of_a_cut_create_does_not_mark_the_create_that_reuses_its_slot() {
         field.is_null(),
         "a new create's output reads spent by {field:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(debug_assertions)]
@@ -813,9 +789,7 @@ fn failed_header_write_stops_class_a(
     tx: (TxRecord, Vec<InputRecord>, Vec<OutputRecord>),
     prune: bool,
 ) {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     let (genesis, _) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
     s.note_spend_snapshot(0);
@@ -861,7 +835,6 @@ fn failed_header_write_stops_class_a(
     assert_eq!(s.confirmed.tip_height(), Some(Height(0)));
     assert_eq!(s.txs.count(), 1);
     assert!(s.header_txs.has_body(genesis).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(debug_assertions)]
@@ -900,7 +873,7 @@ fn failed_header_writes_stop_class_a_across_stems() {
 fn spend_commit_does_not_name_an_unfinished_append() {
     let dir = tmp("integrity");
     let s = std::sync::Arc::new(Store::create_tiny(&dir).unwrap());
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     let (genesis, _) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     s.height_fence_extend(Height(0), genesis).unwrap();
     assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
@@ -924,7 +897,6 @@ fn spend_commit_does_not_name_an_unfinished_append() {
         "the spend commit named an unfinished create"
     );
     assert_eq!(s.confirmed.tip_height(), Some(Height(0)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Prune mode already knows the short input is the crash tail. Repair must
@@ -932,9 +904,7 @@ fn spend_commit_does_not_name_an_unfinished_append() {
 /// refuse a store it can already truncate.
 #[test]
 fn pruned_short_input_skips_the_witness_locator() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (_dir, s, write) = int_store_w();
     let (prev, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     let (prev, parent) = connect_coinbase(&s, &write, 1, prev, parent);
     connect_coinbase(&s, &write, 2, prev, parent);
@@ -959,7 +929,6 @@ fn pruned_short_input_skips_the_witness_locator() {
     drop(disarm);
     assert_eq!(s.txs.count(), 1, "repair stops at the short input");
     assert_eq!(s.txs.input.count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn write_hwm(path: &std::path::Path, logical: u64) {
@@ -974,9 +943,7 @@ fn write_hwm(path: &std::path::Path, logical: u64) {
 /// numbers the sealed block names.
 #[test]
 fn loc_cut_across_a_window_below_a_sealed_tip_refuses() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     let (prev, parent_hash) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     let mut batch = Vec::with_capacity(1024);
     let mut txids = Vec::with_capacity(1024);
@@ -1022,7 +989,6 @@ fn loc_cut_across_a_window_below_a_sealed_tip_refuses() {
 
     // Height 1 names creates 1024 and 1025: only an older binary cuts them.
     assert_refuses_committed_cut(&dir, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn shorten_creates(s: &Store, n: u64) {
@@ -1055,10 +1021,9 @@ fn shorten_creates(s: &Store, n: u64) {
 /// tip shrink itself did not land.
 #[test]
 fn cleared_tail_and_anchor_ranges_drop_tip_on_reopen() {
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     for clear_genesis in [false, true] {
-        let dir = tmp("integrity");
-        let s = Store::create_tiny(&dir).unwrap();
+        let (dir, s) = int_store();
         let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
         let (tail, _) = connect_coinbase(&s, &write, 1, genesis, parent);
         s.flush_class_c_tip().unwrap();
@@ -1088,7 +1053,6 @@ fn cleared_tail_and_anchor_ranges_drop_tip_on_reopen() {
                 s.header_txs.has_body(genesis).unwrap() && !s.header_txs.has_body(tail).unwrap()
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1100,9 +1064,7 @@ fn cleared_tail_and_anchor_ranges_drop_tip_on_reopen() {
 fn cleared_ranges_above_any_height_shrink_to_the_last_ranged_height() {
     const TIP: u8 = 9;
     for keep in 1..=TIP {
-        let dir = tmp("integrity");
-        let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let (dir, s, write) = int_store_w();
         let mut fks = Vec::new();
         let (mut prev, mut parent) = (Fk::NULL, [0u8; 32]);
         for h in 0..=TIP {
@@ -1141,7 +1103,6 @@ fn cleared_ranges_above_any_height_shrink_to_the_last_ranged_height() {
             "kept {keep}, reopened"
         );
         drop(s);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1189,9 +1150,7 @@ impl Drop for UnreadableFd {
 #[cfg(unix)]
 #[test]
 fn failed_read_in_tip_window_shrinks_nothing_but_a_torn_record_does() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     let mut prev = Fk::NULL;
     let mut parent_hash = [0u8; 32];
     let mut headers = Vec::new();
@@ -1246,7 +1205,6 @@ fn failed_read_in_tip_window_shrinks_nothing_but_a_torn_record_does() {
         Some(4),
         "a locator past the read cap still shrinks"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every Class A file a commit names is device-synced before Class C.
@@ -1259,9 +1217,7 @@ fn failed_read_in_tip_window_shrinks_nothing_but_a_torn_record_does() {
 #[test]
 fn class_a_sync_failure_stops_the_class_c_commit() {
     for (name, pick) in CLASS_A_FILES {
-        let dir = tmp("integrity");
-        let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let (dir, s, write) = int_store_w();
         let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
         s.flush_class_c_tip().unwrap();
         let sealed = on_disk_hwm(&dir.join("confirmed.body"));
@@ -1283,7 +1239,6 @@ fn class_a_sync_failure_stops_the_class_c_commit() {
         drop(s);
         let s = Store::open_tiny(&dir).unwrap();
         assert_eq!(s.confirmed.tip_height(), Some(Height(0)), "{name}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1307,9 +1262,7 @@ fn a_failed_shutdown_step_still_syncs_a_dirty_scripthash_index() {
         ),
         ("no seal", header_body, arm_fail_flush as Arm, false),
     ] {
-        let dir = tmp("integrity");
-        let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let (dir, s, write) = int_store_w();
         let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
         s.flush_class_c_tip().unwrap();
         let sealed = on_disk_hwm(&dir.join("confirmed.body"));
@@ -1352,7 +1305,6 @@ fn a_failed_shutdown_step_still_syncs_a_dirty_scripthash_index() {
         drop(s);
         let s = Store::open_tiny(&dir).unwrap();
         assert_eq!(s.confirmed.tip_height(), Some(Height(0)), "{name}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1363,9 +1315,7 @@ fn a_failed_shutdown_step_still_syncs_a_dirty_scripthash_index() {
 #[test]
 fn class_a_sync_in_flight_does_not_pass_a_latched_failure() {
     use std::time::{Duration, Instant};
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (_dir, s, write) = int_store_w();
     connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     // The pre-check walks the files in order: hold the first caller on the
     // last one, and fail the second on the first.
@@ -1403,15 +1353,13 @@ fn class_a_sync_in_flight_does_not_pass_a_latched_failure() {
         b_done >= hold,
         "a sync in flight succeeded while another failed beside it ({b_done:?})"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed fold or Class A sync latches Class A, refuses subsequent table
 /// flushes, and notifies the failure watcher exactly once.
 #[test]
 fn class_a_sync_failure_latches_fold_flush_and_watcher() {
-    let d1 = tmp("integrity");
-    let s = Store::create_tiny(&d1).unwrap();
+    let (_d1, s) = int_store();
     let spent = s.txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
     assert!(s.txs.sync_folded_spent().is_err());
@@ -1420,11 +1368,8 @@ fn class_a_sync_failure_latches_fold_flush_and_watcher() {
         s.txs.sync_class_a_data().is_err(),
         "a Class A sync passed after the fold's sync of the same fd failed"
     );
-    let _ = std::fs::remove_dir_all(&d1);
 
-    let d2 = tmp("integrity");
-    let s = Store::create_tiny(&d2).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (_d2, s, write) = int_store_w();
     connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     let spent = s.txs.spent.body.io_handle();
     rbitcoin_store::io_handle::arm_fail_sync(spent, 1);
@@ -1434,10 +1379,8 @@ fn class_a_sync_failure_latches_fold_flush_and_watcher() {
         s.txs.flush().is_err(),
         "the table flush synced Class A after a failed sync"
     );
-    let _ = std::fs::remove_dir_all(&d2);
 
-    let d3 = tmp("integrity");
-    let s = Store::create_tiny(&d3).unwrap();
+    let (_d3, s) = int_store();
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let seen = std::sync::Arc::clone(&hits);
     s.txs.on_class_a_failure(move || {
@@ -1451,7 +1394,6 @@ fn class_a_sync_failure_latches_fold_flush_and_watcher() {
     rbitcoin_store::io_handle::disarm_sync(spent);
     assert!(s.txs.sync_class_a_data().is_err());
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let _ = std::fs::remove_dir_all(&d3);
 }
 
 type ClassAPick = fn(&Store) -> rbitcoin_store::io_handle::IoHandle;
@@ -1564,9 +1506,7 @@ fn unsynced_archive_files_reopen_at_tip_and_sync_mark() {
 }
 
 fn archive_power_loss_model(marked: bool) {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
     s.txs.head.flush().unwrap();
@@ -1654,7 +1594,6 @@ fn archive_power_loss_model(marked: bool) {
         );
     }
     let _ = std::fs::remove_dir_all(&img);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A row big enough to need an overflow tail: fee, base, and witness ULEBs
@@ -1674,9 +1613,7 @@ fn wide_txstat() -> rbitcoin_store::TxStatRow {
 /// an error, so the RPC falls back and restamps; the restamp reads back.
 #[test]
 fn every_torn_txstat_stamp_reads_unstamped_and_restamps() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     let (h1, _) = connect_coinbase(&s, &write, 1, genesis, parent);
     assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(1)));
@@ -1745,7 +1682,6 @@ fn every_torn_txstat_stamp_reads_unstamped_and_restamps() {
         assert_eq!(s.txstat_range(h1, fk.0, fk.0).unwrap(), vec![Some(wide)]);
     }
     let _ = std::fs::remove_dir_all(&img);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A stats stamp syncs `txstat` files the Class A barrier syncs. A failed
@@ -1761,9 +1697,7 @@ fn failed_txstat_stamp_sync_latches_class_a() {
         ("txstat.blk", |s| s.txs.txstat.blk.io_handle()),
     ];
     for (name, pick) in picks {
-        let dir = tmp("integrity");
-        let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let (_dir, s, write) = int_store_w();
         let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
         let (h1, _) = connect_coinbase(&s, &write, 1, genesis, parent);
         assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(1)));
@@ -1790,7 +1724,6 @@ fn failed_txstat_stamp_sync_latches_class_a() {
         );
         assert!(s.write_txstat_block(h1, fk.0, &[wide]).is_err(), "{name}");
         drop(s);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1799,9 +1732,7 @@ fn failed_txstat_stamp_sync_latches_class_a() {
 /// height to find that tail by, so its row reads as unstamped.
 #[test]
 fn stamped_txstat_of_an_unconfirmed_create_reads_unstamped() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (_dir, s, write) = int_store_w();
     connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     let (rec, ins, outs) = coinbase(1);
     let fk = s
@@ -1812,7 +1743,6 @@ fn stamped_txstat_of_an_unconfirmed_create_reads_unstamped() {
     let off = rbitcoin_store::txstat::TxStat::entry_offset(fk.0).unwrap();
     s.txs.txstat.body.write_at_pwrite(off, &cell).unwrap();
     assert_eq!(s.txstat_row(fk).unwrap(), None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Power loss during the Class C flush, after the Class A barrier.
@@ -1825,9 +1755,7 @@ fn stamped_txstat_of_an_unconfirmed_create_reads_unstamped() {
 /// seal the next blocks.
 #[test]
 fn every_class_c_subset_after_the_barrier_reopens_and_seals() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
     s.txs.head.flush().unwrap();
@@ -1919,7 +1847,6 @@ fn every_class_c_subset_after_the_barrier_reopens_and_seals() {
         }
     }
     let _ = std::fs::remove_dir_all(&img);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A spend delta commit never names a spender whose archive is not synced.
@@ -1932,9 +1859,7 @@ fn every_class_c_subset_after_the_barrier_reopens_and_seals() {
 #[test]
 fn spend_commit_waits_for_the_spender_archive_sync() {
     for fail in [false, true] {
-        let dir = tmp("integrity");
-        let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let (dir, s, write) = int_store_w();
         let (genesis, parent_hash) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
         s.height_fence_extend(Height(0), genesis).unwrap();
         assert_eq!(s.flush_class_c_tip().unwrap(), Some(Height(0)));
@@ -1965,7 +1890,6 @@ fn spend_commit_waits_for_the_spender_archive_sync() {
                 "control: the checkpoint wrote no commit"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1977,9 +1901,7 @@ fn spend_commit_waits_for_the_spender_archive_sync() {
 /// refuses and asks for a reindex, and keeps refusing on the next try.
 #[test]
 fn body_header_short_of_a_committed_create_refuses() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (dir, s, write) = int_store_w();
     let (genesis, parent) = connect_coinbase(&s, &write, 0, Fk::NULL, [0u8; 32]);
     s.flush_class_c_tip().unwrap();
     let tx_end = on_disk_hwm(&dir.join("txout.body"));
@@ -1994,7 +1916,6 @@ fn body_header_short_of_a_committed_create_refuses() {
     for attempt in 0..2 {
         assert_refuses_committed_cut(&dir, attempt);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Open refuses before it changes any Class A file: on this binary the
@@ -2070,8 +1991,7 @@ fn bad_reason(r: Result<(), TipFault>) -> Option<&'static str> {
 /// outputs is out of range.
 #[test]
 fn input_edge_check_passes_a_spend_and_refuses_bad_edges() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
+    let (_dir, s) = int_store();
     let txs = vec![
         coinbase(1),                       // Fk 1
         coinbase(2),                       // Fk 2
@@ -2095,7 +2015,6 @@ fn input_edge_check_passes_a_spend_and_refuses_bad_edges() {
         Some("input vout OOB"),
         "block C"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Kills the `bit_on` mutants (chain.rs 30..37) and `get_pair_with_tip`
@@ -2104,9 +2023,7 @@ fn input_edge_check_passes_a_spend_and_refuses_bad_edges() {
 /// Set bits straddle the first 64-bit word; fk 1 stays unset.
 #[test]
 fn strong_bits_batch_matches_is_strong_across_words() {
-    let dir = tmp("integrity");
-    let s = Store::create_tiny(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let (_dir, s, write) = int_store_w();
     let txs: Vec<_> = (1..=70u8).map(coinbase).collect();
     s.put_tx_full_batch_indexed(&txs, false).unwrap();
     let header_fk = s.put_header(&hdr(Fk::NULL, [0u8; 32], 0)).unwrap();
@@ -2158,5 +2075,4 @@ fn strong_bits_batch_matches_is_strong_across_words() {
         .unwrap();
     assert_eq!(s.header_txs.get_range(fks[0]).unwrap(), Some((Fk(1), 1)));
     assert_eq!(s.header_txs.get_range(fks[1]).unwrap(), Some((Fk(2), 2)));
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -21,6 +21,13 @@ bitcoin = { workspace = true }
 
 [features]
 mutants = []
+# Test-only hooks (`testutil` module). Kept off in release builds.
+testutil = []
+
+[dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
+rbitcoin-mempool = { path = ".", features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
 
 [[test]]
 name = "suite"

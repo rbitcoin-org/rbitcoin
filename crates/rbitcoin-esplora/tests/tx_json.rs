@@ -44,8 +44,8 @@ fn last_push_data_direct_and_pushdata() {
 fn vin_inner_scripts_follow_prevout_type() {
     use bitcoin::hashes::Hash;
     use bitcoin::{
-        absolute::LockTime, transaction::Version, Amount, OutPoint, ScriptBuf, Sequence,
-        Transaction, TxIn, TxOut, Witness,
+        absolute::LockTime, transaction::Version, OutPoint, ScriptBuf, Sequence, Transaction, TxIn,
+        Witness,
     };
     use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::testutil::FixtureChain;
@@ -65,7 +65,7 @@ fn vin_inner_scripts_follow_prevout_type() {
         v.extend_from_slice(&[0x33; 20]);
         v
     });
-    let witness_script = ScriptBuf::from_bytes(vec![0x51]);
+    let witness_script = rbitcoin_consensus::testutil::op_true_script();
     let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
     let p2tr =
         ScriptBuf::new_p2tr_tweaked(bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(
@@ -168,10 +168,10 @@ fn vin_inner_scripts_follow_prevout_type() {
                 ]),
             },
         ],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::new(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            1_000,
+            ScriptBuf::new(),
+        )],
     };
     let v = build_tx_json_from_tx(&q, &child, Network::Regtest, None, None).unwrap();
     let vin = v["vin"].as_array().unwrap();
@@ -267,7 +267,7 @@ fn tapscript_leaf_is_the_script_before_the_control() {
 #[test]
 fn prevout_json_uses_the_stored_create() {
     use bitcoin::hashes::Hash;
-    use bitcoin::{OutPoint, ScriptBuf, Sequence, TxIn, Txid, Witness};
+    use bitcoin::Txid;
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
@@ -298,15 +298,7 @@ fn prevout_json_uses_the_stored_create() {
     };
     q.connect_block(Height(0), &header, &[parent]).unwrap();
     let fk = q.tx_fk_by_txid(&txid).unwrap().unwrap();
-    let tin = TxIn {
-        previous_output: OutPoint {
-            txid: Txid::from_byte_array([0x99; 32]),
-            vout: 0,
-        },
-        script_sig: ScriptBuf::new(),
-        sequence: Sequence::MAX,
-        witness: Witness::new(),
-    };
+    let tin = rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array([0x99; 32]), 0);
     let stored = rbitcoin_store::InputParent::Prevout {
         create_fk: fk,
         vout: 0,
@@ -784,7 +776,7 @@ fn kept_pruned_tx_json_serves_the_witness() {
 fn tx_version_prints_unsigned() {
     use bitcoin::absolute::LockTime;
     use bitcoin::transaction::Version;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut};
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
@@ -792,12 +784,7 @@ fn tx_version_prints_unsigned() {
     let wire = Transaction {
         version: Version::non_standard(-1),
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
         output: vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::new(),
@@ -845,7 +832,7 @@ fn tx_version_prints_unsigned() {
 #[test]
 fn tx_json_reads_each_parent_body_once() {
     use bitcoin::hashes::Hash;
-    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+    use bitcoin::Txid;
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputParent, InputRecord, OutputRecord, TxRecord};
 
@@ -893,26 +880,15 @@ fn tx_json_reads_each_parent_body_once() {
         (id2, fk2, 0),
         (id1, fk1, 9),
     ];
-    let wire = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: spent
+    let wire = rbitcoin_consensus::testutil::tx_v2(
+        spent
             .iter()
-            .map(|(txid, _, vout)| TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::from_byte_array(*txid),
-                    vout: *vout,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
+            .map(|(txid, _, vout)| {
+                rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array(*txid), *vout)
             })
             .collect(),
-        output: vec![TxOut {
-            value: bitcoin::Amount::from_sat(500),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(500)],
+    );
     let stored: Vec<InputParent> = spent
         .iter()
         .map(|(_, fk, vout)| InputParent::Prevout {
@@ -1028,26 +1004,21 @@ fn parents_store(
 #[cfg(debug_assertions)]
 fn wire_spending(spent: &[([u8; 32], u32)]) -> bitcoin::Transaction {
     use bitcoin::hashes::Hash;
-    bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: spent
+    rbitcoin_consensus::testutil::tx_v2(
+        spent
             .iter()
-            .map(|(txid, vout)| bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(*txid),
-                    vout: *vout,
-                },
-                script_sig: bitcoin::ScriptBuf::new(),
-                sequence: bitcoin::Sequence::MAX,
-                witness: bitcoin::Witness::new(),
+            .map(|(txid, vout)| {
+                rbitcoin_consensus::testutil::tx_in_max(
+                    bitcoin::Txid::from_byte_array(*txid),
+                    *vout,
+                )
             })
             .collect(),
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(500),
-            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    }
+        vec![rbitcoin_consensus::testutil::tx_out(
+            500,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        )],
+    )
 }
 
 /// The JSON of `wire` with `stored` inputs, the parent reads it took (calls
@@ -1222,29 +1193,23 @@ fn tx_json_failed_parent_read_is_read_once() {
 /// reconstructed block txs) and the pruned partial.
 #[test]
 fn vin_prevout_is_null_for_coinbase_and_unknown_parent() {
-    use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+
+    use bitcoin::{OutPoint, Sequence, Transaction, TxIn, Witness};
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("vin-prevout-null");
     let input = |previous_output| TxIn {
         previous_output,
-        script_sig: ScriptBuf::from_bytes(vec![0x51]),
+        script_sig: rbitcoin_consensus::testutil::op_true_script(),
         sequence: Sequence::MAX,
         witness: Witness::new(),
     };
-    let coinbase = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![input(OutPoint::null())],
-        output: vec![TxOut {
-            value: Amount::from_sat(50),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let coinbase = rbitcoin_consensus::testutil::tx_v2(
+        vec![input(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(50)],
+    );
     let v = build_tx_json_from_tx(&q, &coinbase, Network::Regtest, None, None).unwrap();
     assert_eq!(
         v["vin"][0].get("prevout"),

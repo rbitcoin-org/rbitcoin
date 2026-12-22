@@ -82,7 +82,6 @@ fn spend_annotate_sole_multi_and_visit() {
     })
     .unwrap();
     assert_eq!(one, Some((s1, 7)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -115,5 +114,4 @@ fn for_each_spender_create_cycle_is_corrupt() {
         }
         other => panic!("expected cycle Corrupt, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

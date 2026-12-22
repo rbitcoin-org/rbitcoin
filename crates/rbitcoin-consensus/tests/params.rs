@@ -1,4 +1,3 @@
-use bitcoin::script::ScriptBuf;
 use rbitcoin_consensus::params::*;
 use rbitcoin_consensus::versionbits::{DeploymentId, DeploymentStart};
 
@@ -20,7 +19,7 @@ fn signet_buried_deployments_match_core() {
 
 #[test]
 fn custom_signet_uses_challenge_and_block_time() {
-    let challenge = ScriptBuf::from_bytes(vec![0x51]);
+    let challenge = rbitcoin_consensus::testutil::op_true_script();
     let p = ChainParams::custom_signet(challenge.clone(), 60).unwrap();
 
     assert_eq!(p.signet_challenge.as_ref(), Some(&challenge));

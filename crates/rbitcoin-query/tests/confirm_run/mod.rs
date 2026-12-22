@@ -32,10 +32,7 @@ pub(super) fn coinbase(height: u32) -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     }
 }
 
@@ -44,18 +41,10 @@ pub(super) fn spend_one(prev: Txid, val: Amount) -> Transaction {
     Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_max(prev, 0)],
         output: vec![TxOut {
             value: val,
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            script_pubkey: rbitcoin_consensus::testutil::op_true_script(),
         }],
     }
 }
@@ -81,7 +70,7 @@ pub(super) fn mine(
         },
         txdata,
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     let target = bitcoin::Target::from_compact(bits);
     for nonce in 0..u32::MAX {
         block.header.nonce = nonce;
@@ -106,10 +95,8 @@ mod write_idempotent_tests;
 fn coinbase_two(height: u32, tag: u8) -> Transaction {
     let mut tx = coinbase(height);
     tx.output[0].value = Amount::from_sat(25_0000_0000);
-    tx.output.push(TxOut {
-        value: Amount::from_sat(25_0000_0000),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    });
+    tx.output
+        .push(rbitcoin_consensus::testutil::op_true_out(25_0000_0000));
     let mut ss = tx.input[0].script_sig.to_bytes();
     ss.push(tag);
     tx.input[0].script_sig = ScriptBuf::from_bytes(ss);
@@ -153,7 +140,7 @@ fn mine_txs(prev: bitcoin::BlockHash, time: u32, txdata: Vec<Transaction>) -> Bl
         },
         txdata,
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     let target = bitcoin::Target::from_compact(bits);
     for nonce in 0..u32::MAX {
         block.header.nonce = nonce;

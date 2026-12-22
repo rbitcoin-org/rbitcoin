@@ -1,8 +1,6 @@
 //! CSV activation overlay changes confirm, not only the height getter.
 #![cfg(test)]
-use bitcoin::absolute::LockTime;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::Sequence;
 use rbitcoin_primitives::Height;
 use rbitcoin_query::regtest_pad::pad_empty_from;
 
@@ -37,45 +35,29 @@ fn overlay_csv_102_is_lax_at_101_strict_at_102() {
         100,
         1,
     );
-    let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let parent = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbs[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+    let spk = rbitcoin_consensus::testutil::op_true_script();
+    let parent = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(cbs[0], 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 1_000,
+            spk.clone(),
+        )],
+    );
     let b101 = mine_regtest_paying(tip, tip_time + 600, 101, spk.clone(), vec![parent.clone()]);
     accept_and_connect_block(&q, &params, Height(101), &b101, Milestone::NONE)
         .expect("parent spend at 101");
 
-    let child = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent.compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(10),
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 2_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+    let child = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in(
+            parent.compute_txid(),
+            0,
+            Sequence::from_consensus(10),
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 2_000,
+            spk.clone(),
+        )],
+    );
     let b102 = mine_regtest_paying(
         b101.block_hash(),
         b101.header.time + 600,
@@ -105,47 +87,31 @@ fn overlay_csv_102_is_lax_at_101_strict_at_102() {
         100,
         1,
     );
-    let p_lax = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cbs2[0],
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+    let p_lax = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(cbs2[0], 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 1_000,
+            spk.clone(),
+        )],
+    );
     let b101l = mine_regtest_paying(tip2, time2 + 600, 101, spk.clone(), vec![p_lax.clone()]);
     accept_and_connect_block(&q2, &lax, Height(101), &b101l, Milestone::NONE).unwrap();
-    let c_lax = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: p_lax.compute_txid(),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::from_consensus(10),
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 2_000),
-            script_pubkey: spk,
-        }],
-    };
+    let c_lax = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in(
+            p_lax.compute_txid(),
+            0,
+            Sequence::from_consensus(10),
+        )],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - 2_000,
+            spk,
+        )],
+    );
     let b102l = mine_regtest_paying(
         b101l.block_hash(),
         b101l.header.time + 600,
         102,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![c_lax],
     );
     accept_and_connect_block(&q2, &lax, Height(102), &b102l, Milestone::NONE)

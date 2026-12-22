@@ -71,10 +71,10 @@ pub fn heavy_turn_job<T>(
     (value, HEAVY_TURN_REFUSED.with(std::cell::Cell::get))
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 type ShPostingGapHook = fn(&Query) -> Result<(), QueryError>;
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static SH_POSTING_GAP: std::cell::Cell<Option<ShPostingGapHook>> =
         const { std::cell::Cell::new(None) };
@@ -82,13 +82,13 @@ thread_local! {
 
 /// One-shot hook after the durable posting list is read and before the
 /// pending RAM list. Tests commit write-behind in that gap.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_sh_posting_gap_for_test(hook: Option<ShPostingGapHook>) {
     SH_POSTING_GAP.with(|slot| slot.set(hook));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn note_sh_posting_gap(query: &Query) -> Result<(), QueryError> {
     if let Some(hook) = SH_POSTING_GAP.with(|slot| slot.take()) {
         hook(query)?;
@@ -96,15 +96,15 @@ fn note_sh_posting_gap(query: &Query) -> Result<(), QueryError> {
     Ok(())
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_sh_posting_gap(_query: &Query) -> Result<(), QueryError> {
     Ok(())
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 type ShPageScanHook = fn(&Query);
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static SH_PAGE_SCAN: std::cell::Cell<Option<ShPageScanHook>> =
         const { std::cell::Cell::new(None) };
@@ -112,23 +112,23 @@ thread_local! {
 
 /// One-shot hook at the start of the spend read of a newest page. Tests use
 /// it to check that the heavy turn is still held after the admit block.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_sh_page_scan_hook_for_test(hook: Option<ShPageScanHook>) {
     SH_PAGE_SCAN.with(|slot| slot.set(hook));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn note_sh_page_scan(query: &Query) {
     if let Some(hook) = SH_PAGE_SCAN.with(|slot| slot.take()) {
         hook(query);
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_sh_page_scan(_query: &Query) {}
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static SH_PAGE_BODY: std::cell::Cell<Option<ShPageScanHook>> =
         const { std::cell::Cell::new(None) };
@@ -136,23 +136,23 @@ thread_local! {
 
 /// One-shot hook before a newest page decodes its rows' bodies, after its
 /// spend read. Tests use it to check which turn that decode runs under.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_sh_page_body_hook_for_test(hook: Option<ShPageScanHook>) {
     SH_PAGE_BODY.with(|slot| slot.set(hook));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn note_sh_page_body(query: &Query) {
     if let Some(hook) = SH_PAGE_BODY.with(|slot| slot.take()) {
         hook(query);
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_sh_page_body(_query: &Query) {}
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static BLOCK_TOUCH_READ: std::cell::Cell<Option<ShPageScanHook>> =
         const { std::cell::Cell::new(None) };
@@ -160,20 +160,20 @@ thread_local! {
 
 /// One-shot hook in [`Query::block_touch`] after the header read, before
 /// the set is built. Tests use it to reorg inside that window.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_block_touch_hook_for_test(hook: Option<ShPageScanHook>) {
     BLOCK_TOUCH_READ.with(|slot| slot.set(hook));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn note_block_touch_read(query: &Query) {
     if let Some(hook) = BLOCK_TOUCH_READ.with(|slot| slot.take()) {
         hook(query);
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_block_touch_read(_query: &Query) {}
 
 /// While held, an unpaged join on this thread skips `--max-sh-creates`.

@@ -205,8 +205,6 @@ fn bulk_io_edges_empty_serial_rmw_workers() {
     };
     pread_one(&mut ro);
     assert_eq!(ro.result, 0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A short first pread then EOF uses `offset + got` for the second syscall.
@@ -365,8 +363,6 @@ fn pread_batch_roundtrip_tmpfile() {
     for (i, b) in bufs.iter().enumerate() {
         assert_eq!(b[0], data[i], "i={i}");
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -406,7 +402,6 @@ fn pread_batch_on_pool_session() {
     assert_eq!(ops2[0].result, 4);
     assert_eq!(&b2, b"sess");
     sess.drain_all().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sync batch that fails after it submitted reports every sync it did not
@@ -440,7 +435,6 @@ fn sync_batch_that_fails_after_submit_fails_its_syncs() {
         assert!(r < 0 && r != i32::MIN, "a submitted sync came back {r}");
     }
     drop((a, b));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Only a submitted sync can have taken the writeback error. One the batch
@@ -512,7 +506,6 @@ fn held_pread_errno_on_live_ring_is_ok_true() {
     assert_eq!(&good, b"abcd");
     assert!(r1 < 0, "write-only pread must be errno, got {r1}");
     sess.drain_all().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -556,7 +549,6 @@ fn held_pread_poison_stays_fail_closed() {
         other => panic!("poisoned held pread must stay fail-closed, got {other:?}"),
     }
     assert_eq!(b, [0u8; 4], "must not libc-complete on a poisoned ring");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -607,7 +599,6 @@ fn pread_batch_fallback_matches() {
         pread_batch_fallback(&mut ops);
     }
     assert_eq!(&b, b"hello");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -693,8 +684,6 @@ fn pwrite_batch_roundtrip_tmpfile() {
     let mut tail = [0u8; 8];
     assert_eq!(fd.pread(200, &mut tail), 8);
     assert_eq!(&tail, &d3[..]);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Multiple sequential waves on one thread reuse the TL ring and match
@@ -767,8 +756,6 @@ fn pread_batch_thread_local_reuse_matches_fallback() {
         assert_eq!(&c0[..], &b0[..]);
         assert_eq!(&c1[..], &b1[..]);
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Forces multi-fill of the ring (N > RING_ENTRIES) and checks every byte —
@@ -849,8 +836,6 @@ fn pread_batch_pipeline_over_ring_depth() {
     }
     assert_eq!(b0[0], data[0]);
     assert_eq!(b1[0], data[1]);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Poisoned session `begin_batch` is batch-false, not process `URING_MODE=2`.
@@ -905,7 +890,6 @@ fn poisoned_session_batch_false_does_not_disable_uring() {
     let mut got = [0u8; 4];
     assert_eq!(fd.pread(0, &mut got), 4);
     assert_eq!(got, payload);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A live session stores each completion on its own slot, and one pwrite
@@ -1005,6 +989,4 @@ fn session_batch_keeps_each_op_on_its_slot() {
     let mut got = [0u8; 8];
     assert_eq!(fd.pread(48, &mut got), 8);
     assert_eq!(got, tail, "the pwrite must use the op offset");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

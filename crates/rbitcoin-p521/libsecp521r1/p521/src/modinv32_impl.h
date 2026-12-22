@@ -434,6 +434,7 @@ static void p521_modinv32(p521_modinv32_signed30 *x, const p521_modinv32_modinfo
     secp256k1_memclear_explicit(&f, sizeof(f));
     secp256k1_memclear_explicit(&g, sizeof(g));
     secp256k1_memclear_explicit(&t, sizeof(t));
+    secp256k1_memclear_explicit(&zeta, sizeof(zeta));
 }
 
 static void p521_modinv32_var(p521_modinv32_signed30 *x, const p521_modinv32_modinfo *modinfo) {

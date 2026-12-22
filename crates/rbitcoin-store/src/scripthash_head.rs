@@ -27,7 +27,7 @@ use crate::scripthash_layout::{
 use bitcoin_hashes::{sha256, Hash, HashEngine};
 use rbitcoin_primitives::{bytes, TableKind};
 use std::collections::BTreeMap;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -164,13 +164,13 @@ const AHEAD_VERSION: u16 = 1;
 const AHEAD_HEAD: usize = 12;
 const AHEAD_REC: usize = 8 + 32 + 4096;
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static FAIL_AHEAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static FAIL_SECOND_WRITE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// Leave the next scripthash-head page image behind and fail before the pwrite.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn fail_next_scripthash_head_flush_after_ahead(path: &Path) {
     FAIL_AHEAD
@@ -180,7 +180,7 @@ pub fn fail_next_scripthash_head_flush_after_ahead(path: &Path) {
 }
 
 /// Fail after the second dirty-chunk pwrite of the next flush of `path`.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn fail_next_scripthash_head_flush_on_second_write(path: &Path) {
     FAIL_SECOND_WRITE
@@ -189,7 +189,7 @@ pub fn fail_next_scripthash_head_flush_on_second_write(path: &Path) {
         .insert(path.to_path_buf());
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_fail_ahead(path: &Path) -> bool {
     FAIL_AHEAD
         .lock()
@@ -197,7 +197,7 @@ fn take_fail_ahead(path: &Path) -> bool {
         .remove(path)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_fail_second_write(path: &Path) -> bool {
     FAIL_SECOND_WRITE
         .lock()
@@ -1034,7 +1034,7 @@ impl<'a> SlotPageCache<'a> {
             let buf = encode_ahead_pages(&merged);
             let side = ahead_path(self.head.file.path());
             file::write_synced_tmp_rename(&side, &buf)?;
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             if take_fail_ahead(self.head.file.path()) {
                 return Err(StoreError::io(
                     self.head.file.path(),
@@ -1048,7 +1048,7 @@ impl<'a> SlotPageCache<'a> {
                 let off = ScriptHashHead::slot_file_off(chunk.base_slot);
                 self.head.file.write_at(off, &chunk.data)?;
                 writes = writes.saturating_add(1);
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, feature = "testutil"))]
                 if writes >= 2 && take_fail_second_write(self.head.file.path()) {
                     return Err(StoreError::io(
                         self.head.file.path(),

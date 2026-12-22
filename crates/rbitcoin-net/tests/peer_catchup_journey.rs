@@ -41,8 +41,7 @@ async fn peer_catchup_compact_reorg() {
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
     use bitcoin::{
-        Amount, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode,
-        TxOut, Witness,
+        CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode, Witness,
     };
     use rbitcoin_primitives::Height;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -50,7 +49,7 @@ async fn peer_catchup_compact_reorg() {
     use std::time::{Duration, Instant};
 
 
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     let (_src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("catchup-journey-src");
     let src = std::sync::Arc::new(src);
     src.ensure_genesis().unwrap();
@@ -103,10 +102,7 @@ async fn peer_catchup_compact_reorg() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: op_true.clone(),
-            }],
+            output: vec![rbitcoin_consensus::testutil::tx_out(50_0000_0000, op_true.clone())],
         }
     };
     let mine = |prev: BlockHash, time: u32, height: u32| {
@@ -122,7 +118,7 @@ async fn peer_catchup_compact_reorg() {
             },
             txdata: vec![coinbase(height, 0x01)],
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         let target = Target::from_compact(bits);
         for nonce in 0..u32::MAX {
             block.header.nonce = nonce;
@@ -382,10 +378,7 @@ async fn peer_catchup_compact_reorg() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![1]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: op_true.clone(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(1000, op_true.clone())],
     };
     let mut side = bitcoin::Block {
         header: Header {
@@ -398,7 +391,7 @@ async fn peer_catchup_compact_reorg() {
         },
         txdata: vec![coinbase(2, 0x02), spend.clone()],
     };
-    side.header.merkle_root = side.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut side);
     let side_hash = side.block_hash();
     let side_hsi = HeaderAndShortIds::from_block(&side, 0xbeef, 2, &[]).unwrap();
     let tip_before_side = hub.tip_hash();
@@ -516,7 +509,7 @@ async fn peer_catchup_compact_reorg() {
         },
         txdata: vec![coinbase(161, 0x03), spend],
     };
-    pending_block.header.merkle_root = pending_block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut pending_block);
     rbitcoin_consensus::grind_regtest_pow(&mut pending_block.header);
     let pending_hash = pending_block.block_hash();
     let pending_hsi = HeaderAndShortIds::from_block(&pending_block, 0xbeef, 2, &[]).unwrap();
@@ -619,12 +612,12 @@ async fn catchup_reorg_and_drain(
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
     use bitcoin::{
-        Amount, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode, TxOut,
+        CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode,
         Witness,
     };
     use std::time::{Duration, Instant};
 
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     let coinbase = |height: u32, tag: u8| {
         let mut ss = rbitcoin_consensus::bip34_height_script(height);
         while ss.len() < 2 {
@@ -639,10 +632,7 @@ async fn catchup_reorg_and_drain(
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: op_true.clone(),
-            }],
+            output: vec![rbitcoin_consensus::testutil::tx_out(50_0000_0000, op_true.clone())],
         }
     };
     // Weaker connecting headers drop the stale fork's outstanding asks.
@@ -942,7 +932,7 @@ async fn catchup_reorg_and_drain(
         },
         txdata: vec![coinbase(1, 0x07)],
     };
-    orphan.header.merkle_root = orphan.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut orphan);
     let target = Target::from_compact(bits);
     for nonce in 0..u32::MAX {
         orphan.header.nonce = nonce;

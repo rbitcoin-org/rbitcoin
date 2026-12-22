@@ -5,7 +5,7 @@ enum Ann {
 }
 
 fn op_true() -> ScriptBuf {
-    ScriptBuf::from_bytes(vec![0x51])
+    rbitcoin_consensus::testutil::op_true_script()
 }
 
 struct TipAnnouncePad {
@@ -26,13 +26,9 @@ fn tip_announce_pad() -> &'static TipAnnouncePad {
         hub.query.flush().expect("flush tip-announce pad");
         let store = rbitcoin_query::testutil::TempDir::labeled("tip-announce-pad")
             .expect("tip pad");
-        copy_store_tree(built.path(), store.path());
+        rbitcoin_store::testutil::copy_store_tree(built.path(), store.path());
         TipAnnouncePad { store }
     })
-}
-
-fn copy_store_tree(src: &std::path::Path, dst: &std::path::Path) {
-    rbitcoin_store::testutil::copy_store_tree(src, dst);
 }
 
 fn open_tip_announce_hub(
@@ -40,13 +36,9 @@ fn open_tip_announce_hub(
 ) -> (rbitcoin_query::testutil::TempDir, rbitcoin_net::chain::ChainHub) {
     let src = tip_announce_pad();
     let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("tip copy");
-    copy_store_tree(src.store.path(), dir.path());
+    rbitcoin_store::testutil::copy_store_tree(src.store.path(), dir.path());
     let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("open tip copy");
-    let hub = rbitcoin_net::chain::ChainHub::new(
-        q,
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
-    );
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     let mp = rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), std::sync::Arc::clone(&hub.query))
         .unwrap();
     mp.set_relay_enabled(true);
@@ -210,15 +202,16 @@ fn cmpct_of(msgs: &[NetworkMessage]) -> Vec<BlockHash> {
         .collect()
 }
 
-/// Genesis is still IBD and relay is off. Fee filter is the IBD amount, and
-/// `getblocks` of the tip itself must not invent an empty inv.
+/// IBD feefilter + empty `getblocks` inv, `getblocks` MSG_BLOCK ordering and
+/// `hashStop`, missing-pool tx announce skip, and continuation waiting for a
+/// served block (withheld side block sends nothing and keeps continuation).
 #[test]
-fn tip_announce_ibd_feefilter_and_empty_inv() {
+fn getblocks_ibd_stop_tx_skip_and_continuation() {
+    // 1. Genesis IBD feefilter and empty getblocks inv.
     let (_dir, hub) = open_genesis_announce("tip-ibd", false);
-    let hub = &hub;
     assert!(hub.in_ibd(), "genesis tip is older than 24h");
     assert_eq!(
-        outbound_feefilter_sats(hub, None),
+        outbound_feefilter_sats(&hub, None),
         Some(rbitcoin_net::chain::IBD_FEEFILTER_SAT_KVB as i64),
         "IBD feefilter is sent even when relay is off"
     );
@@ -226,24 +219,85 @@ fn tip_announce_ibd_feefilter_and_empty_inv() {
     let gb = GetBlocksMessage::new(vec![tip], tip);
     let (out_tx, mut out_rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
-    let sync = handle_peer_inventory_msg(
-        &NetworkMessage::GetBlocks(gb.clone()),
-        hub,
-        &out_tx,
-        &mut follow,
-        None,
-    );
     assert!(
-        sync.is_err(),
+        handle_peer_inventory_msg(
+            &NetworkMessage::GetBlocks(gb.clone()),
+            &hub,
+            &out_tx,
+            &mut follow,
+            None,
+        )
+        .is_err(),
         "header work is not on the sync inventory path"
     );
-    tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("getblocks runtime")
-        .block_on(on_getblocks(hub, &out_tx, &mut follow, None, &gb))
+        .expect("getblocks runtime");
+    rt.block_on(on_getblocks(&hub, &out_tx, &mut follow, None, &gb))
         .expect("getblocks");
     assert!(out_rx.try_recv().is_err(), "no headers means no inv");
+
+    // 2. Shared height-102 hub: getblocks MSG_BLOCK order, hashStop, and gone tx skip.
+    let (_dir, hub) = open_tip_announce_hub("getblocks-inv");
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis().block_hash();
+    let chain = best_chain_from_1(&hub, 102);
+    let inv = getblocks_inv(
+        &hub,
+        &mut PeerFollowState::new(),
+        &GetBlocksMessage::new(vec![genesis], BlockHash::all_zeros()),
+    );
+    assert_eq!(
+        inv,
+        chain.iter().copied().map(Inventory::Block).collect::<Vec<_>>(),
+        "heights 1..=102 as MSG_BLOCK, in order"
+    );
+    let inv = getblocks_inv(
+        &hub,
+        &mut PeerFollowState::new(),
+        &GetBlocksMessage::new(vec![genesis], chain[49]),
+    );
+    assert_eq!(
+        inv,
+        chain[..49].iter().copied().map(Inventory::Block).collect::<Vec<_>>(),
+        "hashStop is not announced"
+    );
+    let mp = hub.mempool().expect("mempool");
+    let gone = bitcoin::Txid::from_byte_array([0x5a; 32]);
+    assert!(!mp.try_contains(&gone));
+    assert_eq!(tx_announce_wtxid(mp, &gone), None);
+
+    // 3. Continuation waits for a served block (withheld side block leaves it set).
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblocks-continue-withheld");
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_hash().unwrap();
+    let t0 = 1_700_000_000u32;
+    hub.clock.set_mock(i64::from(t0));
+    let side = rbitcoin_consensus::mine_empty_regtest(gen, t0, 1);
+    let side_hash = side.block_hash();
+    hub.accept_block(side).unwrap();
+    run_on_tip_accept(|| hub.invalidate_block_inner(side_hash)).unwrap();
+    let best_time = t0 + rbitcoin_net::chain::STALE_RELAY_AGE_LIMIT_SECS as u32;
+    hub.clock.set_mock(i64::from(best_time));
+    let tip = rbitcoin_consensus::mine_empty_regtest(gen, best_time, 1);
+    let tip_hash = tip.block_hash();
+    hub.accept_block(tip).unwrap();
+    assert!(!hub.stale_relay_allowed(&side_hash));
+    let mut follow = PeerFollowState::new();
+    follow.continuation_block = Some(side_hash);
+    assert!(
+        getdata_out(&rt, &hub, &mut follow, Inventory::Block(side_hash)).is_empty(),
+        "a withheld body sends no block and no tip inv"
+    );
+    assert_eq!(follow.continuation_block, Some(side_hash), "the continuation stays set");
+    follow.continuation_block = Some(tip_hash);
+    let mut out = getdata_out(&rt, &hub, &mut follow, Inventory::Block(tip_hash)).into_iter();
+    assert_eq!(served_block(out.next().expect("block")).block_hash(), tip_hash);
+    let NetworkMessage::Inv(inv) = out.next().expect("tip inv").expect_msg() else {
+        panic!("the continuation is an inv");
+    };
+    assert_eq!(inv, vec![Inventory::Block(tip_hash)]);
+    assert_eq!(follow.continuation_block, None);
 }
 
 /// Run one `getblocks` and return its `inv` (empty when nothing was sent).
@@ -280,41 +334,13 @@ fn best_chain_from_1(hub: &ChainHub, n: usize) -> Vec<BlockHash> {
         out.push(prev);
     }
     out.reverse();
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash();
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis().block_hash();
     assert_eq!(
         hub.header_of(&out[0]).expect("height 1").prev_blockhash,
         genesis,
         "chain walk ends at height 1"
     );
     out
-}
-
-/// `getblocks` from genesis is answered as Core answers it: an `inv` of `MSG_BLOCK`, one per block after the
-/// locator, in chain order. `MSG_WITNESS_BLOCK` is a `getdata` type; bitcoinj rejects it in an `inv`.
-#[test]
-fn getblocks_answers_msg_block_inv() {
-    let (_dir, hub) = open_tip_announce_hub("getblocks-inv");
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash();
-    let gb = GetBlocksMessage::new(vec![genesis], BlockHash::all_zeros());
-    let inv = getblocks_inv(&hub, &mut PeerFollowState::new(), &gb);
-    let want: Vec<Inventory> = best_chain_from_1(&hub, 102)
-        .into_iter()
-        .map(Inventory::Block)
-        .collect();
-    assert_eq!(inv, want, "heights 1..=102 as MSG_BLOCK, in order");
-}
-
-/// Core's `getblocks` loop breaks before `hashStop`; `getheaders` includes it.
-/// A stop at height 50 is answered with heights 1..=49.
-#[test]
-fn getblocks_stops_before_hash_stop() {
-    let (_dir, hub) = open_tip_announce_hub("getblocks-stop");
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash();
-    let chain = best_chain_from_1(&hub, 102);
-    let gb = GetBlocksMessage::new(vec![genesis], chain[49]);
-    let inv = getblocks_inv(&hub, &mut PeerFollowState::new(), &gb);
-    let want: Vec<Inventory> = chain[..49].iter().copied().map(Inventory::Block).collect();
-    assert_eq!(inv, want, "hashStop is not announced");
 }
 
 /// Serve one block `getdata` and return everything it queued.
@@ -342,7 +368,7 @@ fn getblocks_full_page_continues_with_a_tip_inv() {
     // 144-block confirm waves, not 510 single accepts on the tip-accept lane.
     hub.confirm_empty_regtest(510).unwrap();
     let chain = best_chain_from_1(&hub, 510);
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest).block_hash();
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis().block_hash();
     let mut follow = PeerFollowState::new();
     let inv = getblocks_inv(
         &hub,
@@ -384,69 +410,6 @@ fn getblocks_full_page_continues_with_a_tip_inv() {
 
     let out = getdata_out(&rt, &hub, &mut follow, Inventory::Block(chain[499]));
     assert_eq!(out.len(), 1, "the continuation fires once");
-}
-
-/// A tx that left the pool between the ready check and the inv is not
-/// announced, as Core skips it. The old fallback was `MSG_WITNESS_TX`, a
-/// `getdata`-only type.
-#[test]
-fn tx_announce_skips_a_tx_gone_from_the_pool() {
-    let (_dir, hub) = open_tip_announce_hub("tx-announce-gone");
-    let mp = hub.mempool().expect("mempool");
-    let gone = bitcoin::Txid::from_byte_array([0x5a; 32]);
-    assert!(!mp.try_contains(&gone));
-    assert_eq!(tx_announce_wtxid(mp, &gone), None);
-}
-
-/// Core fires the continuation only after it sends the block. A body that is
-/// withheld (a month-old side block) sends nothing, so the tip inv waits and
-/// the continuation stays set. A later served block still fires it.
-#[test]
-fn getblocks_continuation_waits_for_a_served_block() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getblocks-continue-withheld");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let t0 = 1_700_000_000u32;
-    hub.clock.set_mock(i64::from(t0));
-    let side = rbitcoin_consensus::mine_empty_regtest(gen, t0, 1);
-    let side_hash = side.block_hash();
-    hub.accept_block(side).unwrap();
-    run_on_tip_accept(|| hub.invalidate_block_inner(side_hash)).unwrap();
-    let best_time = t0 + rbitcoin_net::chain::STALE_RELAY_AGE_LIMIT_SECS as u32;
-    hub.clock.set_mock(i64::from(best_time));
-    let tip = rbitcoin_consensus::mine_empty_regtest(gen, best_time, 1);
-    let tip_hash = tip.block_hash();
-    hub.accept_block(tip).unwrap();
-    assert!(!hub.stale_relay_allowed(&side_hash));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("getdata runtime");
-    let mut follow = PeerFollowState::new();
-
-    follow.continuation_block = Some(side_hash);
-    let out = getdata_out(&rt, &hub, &mut follow, Inventory::Block(side_hash));
-    assert!(
-        out.is_empty(),
-        "a withheld body sends no block and no tip inv"
-    );
-    assert_eq!(
-        follow.continuation_block,
-        Some(side_hash),
-        "the continuation stays set"
-    );
-
-    follow.continuation_block = Some(tip_hash);
-    let mut out = getdata_out(&rt, &hub, &mut follow, Inventory::Block(tip_hash)).into_iter();
-    assert_eq!(
-        served_block(out.next().expect("block")).block_hash(),
-        tip_hash
-    );
-    let NetworkMessage::Inv(inv) = out.next().expect("tip inv").expect_msg() else {
-        panic!("the continuation is an inv");
-    };
-    assert_eq!(inv, vec![Inventory::Block(tip_hash)]);
-    assert_eq!(follow.continuation_block, None);
 }
 
 /// A full-block `getdata` reads the body only while it holds the shared
@@ -577,13 +540,16 @@ fn getdata_msg_block_is_served_without_witness() {
     );
 }
 
-/// Headers peer gets one header. Inv peer gets `MSG_BLOCK`, not a witness inv.
+/// Headers vs `MSG_BLOCK` inv, recv coalescing on `Lagged`/stale tip, near
+/// marks returning headers/skip, and announce checks rebuilding zero archived blocks.
 #[test]
-fn tip_announce_headers_versus_inv() {
-    let (_dir, hub) = open_genesis_announce("tip-hdr-inv", true);
-    let hub = &hub;
+fn tip_announce_headers_inv_coalesce_and_no_rebuild() {
     use bitcoin::block::{Header, Version};
     use bitcoin::{CompactTarget, TxMerkleNode};
+    use rbitcoin_primitives::Height;
+
+    // 1. Headers peer gets one header; inv peer gets MSG_BLOCK.
+    let (_dir, hub) = open_genesis_announce("tip-hdr-inv", true);
     let header = Header {
         version: Version::from_consensus(4),
         prev_blockhash: BlockHash::all_zeros(),
@@ -598,39 +564,20 @@ fn tip_announce_headers_versus_inv() {
         header,
         reorg_branch_len: 0,
     };
-    assert_ann(
-        hub,
-        &ev,
-        marks(true, None, None, false),
-        Ann::Headers,
-        "headers peer gets the header",
-    );
-    assert_ann(
-        hub,
-        &ev,
-        marks(false, None, None, false),
-        Ann::Inv,
-        "inv peer gets MSG_BLOCK",
-    );
-}
+    assert_ann(&hub, &ev, marks(true, None, None, false), Ann::Headers, "headers peer gets the header");
+    assert_ann(&hub, &ev, marks(false, None, None, false), Ann::Inv, "inv peer gets MSG_BLOCK");
 
-/// `Lagged` and a queued tip whose hash is no longer the hub tip both
-/// announce the current tip.
-#[test]
-fn tip_announce_recv_coalesces_to_tip() {
+    // 2. Shared height-102 hub: coalescing, near marks, and zero archived rebuilds.
     let (_dir, hub) = open_tip_announce_hub("tip-recv-coalesces-to-tip");
     let hub = &hub;
-    use rbitcoin_primitives::Height;
     let want = hub.tip_hash().unwrap();
-    let height = hub.tip_height().unwrap();
+    let tip_h = hub.tip_height().unwrap();
     let TipRecvAnnounce::Announce(ev) =
         tip_event_for_announce(Err(broadcast::error::RecvError::Lagged(99)), hub)
     else {
         panic!("Lagged must re-announce current tip, not drop");
     };
-    assert_eq!(ev.hash, want);
-    assert_eq!(ev.height, height);
-    assert_eq!(ev.reorg_branch_len, 0);
+    assert_eq!((ev.hash, ev.height, ev.reorg_branch_len), (want, tip_h, 0));
     let mid = hub.query.wire_header_at_height(Height(5)).unwrap();
     let TipRecvAnnounce::Announce(ev) = tip_event_for_announce(
         Ok(rbitcoin_net::chain::TipEvent {
@@ -643,22 +590,50 @@ fn tip_announce_recv_coalesces_to_tip() {
     ) else {
         panic!("stale TipEvent must coalesce to current tip");
     };
-    assert_eq!(ev.hash, want);
-    assert_eq!(ev.height, height);
+    assert_eq!((ev.hash, ev.height), (want, tip_h));
+
+    let parent = hub.tip_header().unwrap().prev_blockhash;
+    let ev = tip_event(hub, 0);
+    assert_ann(hub, &ev, marks(true, Some(parent), None, false), Ann::Headers, "tip-extend should be headers");
+    assert_ann(hub, &ev, marks(true, Some(parent), None, true), Ann::Skip, "from-this-peer must skip");
+    assert_ann(hub, &ev, marks(true, Some(ev.hash), None, false), Ann::Skip, "already sent this hash must skip");
+    assert_ann(hub, &ev, marks(true, None, Some(parent), false), Ann::Headers, "known prev must headers");
+
+    let older = hub.query.wire_header_at_height(Height(tip_h - 3)).unwrap().block_hash();
+    assert!(hub.query.reconstruct_archived_block(&parent.to_byte_array()).unwrap().is_some(), "the pad parent is an archived body");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let session = live_peer(&peers, 18447, 4, false);
+    session.note_best_header_sent(parent);
+    session.note_best_known(older);
+    hub.query.sample_reset_reconstruct_archived();
+    assert!(!tip_is_reorg_vs_sent(hub, Some(&session), &Ok(ev.clone())));
+    assert!(!peer_has_header(hub, Some(parent), Some(older), ev.hash));
+    assert!(peer_has_header(hub, Some(parent), Some(older), older));
+    assert_ann(hub, &ev, marks(true, Some(parent), Some(older), false), Ann::Headers, "a peer with the parent gets the tip header");
+    assert_ann(hub, &ev, marks(false, Some(parent), Some(older), false), Ann::Inv, "an inv peer behind the tip gets the inv");
+    let TipAnnounce::Headers(hs) = tip_announce_decision(hub, &ev, true, None, Some(older), false) else {
+        panic!("a peer three back gets headers");
+    };
+    assert_eq!(hs.len(), 3);
+    assert_eq!(hs[0].prev_blockhash, older);
+    assert_eq!(hs[2].block_hash(), ev.hash);
+    assert_eq!(hub.query.sample_reset_reconstruct_archived(), 0, "announce checks must not rebuild archived blocks");
 }
 
-/// A stale `TipEvent` compact-announces the current tip, not the lagged hash.
+/// Compact announce preconditions: stale tip coalesces to current tip, peer
+/// must hold `pprev`, depth 5 stays compact while depth 6 serves a full block
+/// (and releases the fill slot), and tip announces consume no `serve_inflight` slots.
 #[tokio::test]
-async fn tip_announce_compact_is_current_tip_only() {
-    let (_dir, hub) = open_tip_announce_hub("tip-compact-is-current-tip-only");
-    let hub = &hub;
+async fn tip_announce_compact_tip_parent_depth_and_slots() {
     use rbitcoin_primitives::Height;
-    let mid = hub.query.wire_header_at_height(Height(5)).unwrap();
+
+    let (_dir, hub) = open_tip_announce_hub("tip-compact-matrix");
+    let hub = &hub;
+    let tip_h = hub.tip_height().unwrap();
     let tip_hash = hub.tip_hash().unwrap();
+    let mid = hub.query.wire_header_at_height(Height(5)).unwrap();
     let (out_tx, mut out_rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    follow.send_cmpct = true;
-    follow.cmpct_version = 2;
+    let mut follow = hb_follow();
     follow.wants_headers = true;
     on_tip_event(
         hub,
@@ -675,296 +650,84 @@ async fn tip_announce_compact_is_current_tip_only() {
     .await
     .unwrap();
     let stale = cmpct_of(&take_msgs(&mut out_rx));
-    assert!(
-        !stale.contains(&mid.block_hash()),
-        "stale tip event must not compact-announce the lagged hash"
-    );
-    assert!(
-        stale.contains(&tip_hash),
-        "stale tip event must coalesce to a current-tip compact announce"
-    );
+    assert!(!stale.contains(&mid.block_hash()), "stale tip event must not compact-announce the lagged hash");
+    assert!(stale.contains(&tip_hash), "stale tip event must coalesce to a current-tip compact announce");
     on_tip_event(hub, &out_tx, &mut follow, None, Ok(tip_event(hub, 0)))
         .await
         .unwrap();
-    assert!(
-        cmpct_of(&take_msgs(&mut out_rx)).contains(&tip_hash),
-        "current-tip event to an HB peer must compact-announce"
-    );
-}
+    assert!(cmpct_of(&take_msgs(&mut out_rx)).contains(&tip_hash), "current-tip event to an HB peer must compact-announce");
 
-/// Compact is one-block tip relay: the peer must already have `pprev`.
-#[tokio::test]
-async fn tip_announce_compact_requires_parent() {
-    let (_dir, hub) = open_tip_announce_hub("tip-compact-requires-parent");
-    let hub = &hub;
-    use rbitcoin_primitives::Height;
-    let behind = hub
-        .query
-        .wire_header_at_height(Height(3))
-        .unwrap()
-        .block_hash();
+    let behind = hub.query.wire_header_at_height(Height(3)).unwrap().block_hash();
     let parent = hub.tip_header().unwrap().prev_blockhash;
     let ev = tip_event(hub, 0);
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let sess_behind = live_peer(&peers, 18444, 1, false);
+    let (p_tx, mut p_rx) = peer_out_channel();
+    let mut parent_follow = hb_follow();
+    parent_follow.wants_headers = true;
+    let parent_peers = rbitcoin_net::peers::PeerHub::new();
+    let sess_behind = live_peer(&parent_peers, 18444, 1, false);
     sess_behind.note_best_known(behind);
-    let (out_tx, mut out_rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    follow.send_cmpct = true;
-    follow.cmpct_version = 2;
-    follow.wants_headers = true;
-    on_tip_event(hub, &out_tx, &mut follow, Some(&sess_behind), Ok(ev.clone()))
+    on_tip_event(hub, &p_tx, &mut parent_follow, Some(&sess_behind), Ok(ev.clone()))
         .await
         .unwrap();
-    assert!(
-        cmpct_of(&take_msgs(&mut out_rx)).is_empty(),
-        "HB compact is tip-relay: a peer behind pprev must get headers, not cmpctblock"
-    );
-    let sess_parent = live_peer(&peers, 18445, 2, false);
+    assert!(cmpct_of(&take_msgs(&mut p_rx)).is_empty(), "a peer behind pprev must get headers, not cmpctblock");
+    let sess_parent = live_peer(&parent_peers, 18445, 2, false);
     sess_parent.note_best_known(parent);
-    on_tip_event(hub, &out_tx, &mut follow, Some(&sess_parent), Ok(ev))
+    on_tip_event(hub, &p_tx, &mut parent_follow, Some(&sess_parent), Ok(ev))
         .await
         .unwrap();
-    assert!(
-        cmpct_of(&take_msgs(&mut out_rx)).contains(&hub.tip_hash().unwrap()),
-        "peer that has pprev must get the compact tip announce"
-    );
-}
+    assert!(cmpct_of(&take_msgs(&mut p_rx)).contains(&tip_hash), "peer that has pprev must get the compact tip announce");
 
-/// A peer within eight headers gets headers. The same hash is not sent twice.
-/// A peer who only has the parent gets one header.
-#[test]
-fn tip_announce_near_marks_are_headers() {
-    let (_dir, hub) = open_tip_announce_hub("tip-near-marks-are-headers");
-    let hub = &hub;
-    let parent = hub.tip_header().unwrap().prev_blockhash;
-    let ev = tip_event(hub, 0);
-    assert_ann(
-        hub,
-        &ev,
-        marks(true, Some(parent), None, false),
-        Ann::Headers,
-        "tip-extend should be headers",
-    );
-    assert_ann(
-        hub,
-        &ev,
-        marks(true, Some(parent), None, true),
-        Ann::Skip,
-        "from-this-peer must skip",
-    );
-    assert_ann(
-        hub,
-        &ev,
-        marks(true, Some(ev.hash), None, false),
-        Ann::Skip,
-        "already sent this hash must skip",
-    );
-    assert_ann(
-        hub,
-        &ev,
-        marks(true, None, Some(parent), false),
-        Ann::Headers,
-        "known prev must headers",
-    );
-}
-
-/// The checks a session runs when a tip fires walk parents from header rows.
-/// None of them rebuilds an archived block.
-#[test]
-fn tip_announce_checks_rebuild_no_archived_block() {
-    let (_dir, hub) = open_tip_announce_hub("tip-announce-checks-rebuild-none");
-    let hub = &hub;
-    let tip_h = hub.tip_height().unwrap();
-    let parent = hub.tip_header().unwrap().prev_blockhash;
-    let older = hub
-        .query
-        .wire_header_at_height(Height(tip_h - 3))
-        .unwrap()
-        .block_hash();
-    assert!(
-        hub.query
-            .reconstruct_archived_block(&parent.to_byte_array())
-            .unwrap()
-            .is_some(),
-        "the pad parent is an archived body"
-    );
-    let ev = tip_event(hub, 0);
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let session = live_peer(&peers, 18447, 4, false);
-    session.note_best_header_sent(parent);
-    session.note_best_known(older);
-    hub.query.sample_reset_reconstruct_archived();
-
-    assert!(!tip_is_reorg_vs_sent(hub, Some(&session), &Ok(ev.clone())));
-    assert!(!peer_has_header(hub, Some(parent), Some(older), ev.hash));
-    assert!(peer_has_header(hub, Some(parent), Some(older), older));
-    assert_ann(
-        hub,
-        &ev,
-        marks(true, Some(parent), Some(older), false),
-        Ann::Headers,
-        "a peer with the parent gets the tip header",
-    );
-    assert_ann(
-        hub,
-        &ev,
-        marks(false, Some(parent), Some(older), false),
-        Ann::Inv,
-        "an inv peer behind the tip gets the inv",
-    );
-    // A peer three back needs the two headers below the tip as well.
-    let TipAnnounce::Headers(hs) =
-        tip_announce_decision(hub, &ev, true, None, Some(older), false)
-    else {
-        panic!("a peer three back gets headers");
-    };
-    assert_eq!(hs.len(), 3);
-    assert_eq!(hs[0].prev_blockhash, older);
-    assert_eq!(hs[2].block_hash(), ev.hash);
-    assert_eq!(
-        hub.query.sample_reset_reconstruct_archived(),
-        0,
-        "announce checks must not rebuild archived blocks"
-    );
-}
-
-/// Depth 5 is still compact. One deeper is a full block. A full block then
-/// releases the pending compact-fill slot.
-#[tokio::test]
-async fn tip_announce_depth_and_fill_slot() {
-    let (_dir, hub) = open_tip_announce_hub("tip-depth-and-fill-slot");
-    let hub = &hub;
-    use rbitcoin_primitives::Height;
-    let tip_h = hub.tip_height().unwrap();
-    let near = hub
-        .query
-        .wire_header_at_height(Height(tip_h - 5))
-        .unwrap()
-        .block_hash();
-    let deep = hub
-        .query
-        .wire_header_at_height(Height(tip_h - 6))
-        .unwrap()
-        .block_hash();
-    let (out_tx, mut out_rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    follow.cmpct_version = 2;
-    serve_getdata(hub, &out_tx, &mut follow, None, vec![Inventory::CompactBlock(near)])
+    let near = hub.query.wire_header_at_height(Height(tip_h - 5)).unwrap().block_hash();
+    let deep = hub.query.wire_header_at_height(Height(tip_h - 6)).unwrap().block_hash();
+    let (gd_tx, mut gd_rx) = peer_out_channel();
+    let mut gd_follow = PeerFollowState::new();
+    gd_follow.cmpct_version = 2;
+    serve_getdata(hub, &gd_tx, &mut gd_follow, None, vec![Inventory::CompactBlock(near)])
         .await
         .unwrap();
-    assert!(
-        matches!(
-            out_rx.try_recv().unwrap().expect_msg(),
-            NetworkMessage::CmpctBlock(_)
-        ),
-        "depth 5 is still a compact block"
-    );
-    serve_getdata(hub, &out_tx, &mut follow, None, vec![Inventory::CompactBlock(deep)])
+    assert!(matches!(gd_rx.try_recv().unwrap().expect_msg(), NetworkMessage::CmpctBlock(_)), "depth 5 is still a compact block");
+    serve_getdata(hub, &gd_tx, &mut gd_follow, None, vec![Inventory::CompactBlock(deep)])
         .await
         .unwrap();
-    assert!(
-        matches!(
-            out_rx.try_recv().unwrap().expect_msg(),
-            NetworkMessage::Block(_)
-        ),
-        "depth 6 is a full block"
-    );
-
-    let hash = hub.tip_hash().unwrap();
-    let block = hub
-        .query
-        .reconstruct_block_at_height(Height(tip_h))
+    assert!(matches!(gd_rx.try_recv().unwrap().expect_msg(), NetworkMessage::Block(_)), "depth 6 is a full block");
+    let block = hub.query.reconstruct_block_at_height(Height(tip_h)).unwrap();
+    let fill_peers = rbitcoin_net::peers::PeerHub::new();
+    let session = live_peer(&fill_peers, 18446, 3, true);
+    assert!(session.try_cmpct_fill(tip_hash));
+    let (f_tx, _f_rx) = peer_out_channel();
+    let mut fill_follow = PeerFollowState::new();
+    fill_follow.requested_blocks.ask(hub, tip_hash);
+    handle_peer_frame(frame_for(NetworkMessage::Block(block)), hub, &f_tx, &mut fill_follow, Some(&session))
+        .await
         .unwrap();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let session = live_peer(&peers, 18446, 3, true);
-    assert!(session.try_cmpct_fill(hash));
-    let mut follow = PeerFollowState::new();
-    follow.requested_blocks.ask(hub, hash);
-    handle_peer_frame(
-        frame_for(NetworkMessage::Block(block)),
-        hub,
-        &out_tx,
-        &mut follow,
-        Some(&session),
-    )
-    .await
-    .unwrap();
-    assert!(
-        session.try_cmpct_fill(hash),
-        "full block must release the pending compact fill slot"
-    );
-}
+    assert!(session.try_cmpct_fill(tip_hash), "full block must release the pending compact fill slot");
 
-/// Tip announces take no `serve_inflight` slot and the writer frees none
-/// for them, so a burst must not fill the reconstruct cap.
-#[tokio::test]
-async fn tip_announce_serve_inflight_untouched() {
-    let (_dir, hub) = open_tip_announce_hub("tip-serve-inflight-untouched");
-    let hub = &hub;
-    let hash = hub.tip_hash().unwrap();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-
-    let wrap = live_peer(&peers, 18447, 4, false);
-    let (out_tx, mut out_rx) = wrap.open_out();
+    let wrap_peers = rbitcoin_net::peers::PeerHub::new();
+    let wrap = live_peer(&wrap_peers, 18447, 4, false);
+    let (w_tx, mut w_rx) = wrap.open_out();
     let slot = hold_serve_slots(&wrap, 1);
-    let msg = cmpct_announce_msg(hub, &hash, 2).expect("cmpct announce");
-    out_tx.send(msg).unwrap();
-    assert!(!out_rx.try_recv().unwrap().out().holds_serve_slot());
-    assert_eq!(
-        wrap.serve_inflight(),
-        1,
-        "a written announce frees no getdata slot"
-    );
+    w_tx.send(cmpct_announce_msg(hub, &tip_hash, 2).expect("cmpct announce")).unwrap();
+    assert!(!w_rx.try_recv().unwrap().out().holds_serve_slot());
+    assert_eq!(wrap.serve_inflight(), 1, "a written announce frees no getdata slot");
     drop(slot);
     assert_eq!(wrap.serve_inflight(), 0);
-    let mut follow = hb_follow();
-    handle_peer_frame(
-        frame_for(NetworkMessage::GetData(vec![Inventory::CompactBlock(hash)])),
-        hub,
-        &out_tx,
-        &mut follow,
-        Some(&wrap),
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(
-            out_rx.try_recv().map(Queued::expect_msg),
-            Ok(NetworkMessage::CmpctBlock(_))
-        ),
-        "getdata MSG_CMPCT_BLOCK must still serve after a compact tip announce"
-    );
+    handle_peer_frame(frame_for(NetworkMessage::GetData(vec![Inventory::CompactBlock(tip_hash)])), hub, &w_tx, &mut hb_follow(), Some(&wrap))
+        .await
+        .unwrap();
+    assert!(matches!(w_rx.try_recv().map(Queued::expect_msg), Ok(NetworkMessage::CmpctBlock(_))), "getdata MSG_CMPCT_BLOCK must still serve after a compact tip announce");
 
-    let slots = live_peer(&peers, 18448, 5, false);
-    let (out_tx, mut out_rx) = slots.open_out();
+    let slots_peers = rbitcoin_net::peers::PeerHub::new();
+    let slots = live_peer(&slots_peers, 18448, 5, false);
+    let (s_tx, mut s_rx) = slots.open_out();
     for _ in 0..MAX_SERVE_BLOCKS {
-        let msg = cmpct_announce_msg(hub, &hash, 2).expect("cmpct announce");
-        out_tx.send(msg).unwrap();
+        s_tx.send(cmpct_announce_msg(hub, &tip_hash, 2).expect("cmpct announce")).unwrap();
     }
-    assert_eq!(
-        slots.serve_inflight(),
-        0,
-        "announce must not occupy reconstruct slots"
-    );
-    while out_rx.try_recv().is_ok() {}
-    let mut follow = hb_follow();
-    handle_peer_frame(
-        frame_for(NetworkMessage::GetData(vec![Inventory::CompactBlock(hash)])),
-        hub,
-        &out_tx,
-        &mut follow,
-        Some(&slots),
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(
-            out_rx.try_recv().map(Queued::expect_msg),
-            Ok(NetworkMessage::CmpctBlock(_))
-        ),
-        "getdata MSG_CMPCT_BLOCK must still serve after a burst of compact announces"
-    );
+    assert_eq!(slots.serve_inflight(), 0, "announce must not occupy reconstruct slots");
+    let _ = take_msgs(&mut s_rx);
+    handle_peer_frame(frame_for(NetworkMessage::GetData(vec![Inventory::CompactBlock(tip_hash)])), hub, &s_tx, &mut hb_follow(), Some(&slots))
+        .await
+        .unwrap();
+    assert!(matches!(s_rx.try_recv().map(Queued::expect_msg), Ok(NetworkMessage::CmpctBlock(_))), "getdata MSG_CMPCT_BLOCK must still serve after a burst of compact announces");
 }
 
 fn hb_follow() -> PeerFollowState {
@@ -980,8 +743,8 @@ fn hb_follow() -> PeerFollowState {
 async fn tip_announce_prefill_knob() {
     let (_dir, hub) = open_tip_announce_hub("tip-prefill-knob");
     let hub = &hub;
-    use bitcoin::absolute::LockTime;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
     use rbitcoin_primitives::Height;
     let tip = hub.tip_hash().unwrap();
     let cb = hub
@@ -990,20 +753,7 @@ async fn tip_announce_prefill_knob() {
         .unwrap()
         .txdata[0]
         .compute_txid();
-    let extra = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: op_true(),
-        }],
-    };
+    let extra = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(cb, 0 )], vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, op_true())]);
     let block = mine_child(hub, 600, vec![extra]);
     let hash = block.block_hash();
     let prev = block.header.prev_blockhash;
@@ -1071,7 +821,7 @@ async fn tip_announce_hb_relays_before_connect() {
     let hub = &hub;
     use bitcoin::absolute::LockTime;
     use bitcoin::bip152::HeaderAndShortIds;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::Transaction;
     use rbitcoin_primitives::Height;
     let cb = hub
         .query
@@ -1082,16 +832,8 @@ async fn tip_announce_hb_relays_before_connect() {
     let bad = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::from_height(500_000).unwrap(),
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: op_true(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0 )],
+        output: vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, op_true())],
     };
     let block = mine_child(hub, 600, vec![bad]);
     let hash = block.block_hash();
@@ -1158,7 +900,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
     use bitcoin::block::{Header, Version};
     use bitcoin::p2p::message_compact_blocks::BlockTxn;
     use bitcoin::{
-        Amount, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Witness,
+        CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode, Witness,
     };
     let coinbase = Transaction {
         version: bitcoin::transaction::Version::ONE,
@@ -1169,10 +911,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(50_0000_0000, op_true())],
     };
     let spend = Transaction {
         version: bitcoin::transaction::Version::TWO,
@@ -1186,10 +925,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![1]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(1000, op_true())],
     };
     let mut block = bitcoin::Block {
         header: Header {
@@ -1202,7 +938,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
         },
         txdata: vec![coinbase.clone(), spend.clone()],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     rbitcoin_consensus::grind_regtest_pow(&mut block.header);
     let hsi = HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[0, 1]).unwrap();
     let (out_tx, _out_rx) = peer_out_channel();
@@ -1242,10 +978,7 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![2]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(2000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(2000, op_true())],
     };
     handle_peer_frame(
         frame_for(NetworkMessage::BlockTxn(BlockTxn {
@@ -1270,134 +1003,133 @@ async fn tip_announce_unsolicited_blocktxn_does_not_feed_extra() {
     );
 }
 
-/// After `sendcmpct` version 2, a header whose parent is the tip is
-/// `MSG_CMPCT_BLOCK` getdata.
+/// Header `getdata` uses `MSG_CMPCT_BLOCK` after `sendcmpct(2)`, a headers-only
+/// parent's child answers `getdata` (not `getheaders`), and an unsolicited
+/// compact >2 above tip stays header-only with no `getblocktxn`.
 #[tokio::test]
-async fn tip_announce_header_getdata_is_compact() {
-    let (_dir, hub) = open_tip_announce_hub("tip-header-getdata-is-compact");
-    let hub = &hub;
-    let block = mine_child(hub, 50, vec![]);
-    let hash = block.block_hash();
-    let (out_tx, mut out_rx) = peer_out_channel();
-    let mut follow = hb_follow();
-    handle_peer_frame(
-        frame_for(NetworkMessage::Headers(vec![block.header])),
-        hub,
-        &out_tx,
-        &mut follow,
-        None,
-    )
-    .await
-    .unwrap();
-    let inv = take_msgs(&mut out_rx).into_iter().find_map(|msg| match msg {
-        NetworkMessage::GetData(inv) => Some(inv),
-        _ => None,
-    });
-    let inv = inv.expect("getdata");
-    assert!(
-        matches!(inv.as_slice(), [Inventory::CompactBlock(h)] if *h == hash),
-        "expected MSG_CMPCT_BLOCK getdata, got {inv:?}"
-    );
-}
-
-/// A headers-only parent is already known. The peer's child header is
-/// getdata, not another getheaders.
-#[tokio::test]
-async fn tip_announce_submitheader_child_getdata() {
-    let (_dir, hub) = open_tip_announce_hub("tip-submitheader-child-getdata");
-    let hub = &hub;
-    let parent = mine_child(hub, 70, vec![]);
-    hub.process_submitted_header(&parent.header).unwrap();
-    assert!(hub.knows_header(&parent.block_hash()));
-    assert!(!hub.is_connected(&parent.block_hash()));
-    let child = mine_on(
-        parent.block_hash(),
-        parent.header.time.saturating_add(1),
-        hub.tip_height().unwrap().saturating_add(2),
-        vec![],
-    );
-    hub.process_submitted_header(&child.header).unwrap();
-    assert!(!hub.is_connected(&child.block_hash()));
-    let want = child.block_hash();
-    let (out_tx, mut out_rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    follow.cmpct_version = 2;
-    handle_peer_frame(
-        frame_for(NetworkMessage::Headers(vec![child.header])),
-        hub,
-        &out_tx,
-        &mut follow,
-        None,
-    )
-    .await
-    .unwrap();
-    let msgs = take_msgs(&mut out_rx);
-    assert!(
-        msgs.iter().all(|msg| !matches!(msg, NetworkMessage::GetHeaders(_))),
-        "headers-only parent must not getheaders"
-    );
-    let saw = msgs.iter().any(|msg| match msg {
-        NetworkMessage::GetData(inv) => inv.iter().any(|i| match i {
-            Inventory::WitnessBlock(h) | Inventory::Block(h) | Inventory::CompactBlock(h) => {
-                *h == want
-            }
-            _ => false,
-        }),
-        _ => false,
-    });
-    assert!(saw, "expected getdata for submitheader child {want}");
-}
-
-/// Unsolicited compact more than two above the validated tip is a header
-/// announcement: no reconstruct, no `getblocktxn`.
-#[tokio::test]
-async fn tip_announce_far_compact_is_header_only() {
-    let (_dir, hub) = open_tip_announce_hub("tip-far-compact-is-header-only");
-    let hub = &hub;
+async fn tip_announce_header_getdata_submit_and_far_compact() {
     use bitcoin::bip152::HeaderAndShortIds;
-    let tip_h = hub.tip_height().unwrap();
-    let mut prev = hub.tip_hash().unwrap();
-    let mut time = hub.tip_header().unwrap().time;
-    let mut far = None;
-    for i in 1..=3u32 {
-        time = time.saturating_add(80 + i);
-        let block = mine_on(prev, time, tip_h + i, vec![]);
-        hub.ensure_header(&block.header).unwrap();
-        prev = block.block_hash();
-        far = Some(block);
+
+    // 1. Header whose parent is tip triggers MSG_CMPCT_BLOCK getdata.
+    {
+        let (_dir, hub) = open_tip_announce_hub("tip-header-getdata-is-compact");
+        let block = mine_child(&hub, 50, vec![]);
+        let hash = block.block_hash();
+        let (out_tx, mut out_rx) = peer_out_channel();
+        let mut follow = hb_follow();
+        handle_peer_frame(
+            frame_for(NetworkMessage::Headers(vec![block.header])),
+            &hub,
+            &out_tx,
+            &mut follow,
+            None,
+        )
+        .await
+        .unwrap();
+        let inv = take_msgs(&mut out_rx)
+            .into_iter()
+            .find_map(|msg| match msg {
+                NetworkMessage::GetData(inv) => Some(inv),
+                _ => None,
+            })
+            .expect("getdata");
+        assert!(
+            matches!(inv.as_slice(), [Inventory::CompactBlock(h)] if *h == hash),
+            "expected MSG_CMPCT_BLOCK getdata, got {inv:?}"
+        );
     }
-    let far = far.unwrap();
-    let far_h = far.block_hash();
-    assert_eq!(hub.header_height(&far_h), Some(tip_h + 3));
-    let hsi = HeaderAndShortIds::from_block(&far, 1, 2, &[0]).unwrap();
-    let (out_tx, mut out_rx) = peer_out_channel();
-    let mut follow = hb_follow();
-    handle_peer_frame(
-        frame_for(NetworkMessage::CmpctBlock(CmpctBlock {
-            compact_block: hsi,
-        })),
-        hub,
-        &out_tx,
-        &mut follow,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(
-        follow.pending_cmpct.is_empty(),
-        "far compact must not wait on blocktxn"
-    );
-    assert!(
-        hub.held_body(&far_h).is_none(),
-        "unsolicited compact 3 above tip must not reconstruct into held"
-    );
-    assert_eq!(hub.tip_height(), Some(tip_h));
-    assert!(
-        take_msgs(&mut out_rx)
-            .iter()
-            .all(|msg| !matches!(msg, NetworkMessage::GetBlockTxn(_))),
-        "far compact must not getblocktxn"
-    );
+
+    // 2. Submitheader child answers getdata (not getheaders).
+    {
+        let (_dir, hub) = open_tip_announce_hub("tip-submitheader-child-getdata");
+        let tip_h = hub.tip_height().unwrap();
+        let parent = mine_child(&hub, 70, vec![]);
+        hub.process_submitted_header(&parent.header).unwrap();
+        assert!(hub.knows_header(&parent.block_hash()));
+        assert!(!hub.is_connected(&parent.block_hash()));
+        let child = mine_on(
+            parent.block_hash(),
+            parent.header.time.saturating_add(1),
+            tip_h.saturating_add(2),
+            vec![],
+        );
+        hub.process_submitted_header(&child.header).unwrap();
+        assert!(!hub.is_connected(&child.block_hash()));
+        let want = child.block_hash();
+        let (out_tx, mut out_rx) = peer_out_channel();
+        let mut follow = PeerFollowState::new();
+        follow.cmpct_version = 2;
+        handle_peer_frame(
+            frame_for(NetworkMessage::Headers(vec![child.header])),
+            &hub,
+            &out_tx,
+            &mut follow,
+            None,
+        )
+        .await
+        .unwrap();
+        let msgs = take_msgs(&mut out_rx);
+        assert!(
+            msgs.iter()
+                .all(|msg| !matches!(msg, NetworkMessage::GetHeaders(_))),
+            "headers-only parent must not getheaders"
+        );
+        assert!(
+            msgs.iter().any(|msg| match msg {
+                NetworkMessage::GetData(inv) => inv.iter().any(|i| matches!(i, Inventory::WitnessBlock(h) | Inventory::Block(h) | Inventory::CompactBlock(h) if *h == want)),
+                _ => false,
+            }),
+            "expected getdata for submitheader child {want}"
+        );
+    }
+
+    // 3. Unsolicited compact >2 above tip stays header-only with no getblocktxn.
+    {
+        let (_dir, hub) = open_tip_announce_hub("tip-far-compact-header-only");
+        let tip_h = hub.tip_height().unwrap();
+        let mut prev = hub.tip_hash().unwrap();
+        let mut time = hub.tip_header().unwrap().time;
+        let mut far = None;
+        for i in 1..=3u32 {
+            time = time.saturating_add(80 + i);
+            let block = mine_on(prev, time, tip_h + i, vec![]);
+            hub.ensure_header(&block.header).unwrap();
+            prev = block.block_hash();
+            far = Some(block);
+        }
+        let far = far.unwrap();
+        let far_h = far.block_hash();
+        assert_eq!(hub.header_height(&far_h), Some(tip_h + 3));
+        let hsi = HeaderAndShortIds::from_block(&far, 1, 2, &[0]).unwrap();
+        let (out_tx, mut out_rx) = peer_out_channel();
+        let mut follow = hb_follow();
+        handle_peer_frame(
+            frame_for(NetworkMessage::CmpctBlock(CmpctBlock {
+                compact_block: hsi,
+            })),
+            &hub,
+            &out_tx,
+            &mut follow,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            follow.pending_cmpct.is_empty(),
+            "far compact must not wait on blocktxn"
+        );
+        assert!(
+            hub.held_body(&far_h).is_none(),
+            "unsolicited compact 3 above tip must not reconstruct into held"
+        );
+        assert_eq!(hub.tip_height(), Some(tip_h));
+        assert!(
+            take_msgs(&mut out_rx)
+                .iter()
+                .all(|msg| !matches!(msg, NetworkMessage::GetBlockTxn(_))),
+            "far compact must not getblocktxn"
+        );
+    }
 }
 
 /// Same-hash cached invalid stays connected. A child of a cached-invalid
@@ -1618,25 +1350,12 @@ async fn send_cmpct_once(
 async fn tip_announce_merkle_second_cmpct_disconnects() {
     let (_dir, hub) = open_tip_announce_hub("tip-merkle-second-cmpct-disconnects");
     let hub = &hub;
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::bip152::HeaderAndShortIds;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::OutPoint;
     let child = mine_child(hub, 90, vec![]);
     let mut hsi = HeaderAndShortIds::from_block(&child, 1, 2, &[0]).unwrap();
-    hsi.prefilled_txs[0].tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: op_true(),
-        }],
-    };
+    hsi.prefilled_txs[0].tx = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())], vec![rbitcoin_consensus::testutil::tx_out(1, op_true())]);
     let hash = hsi.header.block_hash();
     assert!(!hub.has_block(&hash));
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -1820,7 +1539,7 @@ fn tip_announce_reorg_inv_until_caught_up() {
 
 /// A tip child with a tx no mempool holds, so a reconstruct must ask for it.
 fn tip_child_missing_tx(hub: &rbitcoin_net::chain::ChainHub, time_offset: u32) -> bitcoin::Block {
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{OutPoint, Sequence, Transaction, TxIn, Witness};
     let spend = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: bitcoin::absolute::LockTime::ZERO,
@@ -1833,10 +1552,7 @@ fn tip_child_missing_tx(hub: &rbitcoin_net::chain::ChainHub, time_offset: u32) -
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![1]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(1000, op_true())],
     };
     mine_child(hub, time_offset, vec![spend])
 }
@@ -1879,176 +1595,142 @@ fn asks_blocktxn(msgs: &[NetworkMessage]) -> bool {
 /// `sendcmpct(1)` is a header announcement. The header is stored and the
 /// body is fetched with a full-block `getdata`. Nothing is reconstructed:
 /// no `getblocktxn`, and a complete compact block does not connect.
+/// Compact block peer matrix across LB unsolicited (treated as header announce),
+/// single-claim send-budget/closed-writer release, HB unsolicited, requested LB,
+/// `-blocksonly`, and missing `sendcmpct(2)`.
 #[tokio::test]
-async fn tip_announce_unsolicited_cmpct_from_lb_peer_is_header_announce() {
-    let (_dir, hub) = open_tip_announce_hub("tip-unsolicited-cmpct-lb-peer");
-    let hub = &hub;
-    let tip = hub.tip_hash().unwrap();
-    let tip_h = hub.tip_height().unwrap();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let lb = live_peer(&peers, 18600, 60, false);
-    let lb2 = live_peer(&peers, 18608, 68, false);
-    assert!(!lb.hb_to.load(Ordering::Relaxed));
-    for (why, block) in [
-        ("missing tx", tip_child_missing_tx(hub, 61)),
-        ("complete", mine_child(hub, 62, vec![])),
-    ] {
-        let hash = block.block_hash();
-        let (follow, msgs) = cmpct_from_peer(hub, &lb, hb_follow(), &block, false).await;
-        assert!(!asks_blocktxn(&msgs), "{why}: non-HB unsolicited must not getblocktxn: {msgs:?}");
-        assert!(follow.pending_cmpct.is_empty(), "{why}: no partial block kept");
-        assert_eq!(hub.tip_hash(), Some(tip), "{why}: the compact block must not connect");
-        assert!(hub.held_body(&hash).is_none(), "{why}: no reconstructed body held");
-        assert_eq!(
-            hub.header_height(&hash),
-            Some(tip_h + 1),
-            "{why}: the header is stored like a headers announcement"
-        );
-        assert_eq!(
-            getdata_of(&msgs),
-            vec![(hash, false)],
-            "{why}: the body is a full-block getdata to this peer"
-        );
-        assert!(follow.requested_blocks.contains(&hash), "{why}: the getdata is in flight");
-        assert_eq!(follow.ban_score, 0, "{why}: an unsolicited compact block is not misbehavior");
-        let (second, msgs) = cmpct_from_peer(hub, &lb2, hb_follow(), &block, false).await;
-        assert!(
-            getdata_of(&msgs).is_empty(),
-            "{why}: a second peer's copy does not ask again: {msgs:?}"
-        );
-        assert!(!second.requested_blocks.contains(&hash));
-    }
-}
-
-/// The full-block ask from an unsolicited compact block is one claim on the
-/// hub. A session over its send budget neither sends nor claims it, and a
-/// send that fails releases the claim, so the next peer's copy asks.
-#[tokio::test]
-async fn tip_announce_unsolicited_cmpct_ask_is_one_claim() {
+async fn tip_announce_cmpct_peer_matrix() {
     use bitcoin::bip152::HeaderAndShortIds;
-    let (_dir, hub) = open_tip_announce_hub("tip-unsolicited-cmpct-ask-claim");
-    let hub = &hub;
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let full = live_peer(&peers, 18605, 65, false);
-    let closed = live_peer(&peers, 18606, 66, false);
-    let open = live_peer(&peers, 18607, 67, false);
-    let block = mine_child(hub, 71, vec![]);
-    let hash = block.block_hash();
 
-    let budget = hold_send_bytes(&full, rbitcoin_net::peers::PEER_SEND_BUDGET + 1);
-    assert!(full.send_over_budget());
-    let (follow, msgs) = cmpct_from_peer(hub, &full, hb_follow(), &block, false).await;
-    assert!(getdata_of(&msgs).is_empty(), "spent send budget sends no getdata: {msgs:?}");
-    assert!(!follow.requested_blocks.contains(&hash));
-    assert!(!hub.already_have_or_asked_block(&hash), "spent budget claims nothing");
-    assert!(hub.knows_header(&hash), "the header is still stored");
-    drop(budget);
-
-    let hsi = HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[0]).unwrap();
-    let (closed_tx, closed_rx) = peer_out_channel();
-    drop(closed_rx);
-    let mut follow = hb_follow();
-    let sent = handle_peer_frame(
-        frame_for(NetworkMessage::CmpctBlock(CmpctBlock {
-            compact_block: hsi,
-        })),
-        hub,
-        &closed_tx,
-        &mut follow,
-        Some(&closed),
-    )
-    .await;
-    assert!(sent.is_err(), "a closed writer fails the send");
-    assert!(!follow.requested_blocks.contains(&hash));
-    assert!(!hub.already_have_or_asked_block(&hash), "a failed send releases the claim");
-
-    let (follow, msgs) = cmpct_from_peer(hub, &open, hb_follow(), &block, false).await;
-    assert_eq!(getdata_of(&msgs), vec![(hash, false)], "the next peer's copy asks");
-    assert!(follow.requested_blocks.contains(&hash));
-}
-
-/// A peer we selected with `sendcmpct(1)` still pushes compact blocks we
-/// reconstruct: a missing tx is a `getblocktxn`, a complete block connects.
-#[tokio::test]
-async fn tip_announce_unsolicited_cmpct_from_hb_peer_reconstructs() {
-    let (_dir, hub) = open_tip_announce_hub("tip-unsolicited-cmpct-hb-peer");
-    let hub = &hub;
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let hb = live_peer(&peers, 18601, 61, false);
-    hb.set_hb_to(true);
-    let missing = tip_child_missing_tx(hub, 63);
-    let (follow, msgs) = cmpct_from_peer(hub, &hb, hb_follow(), &missing, false).await;
-    assert!(asks_blocktxn(&msgs), "HB unsolicited missing a tx asks for it: {msgs:?}");
-    assert!(follow.pending_cmpct.contains_key(&missing.block_hash()));
-    let complete = mine_child(hub, 64, vec![]);
-    let (_, msgs) = cmpct_from_peer(hub, &hb, hb_follow(), &complete, false).await;
-    assert!(getdata_of(&msgs).is_empty(), "a complete HB compact block needs no getdata: {msgs:?}");
-    assert_eq!(hub.tip_hash(), Some(complete.block_hash()), "HB compact block connects");
-}
-
-/// A compact block this session asked for is reconstructed from any peer,
-/// selected for high-bandwidth or not.
-#[tokio::test]
-async fn tip_announce_requested_cmpct_from_lb_peer_reconstructs() {
-    let (_dir, hub) = open_tip_announce_hub("tip-requested-cmpct-lb-peer");
-    let hub = &hub;
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let lb = live_peer(&peers, 18602, 62, false);
-    let missing = tip_child_missing_tx(hub, 65);
-    let (follow, msgs) = cmpct_from_peer(hub, &lb, hb_follow(), &missing, true).await;
-    assert!(asks_blocktxn(&msgs), "requested compact missing a tx asks for it: {msgs:?}");
-    assert!(follow.pending_cmpct.contains_key(&missing.block_hash()));
-    let complete = mine_child(hub, 66, vec![]);
-    let (_, msgs) = cmpct_from_peer(hub, &lb, hb_follow(), &complete, true).await;
-    assert!(getdata_of(&msgs).is_empty(), "a complete requested compact needs no getdata: {msgs:?}");
-    assert_eq!(hub.tip_hash(), Some(complete.block_hash()), "requested compact block connects");
-}
-
-/// `-blocksonly` ignores every compact block, even a push from a peer
-/// marked high-bandwidth and even one this session asked for. The header is
-/// not read either (Core returns before header processing).
-#[tokio::test]
-async fn tip_announce_blocksonly_ignores_hb_cmpct() {
-    let (_dir, hub) = open_tip_announce_hub("tip-blocksonly-ignores-hb-cmpct");
-    let hub = &hub;
-    hub.set_blocks_only(true);
-    let tip = hub.tip_hash().unwrap();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let hb = live_peer(&peers, 18603, 63, false);
-    hb.set_hb_to(true);
-    for requested in [false, true] {
-        for block in [tip_child_missing_tx(hub, 67), mine_child(hub, 68, vec![])] {
+    // 1. LB unsolicited cmpctblock is treated as header announce + full-block getdata.
+    {
+        let (_dir, hub) = open_tip_announce_hub("tip-unsolicited-cmpct-lb-peer");
+        let tip = hub.tip_hash().unwrap();
+        let tip_h = hub.tip_height().unwrap();
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let lb = live_peer(&peers, 18600, 60, false);
+        let lb2 = live_peer(&peers, 18608, 68, false);
+        assert!(!lb.hb_to.load(Ordering::Relaxed));
+        for (why, block) in [
+            ("missing tx", tip_child_missing_tx(&hub, 61)),
+            ("complete", mine_child(&hub, 62, vec![])),
+        ] {
             let hash = block.block_hash();
-            let (follow, msgs) = cmpct_from_peer(hub, &hb, hb_follow(), &block, requested).await;
-            assert!(msgs.is_empty(), "requested={requested}: blocksonly sends nothing: {msgs:?}");
-            assert!(follow.pending_cmpct.is_empty());
-            assert_eq!(hub.tip_hash(), Some(tip), "requested={requested}: no connect");
-            assert!(!hub.knows_header(&hash), "requested={requested}: header not read");
+            let (follow, msgs) = cmpct_from_peer(&hub, &lb, hb_follow(), &block, false).await;
+            assert!(!asks_blocktxn(&msgs), "{why}: non-HB unsolicited must not getblocktxn: {msgs:?}");
+            assert!(follow.pending_cmpct.is_empty(), "{why}: no partial block kept");
+            assert_eq!(hub.tip_hash(), Some(tip), "{why}: the compact block must not connect");
+            assert!(hub.held_body(&hash).is_none(), "{why}: no reconstructed body held");
+            assert_eq!(hub.header_height(&hash), Some(tip_h + 1), "{why}: header stored");
+            assert_eq!(getdata_of(&msgs), vec![(hash, false)], "{why}: full-block getdata");
+            assert!(follow.requested_blocks.contains(&hash), "{why}: getdata in flight");
+            assert_eq!(follow.ban_score, 0, "{why}: not misbehavior");
+            let (second, msgs) = cmpct_from_peer(&hub, &lb2, hb_follow(), &block, false).await;
+            assert!(getdata_of(&msgs).is_empty(), "{why}: second peer does not ask again: {msgs:?}");
+            assert!(!second.requested_blocks.contains(&hash));
+        }
+
+    }
+
+    // 1b. Send-budget full / closed writer claim rules on a fresh hub and peer set.
+    {
+        let (_dir, hub) = open_tip_announce_hub("tip-unsolicited-cmpct-ask-claim");
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let full = live_peer(&peers, 18605, 65, false);
+        let closed = live_peer(&peers, 18606, 66, false);
+        let open = live_peer(&peers, 18607, 67, false);
+        let block = mine_child(&hub, 71, vec![]);
+        let hash = block.block_hash();
+        let budget = hold_send_bytes(&full, rbitcoin_net::peers::PEER_SEND_BUDGET + 1);
+        assert!(full.send_over_budget());
+        let (follow, msgs) = cmpct_from_peer(&hub, &full, hb_follow(), &block, false).await;
+        assert!(getdata_of(&msgs).is_empty(), "spent send budget sends no getdata: {msgs:?}");
+        assert!(!follow.requested_blocks.contains(&hash));
+        assert!(!hub.already_have_or_asked_block(&hash), "spent budget claims nothing");
+        assert!(hub.knows_header(&hash), "the header is still stored");
+        drop(budget);
+        let hsi = HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[0]).unwrap();
+        let (closed_tx, closed_rx) = peer_out_channel();
+        drop(closed_rx);
+        let mut follow = hb_follow();
+        assert!(
+            handle_peer_frame(
+                frame_for(NetworkMessage::CmpctBlock(CmpctBlock { compact_block: hsi })),
+                &hub,
+                &closed_tx,
+                &mut follow,
+                Some(&closed),
+            )
+            .await
+            .is_err(),
+            "a closed writer fails the send"
+        );
+        assert!(!follow.requested_blocks.contains(&hash));
+        assert!(!hub.already_have_or_asked_block(&hash), "a failed send releases the claim");
+        let (follow, msgs) = cmpct_from_peer(&hub, &open, hb_follow(), &block, false).await;
+        assert_eq!(getdata_of(&msgs), vec![(hash, false)], "the next peer's copy asks");
+        assert!(follow.requested_blocks.contains(&hash));
+    }
+
+    // 1c. Missing sendcmpct(2) ignores requested and unsolicited cmpctblock even for HB peer.
+    {
+        let (_dir, hub) = open_tip_announce_hub("tip-cmpct-without-sendcmpct");
+        let tip = hub.tip_hash().unwrap();
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let hb_no_sc = live_peer(&peers, 18604, 64, false);
+        hb_no_sc.set_hb_to(true);
+        for requested in [false, true] {
+            for block in [tip_child_missing_tx(&hub, 69), mine_child(&hub, 70, vec![])] {
+                let hash = block.block_hash();
+                let (follow, msgs) =
+                    cmpct_from_peer(&hub, &hb_no_sc, PeerFollowState::new(), &block, requested).await;
+                assert!(msgs.is_empty(), "requested={requested}: nothing sent: {msgs:?}");
+                assert!(follow.pending_cmpct.is_empty());
+                assert_eq!(follow.ban_score, 0, "requested={requested}: not misbehavior");
+                assert_eq!(hub.tip_hash(), Some(tip), "requested={requested}: no connect");
+                assert!(!hub.knows_header(&hash), "requested={requested}: header not read");
+            }
         }
     }
-}
 
-/// Core #32606: a peer that never sent `sendcmpct` version 2 gets its
-/// `cmpctblock` ignored before the header is read, requested or not, even
-/// if it holds a high-bandwidth slot.
-#[tokio::test]
-async fn tip_announce_cmpct_without_sendcmpct_is_ignored() {
-    let (_dir, hub) = open_tip_announce_hub("tip-cmpct-without-sendcmpct");
-    let hub = &hub;
-    let tip = hub.tip_hash().unwrap();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let hb = live_peer(&peers, 18604, 64, false);
-    hb.set_hb_to(true);
-    for requested in [false, true] {
-        for block in [tip_child_missing_tx(hub, 69), mine_child(hub, 70, vec![])] {
-            let hash = block.block_hash();
-            let (follow, msgs) =
-                cmpct_from_peer(hub, &hb, PeerFollowState::new(), &block, requested).await;
-            assert!(msgs.is_empty(), "requested={requested}: nothing sent: {msgs:?}");
-            assert!(follow.pending_cmpct.is_empty());
-            assert_eq!(follow.ban_score, 0, "requested={requested}: not misbehavior");
-            assert_eq!(hub.tip_hash(), Some(tip), "requested={requested}: no connect");
-            assert!(!hub.knows_header(&hash), "requested={requested}: header not read");
+    // 2. HB unsolicited and LB requested both reconstruct and connect.
+    for (label, port, nonce, set_hb, requested, dt_miss, dt_full) in [
+        ("tip-unsolicited-cmpct-hb-peer", 18601u16, 61u64, true, false, 63u32, 64u32),
+        ("tip-requested-cmpct-lb-peer", 18602, 62, false, true, 65, 66),
+    ] {
+        let (_dir, hub) = open_tip_announce_hub(label);
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let peer = live_peer(&peers, port, nonce, false);
+        if set_hb {
+            peer.set_hb_to(true);
+        }
+        let missing = tip_child_missing_tx(&hub, dt_miss);
+        let (follow, msgs) = cmpct_from_peer(&hub, &peer, hb_follow(), &missing, requested).await;
+        assert!(asks_blocktxn(&msgs), "{label}: missing tx asks for it: {msgs:?}");
+        assert!(follow.pending_cmpct.contains_key(&missing.block_hash()));
+        let complete = mine_child(&hub, dt_full, vec![]);
+        let (_, msgs) = cmpct_from_peer(&hub, &peer, hb_follow(), &complete, requested).await;
+        assert!(getdata_of(&msgs).is_empty(), "{label}: complete needs no getdata: {msgs:?}");
+        assert_eq!(hub.tip_hash(), Some(complete.block_hash()), "{label}: connects");
+    }
+
+    // 3. `-blocksonly` ignores every compact block before reading header.
+    {
+        let (_dir, hub) = open_tip_announce_hub("tip-blocksonly-ignores-hb-cmpct");
+        hub.set_blocks_only(true);
+        let tip = hub.tip_hash().unwrap();
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let hb = live_peer(&peers, 18603, 63, false);
+        hb.set_hb_to(true);
+        for requested in [false, true] {
+            for block in [tip_child_missing_tx(&hub, 67), mine_child(&hub, 68, vec![])] {
+                let hash = block.block_hash();
+                let (follow, msgs) = cmpct_from_peer(&hub, &hb, hb_follow(), &block, requested).await;
+                assert!(msgs.is_empty(), "requested={requested}: blocksonly sends nothing: {msgs:?}");
+                assert!(follow.pending_cmpct.is_empty());
+                assert_eq!(hub.tip_hash(), Some(tip), "requested={requested}: no connect");
+                assert!(!hub.knows_header(&hash), "requested={requested}: header not read");
+            }
         }
     }
 }

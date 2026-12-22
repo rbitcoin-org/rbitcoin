@@ -10,7 +10,7 @@ thread_local! {
         RefCell::new(super::phases::StructuralReuse::default());
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static SPINDLE_TRACE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SPINDLE_TRACE: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
@@ -18,7 +18,7 @@ thread_local! {
 
 #[doc(hidden)]
 pub fn spindle_mark(_ev: &'static str) {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     if SPINDLE_TRACE_ON.with(|on| on.get()) {
         SPINDLE_TRACE.with(|trace| trace.borrow_mut().push(_ev));
     }
@@ -27,20 +27,20 @@ pub fn spindle_mark(_ev: &'static str) {
 /// Start recording on this thread, from an empty trace. A debug node runs
 /// `spindle_mark` on every batch and nothing in the node reads the trace, so
 /// it records only after this call.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub fn spindle_trace_arm() {
     SPINDLE_TRACE.with(|trace| trace.borrow_mut().clear());
     SPINDLE_TRACE_ON.with(|on| on.set(true));
 }
 
 /// Stop recording on this thread and drop what was recorded.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub fn spindle_trace_clear() {
     SPINDLE_TRACE_ON.with(|on| on.set(false));
     SPINDLE_TRACE.with(|trace| trace.borrow_mut().clear());
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub fn spindle_trace_snapshot() -> Vec<&'static str> {
     SPINDLE_TRACE.with(|trace| trace.borrow().clone())
 }

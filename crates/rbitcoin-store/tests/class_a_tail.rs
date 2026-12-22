@@ -62,7 +62,6 @@ fn a_stem_header_past_the_file_end_is_stored_clamped() {
         "the header still names past the file"
     );
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The Class A stems an append writes row by row, one row per create.
@@ -228,9 +227,7 @@ fn open_syncs_a_cut_class_a_tail_and_keeps_the_floor() {
         );
         append_reads_back(&s, image);
         drop(s);
-        let _ = std::fs::remove_dir_all(&case);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Class A stems an append writes, in the table's sync-array order.
@@ -277,7 +274,6 @@ fn open_refuses_a_leftover_pre_0_10_class_a_image() {
         dir.join("txid.body.kept").exists(),
         "open removed the .kept"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A panic inside a Class A append still releases its writer count and
@@ -310,7 +306,6 @@ fn a_panicking_append_releases_its_writer_count() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("a sync waited for a writer that unwound");
     assert!(refused, "a sync sealed over an append that panicked");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An append can latch its failure after a sync passed the latch check at
@@ -338,5 +333,4 @@ fn sync_refuses_a_failure_latched_before_the_writer_count() {
         "a sync moved class_a.synced over a failed append"
     );
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
 }

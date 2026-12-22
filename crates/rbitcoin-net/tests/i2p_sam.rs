@@ -6,8 +6,7 @@ use tokio::net::TcpStream;
 
 #[tokio::test(flavor = "current_thread")]
 async fn refused_local_sam_dial_is_not_a_dead_session() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let sam_addr = listener.local_addr().expect("addr");
+    let (listener, sam_addr) = rbitcoin_net::testutil::bind_loopback().await;
     drop(listener);
     let dialer = I2pDialer {
         mode: rbitcoin_net::i2p_sam::SamMode::Wallet,
@@ -45,7 +44,6 @@ async fn refused_local_sam_dial_is_not_a_dead_session() {
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::net::TcpListener;
 
 const FAKE_DEST: &str = concat!(
     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -63,8 +61,7 @@ async fn read_line(socket: &mut TcpStream) -> Result<String, NetError> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn i2p_sam_hello_carries_its_newline() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_std_loopback();
     let server = tokio::task::spawn_blocking(move || {
         let (mut sock, _) = listener.accept().unwrap();
         sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -103,8 +100,7 @@ async fn fake_sam_opts(
     forward_drops: Arc<Mutex<usize>>,
     forward_rst: Arc<Mutex<usize>>,
 ) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let live = Arc::new(Mutex::new(HashSet::new()));
     let live_accept = Arc::clone(&live);
     tokio::spawn(async move {
@@ -543,8 +539,7 @@ fn i2p_b64_round_trips_digits_dash_and_tilde() {
 }
 
 async fn sam_reply(lines: &'static [&'static str]) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -592,8 +587,7 @@ async fn hello_requires_the_reply_prefix_and_result_ok() {
 async fn read_line_stops_at_16kib() {
     async fn once(n: usize) -> Result<usize, NetError> {
         use tokio::io::AsyncWriteExt;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let body = vec![b'a'; n];
@@ -639,8 +633,7 @@ async fn stream_status_error_is_not_retried() {
     ])
     .await;
     let (control, _held) = {
-        let hold = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hold_addr = hold.local_addr().unwrap();
+        let (hold, hold_addr) = rbitcoin_net::testutil::bind_loopback().await;
         let accepted = tokio::spawn(async move {
             let _ = hold.accept().await;
         });
@@ -682,8 +675,7 @@ fn i2p_public_destination_rejects_386_bytes() {
 async fn sam_status_error_is_one_attempt() {
     use std::sync::atomic::Ordering;
     let (addr, hits) = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits2 = std::sync::Arc::clone(&hits);
         tokio::spawn(async move {
@@ -721,8 +713,7 @@ async fn sam_status_error_is_one_attempt() {
 #[tokio::test(flavor = "current_thread")]
 async fn sam_early_eof_is_retried() {
     use std::sync::atomic::Ordering;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hits2 = std::sync::Arc::clone(&hits);
     tokio::spawn(async move {
@@ -744,8 +735,7 @@ async fn sam_early_eof_is_retried() {
 #[tokio::test(flavor = "current_thread")]
 async fn stream_i2p_error_is_one_attempt() {
     use std::sync::atomic::Ordering;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hits2 = std::sync::Arc::clone(&hits);
     tokio::spawn(async move {
@@ -785,8 +775,7 @@ async fn stream_i2p_error_is_one_attempt() {
         "a stream status is not retried"
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let forward_addr = listener.local_addr().unwrap();
+    let (listener, forward_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let forward_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let forward_hits2 = std::sync::Arc::clone(&forward_hits);
     tokio::spawn(async move {
@@ -810,8 +799,7 @@ async fn stream_i2p_error_is_one_attempt() {
             });
         }
     });
-    let hold = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let hold_addr = hold.local_addr().unwrap();
+    let (hold, hold_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let accepted = tokio::spawn(async move {
         let _ = hold.accept().await;
     });
@@ -865,8 +853,7 @@ struct FakeRouter {
 impl FakeRouter {
     async fn start() -> Self {
         use std::sync::atomic::Ordering;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
         let live = Arc::new(Mutex::new(HashSet::new()));
         let generation = Arc::new(tokio::sync::watch::Sender::new(0u64));

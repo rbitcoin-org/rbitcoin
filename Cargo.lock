@@ -275,9 +275,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.12.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -417,9 +417,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.16"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "form_urlencoded"
@@ -933,6 +933,7 @@ dependencies = [
  "bitcoin_hashes 0.14.101",
  "loom",
  "mutants",
+ "rbitcoin-consensus",
  "rbitcoin-p521",
  "rbitcoin-primitives",
  "ruzstd",
@@ -948,6 +949,7 @@ dependencies = [
  "libc",
  "mutants",
  "rbitcoin-consensus",
+ "rbitcoin-electrum",
  "rbitcoin-log",
  "rbitcoin-net",
  "rbitcoin-primitives",
@@ -970,6 +972,7 @@ dependencies = [
  "mutants",
  "rbitcoin-consensus",
  "rbitcoin-electrum",
+ "rbitcoin-esplora",
  "rbitcoin-log",
  "rbitcoin-net",
  "rbitcoin-primitives",
@@ -991,6 +994,7 @@ dependencies = [
  "libc",
  "mutants",
  "rbitcoin-consensus",
+ "rbitcoin-ibd",
  "rbitcoin-log",
  "rbitcoin-net",
  "rbitcoin-primitives",
@@ -1012,6 +1016,7 @@ dependencies = [
  "bitcoin",
  "rbitcoin-consensus",
  "rbitcoin-log",
+ "rbitcoin-mempool",
  "rbitcoin-primitives",
  "rbitcoin-store",
 ]
@@ -1028,6 +1033,7 @@ dependencies = [
  "rbitcoin-consensus",
  "rbitcoin-log",
  "rbitcoin-mempool",
+ "rbitcoin-net",
  "rbitcoin-primitives",
  "rbitcoin-query",
  "rbitcoin-store",
@@ -1057,6 +1063,7 @@ dependencies = [
  "rbitcoin-log",
  "rbitcoin-mempool",
  "rbitcoin-net",
+ "rbitcoin-node",
  "rbitcoin-primitives",
  "rbitcoin-query",
  "rbitcoin-rpc",
@@ -1092,6 +1099,7 @@ dependencies = [
  "rbitcoin-consensus",
  "rbitcoin-log",
  "rbitcoin-primitives",
+ "rbitcoin-query",
  "rbitcoin-store",
  "tokio",
 ]
@@ -1111,6 +1119,7 @@ dependencies = [
  "rbitcoin-net",
  "rbitcoin-primitives",
  "rbitcoin-query",
+ "rbitcoin-rpc",
  "rbitcoin-store",
  "serde",
  "serde_json",
@@ -1128,6 +1137,7 @@ dependencies = [
  "loom",
  "rbitcoin-log",
  "rbitcoin-primitives",
+ "rbitcoin-store",
  "windows-sys 0.61.2",
 ]
 
@@ -1146,6 +1156,7 @@ dependencies = [
  "rbitcoin-primitives",
  "rbitcoin-query",
  "rbitcoin-store",
+ "rbitcoin-sv2",
  "socket2",
  "template_distribution_sv2",
  "tokio",

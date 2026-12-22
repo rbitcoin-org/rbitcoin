@@ -5,7 +5,7 @@
 
 use bitcoin::consensus::deserialize;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, Block, OutPoint, TxOut};
+use bitcoin::{Block, OutPoint};
 use rbitcoin_consensus::script_pool::steal_test_gate;
 use rbitcoin_consensus::verify_tx_scripts_detached_forks;
 use std::path::PathBuf;
@@ -160,10 +160,7 @@ fn block_90719_codeseparator_tapscript_verifies() {
     );
 
     let spk = ScriptBuf::from_bytes(hex_bytes(PREV_90719_SPK_HEX));
-    let prevout = TxOut {
-        value: Amount::from_sat(PREV_90719_VALUE),
-        script_pubkey: spk,
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(PREV_90719_VALUE, spk);
     let expected_prev = OutPoint {
         txid: bitcoin::Txid::from_str(
             "dce07b6d74ee3740007ac1f1b9a08510d1c897e516abbc009fb34e7b5b2536d3",
@@ -199,18 +196,16 @@ fn mainnet_290329_p2sh_multisig_with_embedded_sig_accepts() {
     assert_eq!(tx.input.len(), 2);
 
     let prevouts = vec![
-        TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::from_bytes(hex_bytes(
+        rbitcoin_consensus::testutil::tx_out(
+            100_000,
+            ScriptBuf::from_bytes(hex_bytes(
                 "76a914f6f365c40f0739b61de827a44751e5e99032ed8f88ac",
             )),
-        },
-        TxOut {
-            value: Amount::from_sat(100_000),
-            script_pubkey: ScriptBuf::from_bytes(hex_bytes(
-                "a914d8dacdadb7462ae15cd906f1878706d0da8660e687",
-            )),
-        },
+        ),
+        rbitcoin_consensus::testutil::tx_out(
+            100_000,
+            ScriptBuf::from_bytes(hex_bytes("a914d8dacdadb7462ae15cd906f1878706d0da8660e687")),
+        ),
     ];
 
     let _gate = steal_test_gate();

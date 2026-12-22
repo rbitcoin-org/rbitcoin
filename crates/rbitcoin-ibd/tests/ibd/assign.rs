@@ -17,100 +17,387 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-#[test]
-fn need_any_valid_body_download_empty_and_missing_tip_child() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    assert!(
-        !need_any_valid_body_download(&st, &hub),
-        "genesis-only path has no body download"
-    );
-    let want = h(0x21);
-    let ht = hub.tip_height().unwrap_or(0).saturating_add(1);
-    st.record_height(want, ht);
-    st.height_to_hash.insert(ht, want);
-    st.body.mark_missing(want);
-    assert!(
-        need_any_valid_body_download(&st, &hub),
-        "missing tip+1 must keep download open"
-    );
+fn assign_cfg(window: usize, per_peer: usize) -> IbdConfig {
+    let mut cfg = IbdConfig::for_test();
+    cfg.window = window;
+    cfg.per_peer = per_peer;
+    cfg
 }
 
-/// The height-index occupant opens the gate only while `hash_height` still
-/// records that hash at the height and the body is still needed. A dead or
-/// archived occupant, or a hash the map has moved, leaves the question open
-/// so a competitor at that height is still seen.
-#[test]
-fn path_lo_occupant_needs_body_when_the_slot_still_matches() {
-    let (_dir, hub) = tmp_hub();
+fn assign_hub() -> (rbitcoin_query::testutil::TempDir, ChainHub) {
+    let (dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let path_lo = hub.tip_height().unwrap().saturating_add(1);
-    let occupant = h(0x21);
-    let other = h(0x22);
-    st.record_height(occupant, path_lo);
-    st.hash_height.insert(other, path_lo);
-    st.body.mark_missing(occupant);
-    st.body.mark_missing(other);
+    (dir, hub)
+}
+
+fn hub_state(slots: Vec<PeerSlot>, hub: &ChainHub) -> IbdWorkState {
+    IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height())
+}
+
+fn offer_dummy_block(hub: &ChainHub, ht: u32) {
+    hub.query
+        .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
+        .unwrap();
+}
+
+#[test]
+fn assign_path_gate_inflight_and_room_helpers() {
+    // 1. Empty genesis path has no download; missing tip+1 opens download.
+    {
+        let (_dir, hub) = assign_hub();
+        let mut st = hub_state(Vec::new(), &hub);
+        assert!(
+            !need_any_valid_body_download(&st, &hub),
+            "genesis-only path has no body download"
+        );
+        let want = h(0x21);
+        let ht = hub.tip_height().unwrap_or(0).saturating_add(1);
+        st.record_height(want, ht);
+        st.height_to_hash.insert(ht, want);
+        st.body.mark_missing(want);
+        assert!(
+            need_any_valid_body_download(&st, &hub),
+            "missing tip+1 must keep download open"
+        );
+    }
+
+    // 2. path_lo occupant settles gate only while hash_height matches and body is needed.
+    {
+        let (_dir, hub) = assign_hub();
+        let mut st = hub_state(Vec::new(), &hub);
+        let path_lo = hub.tip_height().unwrap().saturating_add(1);
+        let (occupant, other) = (h(0x21), h(0x22));
+        st.record_height(occupant, path_lo);
+        st.hash_height.insert(other, path_lo);
+        st.body.mark_missing(occupant);
+        st.body.mark_missing(other);
+        assert_eq!(
+            path_lo_occupant_needs_body(&st, &hub, path_lo),
+            Some(occupant),
+            "an occupant that still needs a body settles the gate"
+        );
+        assert!(need_path_lo_alt(&st, &hub, path_lo));
+        st.body.mark_archived(occupant);
+        assert_eq!(
+            path_lo_occupant_needs_body(&st, &hub, path_lo),
+            None,
+            "an archived occupant does not settle the gate"
+        );
+        assert!(
+            need_path_lo_alt(&st, &hub, path_lo),
+            "a competitor still opens the gate when the occupant is in hand"
+        );
+        st.body.mark_archived(other);
+        assert_eq!(path_lo_occupant_needs_body(&st, &hub, path_lo), None);
+        assert!(
+            !need_path_lo_alt(&st, &hub, path_lo),
+            "both hashes in hand leave nothing to fetch"
+        );
+        st.body.mark_missing(occupant);
+        st.body.mark_rejected(occupant);
+        st.body.mark_missing(other);
+        assert_eq!(
+            path_lo_occupant_needs_body(&st, &hub, path_lo),
+            None,
+            "a rejected occupant does not settle the gate"
+        );
+        assert!(
+            need_path_lo_alt(&st, &hub, path_lo),
+            "a live competitor still opens the gate"
+        );
+        let moved = h(0x23);
+        st.record_height(moved, path_lo);
+        st.body.mark_missing(moved);
+        st.hash_height.insert(moved, path_lo.saturating_add(1));
+        st.hash_height.remove(&other);
+        assert_eq!(
+            path_lo_occupant_needs_body(&st, &hub, path_lo),
+            None,
+            "a moved hash is not the occupant answer"
+        );
+        assert!(
+            !need_path_lo_alt(&st, &hub, path_lo),
+            "the height map, not the stale slot, decides there is nothing at this height"
+        );
+        st.height_to_hash.remove(&path_lo);
+        st.hash_height.insert(other, path_lo);
+        st.body.mark_missing(other);
+        assert_eq!(path_lo_occupant_needs_body(&st, &hub, path_lo), None);
+        assert!(need_path_lo_alt(&st, &hub, path_lo));
+    }
+
+    assert_path_split_and_gate();
+    assert_inflight_and_prune();
+    assert_issue_room_and_stall();
+    assert_saturation_and_block_room();
+}
+
+fn assert_path_split_and_gate() {
+    // 3. Off-path split settles against confirmed header; linear extension is not a rewind; stuck gate stops getdata.
+    {
+        let (_dir, hub) = assign_hub();
+        let genesis = hub.tip_hash().unwrap();
+        let mut other = hub.tip_header().unwrap();
+        other.nonce = other.nonce.wrapping_add(1);
+        let mut slot = dummy_slot(0);
+        slot.chain.note_headers(
+            &HashMap::new(),
+            |_| Some(genesis),
+            0,
+            0,
+            std::slice::from_ref(&other),
+        );
+        let mut st = hub_state(vec![slot], &hub);
+        // `new` plants the tip. Settlement runs only once that height has left the path.
+        st.height_to_hash.remove(&0);
+        assert_eq!(
+            rbitcoin_ibd::ibd::header_walk::split_heights_off_path(&st),
+            vec![0],
+            "the foreign genesis split has left the path"
+        );
+        let shared = std::sync::Mutex::new(st);
+        rbitcoin_ibd::ibd::settle_off_path_for_test(&shared, &hub);
+        assert!(
+            shared.lock().unwrap_or_else(|e| e.into_inner()).slots[0]
+                .chain
+                .left_path_by(&HashMap::new(), 0),
+            "a different confirmed block leaves the peer off the path"
+        );
+    }
+    {
+        let (_dir, hub) = assign_hub();
+        let genesis = hub.tip_hash().unwrap();
+        let first = rbitcoin_consensus::mine_empty_regtest(genesis, 1_500_070_100, 1);
+        hub.ensure_header(&first.header).unwrap();
+        let second = rbitcoin_consensus::mine_empty_regtest(first.block_hash(), 1_500_070_200, 2);
+        hub.ensure_header(&second.header).unwrap();
+        let mut st = hub_state(vec![dummy_slot(0)], &hub);
+        st.header_walk.origin = true;
+        st.header_walk.tip.hash = Some(second.block_hash());
+        st.header_walk.tip.height = 2;
+        let shared = std::sync::Mutex::new(st);
+        rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
+        assert_eq!(
+            hub.tip_height(),
+            Some(0),
+            "a linear extension above genesis is not a rewind"
+        );
+        assert!(
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ordered
+                .is_empty(),
+            "the linear candidate stays unplanted"
+        );
+    }
+    {
+        let (_dir, hub) = assign_hub();
+        let mut st = hub_state(vec![dummy_slot(0)], &hub);
+        plant_work_path(&mut st, 1, 20);
+        st.body.mark_rejected(h(1));
+        st.confirm_stuck_since = Instant::now().checked_sub(Duration::from_secs(60));
+        assign_work_ordered(
+            &mut st,
+            &hub,
+            &IbdConfig::for_test(),
+            &LoopStats::default(),
+            AssignDepth::Full,
+            None,
+        );
+        assert!(
+            st.inflight.is_empty(),
+            "gate must issue no getdata while tip+1 is unconfirmable; inflight={:?}",
+            st.inflight.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+fn assert_inflight_and_prune() {
+    // 4. clear_hash_inflight, pop_need, contiguous_tip_holes, issue_one/issue_batch, prune_off_path_inflight.
+    {
+        let (_dir, hub) = tmp_hub();
+        let mut st = IbdWorkState::new(vec![dummy_slot(0), dummy_slot(1)], None, Some(0));
+        let hash = h(10);
+        st.slots[0].in_flight.insert(hash);
+        st.slots[1].in_flight.insert(hash);
+        inflight_add_peer(&mut st.inflight, hash, 0);
+        inflight_add_peer(&mut st.inflight, hash, 1);
+        assert_eq!(st.inflight[&hash].len(), 2);
+        clear_hash_inflight(&mut st.slots, &mut st.inflight, hash);
+        assert!(
+            st.inflight.is_empty()
+                && st.slots[0].in_flight.is_empty()
+                && st.slots[1].in_flight.is_empty()
+        );
+        let mut q = VecDeque::from([h(1), h(2)]);
+        st.body.mark_pending(h(1));
+        st.body.mark_missing(h(2));
+        assert_eq!(pop_need(&mut q, &mut st, &hub), Some(h(2)));
+        assert!(pop_need(&mut q, &mut st, &hub).is_none());
+        st.height_to_hash.clear();
+        let (hole, zombie) = (h(21), h(22));
+        st.height_to_hash.insert(0, hole);
+        st.height_to_hash.insert(1, zombie);
+        st.body.mark_missing(hole);
+        st.body.mark_pending(zombie);
+        assert_eq!(contiguous_tip_holes(&mut st, &hub, 8), vec![hole, zombie]);
+        let (mut room, mut issued) = (10usize, 0u64);
+        assert!(!issue_one(&mut st, 99, h(30), &mut room, &mut issued));
+        assert!(!issue_batch(&mut st, 0, vec![], &mut room, &mut issued));
+        st.body.mark_missing(h(30));
+        assert!(issue_one(&mut st, 0, h(30), &mut room, &mut issued));
+        assert!(
+            issued >= 1
+                && st.inflight.contains_key(&h(30))
+                && st.slots[0].in_flight.contains(&h(30))
+        );
+        st.slots.iter_mut().for_each(|s| s.alive = false);
+        assign_work_ordered(
+            &mut st,
+            &hub,
+            &IbdConfig::for_test(),
+            &LoopStats::default(),
+            AssignDepth::Full,
+            None,
+        );
+    }
+    {
+        let (_dir, hub) = assign_hub();
+        let mut st = hub_state(vec![dummy_slot(0)], &hub);
+        assert!(
+            st.ordered.is_empty() && (st.height_to_hash.is_empty() || st.height_to_hash.len() <= 1)
+        );
+        for i in 0..7u32 {
+            let hash = h(1000 + i);
+            st.slots[0].in_flight.insert(hash);
+            inflight_add_peer(&mut st.inflight, hash, 0);
+        }
+        let want = h(0x11);
+        st.record_height(want, hub.tip_height().unwrap_or(0).saturating_add(1));
+        st.slots[0].in_flight.insert(want);
+        inflight_add_peer(&mut st.inflight, want, 0);
+        let explore_h = h(0x22);
+        st.reorg.register_explore(std::iter::once(explore_h), None);
+        st.slots[0].in_flight.insert(explore_h);
+        inflight_add_peer(&mut st.inflight, explore_h, 0);
+        assert_eq!(st.inflight.len(), 9);
+        prune_off_path_inflight(&mut st);
+        assert!(st.inflight.contains_key(&want), "tip+1 occupant stays");
+        assert!(
+            !st.inflight.contains_key(&explore_h),
+            "explore-need at empty remainder is leftover"
+        );
+        for i in 0..7u32 {
+            let hash = h(1000 + i);
+            assert!(!st.inflight.contains_key(&hash), "orphan {i} dropped");
+            assert!(!st.slots[0].in_flight.contains(&hash));
+        }
+        assert_eq!(st.inflight.len(), 1, "orphans+explore dropped; path kept");
+    }
+}
+
+fn assert_issue_room_and_stall() {
+    use rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled;
+
+    let mut st = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
+    st.slots[0].rate.progress_ms = 42;
+    st.slots[0].rate.work_started_ms = 7;
+    let (mut room, mut issued) = (10usize, 0u64);
+    assert!(issue_one(&mut st, 0, h(30), &mut room, &mut issued));
     assert_eq!(
-        path_lo_occupant_needs_body(&st, &hub, path_lo),
-        Some(occupant),
-        "an occupant that still needs a body settles the gate"
+        (
+            st.slots[0].rate.progress_ms,
+            st.slots[0].rate.work_started_ms
+        ),
+        (42, 7)
     );
-    assert!(need_path_lo_alt(&st, &hub, path_lo));
+    assert_eq!(st.slots[0].getdata_wire.unwritten(), 1);
+    let (mut one, mut issued_one) = (1usize, 0u64);
+    assert!(issue_one(&mut st, 0, h(31), &mut one, &mut issued_one));
+    assert_eq!(one, 0);
+    st.slots.push(dummy_slot(1));
+    let mut again = 1usize;
+    assert!(issue_one(&mut st, 1, h(31), &mut again, &mut issued_one));
+    assert_eq!(again, 1);
+    st.slots[0].getdata_wire.wrote(1, 9_000);
+    assert!(!getdata_on_wire_stalled(
+        &st.slots[0],
+        9_000 + 29_999,
+        30_000
+    ));
+    assert!(getdata_on_wire_stalled(
+        &st.slots[0],
+        9_000 + 30_001,
+        30_000
+    ));
 
-    st.body.mark_archived(occupant);
-    assert_eq!(
-        path_lo_occupant_needs_body(&st, &hub, path_lo),
-        None,
-        "an archived occupant does not settle the gate"
-    );
-    assert!(
-        need_path_lo_alt(&st, &hub, path_lo),
-        "a competitor still opens the gate when the occupant is in hand"
-    );
+    let mut busy = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
+    busy.slots[0].in_flight.insert(h(1));
+    busy.slots[0].rate.progress_ms = 0;
+    busy.slots[0].rate.work_started_ms = 0;
+    assert!(getdata_on_wire_stalled(&busy.slots[0], 30_001, 30_000));
+    let (mut room, mut issued) = (10usize, 0u64);
+    assert!(issue_one(&mut busy, 0, h(2), &mut room, &mut issued));
+    assert_eq!(busy.slots[0].getdata_wire.unwritten(), 1);
+    assert!(getdata_on_wire_stalled(&busy.slots[0], 30_001, 30_000));
+    busy.slots[0].getdata_wire.wrote(1, 100_000);
+    assert!(getdata_on_wire_stalled(&busy.slots[0], 100_001, 30_000));
+    let prev_ms = busy.slots[0].getdata_wire.written_ms();
+    assert!(!issue_one(&mut busy, 0, h(2), &mut room, &mut issued));
+    assert_eq!(busy.slots[0].getdata_wire.unwritten(), 0);
+    assert_eq!(busy.slots[0].getdata_wire.written_ms(), prev_ms);
 
-    st.body.mark_archived(other);
-    assert_eq!(path_lo_occupant_needs_body(&st, &hub, path_lo), None);
-    assert!(
-        !need_path_lo_alt(&st, &hub, path_lo),
-        "both hashes in hand leave nothing to fetch"
-    );
+    let mut idle = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
+    idle.slots[0].rate.progress_ms = 0;
+    idle.slots[0].rate.work_started_ms = 0;
+    let (mut room, mut issued) = (10usize, 0u64);
+    assert!(issue_one(&mut idle, 0, h(2), &mut room, &mut issued));
+    assert!(!getdata_on_wire_stalled(&idle.slots[0], 1_000_000, 30_000));
+    idle.slots[0].getdata_wire.wrote(1, 50_000);
+    assert!(!getdata_on_wire_stalled(&idle.slots[0], 50_001, 30_000));
+    assert!(getdata_on_wire_stalled(&idle.slots[0], 80_001, 30_000));
+}
 
-    st.body.mark_missing(occupant);
-    st.body.mark_rejected(occupant);
-    st.body.mark_missing(other);
-    assert_eq!(
-        path_lo_occupant_needs_body(&st, &hub, path_lo),
-        None,
-        "a rejected occupant does not settle the gate"
-    );
-    assert!(
-        need_path_lo_alt(&st, &hub, path_lo),
-        "a live competitor still opens the gate"
-    );
-
-    let moved = h(0x23);
-    st.record_height(moved, path_lo);
-    st.body.mark_missing(moved);
-    st.hash_height.insert(moved, path_lo.saturating_add(1));
-    st.hash_height.remove(&other);
-    assert_eq!(
-        path_lo_occupant_needs_body(&st, &hub, path_lo),
-        None,
-        "a moved hash is not the occupant answer"
-    );
-    assert!(
-        !need_path_lo_alt(&st, &hub, path_lo),
-        "the height map, not the stale slot, decides there is nothing at this height"
-    );
-
-    st.height_to_hash.remove(&path_lo);
-    st.hash_height.insert(other, path_lo);
-    st.body.mark_missing(other);
-    assert_eq!(path_lo_occupant_needs_body(&st, &hub, path_lo), None);
-    assert!(need_path_lo_alt(&st, &hub, path_lo));
+fn assert_saturation_and_block_room() {
+    for (inflight, saturated_flag, want) in [
+        (20, false, false),
+        (0, false, false),
+        (0, true, true),
+        (15, true, true),
+        (16, true, false),
+        (32, true, false),
+    ] {
+        assert_eq!(
+            bq_pipeline_saturated(inflight, saturated_flag),
+            want,
+            "inflight={inflight} flag={saturated_flag}"
+        );
+    }
+    let mut room_st = IbdWorkState::new(vec![], None, None);
+    let stand_in = block_len_estimate(&room_st);
+    assert_eq!(stand_in, 1024);
+    assert!(peer_has_block_room(16, 64, stand_in));
+    assert!(peer_has_block_room(15, 64, 1024 * 1024));
+    assert!(!peer_has_block_room(64, 64, stand_in));
+    for _ in 0..8 {
+        note_block_len(&mut room_st, 1024 * 1024);
+    }
+    let mib = block_len_estimate(&room_st);
+    assert_eq!(mib, 1024 * 1024);
+    assert!(!peer_has_block_room(16, 64, mib));
+    room_st.block_lens.clear();
+    for len in [100u32, 200, 300, 400, 500, 600, 700, 8_000] {
+        note_block_len(&mut room_st, len as usize);
+    }
+    assert_eq!(block_len_estimate(&room_st), 500);
+    room_st.block_lens.clear();
+    for _ in 0..8 {
+        note_block_len(&mut room_st, 1024);
+    }
+    let kib = block_len_estimate(&room_st);
+    assert!(peer_has_block_room(63, 64, kib));
+    assert!(!peer_has_block_room(64, 64, kib));
 }
 
 pub(crate) fn h(n: u32) -> BlockHash {
@@ -225,7 +512,7 @@ fn restart_on(
         s.rate = Default::default();
         s.alive = alive.contains(&s.id);
     }
-    *st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    *st = hub_state(slots, hub);
 }
 
 fn plant_tip_hole(st: &mut IbdWorkState, hash: BlockHash, ht: u32) {
@@ -235,21 +522,15 @@ fn plant_tip_hole(st: &mut IbdWorkState, hash: BlockHash, ht: u32) {
 }
 
 fn mark_tip_batch_ready(st: &mut IbdWorkState, hub: &ChainHub, path_lo: u32) {
-    use bitcoin::hashes::Hash as _;
     for ht in path_lo..=32 {
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(hub, ht);
         st.body.mark_pending(h(ht));
     }
 }
 
 fn mark_heights_ready(st: &mut IbdWorkState, hub: &ChainHub, lo: u32, hi: u32) {
-    use bitcoin::hashes::Hash as _;
     for ht in lo..=hi {
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(hub, ht);
         st.body.mark_pending(h(ht));
     }
 }
@@ -257,305 +538,15 @@ fn mark_heights_ready(st: &mut IbdWorkState, hub: &ChainHub, lo: u32, hi: u32) {
 /// 75 header-only bodies past the tip window. At 5 blk/s the confirm window is
 /// 300 blocks, so this is a quarter of that window.
 fn plant_quarter_window(hub: &ChainHub, path_lo: u32) {
-    use bitcoin::hashes::Hash as _;
     let start = path_lo.saturating_add(64);
     for i in 0..75u32 {
         let ht = start.saturating_add(i);
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(hub, ht);
     }
 }
 
 pub(crate) fn tmp_hub() -> (rbitcoin_query::testutil::TempDir, ChainHub) {
     rbitcoin_net::chain::tiny_regtest_hub_labeled("assign")
-}
-
-/// A peer whose split height has left the path settles against the
-/// confirmed header there. A different confirmed block leaves it off the path.
-#[test]
-fn off_path_split_settles_against_the_confirmed_header() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let genesis = hub.tip_hash().unwrap();
-    let mut other = hub.tip_header().unwrap();
-    other.nonce = other.nonce.wrapping_add(1);
-    let mut slot = dummy_slot(0);
-    slot.chain.note_headers(
-        &HashMap::new(),
-        |_| Some(genesis),
-        0,
-        0,
-        std::slice::from_ref(&other),
-    );
-    let mut st = IbdWorkState::new(vec![slot], hub.tip_hash(), hub.tip_height());
-    // `new` plants the tip. Settlement runs only once that height has left the path.
-    st.height_to_hash.remove(&0);
-    let heights = rbitcoin_ibd::ibd::header_walk::split_heights_off_path(&st);
-    assert_eq!(
-        heights,
-        vec![0],
-        "the foreign genesis split has left the path"
-    );
-    let shared = std::sync::Mutex::new(st);
-    rbitcoin_ibd::ibd::settle_off_path_for_test(&shared, &hub);
-    let st = shared.lock().unwrap_or_else(|err| err.into_inner());
-    assert!(
-        st.slots[0].chain.left_path_by(&HashMap::new(), 0),
-        "a different confirmed block leaves the peer off the path"
-    );
-}
-
-/// Headers are stored and the walk tip is ahead, but tip+1 is not planted.
-/// A linear extension is not a rewind, and the candidate stays unplanted.
-#[test]
-fn unplanted_linear_walk_is_not_a_rewind() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let genesis = hub.tip_hash().unwrap();
-    let first = rbitcoin_consensus::mine_empty_regtest(genesis, 1_500_070_100, 1);
-    hub.ensure_header(&first.header).unwrap();
-    let second = rbitcoin_consensus::mine_empty_regtest(first.block_hash(), 1_500_070_200, 2);
-    hub.ensure_header(&second.header).unwrap();
-    let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
-    st.header_walk.origin = true;
-    st.header_walk.tip.hash = Some(second.block_hash());
-    st.header_walk.tip.height = 2;
-    let shared = std::sync::Mutex::new(st);
-    rbitcoin_ibd::ibd::settle_disconnected_heavier_for_test(&shared, &hub);
-    assert_eq!(
-        hub.tip_height(),
-        Some(0),
-        "a linear extension above genesis is not a rewind"
-    );
-    let st = shared.lock().unwrap_or_else(|err| err.into_inner());
-    assert!(
-        st.ordered.is_empty(),
-        "the linear candidate stays unplanted"
-    );
-}
-
-#[test]
-fn download_gate_stops_getdata_when_tip_plus_one_unconfirmable() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
-    plant_work_path(&mut st, 1, 20);
-    st.body.mark_rejected(h(1));
-    st.confirm_stuck_since = Instant::now().checked_sub(Duration::from_secs(60));
-    let stats = LoopStats::default();
-    let cfg = IbdConfig::for_test();
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
-    assert!(
-        st.inflight.is_empty(),
-        "gate must issue no getdata while tip+1 is unconfirmable; inflight={:?}",
-        st.inflight.keys().collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn clear_inflight_add_peer_pop_need_and_tip_holes() {
-    let (_dir, hub) = tmp_hub();
-    let mut st = IbdWorkState::new(vec![dummy_slot(0), dummy_slot(1)], None, Some(0));
-    let hash = h(10);
-    st.slots[0].in_flight.insert(hash);
-    st.slots[1].in_flight.insert(hash);
-    inflight_add_peer(&mut st.inflight, hash, 0);
-    inflight_add_peer(&mut st.inflight, hash, 1);
-    assert_eq!(st.inflight[&hash].len(), 2);
-    clear_hash_inflight(&mut st.slots, &mut st.inflight, hash);
-    assert!(st.inflight.is_empty());
-    assert!(st.slots[0].in_flight.is_empty());
-    assert!(st.slots[1].in_flight.is_empty());
-
-    let mut q = VecDeque::from([h(1), h(2)]);
-    st.body.mark_pending(h(1));
-    st.body.mark_missing(h(2));
-    assert_eq!(pop_need(&mut q, &mut st, &hub), Some(h(2)));
-    assert!(pop_need(&mut q, &mut st, &hub).is_none());
-
-    st.height_to_hash.clear();
-    let hole = h(21);
-    let zombie = h(22);
-    st.height_to_hash.insert(0, hole);
-    st.height_to_hash.insert(1, zombie);
-    st.body.mark_missing(hole);
-    // Pending without body queue is a fetch hole (not claim-ready).
-    st.body.mark_pending(zombie);
-    let holes = contiguous_tip_holes(&mut st, &hub, 8);
-    assert_eq!(holes, vec![hole, zombie]);
-
-    let mut room = 10usize;
-    let mut issued = 0u64;
-    assert!(!issue_one(&mut st, 99, h(30), &mut room, &mut issued));
-    assert!(!issue_batch(&mut st, 0, vec![], &mut room, &mut issued));
-    st.body.mark_missing(h(30));
-    assert!(issue_one(&mut st, 0, h(30), &mut room, &mut issued));
-    assert!(issued >= 1);
-    assert!(st.inflight.contains_key(&h(30)));
-    assert!(st.slots[0].in_flight.contains(&h(30)));
-
-    st.slots.iter_mut().for_each(|s| s.alive = false);
-    let stats = LoopStats::default();
-    let cfg = IbdConfig::for_test();
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
-}
-
-/// `issue_one` room accounting and on-wire `getdata` stall clock: queueing is
-/// not rx, racing an in-flight hash does not spend unique room, queued asks do
-/// not count pre-write idle time, and writing a new hash on a busy peer does
-/// not reset an existing stall.
-#[test]
-fn getdata_issue_room_and_on_wire_stall_clock_neighborhood() {
-    use rbitcoin_ibd::ibd::peer_io::getdata_on_wire_stalled;
-
-    // 1. Opening write starts 30 s stall clock; second peer on in-flight hash spends no unique room.
-    let mut st = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
-    st.slots[0].rate.progress_ms = 42;
-    st.slots[0].rate.work_started_ms = 7;
-    let (mut room, mut issued) = (10usize, 0u64);
-    assert!(issue_one(&mut st, 0, h(30), &mut room, &mut issued));
-    assert_eq!(
-        (
-            st.slots[0].rate.progress_ms,
-            st.slots[0].rate.work_started_ms
-        ),
-        (42, 7)
-    );
-    assert_eq!(st.slots[0].getdata_wire.unwritten(), 1);
-    let (mut one, mut issued_one) = (1usize, 0u64);
-    assert!(issue_one(&mut st, 0, h(31), &mut one, &mut issued_one));
-    assert_eq!(one, 0);
-    st.slots.push(dummy_slot(1));
-    let mut again = 1usize;
-    assert!(issue_one(&mut st, 1, h(31), &mut again, &mut issued_one));
-    assert_eq!(again, 1);
-    st.slots[0].getdata_wire.wrote(1, 9_000);
-    assert!(!getdata_on_wire_stalled(
-        &st.slots[0],
-        9_000 + 29_999,
-        30_000
-    ));
-    assert!(getdata_on_wire_stalled(
-        &st.slots[0],
-        9_000 + 30_001,
-        30_000
-    ));
-
-    // 2. New hash written on an already-busy peer does not refresh an existing stall.
-    let mut busy = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
-    busy.slots[0].in_flight.insert(h(1));
-    busy.slots[0].rate.progress_ms = 0;
-    busy.slots[0].rate.work_started_ms = 0;
-    assert!(getdata_on_wire_stalled(&busy.slots[0], 30_001, 30_000));
-    let (mut room, mut issued) = (10usize, 0u64);
-    assert!(issue_one(&mut busy, 0, h(2), &mut room, &mut issued));
-    assert_eq!(busy.slots[0].getdata_wire.unwritten(), 1);
-    assert!(getdata_on_wire_stalled(&busy.slots[0], 30_001, 30_000));
-    busy.slots[0].getdata_wire.wrote(1, 100_000);
-    assert!(getdata_on_wire_stalled(&busy.slots[0], 100_001, 30_000));
-    let prev_ms = busy.slots[0].getdata_wire.written_ms();
-    assert!(!issue_one(&mut busy, 0, h(2), &mut room, &mut issued));
-    assert_eq!(busy.slots[0].getdata_wire.unwritten(), 0);
-    assert_eq!(busy.slots[0].getdata_wire.written_ms(), prev_ms);
-
-    // 3. Idle peer with a newly queued ask does not stall until the ask hits the wire.
-    let mut idle = IbdWorkState::new(vec![dummy_slot(0)], None, Some(0));
-    idle.slots[0].rate.progress_ms = 0;
-    idle.slots[0].rate.work_started_ms = 0;
-    let (mut room, mut issued) = (10usize, 0u64);
-    assert!(issue_one(&mut idle, 0, h(2), &mut room, &mut issued));
-    assert!(!getdata_on_wire_stalled(&idle.slots[0], 1_000_000, 30_000));
-    idle.slots[0].getdata_wire.wrote(1, 50_000);
-    assert!(!getdata_on_wire_stalled(&idle.slots[0], 50_001, 30_000));
-    assert!(getdata_on_wire_stalled(&idle.slots[0], 80_001, 30_000));
-}
-
-/// Off-path getdata (mainnet 08:16:23: ordered empty, h2h=0, inflight=7)
-/// must not occupy slots; tip+1 and live awaiting-reorg need stay.
-/// Speculative explore-need at an empty remainder is leftover — drop it.
-#[test]
-fn prune_off_path_inflight_drops_orphans_keeps_path_and_reorg() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
-    assert!(st.ordered.is_empty());
-    assert!(st.height_to_hash.is_empty() || st.height_to_hash.len() <= 1);
-
-    for i in 0..7u32 {
-        let hash = h(1000 + i);
-        st.slots[0].in_flight.insert(hash);
-        inflight_add_peer(&mut st.inflight, hash, 0);
-    }
-    let want = h(0x11);
-    let ht = hub.tip_height().unwrap_or(0).saturating_add(1);
-    st.record_height(want, ht);
-    st.slots[0].in_flight.insert(want);
-    inflight_add_peer(&mut st.inflight, want, 0);
-    let explore_h = h(0x22);
-    st.reorg.register_explore(std::iter::once(explore_h), None);
-    st.slots[0].in_flight.insert(explore_h);
-    inflight_add_peer(&mut st.inflight, explore_h, 0);
-    assert_eq!(st.inflight.len(), 9);
-
-    prune_off_path_inflight(&mut st);
-
-    assert!(st.inflight.contains_key(&want), "tip+1 occupant stays");
-    assert!(
-        !st.inflight.contains_key(&explore_h),
-        "explore-need at empty remainder is leftover"
-    );
-    for i in 0..7u32 {
-        let hash = h(1000 + i);
-        assert!(!st.inflight.contains_key(&hash), "orphan {i} dropped");
-        assert!(!st.slots[0].in_flight.contains(&hash));
-    }
-    assert_eq!(st.inflight.len(), 1, "orphans+explore dropped; path kept");
-}
-
-#[test]
-fn saturation_and_peer_block_room_helpers() {
-    for (inflight, saturated_flag, want) in [
-        (20, false, false),
-        (0, false, false),
-        (0, true, true),
-        (15, true, true),
-        (16, true, false),
-        (32, true, false),
-    ] {
-        assert_eq!(
-            bq_pipeline_saturated(inflight, saturated_flag),
-            want,
-            "inflight={inflight} flag={saturated_flag}"
-        );
-    }
-
-    let mut st = IbdWorkState::new(vec![], None, None);
-    let stand_in = block_len_estimate(&st);
-    assert_eq!(stand_in, 1024);
-    assert!(peer_has_block_room(16, 64, stand_in));
-    assert!(peer_has_block_room(15, 64, 1024 * 1024));
-    assert!(!peer_has_block_room(64, 64, stand_in));
-
-    for _ in 0..8 {
-        note_block_len(&mut st, 1024 * 1024);
-    }
-    let mib = block_len_estimate(&st);
-    assert_eq!(mib, 1024 * 1024);
-    assert!(!peer_has_block_room(16, 64, mib));
-
-    st.block_lens.clear();
-    for len in [100u32, 200, 300, 400, 500, 600, 700, 8_000] {
-        note_block_len(&mut st, len as usize);
-    }
-    assert_eq!(block_len_estimate(&st), 500);
-    st.block_lens.clear();
-    for _ in 0..8 {
-        note_block_len(&mut st, 1024);
-    }
-    let kib = block_len_estimate(&st);
-    assert!(peer_has_block_room(63, 64, kib));
-    assert!(!peer_has_block_room(64, 64, kib));
 }
 
 fn drain_block_queue(hub: &ChainHub) {
@@ -675,9 +666,7 @@ fn tip_gap_frontier_and_holes(hub: &ChainHub) {
     let start = path_lo.saturating_add(64);
     for i in 0..rbitcoin_query::TIP_HOLE_MIN_AHEAD_BLOCKS {
         let ht = start.saturating_add(i);
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+        offer_dummy_block(hub, ht);
     }
     assign_work_ordered(&mut st, hub, &cfg, &stats, AssignDepth::Full, None);
     assert_eq!(
@@ -739,7 +728,7 @@ fn ibd_cover_tip_holes() {
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(6);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(slots, &hub);
     let stats = LoopStats::default();
     let mut cfg = IbdConfig::for_test();
     cfg.window = 64;
@@ -1204,7 +1193,7 @@ fn ibd_cover_tip_holes_recovers_all_retired() {
     let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(4);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(slots, &hub);
     let cfg = IbdConfig::for_test();
     let tip1 = hub.tip_height().unwrap_or(0).saturating_add(1);
     let alive = [0, 1, 2, 3];
@@ -1336,7 +1325,7 @@ fn ibd_cover_tip_holes_retired_cap_stays_one_racer() {
     hub.ensure_genesis().unwrap();
     let n = TIP_HOLE_MAX_PEERS + 1;
     let (slots, mut wire) = wired_slots(n);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(slots, &hub);
     let cfg = IbdConfig::for_test();
     let tip1 = hub.tip_height().unwrap_or(0).saturating_add(1);
     let alive: Vec<usize> = (0..n).collect();
@@ -1980,72 +1969,75 @@ fn intake_reserve_charges_max_of_recent_bodies() {
 }
 
 #[test]
-fn hostile_peer_session() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let four_mib = GETDATA_RESERVE_BYTES;
-    let mut st = IbdWorkState::new(vec![dummy_slot(0)], hub.tip_hash(), hub.tip_height());
-    st.intake_queued = 0;
-    st.intake_stop = four_mib - 1;
-    let mut room = 10usize;
-    let mut issued = 0u64;
-    assert!(
-        !issue_one(&mut st, 0, h(32), &mut room, &mut issued),
-        "one byte under 4 MiB cannot reserve a new hash"
-    );
-    assert!(st.inflight.is_empty());
-
-    st.intake_stop = four_mib;
-    assert!(
-        issue_one(&mut st, 0, h(31), &mut room, &mut issued),
-        "one new hash fits in exactly 4 MiB"
-    );
-    assert!(st.inflight.contains_key(&h(31)));
-    let before = st.inflight.len();
-    assert!(
-        !issue_one(&mut st, 0, h(33), &mut room, &mut issued),
-        "a second hash would pass the 4 MiB stop"
-    );
-    assert_eq!(st.inflight.len(), before);
-    assert!(!st.inflight.contains_key(&h(33)));
-
-    plant_work_path(&mut st, 1, 2);
-    let queued = vec![0u8; 1000];
-    hub.query
-        .block_queue_enqueue(50, h(50).to_byte_array(), 50, &queued)
-        .unwrap();
-    assert!(hub.query.block_queue_stats().0 >= 1000);
-    let stats = LoopStats::default();
-    let mut cfg = IbdConfig::for_test();
-    cfg.assign_stop_bytes = 1000;
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
-    assert!(
-        !st.inflight.contains_key(&h(1)) && !st.inflight.contains_key(&h(2)),
-        "queue already at the stop: no new getdata; inflight={:?}",
-        st.inflight.keys().collect::<Vec<_>>()
-    );
+fn assign_limits_frontier_and_gate_rules() {
+    assert_limits_and_frontier();
+    assert_gate_and_stale_pending();
 }
 
-#[test]
-fn retained_header_timeout_frontier_recovers_below_and_above_racing_threshold() {
+fn assert_limits_and_frontier() {
+    // 1. 4 MiB reserve boundary and assign_stop_bytes stop new getdata.
+    {
+        let (_dir, hub) = assign_hub();
+        let four_mib = GETDATA_RESERVE_BYTES;
+        let mut st = hub_state(vec![dummy_slot(0)], &hub);
+        st.intake_queued = 0;
+        st.intake_stop = four_mib - 1;
+        let (mut room, mut issued) = (10usize, 0u64);
+        assert!(
+            !issue_one(&mut st, 0, h(32), &mut room, &mut issued),
+            "one byte under 4 MiB cannot reserve a new hash"
+        );
+        assert!(st.inflight.is_empty());
+        st.intake_stop = four_mib;
+        assert!(
+            issue_one(&mut st, 0, h(31), &mut room, &mut issued),
+            "one new hash fits in exactly 4 MiB"
+        );
+        assert!(st.inflight.contains_key(&h(31)));
+        let before = st.inflight.len();
+        assert!(
+            !issue_one(&mut st, 0, h(33), &mut room, &mut issued),
+            "a second hash would pass the 4 MiB stop"
+        );
+        assert_eq!(st.inflight.len(), before);
+        assert!(!st.inflight.contains_key(&h(33)));
+        plant_work_path(&mut st, 1, 2);
+        hub.query
+            .block_queue_enqueue(50, h(50).to_byte_array(), 50, &vec![0u8; 1000])
+            .unwrap();
+        assert!(hub.query.block_queue_stats().0 >= 1000);
+        let mut cfg = IbdConfig::for_test();
+        cfg.assign_stop_bytes = 1000;
+        assign_work_ordered(
+            &mut st,
+            &hub,
+            &cfg,
+            &LoopStats::default(),
+            AssignDepth::Full,
+            None,
+        );
+        assert!(
+            !st.inflight.contains_key(&h(1)) && !st.inflight.contains_key(&h(2)),
+            "queue already at the stop: no new getdata; inflight={:?}",
+            st.inflight.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // 2. Retained header-timeout frontier recovers below and above racing threshold.
     for (ahead, depth) in [
         (7, AssignDepth::Critical),
         (rbitcoin_query::TIP_HOLE_MIN_AHEAD_BLOCKS, AssignDepth::Full),
     ] {
-        let (_dir, hub) = tmp_hub();
-        hub.ensure_genesis().unwrap();
+        let (_dir, hub) = assign_hub();
         let (slots, mut wire) = wired_slots(2);
-        let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+        let mut st = hub_state(slots, &hub);
         plant_work_path(&mut st, 1, ahead + 1);
         mark_heights_ready(&mut st, &hub, 2, ahead + 1);
         st.slots[0].in_flight.insert(h(1));
         st.inflight.insert(h(1), state::InflightReq::new(0));
         st.header_walk.header_timeout_peers.insert(0);
-        let mut cfg = IbdConfig::for_test();
-        cfg.window = 16;
-        cfg.per_peer = 8;
+        let cfg = assign_cfg(16, 8);
         let stats = LoopStats::default();
-
         assign_work_ordered(&mut st, &hub, &cfg, &stats, depth, None);
         if matches!(depth, AssignDepth::Critical) {
             assert_eq!(
@@ -2054,7 +2046,6 @@ fn retained_header_timeout_frontier_recovers_below_and_above_racing_threshold() 
                 "the frontier re-cover is one getdata"
             );
         }
-
         assert_eq!(
             getdata_asks(&mut wire, h(1)),
             vec![0, 1],
@@ -2075,322 +2066,319 @@ fn retained_header_timeout_frontier_recovers_below_and_above_racing_threshold() 
             vec![0, 0],
             "existing coverage must not amplify duplicate requests"
         );
-        drop(st);
-        drop(hub);
     }
 }
 
-/// A hole in front of queued bodies is requested even when the densify
-/// cursor has moved past it. A holder whose peer is gone does not cover it.
-#[test]
-fn tip_hole_in_front_of_queued_bodies_is_requested() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let (slots, mut wire) = wired_slots(2);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    restart_on(&mut st, &hub, &mut wire, &[0]);
-    let stats = LoopStats::default();
-    let mut cfg = IbdConfig::for_test();
-    cfg.window = 16;
-    cfg.per_peer = 8;
-
-    plant_work_path(&mut st, 1, 8);
-    mark_heights_ready(&mut st, &hub, 3, 8);
-    st.densify_scan_lo = 5;
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
-    assert!(
-        st.inflight.contains_key(&h(1)) && st.inflight.contains_key(&h(2)),
-        "hole in front of queued bodies is requested; inflight={:?}",
-        st.inflight.keys().collect::<Vec<_>>()
-    );
-    assert!(st.inflight[&h(1)].is_racing(0));
-
-    restart_on(&mut st, &hub, &mut wire, &[0]);
-    plant_work_path(&mut st, 1, 8);
-    mark_heights_ready(&mut st, &hub, 3, 8);
-    st.densify_scan_lo = 5;
-    st.slots[1].alive = false;
-    st.slots[1].in_flight.insert(h(1));
-    st.inflight
-        .insert(h(1), rbitcoin_ibd::ibd::state::InflightReq::new(1));
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
-    assert!(
-        st.inflight.get(&h(1)).is_some_and(|req| req.is_racing(0)),
-        "a gone holder does not cover the hole; inflight={:?}",
-        st.inflight.get(&h(1)).map(|req| req.racing_set())
-    );
-}
-
-/// Stuck-gate age is closed at 30s and open one nanosecond before.
-/// A young stuck confirm still prunes off-path getdata.
-#[test]
-fn download_gate_closes_at_thirty_seconds() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let now = Instant::now();
-    let mut st = st;
-    st.confirm_stuck_since = Some(now);
-    assert!(
-        !download_gate_closed_at(&st, &hub, now),
-        "a fresh stuck mark is not the gate"
-    );
-    assert!(
-        !download_gate_closed_at(&st, &hub, now + STUCK_GATE_AFTER - Duration::from_nanos(1)),
-        "one nanosecond short of 30s stays open"
-    );
-    assert!(
-        download_gate_closed_at(&st, &hub, now + STUCK_GATE_AFTER),
-        "exactly 30s with nothing to fetch closes the gate"
-    );
-
-    let (slots, _wire) = wired_slots(1);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    plant_work_path(&mut st, 1, 1);
-    st.body.mark_rejected(h(1));
-    st.confirm_stuck_since = Some(Instant::now());
-    let orphan = h(0x0f0f);
-    inflight_add_peer(&mut st.inflight, orphan, 0);
-    st.slots[0].in_flight.insert(orphan);
-    assign_work_ordered(
-        &mut st,
-        &hub,
-        &IbdConfig::for_test(),
-        &LoopStats::default(),
-        AssignDepth::Full,
-        None,
-    );
-    assert!(
-        !st.inflight.contains_key(&orphan),
-        "a young gate still drops off-path getdata"
-    );
-}
-
-/// Archived tip+1 and a confirmed reorg hash are already in hand.
-#[test]
-fn archived_tip_and_confirmed_reorg_need_no_download() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
-    let tip1 = hub.tip_height().unwrap().saturating_add(1);
-    let want = h(0x21);
-    st.record_height(want, tip1);
-    st.body.mark_archived(want);
-    let gen = hub.tip_hash().unwrap();
-    assert!(hub.has_block(&gen));
-    st.reorg.register_explore(std::iter::once(gen), None);
-    assert!(
-        need_body_in_hand(&st, &hub, &want),
-        "Class A cache alone is in hand"
-    );
-    assert!(
-        !need_any_valid_body_download(&st, &hub),
-        "archived tip+1 and a confirmed reorg hash do not open download"
-    );
-}
-
-/// Stale pending expires only inside the tip batch, including both ends.
-#[test]
-fn stale_pending_expires_only_inside_the_tip_batch() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let (slots, _wire) = wired_slots(1);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    let old = Instant::now() - rbitcoin_ibd::ibd::PENDING_STALE - Duration::from_secs(1);
-    for ht in [1u32, 32, 33] {
-        st.record_height(h(ht), ht);
-        st.body.mark_pending(h(ht));
-        st.body.set_pending_since(h(ht), old);
+fn assert_gate_and_stale_pending() {
+    // 3. Tip hole in front of queued bodies is requested even past densify cursor or with dead holder.
+    {
+        let (_dir, hub) = assign_hub();
+        let (slots, mut wire) = wired_slots(2);
+        let mut st = hub_state(slots, &hub);
+        restart_on(&mut st, &hub, &mut wire, &[0]);
+        let (stats, cfg) = (LoopStats::default(), assign_cfg(16, 8));
+        plant_work_path(&mut st, 1, 8);
+        mark_heights_ready(&mut st, &hub, 3, 8);
+        st.densify_scan_lo = 5;
+        assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
+        assert!(
+            st.inflight.contains_key(&h(1)) && st.inflight.contains_key(&h(2)),
+            "hole in front of queued bodies is requested; inflight={:?}",
+            st.inflight.keys().collect::<Vec<_>>()
+        );
+        assert!(st.inflight[&h(1)].is_racing(0));
+        restart_on(&mut st, &hub, &mut wire, &[0]);
+        plant_work_path(&mut st, 1, 8);
+        mark_heights_ready(&mut st, &hub, 3, 8);
+        st.densify_scan_lo = 5;
+        st.slots[1].alive = false;
+        st.slots[1].in_flight.insert(h(1));
+        st.inflight.insert(h(1), state::InflightReq::new(1));
+        assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, None);
+        assert!(
+            st.inflight.get(&h(1)).is_some_and(|req| req.is_racing(0)),
+            "a gone holder does not cover the hole; inflight={:?}",
+            st.inflight.get(&h(1)).map(|req| req.racing_set())
+        );
     }
-    for ht in [1u32, 32] {
-        hub.query
-            .block_queue_offer(ht, h(ht).to_byte_array(), 1, &[0u8; 81])
-            .unwrap();
+
+    // 4. Stuck gate closes at 30s; archived tip+1 / confirmed reorg need no download; stale pending expires inside tip batch.
+    {
+        let (_dir, hub) = assign_hub();
+        let mut st = hub_state(Vec::new(), &hub);
+        let now = Instant::now();
+        st.confirm_stuck_since = Some(now);
+        assert!(
+            !download_gate_closed_at(&st, &hub, now),
+            "a fresh stuck mark is not the gate"
+        );
+        assert!(
+            !download_gate_closed_at(&st, &hub, now + STUCK_GATE_AFTER - Duration::from_nanos(1)),
+            "one nanosecond short of 30s stays open"
+        );
+        assert!(
+            download_gate_closed_at(&st, &hub, now + STUCK_GATE_AFTER),
+            "exactly 30s with nothing to fetch closes the gate"
+        );
+        let (slots, _wire) = wired_slots(1);
+        let mut st = hub_state(slots, &hub);
+        plant_work_path(&mut st, 1, 1);
+        st.body.mark_rejected(h(1));
+        st.confirm_stuck_since = Some(Instant::now());
+        let orphan = h(0x0f0f);
+        inflight_add_peer(&mut st.inflight, orphan, 0);
+        st.slots[0].in_flight.insert(orphan);
+        assign_work_ordered(
+            &mut st,
+            &hub,
+            &IbdConfig::for_test(),
+            &LoopStats::default(),
+            AssignDepth::Full,
+            None,
+        );
+        assert!(
+            !st.inflight.contains_key(&orphan),
+            "a young gate still drops off-path getdata"
+        );
     }
-    let low = h(0x100);
-    st.hash_height.insert(low, 0);
-    st.body.mark_pending(low);
-    st.body.set_pending_since(low, old);
-    assign_work_ordered(
-        &mut st,
-        &hub,
-        &IbdConfig::for_test(),
-        &LoopStats::default(),
-        AssignDepth::Critical,
-        None,
-    );
-    assert!(!st.body.is_pending(&h(1)), "tip+1 is inside the batch");
-    assert!(
-        !st.body.is_pending(&h(32)),
-        "the last tip-batch height is inside"
-    );
-    assert!(
-        st.body.is_pending(&h(33)),
-        "the first height past the tip batch stays pending"
-    );
-    assert!(
-        st.body.is_pending(&low),
-        "a height at the tip stays pending"
-    );
-}
-
-/// One alive header-timeout peer is not retired. A racing tip does not
-/// retire its timeout owner before the race.
-#[test]
-fn header_timeout_retire_is_not_a_solo_or_racing_tip() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let (slots, _wire) = wired_slots(1);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    let mut cfg = IbdConfig::for_test();
-    cfg.window = 16;
-    cfg.per_peer = 8;
-    plant_work_path(&mut st, 1, 4);
-    st.slots[0].in_flight.insert(h(1));
-    st.inflight.insert(h(1), state::InflightReq::new(0));
-    st.header_walk.header_timeout_peers.insert(0);
-    hub.query
-        .block_queue_offer(64, h(64).to_byte_array(), 1, &[0u8; 81])
-        .unwrap();
-    assign_work_ordered(
-        &mut st,
-        &hub,
-        &cfg,
-        &LoopStats::default(),
-        AssignDepth::Critical,
-        None,
-    );
-    assert!(
-        st.inflight[&h(1)].is_racing(0) && !st.inflight[&h(1)].is_retired(0),
-        "one alive peer keeps the frontier hole"
-    );
-
-    let (slots, _wire) = wired_slots(2);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    plant_work_path(&mut st, 1, 4);
-    for s in &mut st.slots {
-        seed_ewma(s, 2_000_000);
+    {
+        let (_dir, hub) = assign_hub();
+        let mut st = hub_state(Vec::new(), &hub);
+        let want = h(0x21);
+        st.record_height(want, hub.tip_height().unwrap().saturating_add(1));
+        st.body.mark_archived(want);
+        let gen = hub.tip_hash().unwrap();
+        assert!(hub.has_block(&gen));
+        st.reorg.register_explore(std::iter::once(gen), None);
+        assert!(
+            need_body_in_hand(&st, &hub, &want),
+            "Class A cache alone is in hand"
+        );
+        assert!(
+            !need_any_valid_body_download(&st, &hub),
+            "archived tip+1 and a confirmed reorg hash do not open download"
+        );
     }
-    st.slots[0].in_flight.insert(h(1));
-    st.inflight.insert(h(1), state::InflightReq::new(0));
-    st.header_walk.header_timeout_peers.insert(0);
-    plant_quarter_window(&hub, 1);
-    assign_work_ordered(
-        &mut st,
-        &hub,
-        &cfg,
-        &LoopStats::default(),
-        AssignDepth::Critical,
-        Some(5.0),
-    );
-    assert!(
-        st.inflight[&h(1)].is_racing(0),
-        "a racing tip does not retire the timeout owner first"
-    );
+    {
+        let (_dir, hub) = assign_hub();
+        let (slots, _wire) = wired_slots(1);
+        let mut st = hub_state(slots, &hub);
+        let old = Instant::now() - rbitcoin_ibd::ibd::PENDING_STALE - Duration::from_secs(1);
+        for ht in [1u32, 32, 33] {
+            st.record_height(h(ht), ht);
+            st.body.mark_pending(h(ht));
+            st.body.set_pending_since(h(ht), old);
+        }
+        for ht in [1u32, 32] {
+            offer_dummy_block(&hub, ht);
+        }
+        let low = h(0x100);
+        st.hash_height.insert(low, 0);
+        st.body.mark_pending(low);
+        st.body.set_pending_since(low, old);
+        assign_work_ordered(
+            &mut st,
+            &hub,
+            &IbdConfig::for_test(),
+            &LoopStats::default(),
+            AssignDepth::Critical,
+            None,
+        );
+        assert!(!st.body.is_pending(&h(1)), "tip+1 is inside the batch");
+        assert!(
+            !st.body.is_pending(&h(32)),
+            "the last tip-batch height is inside"
+        );
+        assert!(
+            st.body.is_pending(&h(33)),
+            "the first height past the tip batch stays pending"
+        );
+        assert!(
+            st.body.is_pending(&low),
+            "a height at the tip stays pending"
+        );
+    }
 }
 
-/// Two archived tip holes count as two getdatas. A pre-hole with no owner
-/// counts as two racers. Two reorg hashes go to two peers.
 #[test]
-fn assign_counts_each_getdata_and_rotates_reorg_peers() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let stats = LoopStats::default();
-    let mut cfg = IbdConfig::for_test();
-    cfg.window = 16;
-    cfg.per_peer = 8;
+fn assign_timeout_rotate_cursor_and_cover_rules() {
+    // 1. Solo or racing tip timeout owner is not retired.
+    {
+        let (_dir, hub) = assign_hub();
+        let (slots, _wire) = wired_slots(1);
+        let mut st = hub_state(slots, &hub);
+        let cfg = assign_cfg(16, 8);
+        plant_work_path(&mut st, 1, 4);
+        st.slots[0].in_flight.insert(h(1));
+        st.inflight.insert(h(1), state::InflightReq::new(0));
+        st.header_walk.header_timeout_peers.insert(0);
+        offer_dummy_block(&hub, 64);
+        assign_work_ordered(
+            &mut st,
+            &hub,
+            &cfg,
+            &LoopStats::default(),
+            AssignDepth::Critical,
+            None,
+        );
+        assert!(
+            st.inflight[&h(1)].is_racing(0) && !st.inflight[&h(1)].is_retired(0),
+            "one alive peer keeps the frontier hole"
+        );
 
-    let (slots, _wire) = wired_slots(1);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    plant_work_path(&mut st, 1, 2);
-    st.body.mark_archived(h(1));
-    st.body.mark_archived(h(2));
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Critical, None);
-    assert_eq!(
-        stats.assign_issued.load(Ordering::Relaxed),
-        2,
-        "both archived tip holes are issued"
-    );
-    assert!(st.inflight.contains_key(&h(1)) && st.inflight.contains_key(&h(2)));
+        let (slots, _wire) = wired_slots(2);
+        let mut st = hub_state(slots, &hub);
+        plant_work_path(&mut st, 1, 4);
+        for s in &mut st.slots {
+            seed_ewma(s, 2_000_000);
+        }
+        st.slots[0].in_flight.insert(h(1));
+        st.inflight.insert(h(1), state::InflightReq::new(0));
+        st.header_walk.header_timeout_peers.insert(0);
+        plant_quarter_window(&hub, 1);
+        assign_work_ordered(
+            &mut st,
+            &hub,
+            &cfg,
+            &LoopStats::default(),
+            AssignDepth::Critical,
+            Some(5.0),
+        );
+        assert!(
+            st.inflight[&h(1)].is_racing(0),
+            "a racing tip does not retire the timeout owner first"
+        );
+    }
 
-    let (slots, _wire) = wired_slots(2);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    let stats = LoopStats::default();
-    plant_work_path(&mut st, 1, 2);
-    mark_heights_ready(&mut st, &hub, 1, 1);
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Critical, None);
-    assert_eq!(
-        st.inflight[&h(2)].len(),
-        PRE_HOLE_MAX_PEERS,
-        "a ownerless pre-hole takes both peers"
-    );
-    assert_eq!(
-        stats.assign_issued.load(Ordering::Relaxed),
-        PRE_HOLE_MAX_PEERS as u64
-    );
+    // 2. Archived tip holes, ownerless pre-hole racers, and reorg peer rotation.
+    {
+        let (_dir, hub) = assign_hub();
+        let cfg = assign_cfg(16, 8);
+        let (slots, _wire) = wired_slots(1);
+        let mut st = hub_state(slots, &hub);
+        let stats = LoopStats::default();
+        plant_work_path(&mut st, 1, 2);
+        st.body.mark_archived(h(1));
+        st.body.mark_archived(h(2));
+        assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Critical, None);
+        assert_eq!(
+            stats.assign_issued.load(Ordering::Relaxed),
+            2,
+            "both archived tip holes are issued"
+        );
+        assert!(st.inflight.contains_key(&h(1)) && st.inflight.contains_key(&h(2)));
 
-    let (slots, _wire) = wired_slots(2);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    let stats = LoopStats::default();
-    let (a, b) = (h(0xab), h(0xac));
-    st.reorg.register_explore([a, b], None);
-    st.body.mark_missing(a);
-    st.body.mark_missing(b);
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Critical, None);
-    assert_eq!(stats.assign_issued.load(Ordering::Relaxed), 2);
-    assert!(st.inflight[&a].is_racing(0) && st.inflight[&b].is_racing(1));
+        let (slots, _wire) = wired_slots(2);
+        let mut st = hub_state(slots, &hub);
+        let stats = LoopStats::default();
+        plant_work_path(&mut st, 1, 2);
+        mark_heights_ready(&mut st, &hub, 1, 1);
+        assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Critical, None);
+        assert_eq!(
+            st.inflight[&h(2)].len(),
+            PRE_HOLE_MAX_PEERS,
+            "a ownerless pre-hole takes both peers"
+        );
+        assert_eq!(
+            stats.assign_issued.load(Ordering::Relaxed),
+            PRE_HOLE_MAX_PEERS as u64
+        );
+
+        let (slots, _wire) = wired_slots(2);
+        let mut st = hub_state(slots, &hub);
+        let stats = LoopStats::default();
+        let (a, b) = (h(0xab), h(0xac));
+        st.reorg.register_explore([a, b], None);
+        st.body.mark_missing(a);
+        st.body.mark_missing(b);
+        assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Critical, None);
+        assert_eq!(stats.assign_issued.load(Ordering::Relaxed), 2);
+        assert!(st.inflight[&a].is_racing(0) && st.inflight[&b].is_racing(1));
+    }
+
+    // 3. Densify cursor resets only when tip shrinks; cover skips dead retired and continues past covered holes.
+    {
+        let (_dir, hub) = assign_hub();
+        let (slots, mut wire) = wired_slots(1);
+        let mut st = hub_state(slots, &hub);
+        let (cfg, stats) = (assign_cfg(64, 16), LoopStats::default());
+        plant_work_path(&mut st, 1, 90);
+        mark_heights_ready(&mut st, &hub, 1, 32);
+        st.assign_path_lo = 1;
+        st.densify_scan_lo = 40;
+        st.densify_ready_through = 40;
+        assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, Some(5.0));
+        assert!(
+            !st.inflight.contains_key(&h(33)),
+            "a hole under the ready cursor is not re-fetched"
+        );
+        assert!(
+            st.inflight.contains_key(&h(40)),
+            "densify still starts at the cursor"
+        );
+        restart_on(&mut st, &hub, &mut wire, &[0]);
+        plant_work_path(&mut st, 1, 90);
+        mark_heights_ready(&mut st, &hub, 1, 32);
+        st.assign_path_lo = 100;
+        st.densify_scan_lo = 80;
+        st.densify_ready_through = 80;
+        assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, Some(5.0));
+        assert!(
+            st.inflight.contains_key(&h(33)),
+            "a lower tip pulls the cursor back to the first missing height"
+        );
+    }
+    {
+        let (_dir, hub) = assign_hub();
+        let (slots, _wire) = wired_slots(2);
+        let mut st = hub_state(slots, &hub);
+        let cfg = IbdConfig::for_test();
+        let (hole, next) = (h(1), h(2));
+        plant_tip_hole(&mut st, hole, 1);
+        plant_tip_hole(&mut st, next, 2);
+        let mut req = state::InflightReq::new(0);
+        req.retire_peer(0);
+        req.set_asked_at(0, Instant::now() - Duration::from_secs(31));
+        st.inflight.insert(hole, req);
+        st.slots[0].in_flight.insert(hole);
+        assert_eq!(
+            cover_tip_holes(&mut st, &hub, &cfg, &[], &[hole], 1),
+            0,
+            "no alive peer means no re-ask"
+        );
+        assert!(
+            st.inflight[&hole].is_empty(),
+            "the retired owner stays retired"
+        );
+        st.slots[0].alive = false;
+        assert_eq!(
+            cover_tip_holes(&mut st, &hub, &cfg, &[0], &[hole], 1),
+            0,
+            "a dead retired owner is not re-asked"
+        );
+        assert!(!st.inflight[&hole].is_racing(0));
+        st.slots[0].alive = true;
+        st.inflight.remove(&hole);
+        st.slots[0].in_flight.clear();
+        let (mut room, mut issued) = (1usize, 0u64);
+        assert!(issue_one(&mut st, 0, hole, &mut room, &mut issued));
+        st.slots[1].alive = false;
+        assert!(
+            cover_tip_holes(&mut st, &hub, &cfg, &[0], &[hole, next], 2) >= 1,
+            "the second hole is still asked"
+        );
+        assert!(
+            st.inflight.contains_key(&next),
+            "a hole that already has an owner does not stop the next one"
+        );
+    }
+
+    assert_height_band_and_owner_guards();
 }
 
-/// The densify cursor resets only when the tip moves backward, and a
-/// cached ready prefix is not walked again while the tip stays put.
-#[test]
-fn densify_cursor_resets_only_when_the_tip_shrinks() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let (slots, mut wire) = wired_slots(1);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    let mut cfg = IbdConfig::for_test();
-    cfg.window = 64;
-    cfg.per_peer = 16;
-    let stats = LoopStats::default();
-
-    plant_work_path(&mut st, 1, 90);
-    mark_heights_ready(&mut st, &hub, 1, 32);
-    st.assign_path_lo = 1;
-    st.densify_scan_lo = 40;
-    st.densify_ready_through = 40;
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, Some(5.0));
-    assert!(
-        !st.inflight.contains_key(&h(33)),
-        "a hole under the ready cursor is not re-fetched"
-    );
-    assert!(
-        st.inflight.contains_key(&h(40)),
-        "densify still starts at the cursor"
-    );
-
-    restart_on(&mut st, &hub, &mut wire, &[0]);
-    plant_work_path(&mut st, 1, 90);
-    mark_heights_ready(&mut st, &hub, 1, 32);
-    st.assign_path_lo = 100;
-    st.densify_scan_lo = 80;
-    st.densify_ready_through = 80;
-    assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, Some(5.0));
-    assert!(
-        st.inflight.contains_key(&h(33)),
-        "a lower tip pulls the cursor back to the first missing height"
-    );
-}
-
-/// Height-band caps, empty-height scan cursors, rejected/invalid densify
-/// exclusions, and held-pending demotion guards.
-#[test]
-fn height_band_rejected_pre_hole_and_held_pending_neighborhood() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-
-    // 1. Reversed band is empty; cap 1 keeps a single hash; empty height stops cursor.
-    let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+fn assert_height_band_and_owner_guards() {
+    let (_dir, hub) = assign_hub();
+    let mut st = hub_state(Vec::new(), &hub);
     assert!(collect_height_band(&mut st, &hub, 5, 4, 1, 8).is_empty());
     for ht in [5u32, 6] {
         st.record_height(h(ht), ht);
@@ -2404,8 +2392,7 @@ fn height_band_rejected_pre_hole_and_held_pending_neighborhood() {
         vec![h(5)]
     );
     assert_eq!(collect_height_band(&mut st, &hub, 5, 6, 1, 8).len(), 1);
-
-    let mut gap = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut gap = hub_state(Vec::new(), &hub);
     gap.record_height(h(10), 10);
     mark_heights_ready(&mut gap, &hub, 10, 10);
     gap.record_height(h(12), 12);
@@ -2419,8 +2406,7 @@ fn height_band_rejected_pre_hole_and_held_pending_neighborhood() {
     );
     assert_eq!(gap.densify_scan_lo, 11);
 
-    // 2. Rejected height is not a pre-hole; consensus-invalid is not a densify need.
-    let mut rej = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
+    let mut rej = hub_state(Vec::new(), &hub);
     plant_work_path(&mut rej, 1, 2);
     rej.body.mark_rejected(h(1));
     assert_eq!(first_pre_hole(&mut rej, &hub, TIP_HOLE_MAX), Some(h(2)));
@@ -2429,21 +2415,12 @@ fn height_band_rejected_pre_hole_and_held_pending_neighborhood() {
     rej.reorg.invalid.mark(h(2).to_byte_array());
     assert!(need_hash_at(&mut rej, &hub, 2, 8).is_none());
 
-    // 3. A body still held by the confirm engine is not demoted.
     let mut body = rbitcoin_ibd::ibd::body::BodyPresence::new();
-    let hash = h(7);
-    body.mark_pending(hash);
-    demote_zombie_pending_for_fetch(&mut body, &hub, hash, Some(1), true);
-    assert!(body.is_pending(&hash) && !body.is_missing(&hash));
-}
+    body.mark_pending(h(7));
+    demote_zombie_pending_for_fetch(&mut body, &hub, h(7), Some(1), true);
+    assert!(body.is_pending(&h(7)) && !body.is_missing(&h(7)));
 
-/// Tip-hole peer ranking prefers empty queues; dead slow/hung owners neither
-/// trigger extra racers nor get stolen, and a sole streaming owner is kept.
-#[test]
-fn tip_hole_rank_and_dead_owner_guards() {
-    // 1. Same rate: empty queue ranks ahead of busy queue.
-    let mut idle = dummy_slot(0);
-    let mut busy = dummy_slot(1);
+    let (mut idle, mut busy) = (dummy_slot(0), dummy_slot(1));
     seed_ewma(&mut idle, 1_000_000);
     seed_ewma(&mut busy, 1_000_000);
     for n in 0..5u32 {
@@ -2454,21 +2431,17 @@ fn tip_hole_rank_and_dead_owner_guards() {
         0
     );
 
-    // 2. Dead slow owner does not open an extra pre-hole racer.
-    let mut slow = dummy_slot(0);
+    let (mut slow, mut fast) = (dummy_slot(0), dummy_slot(1));
     slow.alive = false;
     seed_ewma(&mut slow, 100_000);
-    let mut fast = dummy_slot(1);
     seed_ewma(&mut fast, 2_000_000);
     let mut slow_st = IbdWorkState::new(vec![slow, fast], None, Some(0));
     slow_st.inflight.insert(h(4), state::InflightReq::new(0));
     assert!(!pre_hole_should_extra_racer(&slow_st, h(4), &[1]));
 
-    // 3. Dead hung owner is not stolen; sole streaming owner is not dropped.
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
+    let (_dir, hub) = assign_hub();
     let (slots, _wire) = wired_slots(2);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
+    let mut st = hub_state(slots, &hub);
     plant_work_path(&mut st, 1, 40);
     let (mut room, mut issued) = (1usize, 0u64);
     assert!(issue_one(&mut st, 0, h(40), &mut room, &mut issued));
@@ -2492,56 +2465,5 @@ fn tip_hole_rank_and_dead_owner_guards() {
     assert_eq!(
         tip_hole_owner_to_drop(&stream_req, &h(8), &[owner], 16, 1024),
         None
-    );
-}
-
-/// An empty alive list does not re-ask. A covered hole does not stop the
-/// next hole. A dead retired owner is not re-asked.
-#[test]
-fn cover_keeps_later_holes_and_skips_dead_retired() {
-    let (_dir, hub) = tmp_hub();
-    hub.ensure_genesis().unwrap();
-    let (slots, _wire) = wired_slots(2);
-    let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
-    let cfg = IbdConfig::for_test();
-    let hole = h(1);
-    let next = h(2);
-    plant_tip_hole(&mut st, hole, 1);
-    plant_tip_hole(&mut st, next, 2);
-    let mut req = state::InflightReq::new(0);
-    req.retire_peer(0);
-    req.set_asked_at(0, Instant::now() - Duration::from_secs(31));
-    st.inflight.insert(hole, req);
-    st.slots[0].in_flight.insert(hole);
-    assert_eq!(
-        cover_tip_holes(&mut st, &hub, &cfg, &[], &[hole], 1),
-        0,
-        "no alive peer means no re-ask"
-    );
-    assert!(
-        st.inflight[&hole].is_empty(),
-        "the retired owner stays retired"
-    );
-
-    st.slots[0].alive = false;
-    assert_eq!(
-        cover_tip_holes(&mut st, &hub, &cfg, &[0], &[hole], 1),
-        0,
-        "a dead retired owner is not re-asked"
-    );
-    assert!(!st.inflight[&hole].is_racing(0));
-
-    st.slots[0].alive = true;
-    st.inflight.remove(&hole);
-    st.slots[0].in_flight.clear();
-    let mut room = 1usize;
-    let mut issued = 0u64;
-    assert!(issue_one(&mut st, 0, hole, &mut room, &mut issued));
-    st.slots[1].alive = false;
-    let n = cover_tip_holes(&mut st, &hub, &cfg, &[0], &[hole, next], 2);
-    assert!(n >= 1, "the second hole is still asked");
-    assert!(
-        st.inflight.contains_key(&next),
-        "a hole that already has an owner does not stop the next one"
     );
 }

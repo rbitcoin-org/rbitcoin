@@ -83,7 +83,9 @@ static int p521_modinv64_det_check_pow2(const p521_modinv64_trans2x2 *t, unsigne
 
 /* Take as input a signed62 number in range (-2*modulus,modulus), and add a multiple of the modulus
  * to it to bring it to range [0,modulus). If sign < 0, the input will also be negated in the
- * process. The input must have limbs in range (-2^62,2^62). The output will have limbs in range
+ * process. The modulus must be at least 2^496: the first conditional add only looks at the sign
+ * of the top limb, which is guaranteed negative for an input <= -modulus only in that case.
+ * The input must have limbs in range (-2^62,2^62). The output will have limbs in range
  * [0,2^62). */
 static void p521_modinv64_normalize_62(p521_modinv64_signed62 *r, int64_t sign, const p521_modinv64_modinfo *modinfo) {
     const int64_t M62 = (int64_t)(UINT64_MAX >> 2);
@@ -531,6 +533,7 @@ static void p521_modinv64(p521_modinv64_signed62 *x, const p521_modinv64_modinfo
     secp256k1_memclear_explicit(&f, sizeof(f));
     secp256k1_memclear_explicit(&g, sizeof(g));
     secp256k1_memclear_explicit(&t, sizeof(t));
+    secp256k1_memclear_explicit(&zeta, sizeof(zeta));
 }
 
 /* Compute the inverse of x modulo modinfo->modulus, and replace x with it (variable time). */

@@ -3,9 +3,12 @@
 //! Prefer writing scenarios in `tests/` that exercise public crate APIs.
 
 pub mod chain_fixture;
+pub mod electrum;
+pub mod http;
 pub mod i2p_dest;
 pub mod journey_node;
 pub mod jsonrpc;
+pub mod listeners;
 pub mod mine;
 #[cfg(feature = "overlay")]
 pub mod overlay;

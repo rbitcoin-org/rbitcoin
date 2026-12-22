@@ -73,7 +73,7 @@ fn class_c_mark(dir: &Path) -> PathBuf {
 
 #[test]
 fn header_txs_pair_crash_and_retry_restore_from_one_mark() {
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
 
     // Crash between first and count with torn live pages restores both columns.
     let dir = tmp("class-c-ahead");
@@ -91,7 +91,6 @@ fn header_txs_pair_crash_and_retry_restore_from_one_mark() {
     let t = rbitcoin_store::HeaderTxsTable::open(&dir).unwrap();
     assert_eq!((t.first.get(0).unwrap(), t.count.get(0).unwrap()), (5, 3));
     assert!(!class_c_mark(&dir).exists());
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Retry rewriting one sidecar after a split crash still restores the pair.
     let dir2 = tmp("class-c-ahead");
@@ -108,14 +107,13 @@ fn header_txs_pair_crash_and_retry_restore_from_one_mark() {
     }
     let t = rbitcoin_store::HeaderTxsTable::open(&dir2).unwrap();
     assert_eq!((t.first.get(0).unwrap(), t.count.get(0).unwrap()), (5, 3));
-    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 #[test]
 fn header_txs_flush_dirsyncs_the_pair_once() {
     let dir = tmp("class-c-ahead");
     let t = rbitcoin_store::HeaderTxsTable::create(&dir).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     t.put_range(&write, Fk(1), Fk(1), 1).unwrap();
     rbitcoin_store::file::arm_fsync_dir_trace();
     t.flush().unwrap();
@@ -129,14 +127,13 @@ fn header_txs_flush_dirsyncs_the_pair_once() {
             "the pair should sync guard/ once after the sidecars and once after the unlinks, got {dirs:?}"
         );
         assert!(
-            dirs.iter().any(|p| p == &dir),
+            dirs.iter().any(|p| p == dir.path()),
             "creating guard/ must sync the store directory, got {dirs:?}"
         );
     }
     // Windows `fsync_parent_dir` is a no-op, so the trace stays empty.
     #[cfg(not(unix))]
     drop(dirs);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -145,7 +142,7 @@ fn torn_header_txs_block_restores_from_ahead_image() {
     let (h600, h601);
     {
         let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let write = rbitcoin_store::ClassCWrite::new();
         let mut parent_hash = [0u8; 32];
         let mut prev = Fk::NULL;
         let mut last = None;
@@ -210,7 +207,6 @@ fn torn_header_txs_block_restores_from_ahead_image() {
         "the page-zero range was not restored"
     );
     assert!(!class_c_mark(&dir).exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -218,7 +214,7 @@ fn leftover_ahead_pages_survive_a_later_write() {
     let dir = tmp("class-c-ahead");
     {
         let s = Store::create_tiny(&dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let write = rbitcoin_store::ClassCWrite::new();
         let mut parent_hash = [0u8; 32];
         let mut prev = Fk::NULL;
         for h in 0..1100u32 {
@@ -278,7 +274,6 @@ fn leftover_ahead_pages_survive_a_later_write() {
         s.header_txs.has_body(Fk(600)).unwrap(),
         "the committed range on the first page was lost"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The `confirmed[]` sidecar's rename must be durable before the payload
@@ -290,7 +285,7 @@ fn confirmed_flush_dirsyncs_the_sidecar_before_the_payload() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("confirmed-dirsync").unwrap();
     let path = dir.path.join("confirmed.body");
     let t = ConfirmedTable::create(&dir.path).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     t.set(&write, Height(0), Fk(1)).unwrap();
     rbitcoin_store::chain::fail_next_array_flush_after_ahead(&path);
     rbitcoin_store::file::arm_fsync_dir_trace();
@@ -327,7 +322,7 @@ fn confirmed_flush_dirsyncs_the_sidecar_before_the_payload() {
 fn confirmed_torn_page_zero_shrink_and_after_payload_replay() {
     use rbitcoin_primitives::Height;
     use rbitcoin_store::chain::ConfirmedTable;
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
 
     // Grow past page 0 (height 600).
     let d1 = rbitcoin_store::testutil::TempDir::labeled("confirmed-ahead").unwrap();
@@ -433,7 +428,7 @@ fn one_header_txs_failpoint_does_not_clear_another_path() {
     let b = rbitcoin_store::testutil::TempDir::labeled("ahead-b").unwrap();
     let ta = rbitcoin_store::HeaderTxsTable::create(&a.path).unwrap();
     let tb = rbitcoin_store::HeaderTxsTable::create(&b.path).unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     ta.put_range(&write, Fk(1), Fk(1), 1).unwrap();
     tb.put_range(&write, Fk(1), Fk(1), 1).unwrap();
     let pa = a.path.join("header_txs_first.body");
@@ -459,7 +454,7 @@ fn one_header_txs_failpoint_does_not_clear_another_path() {
 fn confirmed_mixed_committed_slot_restores_from_ahead() {
     use rbitcoin_primitives::Height;
     use rbitcoin_store::chain::ConfirmedTable;
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
 
     for (label, count, target, val, checks) in [
         (
@@ -504,7 +499,7 @@ fn confirmed_mixed_committed_slot_restores_from_ahead() {
 #[test]
 fn fd_only_header_txs_pair_mark_restore_and_read_refusal() {
     use rbitcoin_store::chain::HeaderTxsTable;
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
 
     let d1 = rbitcoin_store::testutil::TempDir::labeled("c-fd-pair").unwrap();
     {
@@ -570,7 +565,7 @@ fn fd_only_confirmed(dir: &Path, n: u32) -> rbitcoin_store::chain::ConfirmedTabl
     use rbitcoin_store::chain::ConfirmedTable;
     {
         let t = ConfirmedTable::create(dir).unwrap();
-        let write = rbitcoin_store::ClassCWrite::for_test();
+        let write = rbitcoin_store::ClassCWrite::new();
         for h in 0..n {
             t.set(&write, Height(h), Fk(u64::from(h) + 1)).unwrap();
         }
@@ -592,7 +587,7 @@ fn sparse_fd_write_images_only_its_pages() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("c-fd-sparse").unwrap();
     let t = fd_only_confirmed(&dir.path, 5000);
     rbitcoin_store::chain::fail_next_fd_write_before_live(&dir.path.join("confirmed.body"));
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     // Slot 10 is on page 0 and slot 4000 on page 7.
     assert!(t
         .set_many(&write, &[(Height(10), Fk(7)), (Height(4000), Fk(8))])
@@ -610,7 +605,7 @@ fn sparse_fd_write_images_only_its_pages() {
 #[test]
 fn fd_truncate_refuses_under_armed_mark_and_failed_dir_sync() {
     use rbitcoin_primitives::Height;
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
 
     let d1 = rbitcoin_store::testutil::TempDir::labeled("c-fd-trunc").unwrap();
     let t = fd_only_confirmed(&d1.path, 5000);
@@ -641,7 +636,7 @@ fn fd_truncate_refuses_under_armed_mark_and_failed_dir_sync() {
 fn header_txs_pair_on_two_tiers_refuses_open() {
     use rbitcoin_store::chain::HeaderTxsTable;
     let dir = rbitcoin_store::testutil::TempDir::labeled("c-mixed-pair").unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     {
         let t = HeaderTxsTable::create(&dir.path).unwrap();
         t.put_range(&write, Fk(1), Fk(1), 1).unwrap();
@@ -668,7 +663,7 @@ fn header_txs_pair_on_two_tiers_refuses_open() {
 #[test]
 fn fd_header_ranges_sync_class_a_before_the_pair() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("c-fd-class-a").unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     {
         let s = Store::create_tiny(&dir.path).unwrap();
         s.put_tx_full_batch_indexed(&[coinbase(1)], false).unwrap();
@@ -697,7 +692,7 @@ fn a_waiting_pair_read_sees_a_failed_fd_pair_write() {
     use rbitcoin_store::chain::HeaderTxsTable;
     use std::time::{Duration, Instant};
     let dir = rbitcoin_store::testutil::TempDir::labeled("c-fd-pair-wait").unwrap();
-    let write = rbitcoin_store::ClassCWrite::for_test();
+    let write = rbitcoin_store::ClassCWrite::new();
     {
         let t = HeaderTxsTable::create(&dir.path).unwrap();
         t.put_range(&write, Fk(1), Fk(1), 1).unwrap();
@@ -711,7 +706,7 @@ fn a_waiting_pair_read_sees_a_failed_fd_pair_write() {
         // The writer stops on the mark lock with its pair counter odd.
         let marks = rbitcoin_store::page_guard::hold_marks();
         let writer = scope.spawn(|| {
-            let write = rbitcoin_store::ClassCWrite::for_test();
+            let write = rbitcoin_store::ClassCWrite::new();
             t.put_range(&write, Fk(1), Fk(5), 3)
         });
         while !t.write_lock_held() {

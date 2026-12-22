@@ -1,42 +1,17 @@
 //! Regtest block construction helpers for high-level consensus scenarios.
 
-use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash;
-use bitcoin::script::ScriptBuf;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{
-    Amount, Block, BlockHash, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxMerkleNode,
-    TxOut, Witness,
-};
+use bitcoin::{Amount, Block, BlockHash, CompactTarget, Transaction, TxMerkleNode};
+use rbitcoin_consensus::testutil;
 
 pub fn coinbase_tx(height: u32, value: Amount) -> Transaction {
-    rbitcoin_consensus::regtest_coinbase(
-        height,
-        value,
-        ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
-    )
+    testutil::coinbase_op_true(height, value.to_sat())
 }
 
 /// Spend a previous OP_TRUE output with an empty scriptSig.
 pub fn spend_anyone_can_spend(prev_txid: bitcoin::Txid, vout: u32, value: Amount) -> Transaction {
-    Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev_txid,
-                vout,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value,
-            script_pubkey: ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
-        }],
-    }
+    testutil::spend_op_true(prev_txid, vout, value.to_sat())
 }
 
 /// One-input, multi-output anyone-can-spend create (for multi-vout parent tests).
@@ -45,50 +20,24 @@ pub fn split_anyone_can_spend(
     vout: u32,
     values: &[Amount],
 ) -> Transaction {
-    Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: prev_txid,
-                vout,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: values
+    testutil::tx_v1(
+        vec![testutil::tx_in_max(prev_txid, vout)],
+        values
             .iter()
-            .map(|value| TxOut {
-                value: *value,
-                script_pubkey: ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
-            })
+            .map(|value| testutil::op_true_out(value.to_sat()))
             .collect(),
-    }
+    )
 }
 
 /// Spend several OP_TRUE prevouts in one tx (one output).
 pub fn spend_many_anyone_can_spend(prevs: &[(bitcoin::Txid, u32)], value: Amount) -> Transaction {
-    Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: prevs
+    testutil::tx_v1(
+        prevs
             .iter()
-            .map(|(txid, vout)| TxIn {
-                previous_output: OutPoint {
-                    txid: *txid,
-                    vout: *vout,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            })
+            .map(|(txid, vout)| testutil::tx_in_max(*txid, *vout))
             .collect(),
-        output: vec![TxOut {
-            value,
-            script_pubkey: ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
-        }],
-    }
+        vec![testutil::op_true_out(value.to_sat())],
+    )
 }
 
 /// Mine a regtest block on top of `prev_hash` (or genesis prev null).
@@ -132,13 +81,11 @@ pub fn mine_regtest_block_at(
         },
         txdata,
     };
-    block.header.merkle_root = block
-        .compute_merkle_root()
-        .expect("non-empty block has merkle root");
+    testutil::seal_merkle(&mut block);
     rbitcoin_consensus::grind_regtest_pow(&mut block.header);
     block
 }
 
 pub fn regtest_genesis() -> Block {
-    bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+    testutil::regtest_genesis()
 }

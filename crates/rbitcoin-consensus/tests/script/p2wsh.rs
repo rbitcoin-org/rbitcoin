@@ -1,11 +1,9 @@
-use bitcoin::Transaction;
 use rbitcoin_consensus::block::ScriptCheckJob;
 use rbitcoin_consensus::script::classify::{program_len, ProgramLen};
 use rbitcoin_consensus::script::p2wsh::*;
 
-use bitcoin::absolute::LockTime;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, Witness};
 
 #[test]
 fn empty_witness_and_hash_mismatch() {
@@ -13,24 +11,14 @@ fn empty_witness_and_hash_mismatch() {
     spk.extend([0u8; 32]);
     let job = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(10),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        }];
-        let tx = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+            10,
+            ScriptBuf::from_bytes(spk),
+        )];
+        let tx = rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+            vec![rbitcoin_consensus::testutil::op_true_out(1)],
+        );
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };

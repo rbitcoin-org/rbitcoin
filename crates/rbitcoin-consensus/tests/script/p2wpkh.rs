@@ -5,7 +5,7 @@ use rbitcoin_consensus::script::p2wpkh::*;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, Sequence, TxIn, Witness};
 
 fn fixture_keyhash(spk: &[u8]) -> &[u8; 20] {
     let ProgramLen::N20(keyhash) = program_len(&spk[2..]) else {
@@ -19,10 +19,10 @@ fn job_with_witness(items: &[&[u8]]) -> ScriptCheckJob {
     spk.extend([0u8; 20]);
     {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(10),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+            10,
+            ScriptBuf::from_bytes(spk),
+        )];
         let tx = Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: LockTime::ZERO,
@@ -32,10 +32,7 @@ fn job_with_witness(items: &[&[u8]]) -> ScriptCheckJob {
                 sequence: Sequence::MAX,
                 witness: Witness::from_slice(items),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
         };
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)

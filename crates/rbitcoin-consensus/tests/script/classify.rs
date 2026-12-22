@@ -44,7 +44,7 @@ fn classify_standard_templates() {
     assert_eq!(classify(p2sh.as_script()), ScriptKind::P2sh);
 
     assert!(is_anyone_can_spend(
-        ScriptBuf::from_bytes(vec![0x51]).as_script()
+        rbitcoin_consensus::testutil::op_true_script().as_script()
     ));
     // Empty is bare consensus-eval, not anyone-can-spend (Core parity).
     assert!(!is_anyone_can_spend(ScriptBuf::new().as_script()));
@@ -68,7 +68,7 @@ fn classify_standard_templates() {
         witness_program(ScriptBuf::from_bytes(v0).as_script()).map(|(v, p)| (v, p.len())),
         Some((0, 20))
     );
-    assert!(witness_program(ScriptBuf::from_bytes(vec![0x51]).as_script()).is_none());
+    assert!(witness_program(rbitcoin_consensus::testutil::op_true_script().as_script()).is_none());
 
     // BIP141 maximum program is 40 bytes (script length 42). One byte past
     // that is not a witness program.

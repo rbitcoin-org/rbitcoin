@@ -47,7 +47,6 @@ fn each_header_head_roll_doubles_the_generation() {
     for (h, fk) in [entries[0], entries[55], entries[56], entries[2_999]] {
         assert_eq!(head.get_all(&h).unwrap(), vec![fk]);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -92,7 +91,6 @@ fn header_put_get_by_hash_open_flush() {
         HeaderTable::open_tiny(&dir),
         Err(StoreError::Corrupt(_))
     ));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -128,7 +126,6 @@ fn header_flush_holds_put_lock_until_its_flushes_finish() {
     hold.store(false, Ordering::Release);
     handle.join().unwrap();
     t.ensure(&sample([2u8; 32])).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Real block-header fields with PoW-style hash committed to a real parent.
@@ -179,7 +176,6 @@ fn ensure_and_batch_linked_dedup_and_false_parent_rules() {
         (t.count(), t.get_by_hash(&a.hash).unwrap().unwrap().1.nonce),
         (3, 1)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Duplicate hash in batch is one row.
     let d2 = tmp("header");
@@ -194,7 +190,6 @@ fn ensure_and_batch_linked_dedup_and_false_parent_rules() {
         ),
         (fks[0], 1)
     );
-    let _ = std::fs::remove_dir_all(&d2);
 
     // Single ensure with divergent prev_fk on an existing hash is idempotent.
     let d2b = tmp("header");
@@ -218,7 +213,6 @@ fn ensure_and_batch_linked_dedup_and_false_parent_rules() {
         Err(StoreError::Corrupt(_))
     ));
     assert_eq!(t.count(), 0);
-    let _ = std::fs::remove_dir_all(&d3);
 
     // Parent inside the same batch assigns prev_fk.
     let d4 = tmp("header");
@@ -228,7 +222,6 @@ fn ensure_and_batch_linked_dedup_and_false_parent_rules() {
     assert_eq!(t.ensure_batch(&[g, a.clone()]).unwrap(), vec![Fk(1), Fk(2)]);
     let got = t.get(Fk(2)).unwrap();
     assert_eq!((got.prev_fk, got.hash), (Fk(1), a.hash));
-    let _ = std::fs::remove_dir_all(&d4);
 }
 
 /// The first append's data sync fails before any length moves. It leaves
@@ -255,7 +248,6 @@ fn a_failed_first_append_leaves_an_empty_flag_and_no_row() {
     assert_eq!(t.get_by_hash(&g.hash).unwrap(), None);
     assert!(!flag.exists(), "open left the flag");
     assert_eq!(t.ensure(&g).unwrap(), Fk(1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Store creation leaves the body header unsynced. The first append syncs
@@ -275,7 +267,6 @@ fn the_first_header_append_syncs_the_body_before_its_flag() {
         matches!((body_at, guard_at), (Some(b), Some(g)) if b < g),
         "header.body was not synced before the flag: {synced:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed length flush may leave the new body length durable. The table
@@ -307,7 +298,6 @@ fn a_failed_length_flush_refuses_header_puts_until_reopen() {
         Some(Fk(2))
     );
     assert_eq!(t.ensure(&next).unwrap(), Fk(3));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A crash inside a head insert can leave the head naming any subset of
@@ -341,7 +331,6 @@ fn open_indexes_an_unnamed_row_below_a_named_one() {
         "the unnamed row below a named one was not indexed"
     );
     assert_eq!(t.ensure(&b).unwrap(), Fk(2), "a second row for one hash");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A batch past one chunk commits as several appends, each named in the
@@ -374,7 +363,6 @@ fn a_failure_past_the_first_chunk_keeps_that_chunk_named() {
         let found = t.get_by_hash(&recs[i].hash).unwrap().map(|(fk, _)| fk);
         assert_eq!(found, Some(Fk(i as u64 + 1)), "row {i}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed head insert leaves durable rows the head does not name. A retry
@@ -399,7 +387,6 @@ fn a_failed_head_insert_refuses_header_puts_until_reopen() {
     let t = HeaderTable::open_tiny(&dir).unwrap();
     assert_eq!(t.count(), 2);
     assert_eq!(t.ensure(&g).unwrap(), Fk(2), "a second row for one hash");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Production failure shape: same full hash as an older block, but `prev_fk`
@@ -457,8 +444,6 @@ fn ensure_rejects_duplicate_hash_with_divergent_prev_and_false_parent_edge() {
         kids_of_c, 0,
         "C must not gain false children from poison puts"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -526,7 +511,6 @@ fn header_record_encoding_occupied_sum_and_body_scan() {
     .unwrap();
     assert_eq!(seen, vec![(1, bits[0]), (2, bits[1])]);
     assert_eq!(t.bits_in_fk_order().unwrap(), bits);
-    let _ = std::fs::remove_dir_all(&dir);
 
     let occ_dir = tmp("header");
     assert_eq!(header_head_occupied(&occ_dir).unwrap(), 0);
@@ -570,7 +554,6 @@ fn header_head_rolls_generation_for_single_and_batch_puts() {
     let last = t.get_by_hash(&recs[79].hash).unwrap().unwrap();
     assert_eq!((first.1.hash, last.1.hash), (recs[0].hash, recs[79].hash));
     assert_eq!(t.ensure(&recs[0]).unwrap(), first.0);
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Batch puts roll header.head.g1 and reopen cleanly.
     let dir2 = tmp("header");
@@ -590,7 +573,6 @@ fn header_head_rolls_generation_for_single_and_batch_puts() {
         t.get_by_hash(&recs[40].hash).unwrap().unwrap().1.hash,
         recs[40].hash
     );
-    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 #[test]
@@ -652,7 +634,6 @@ fn header_head_open_grows_undersized_single_gen() {
         !dir.join("header.head.g1").is_file(),
         "open-grow to 64 slots must absorb 40 headers without rolling"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -685,7 +666,6 @@ fn header_head_layout_refusals_empty_gen0_and_sharded_dir() {
         Err(other) => panic!("expected Layout, got {other}"),
         Ok(_) => panic!("expected Layout refuse for empty target-sized header.head"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 
     let sharded = tmp("header");
     drop(HeaderTable::create_tiny(&sharded).unwrap());
@@ -740,7 +720,6 @@ fn rewrite_v24_body_to_88_and_ambiguous_length_cases() {
         (t.count(), got.hash, got.size, got.weight),
         (1, rec.hash, 0, 0)
     );
-    let _ = std::fs::remove_dir_all(&d1);
 
     // Already 88 B is a no-op.
     let d2 = tmp("header");
@@ -750,7 +729,6 @@ fn rewrite_v24_body_to_88_and_ambiguous_length_cases() {
     drop(t);
     HeaderTable::rewrite_v24_body_to_88(&d2).unwrap();
     assert_eq!(HeaderTable::open_tiny(&d2).unwrap().count(), 1);
-    let _ = std::fs::remove_dir_all(&d2);
 
     // 11×96 B == 12×88 B: occupied 11 must strip.
     let d3 = tmp("header");
@@ -763,7 +741,6 @@ fn rewrite_v24_body_to_88_and_ambiguous_length_cases() {
         let got = t.get(Fk(i as u64 + 1)).unwrap();
         assert_eq!((got.hash, got.size), (r.hash, 0));
     }
-    let _ = std::fs::remove_dir_all(&d3);
 
     // 12×88 B == 11×96 B: occupied 12 must not strip.
     let d4 = tmp("header");
@@ -780,5 +757,4 @@ fn rewrite_v24_body_to_88_and_ambiguous_length_cases() {
         (t.count(), t.get(Fk(12)).unwrap().hash),
         (12, recs12[11].hash)
     );
-    let _ = std::fs::remove_dir_all(&d4);
 }

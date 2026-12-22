@@ -29,6 +29,13 @@ mutants = ["dep:mutants"]
 # Skip file flushes in `suite` (`cargo test --workspace --features
 # skip-flushes`, TESTING.md).
 skip-flushes = []
+# Test-only fixtures (`testutil` module). Kept off in release builds.
+testutil = ["rbitcoin-store/testutil"]
+
+[dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
+rbitcoin-query = { path = ".", features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
 
 [[test]]
 name = "suite"

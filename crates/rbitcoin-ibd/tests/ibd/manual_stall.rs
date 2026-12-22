@@ -112,7 +112,7 @@ fn connect_peers(
 /// clock, then it is asked again.
 #[test]
 fn stalling_connect_peer_stays_and_its_blocks_go_to_the_other_peer() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::Manual);
     st.header_walk.reserved = Some(1);
     owe_on_wire(&mut st, 0, h(1), 0);
@@ -191,7 +191,6 @@ fn stalling_connect_peer_stays_and_its_blocks_go_to_the_other_peer() {
         st.slots[0].in_flight,
         "once the late-answer window ends only what it is asked for now is solicited"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A getdata still in the writer when the peer was paused goes out after
@@ -200,7 +199,7 @@ fn stalling_connect_peer_stays_and_its_blocks_go_to_the_other_peer() {
 /// `--connect` peer that takes the released blocks.
 #[test]
 fn resumed_connect_peer_gets_a_fresh_stall_window() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::Manual);
     owe_on_wire(&mut st, 0, h(1), 0);
     owe_on_wire(&mut st, 0, h(2), 0);
@@ -239,7 +238,6 @@ fn resumed_connect_peer_gets_a_fresh_stall_window() {
         .iter()
         .all(|h| st.inflight.get(h).is_some_and(|r| r.is_racing(0))));
     assert_eq!(st.slots[0].getdata_wire.window_ms(), Some(151_000));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Two real blocks at heights 1 and 2 on the path, each with a stored fk.
@@ -332,7 +330,7 @@ fn framed_body(ev: PeerEvent) -> FramedBody {
 /// delivered is a harmless duplicate; the other is queued. The peer stays.
 #[test]
 fn paused_connect_peer_late_blocks_are_accepted_not_scored() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     hub.clock.set_mock(T0);
     let (mut slots, mut wire) = wired_slots(2);
@@ -388,7 +386,6 @@ fn paused_connect_peer_late_blocks_are_accepted_not_scored() {
     assert!(hub.query.block_queue_has_hash(&b2.to_byte_array()));
     assert!(st.slots[0].alive && !drain_wire(&mut wire)[0].1);
     assert!(st.addr_cooldown.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Peer `id` sends `blocks` through its reader, each frame past the 16 MB/s
@@ -419,7 +416,7 @@ fn answer_at_lan_speed(
 /// body too: no score, kept, and each block queued once.
 #[test]
 fn reassigned_peer_answer_after_the_paused_peer_is_not_scored() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     hub.clock.set_mock(T0);
     let (mut slots, mut wire) = wired_slots(2);
@@ -448,14 +445,13 @@ fn reassigned_peer_answer_after_the_paused_peer_is_not_scored() {
     assert_eq!(hub.query.block_queue_stats().1, 2, "each block queued once");
     assert!(st.slots.iter().all(|s| s.alive));
     assert!(drain_wire(&mut wire).iter().all(|(_, shut)| !shut));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Two outbound peers race the same two blocks. Peer 0 delivers first; peer
 /// 1's copies are answers to getdata it was sent, so they are not scored.
 #[test]
 fn race_loser_answer_is_not_scored() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     let (slots, mut wire) = wired_slots(2);
     let mut st = IbdWorkState::new(slots, hub.tip_hash(), hub.tip_height());
@@ -473,7 +469,6 @@ fn race_loser_answer_is_not_scored() {
     );
     assert_eq!(hub.query.block_queue_stats().1, 2, "each block queued once");
     assert!(drain_wire(&mut wire).iter().all(|(_, shut)| !shut));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Peer 0 is paused and its blocks go to peer 1, which then disconnects, so
@@ -482,7 +477,7 @@ fn race_loser_answer_is_not_scored() {
 /// has in flight.
 #[test]
 fn paused_connect_peer_late_blocks_are_queued_after_the_other_peer_leaves() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     hub.clock.set_mock(T0);
     let (mut slots, mut wire) = wired_slots(2);
@@ -520,7 +515,6 @@ fn paused_connect_peer_late_blocks_are_queued_after_the_other_peer_leaves() {
         );
     }
     assert!(st.slots[0].alive && !drain_wire(&mut wire)[0].1);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Peer 0 is paused and its blocks go to peer 1, which then disconnects.
@@ -531,7 +525,7 @@ fn paused_connect_peer_late_blocks_are_queued_after_the_other_peer_leaves() {
 /// fresh stall window, and its answer is a body.
 #[test]
 fn paused_connect_peer_resumes_when_the_other_peer_leaves() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     hub.ensure_genesis().unwrap();
     hub.clock.set_mock(T0);
     let (mut slots, mut wire) = wired_slots(2);
@@ -585,7 +579,6 @@ fn paused_connect_peer_resumes_when_the_other_peer_leaves() {
             .block_queue_has_hash(&b.block_hash().to_byte_array()));
     }
     assert!(st.slots[0].alive && !drain_wire(&mut wire)[0].1);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Peers 0 and 1 are both paused and peer 2, the only one still taking
@@ -593,7 +586,7 @@ fn paused_connect_peer_resumes_when_the_other_peer_leaves() {
 /// A pause stays while another peer still takes block requests.
 #[test]
 fn every_paused_peer_resumes_when_nobody_else_takes_blocks() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 3, PeerConnType::Manual);
     owe_on_wire(&mut st, 0, h(1), 0);
     owe_on_wire(&mut st, 1, h(2), 0);
@@ -618,7 +611,6 @@ fn every_paused_peer_resumes_when_nobody_else_takes_blocks() {
         !sent[0].0.is_empty() && !sent[1].0.is_empty(),
         "both resumed peers are asked"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The only peer is a `--connect` (or `--trust-peer`) peer and it stalls.
@@ -630,7 +622,7 @@ fn every_paused_peer_resumes_when_nobody_else_takes_blocks() {
 #[test]
 fn sole_manual_peer_that_stalls_keeps_its_requests() {
     for trust_peer in [false, true] {
-        let (dir, hub) = tmp_hub();
+        let (_dir, hub) = tmp_hub();
         hub.ensure_genesis().unwrap();
         hub.clock.set_mock(T0);
         hub.query.set_trust_peer(trust_peer);
@@ -696,7 +688,6 @@ fn sole_manual_peer_that_stalls_keeps_its_requests() {
                 .block_queue_has_hash(&b.block_hash().to_byte_array()));
         }
         assert!(st.slots[0].alive && !drain_wire(&mut wire)[0].1);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -706,7 +697,7 @@ fn sole_manual_peer_that_stalls_keeps_its_requests() {
 /// paused.
 #[test]
 fn manual_staller_beside_a_paused_peer_keeps_its_requests() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::Manual);
     owe_on_wire(&mut st, 0, h(1), 0);
     owe_on_wire(&mut st, 1, h(2), 0);
@@ -733,7 +724,6 @@ fn manual_staller_beside_a_paused_peer_keeps_its_requests() {
     assert!(st.inflight.get(&h(2)).is_some_and(|r| r.is_racing(1)));
     assert!(st.addr_cooldown.is_empty());
     assert!(drain_wire(&mut wire).iter().all(|(_, shut)| !shut));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The other `--connect` peer just answered `notfound` for the block the
@@ -741,7 +731,7 @@ fn manual_staller_beside_a_paused_peer_keeps_its_requests() {
 /// take it, and the staller keeps it.
 #[test]
 fn manual_staller_keeps_a_block_the_other_peer_lacks() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::Manual);
     owe_on_wire(&mut st, 0, h(1), 0);
     st.slots[1].chain.note_notfound(h(1), 29_000);
@@ -751,7 +741,6 @@ fn manual_staller_keeps_a_block_the_other_peer_lacks() {
     assert!(st.slots[0].takes_block_requests());
     assert!(st.slots[0].in_flight.contains(&h(1)));
     assert!(drain_wire(&mut wire).iter().all(|(_, shut)| !shut));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The other `--connect` peer sent mutated copies of the reopened block the
@@ -759,7 +748,7 @@ fn manual_staller_keeps_a_block_the_other_peer_lacks() {
 /// could take it, and the staller keeps it (#1992).
 #[test]
 fn manual_staller_keeps_a_reopened_block_the_other_peer_is_kept_off() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::Manual);
     owe_on_wire(&mut st, 0, h(1), 0);
     st.slots[1].addr = std::net::SocketAddr::from(([192, 0, 2, 9], 8333));
@@ -777,14 +766,13 @@ fn manual_staller_keeps_a_reopened_block_the_other_peer_is_kept_off() {
     assert!(st.slots[0].takes_block_requests());
     assert!(st.slots[0].in_flight.contains(&h(1)));
     assert!(drain_wire(&mut wire).iter().all(|(_, shut)| !shut));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A stalling peer that is not a `--connect` target is still disconnected,
 /// its address cooled, and its blocks reassigned.
 #[test]
 fn stalling_outbound_peer_is_still_disconnected() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::OutboundFullRelay);
     owe_on_wire(&mut st, 0, h(1), 0);
     let net = st.slots[0].net;
@@ -797,7 +785,6 @@ fn stalling_outbound_peer_is_still_disconnected() {
     st.slots.retain(|s| s.alive);
     assign(&mut st, &hub);
     assert!(drain_wire(&mut wire)[1].0.contains(&h(1)));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A `notfound` is not a block. A peer that owes a block on the wire and
@@ -806,7 +793,7 @@ fn stalling_outbound_peer_is_still_disconnected() {
 /// another peer.
 #[test]
 fn notfound_does_not_hold_off_a_block_stall() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::OutboundFullRelay);
     owe_on_wire(&mut st, 0, h(1), 0);
     owe_on_wire(&mut st, 0, h(2), 0);
@@ -832,7 +819,6 @@ fn notfound_does_not_hold_off_a_block_stall() {
     st.slots.retain(|s| s.alive);
     assign(&mut st, &hub);
     assert!(drain_wire(&mut wire)[1].0.contains(&h(1)));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Peer `peer` sends a block `inv` for `hashes`.
@@ -880,7 +866,7 @@ fn assert_block_goes_elsewhere(
 /// does not keep the peer off that block.
 #[test]
 fn notfound_for_a_block_not_asked_is_ignored() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, _wire) = connect_peers(&hub, 2, PeerConnType::OutboundFullRelay);
     owe_on_wire(&mut st, 0, h(1), 0);
     apply_notfound(&mut st, 0, vec![h(1), h(2)]);
@@ -890,7 +876,6 @@ fn notfound_for_a_block_not_asked_is_ignored() {
         st.slots[0].may_take_block(&h(2), now),
         "h(2) was never asked of peer 0"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// When the peer's `notfound` record is full of unexpired answers, a
@@ -898,7 +883,7 @@ fn notfound_for_a_block_not_asked_is_ignored() {
 /// block either: the block stays owed and the stall window runs on.
 #[test]
 fn notfound_into_a_full_record_keeps_the_block_owed() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::OutboundFullRelay);
     owe_on_wire(&mut st, 0, h(1), 0);
     // Answers stamped far ahead of the test clock stay unexpired however
@@ -913,7 +898,6 @@ fn notfound_into_a_full_record_keeps_the_block_owed() {
     stall_pass(&mut st, &hub, 30_001);
     assert!(!st.slots[0].alive, "the peer stalls out on h(1)");
     assert!(drain_wire(&mut wire)[0].1);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A block `inv` lifts a `notfound` lack only for the blocks it lists. One
@@ -921,7 +905,7 @@ fn notfound_into_a_full_record_keeps_the_block_owed() {
 /// the block goes to the other peer.
 #[test]
 fn an_inv_lifts_only_the_lacks_it_lists() {
-    let (dir, hub) = tmp_hub();
+    let (_dir, hub) = tmp_hub();
     let (mut st, mut wire) = connect_peers(&hub, 2, PeerConnType::OutboundFullRelay);
     owe_on_wire(&mut st, 0, h(1), 0);
     apply_notfound(&mut st, 0, vec![h(1)]);
@@ -932,7 +916,6 @@ fn an_inv_lifts_only_the_lacks_it_lists() {
         st.slots[0].may_take_block(&h(1), ibd_mono_ms()),
         "an inv of h(1) itself lifts the lack"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Core dials `-connect` as a manual connection. An IBD dial to a

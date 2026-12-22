@@ -151,6 +151,12 @@ SECP521R1_API void secp521r1_context_set_illegal_callback(
     const void *data
 ) SECP521R1_ARG_NONNULL(1);
 
+/* Set the callback invoked on an internal error.
+ *
+ * WARNING: the callback reports an internal failure (for example, a failed
+ * self test or an allocation failure). Callers must not rely on continued
+ * execution or on a usable result if the callback returns; the library may
+ * behave unpredictably afterwards. The default callback aborts the program. */
 SECP521R1_API void secp521r1_context_set_error_callback(
     secp521r1_context *ctx,
     void (*fun)(const char *message, void *data),
@@ -174,7 +180,17 @@ SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_pubkey_parse(
     size_t inputlen
 ) SECP521R1_ARG_NONNULL(1) SECP521R1_ARG_NONNULL(2) SECP521R1_ARG_NONNULL(3);
 
-SECP521R1_API int secp521r1_ec_pubkey_serialize(
+/* General buffer-aliasing contract (matching upstream libsecp256k1):
+ * Unless a function explicitly documents otherwise (e.g., sigin/sigout in
+ * secp521r1_ecdsa_signature_normalize, or sig132/presig132 in
+ * secp521r1_adaptor_adapt), output buffers must not overlap input buffers.
+ *
+ * Serialize a public key.
+ * For SECP521R1_EC_PACKED, failure after argument checks fills output with
+ * unparseable 0xFF bytes (0x00^66 is a valid P-521 point (0, +sqrt(b)));
+ * compressed/uncompressed modes zero-fill on failure. Always check the return
+ * value. */
+SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_pubkey_serialize(
     const secp521r1_context *ctx,
     unsigned char *output,
     size_t *outputlen,
@@ -302,6 +318,9 @@ SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_pubkey_negate(
     secp521r1_pubkey *pubkey
 ) SECP521R1_ARG_NONNULL(1) SECP521R1_ARG_NONNULL(2);
 
+/* Tweak functions require tweak66 to be a canonical 66-byte big-endian scalar
+ * with the top 7 bits zero and value < n (raw SHAKE256 outputs must be reduced
+ * first). secp521r1_ec_pubkey_tweak_add is variable-time in tweak66. */
 SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_ec_seckey_tweak_add(
     const secp521r1_context *ctx,
     unsigned char *seckey66,

@@ -395,7 +395,7 @@ impl Query {
     /// one sample of `confirmed`, so a reorg cannot pair this slot or the
     /// next block with another tip.
     pub fn slots_around(&self, height: Height) -> Result<SlotsAround, QueryError> {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if self
             .header_read_cancel
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -431,7 +431,7 @@ impl Query {
         &self,
         height: Height,
     ) -> Result<Option<(Fk, HeaderRecord)>, QueryError> {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if crate::header_read_failed_height(height.0) {
             return Err(StoreError::io(
                 self.store.path().join("header.body"),
@@ -439,7 +439,7 @@ impl Query {
             ));
         }
         // One-shot armed by tests. The IBD stop flag must not fail later reads.
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if self
             .header_read_cancel
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -733,7 +733,7 @@ impl Query {
     }
 
     /// Leave `0..=through` indexed and a gap above it (tests).
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn leave_height_index_gap_for_test(&self, through: u32) {
         self.with_height_index(|index| {
             index.map.retain(|_, height| *height <= through);

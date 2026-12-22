@@ -1,7 +1,7 @@
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, Sequence, Transaction, TxIn, Witness};
 
 fn tx(coinbase: bool, script_sig: Vec<u8>) -> Transaction {
     Transaction {
@@ -20,10 +20,7 @@ fn tx(coinbase: bool, script_sig: Vec<u8>) -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }
 

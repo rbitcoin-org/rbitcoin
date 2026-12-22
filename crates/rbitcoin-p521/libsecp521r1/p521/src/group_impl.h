@@ -121,6 +121,8 @@ SECP256K1_INLINE static void p521_ge_impl_set_gej(p521_ge *r, p521_gej *a) {
     p521_fe_set_int(&a->z, 1);
     r->x = a->x;
     r->y = a->y;
+    p521_fe_clear(&z2);
+    p521_fe_clear(&z3);
 }
 static void p521_ge_set_gej(p521_ge *r, p521_gej *a) {
     P521_GEJ_VERIFY(a);
@@ -809,6 +811,54 @@ static void p521_gej_add_ge(p521_gej *r, const p521_gej *a, const p521_ge *b) {
     P521_GEJ_VERIFY(r);
 }
 
+/* Constant-time incomplete mixed addition madd-2007-bl (7M + 4S, branchless).
+ * Caller MUST guarantee !a->infinity, !b->infinity, and a != +-b (e.g. proven
+ * scalar-prefix window interval in p521_ecmult_const). Aliasing-safe for r == a. */
+SECP256K1_INLINE static void p521_gej_impl_add_ge_incomplete(p521_gej *r, const p521_gej *a, const p521_ge *b) {
+    p521_fe z12, u2, s2, h, hh, i_fe, j_fe, rr, v, t1, t2;
+    VERIFY_CHECK(!a->infinity);
+    VERIFY_CHECK(!b->infinity);
+
+    p521_fe_sqr(&z12, &a->z);
+    p521_fe_mul(&u2, &b->x, &z12);
+    p521_fe_mul(&s2, &b->y, &z12);
+    p521_fe_mul(&s2, &s2, &a->z);
+    p521_fe_sub(&h, &u2, &a->x, P521_GEJ_X_MAGNITUDE_MAX);
+    p521_fe_sub(&rr, &s2, &a->y, P521_GEJ_Y_MAGNITUDE_MAX);
+    r->infinity = 0;
+    p521_fe_normalize_weak(&h);
+    p521_fe_normalize_weak(&rr);
+    p521_fe_sqr(&hh, &h);
+    i_fe = hh;
+    p521_fe_mul_int(&i_fe, 4);
+    p521_fe_mul(&j_fe, &h, &i_fe);
+    p521_fe_mul_int(&rr, 2);
+    p521_fe_mul(&v, &a->x, &i_fe);
+    p521_fe_sqr(&r->x, &rr);
+    t1 = v;
+    p521_fe_mul_int(&t1, 2);
+    p521_fe_add(&t1, &j_fe);
+    p521_fe_sub(&r->x, &r->x, &t1, 3);
+    p521_fe_normalize_weak(&r->x);
+    p521_fe_sub(&t1, &v, &r->x, 1);
+    p521_fe_mul(&t1, &t1, &rr);
+    p521_fe_mul(&t2, &a->y, &j_fe);
+    p521_fe_mul_int(&t2, 2);
+    p521_fe_sub(&r->y, &t1, &t2, 2);
+    t1 = a->z;
+    p521_fe_add(&t1, &h);
+    p521_fe_sqr(&r->z, &t1);
+    t2 = z12;
+    p521_fe_add(&t2, &hh);
+    p521_fe_sub(&r->z, &r->z, &t2, 2);
+    p521_fe_normalize_weak(&r->z);
+}
+static void p521_gej_add_ge_incomplete(p521_gej *r, const p521_gej *a, const p521_ge *b) {
+    P521_GEJ_VERIFY(a); P521_GE_VERIFY(b);
+    p521_gej_impl_add_ge_incomplete(r, a, b);
+    P521_GEJ_VERIFY(r);
+}
+
 SECP256K1_INLINE static void p521_gej_impl_rescale(p521_gej *r, const p521_fe *s) {
     p521_fe zz;
     VERIFY_CHECK(!p521_fe_normalizes_to_zero_var(s));
@@ -817,6 +867,7 @@ SECP256K1_INLINE static void p521_gej_impl_rescale(p521_gej *r, const p521_fe *s
     p521_fe_mul(&r->y, &r->y, &zz);
     p521_fe_mul(&r->y, &r->y, s);
     p521_fe_mul(&r->z, &r->z, s);
+    p521_fe_clear(&zz);
 }
 static void p521_gej_rescale(p521_gej *r, const p521_fe *s) {
     P521_GEJ_VERIFY(r); P521_FE_VERIFY(s);

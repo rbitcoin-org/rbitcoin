@@ -1,4 +1,4 @@
-use bitcoin::{Network, Txid};
+use bitcoin::Txid;
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_net::ChainHub;
 use rbitcoin_net::MempoolHub;
@@ -51,7 +51,7 @@ pub(crate) fn padded_chain(label: &str, spendable: u32) -> TestChain {
 /// regtest padding. The first `tip - 100` coinbases are spendable.
 pub(crate) fn padded_chain_with(label: &str, tip: u32, params: ChainParams) -> TestChain {
     let (dir, q) = tiny_query_labeled(label);
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let (_, tip_time, coinbases) = pad_empty_from(
         &q,

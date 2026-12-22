@@ -36,7 +36,6 @@ fn ensure_open_reuses_unsealed_tail_and_meta_decodes() {
     assert_eq!(descs[0].first_fk, 1);
     assert_eq!(descs[0].count, 0);
     assert_eq!(descs[0].file_id, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -79,7 +78,6 @@ fn old_segment_without_the_mlt_bit_loads_an_empty_map() {
         "a missing file without the bit is empty"
     );
     assert_eq!(h.probe_candidates(&mixed(1)).unwrap(), vec![Fk(1)]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -104,7 +102,6 @@ fn sealed_segment_missing_mlt_is_corrupt_not_a_refuse() {
         }
         Ok(_) => panic!("a sealed segment with the bit and no .mlt opened"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -113,7 +110,6 @@ fn probe_candidates_batch_empty_is_empty() {
     let layout = HeadLayout::new(10).unwrap();
     let h = SegmentedTxHead::create(&dir, layout).unwrap();
     assert!(h.probe_candidates_batch(&[]).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -142,7 +138,6 @@ fn refuses_flat_head_layout_on_open() {
         let dst = dir.join(format!("tx.head.{s}"));
         std::fs::rename(ent.path(), &dst).unwrap();
     }
-    let _ = std::fs::remove_dir_all(&root);
     assert!(dir.join("tx.head.meta").is_file());
     assert!(!dir.join("tx.head").join("meta").exists());
 
@@ -155,7 +150,6 @@ fn refuses_flat_head_layout_on_open() {
         Err(other) => panic!("expected INDEX_REFUSE_FLAT_HEAD, got {other}"),
     }
     assert!(dir.join("tx.head.meta").is_file());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Class A can hold bodies the head never gets (a write that appends and
@@ -200,7 +194,6 @@ fn fk_gap_before_roll_keeps_entries_findable_after_seal() {
         lost.len()
     );
     assert_eq!(h.last_inserted_fk(), 301, "coverage must reach the last fk");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A gap at the very end of a segment's span rolls on the next fk (the
@@ -239,7 +232,6 @@ fn fk_gap_at_segment_end_rolls_and_reopens() {
             "fk={fk} lost after reopen"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A gap longer than a whole segment: the empty segments inside it must
@@ -273,7 +265,6 @@ fn fk_gap_longer_than_a_segment_rolls_empty_spans() {
             "fk={fk} lost"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A later fk behind the open segment's `first_fk` is refused. Callers
@@ -295,7 +286,6 @@ fn fk_behind_open_segment_is_corrupt() {
         matches!(err, StoreError::Corrupt(m) if m == "tx.head insert fk before segment"),
         "{err}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -323,7 +313,6 @@ fn seal_collect_runs_on_sidecar_not_insert_thread() {
         .unwrap_or_else(|e| e.into_inner())
         .expect("collect ran on sidecar");
     assert_ne!(got, caller, "collect must run on the seal sidecar");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -369,8 +358,6 @@ fn insert_roll_seal_lookup_roundtrip() {
     // Sealed fuse never FN on members of first segment.
     let cands = h2.probe_candidates(&mixed(1)).unwrap();
     assert!(cands.iter().any(|f| f.0 == 1));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -427,7 +414,6 @@ fn seal_mphf_one_candidate_bip30_unlinks_oa() {
         "newest first {cands:?}"
     );
     assert!(cands.iter().any(|f| f.0 == 821), "cands={cands:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Seal publish must persist sealed meta before dropping the private table.
@@ -461,7 +447,6 @@ fn seal_publish_keeps_oa_when_meta_persist_fails() {
     assert_eq!(h2.sealed_segment_count(), 0, "meta never named the seal");
     let cands = h2.probe_candidates(&mixed(1)).unwrap();
     assert!(cands.iter().any(|f| f.0 == 1), "cands={cands:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Sealed meta is renamed after the seal returns. The last directory sync
@@ -481,7 +466,6 @@ fn seal_syncs_the_directory_after_the_fuse_exists() {
         let r = build_seal_publish(&dir, 0, 1, 16, pairs.clone());
         rbitcoin_store::io_handle::disarm_thread_writes();
         let fuse = segment_fuse_path(&dir, 0).is_file();
-        let _ = std::fs::remove_dir_all(&dir);
         match r {
             Ok(_) => break,
             Err(StoreError::Io { path, .. }) => last_sync = Some((fuse, path == expected_dir)),
@@ -524,7 +508,6 @@ fn failed_seal_meta_stays_sealed_for_the_next_roll() {
         "unsealed non-tails={unsealed_nontail} segs={}",
         descs.len()
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An untrusted tail still carries its meta count. A refill that stores only
@@ -568,7 +551,6 @@ fn partial_tail_rebuild_snapshots_only_rows_held() {
         h2.probe_candidates(&mixed(50)).unwrap().is_empty(),
         "a row never stored must not probe"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Crash between sealed-meta persist and OA unlink leaves a leftover open
@@ -604,7 +586,6 @@ fn open_discards_leftover_oa_for_sealed_segment() {
     );
     let cands = h2.probe_candidates(&mixed(1)).unwrap();
     assert!(cands.iter().any(|f| f.0 == 1), "cands={cands:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One seal pad, then a v1 fuse file written the way seal names `.fuse8`.
@@ -673,7 +654,6 @@ fn v1_fuse_and_mono_head_refuse_open() {
     let s = format!("{err}");
     assert!(s.contains("legacy") || s.contains("reindex"), "{s}");
 
-    let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir_roll);
     let _ = std::fs::remove_dir_all(&dir_mono);
 }
@@ -748,7 +728,6 @@ fn roll_does_not_join_seal_open_probes_sealing_oa() {
         .unwrap()
         .iter()
         .any(|f| f.0 == 1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sealed segment probe returns `(key, cands)` only for keys with
@@ -770,7 +749,6 @@ fn sealed_segment_probe_is_sized_by_active_keys() {
     assert_eq!(cands.len(), 1, "only key 4 is in segment 0: {cands:?}");
     assert_eq!(cands[0].0, 4);
     assert!(cands[0].1.contains(&Fk(5)), "{cands:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The open tail's snapshot footer is checked before its slots are read. A
@@ -819,7 +797,6 @@ fn open_tail_snapshot_footer_decides_before_load() {
         let cands = h.probe_candidates(&mixed(i)).unwrap();
         assert!(cands.iter().any(|f| f.0 == i), "missing {i}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Neighborhood of slots / unsynced_first_fk / open_map_bytes / read_meta_buf.
@@ -847,7 +824,6 @@ fn segmented_head_slot_and_meta_cells() {
     let mut short = raw.clone();
     short.truncate(raw.len() - 1);
     assert!(matches!(read_meta_buf(&short), Err(StoreError::Corrupt(_))));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Only a segment's first insert writes `meta`. After it the tail's count is
@@ -889,7 +865,6 @@ fn insert_defers_meta_and_a_kill_keeps_the_flushed_snapshot() {
         let cands = h.probe_candidates(&mixed(i)).unwrap();
         assert!(cands.iter().any(|f| f.0 == i), "missing {i}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A requeued batch retries its segment's first `meta` write. It must not
@@ -911,7 +886,6 @@ fn a_failed_first_meta_write_is_retried_by_the_next_insert() {
     let (_, descs) = read_meta(&dir).unwrap();
     assert_eq!(descs.last().unwrap().count, 10, "rows left unnamed");
     drop(h);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A snapshot whose writer died before the footer commit is generation 0.
@@ -942,5 +916,4 @@ fn generation_zero_snapshot_is_not_trusted_at_count_zero() {
     // Left on disk, its generation could equal a count `meta` gets later.
     assert_eq!(h.open_tail_rebuild_from().unwrap(), None);
     assert!(!oa.is_file(), "the untrusted image is removed at count 0");
-    let _ = std::fs::remove_dir_all(&dir);
 }

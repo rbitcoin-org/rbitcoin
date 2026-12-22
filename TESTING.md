@@ -169,6 +169,17 @@ Node-level scenarios still use `rbitcoin-test` (`TestDatadir`, `mine`, `chain_fi
 Class A TxApply fixtures call `rbitcoin_query::testutil::FixtureChain` (`connect_block` / `commit_class_a_only`), which converts once then uses shipped `archive_class_a_from_wire`.
 Do not put dummy-Block conversion on production `Query`.
 
+### Canonical shared fixtures (check before writing a new `#[test]`)
+
+| Need | Reuse |
+|------|-------|
+| Regtest genesis, `op_true_script`/`op_true_out`, `tx_v1`/`tx_v2`, `tx_in_rbf`/`tx_in_max`, `tx_out`, `seal_merkle` | `rbitcoin_consensus::testutil` |
+| Isolated scratch directory (auto-removed on drop; do not call `remove_dir_all`) | `rbitcoin_store::testutil::TempDir` / `rbitcoin_query::testutil::TempDir` |
+| Tiny `Query` + `TempDir`, Class A `TxApply` fixture chains | `rbitcoin_query::testutil::{tiny_query_labeled, FixtureChain}` |
+| Tiny regtest `ChainHub` + loopback helpers | `rbitcoin_net::testutil` |
+| Mempool test helpers | `rbitcoin_mempool::testutil` |
+| Live-node/multi-node journeys, RPC tokens, mature regtest pads | `rbitcoin-test` (`chain_fixture`, `jsonrpc::write_rpc_token`, `listeners`, `mine`) |
+
 ### Third-party deps and compile cost (2026-08)
 
 | Change | Why it helps the cycle |

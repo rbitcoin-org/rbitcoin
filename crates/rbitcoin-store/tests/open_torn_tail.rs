@@ -64,8 +64,8 @@ fn page0_only(old: &[u8], new: &[u8]) -> Vec<u8> {
 /// A store holding `pre` (synced, named) and `post` (`pre` plus an append
 /// that was never synced).
 struct Crash {
-    pre: PathBuf,
-    post: PathBuf,
+    pre: rbitcoin_store::testutil::TempDir,
+    post: rbitcoin_store::testutil::TempDir,
 }
 
 impl Crash {
@@ -74,7 +74,7 @@ impl Crash {
     fn new(setup: impl FnOnce(&Path), append: impl FnOnce(&Store)) -> Self {
         let post = tmp("open-torn-tail");
         setup(&post);
-        let pre = PathBuf::from(format!("{}.pre", post.display()));
+        let pre = tmp("open-torn-tail-pre");
         rbitcoin_store::testutil::copy_store_tree(&post, &pre);
         {
             let s = Store::open_tiny(&post).unwrap();
@@ -86,7 +86,7 @@ impl Crash {
     /// Each crash image that lands `target`'s page 0 without its later
     /// pages: on the post-append tree, on the pre-append tree, and with page
     /// 0 of every file the append changed.
-    fn images(&self, target: &str) -> Vec<(&'static str, PathBuf)> {
+    fn images(&self, target: &str) -> Vec<(&'static str, rbitcoin_store::testutil::TempDir)> {
         let changed: Vec<PathBuf> = files_under(&self.post)
             .into_iter()
             .filter(|f| {
@@ -119,13 +119,6 @@ impl Crash {
     }
 }
 
-impl Drop for Crash {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.pre);
-        let _ = std::fs::remove_dir_all(&self.post);
-    }
-}
-
 /// Open `case`, expect exactly `named` creates, and read each of `probe`
 /// back as `want` gives it. Then append one more create with an overflow
 /// row and reopen.
@@ -150,7 +143,6 @@ fn opens_and_serves(
     }
     let s = Store::open_tiny(case).unwrap_or_else(|e| panic!("{label}: reopen: {e}"));
     assert!(s.txs.count() >= named, "{label}: reopen lost named creates");
-    let _ = std::fs::remove_dir_all(case);
 }
 
 fn name_all(dir: &Path, batches: &[&[Create]]) {
@@ -242,7 +234,6 @@ fn seqsigwit_ovf_length_page_lands_without_its_rows() {
     let fks: Vec<Fk> = (1..=400).map(Fk).collect();
     let ranges = loc.range_batch(&fks).expect("every named create resolves");
     assert!(ranges.iter().all(|r| r.is_some_and(|(_, l)| l == FAT)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The same torn length with compact witnesses between the last overflow
@@ -270,7 +261,6 @@ fn seqsigwit_compact_creates_past_the_last_row_open() {
     let ranges = loc.range_batch(&fks).expect("every named create resolves");
     let lens: Vec<u64> = ranges.iter().map(|r| r.map_or(0, |(_, l)| l)).collect();
     assert_eq!(lens, compact);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Damage `seqsigwit.loc.ovf` of a locator whose 300 overflow creates are
@@ -292,7 +282,6 @@ fn lost_synced_witness_refuses(damage: impl FnOnce(&mut Vec<u8>)) {
         .expect_err("lost synced rows refuse");
     assert!(err.to_string().contains("seqsigwit.loc.ovf"), "{err}");
     assert_eq!(read(), before, "the refused open wrote a file");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn witness_row(i: usize) -> std::ops::Range<usize> {
@@ -342,7 +331,6 @@ fn ovf_ending_at_its_prefix_skips_the_slot_scan() {
         loc.range_batch(&[Fk(1025)]).is_err(),
         "a lost row never resolves"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A reopen cuts an unnamed tail of overflow creates and leaves their rows
@@ -439,7 +427,6 @@ fn lost_synced_overflow_refuses(damage: impl FnOnce(&mut Vec<u8>)) {
         .expect_err("lost synced rows refuse");
     assert!(err.to_string().contains("create.loc.ovf"), "{err}");
     assert_eq!(class_a_bytes(&dir), before, "the refused open wrote a stem");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn row(i: usize) -> std::ops::Range<usize> {

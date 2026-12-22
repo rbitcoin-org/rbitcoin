@@ -3,7 +3,7 @@ use rbitcoin_net::i2p_sam::{hello, session_invalid, stream_retry, I2pSam, SAM_RE
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
 const PRIVATE_DEST: &str = "samPrivateDestinationKeyMaterial";
@@ -65,8 +65,7 @@ async fn session_command(socket: &mut TcpStream, destination: &str) -> String {
 }
 
 async fn scripted_status(request: Request, reply: String) -> Result<(), NetError> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let router = tokio::spawn(async move {
         let (mut control, _) = listener.accept().await.unwrap();
         router_hello(&mut control).await;
@@ -112,8 +111,7 @@ async fn scripted_status(request: Request, reply: String) -> Result<(), NetError
 }
 
 async fn hello_reply(reply: String) -> (SocketAddr, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let router = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         assert_eq!(
@@ -290,8 +288,7 @@ async fn stream_error_classification_uses_the_result_field() {
 
 #[tokio::test]
 async fn outbound_stream_preserves_bytes_coalesced_with_status() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let router = tokio::spawn(async move {
         let (mut control, _) = listener.accept().await.unwrap();
         router_hello(&mut control).await;
@@ -331,10 +328,8 @@ async fn outbound_stream_preserves_bytes_coalesced_with_status() {
 
 #[tokio::test]
 async fn wallet_forward_delivers_silent_loopback_bytes() {
-    let wallet = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let wallet_addr = wallet.local_addr().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (wallet, wallet_addr) = rbitcoin_net::testutil::bind_loopback().await;
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let router = tokio::spawn(async move {
         let (mut control, _) = listener.accept().await.unwrap();
         router_hello(&mut control).await;

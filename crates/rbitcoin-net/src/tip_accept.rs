@@ -20,9 +20,9 @@ pub const TIP_ACCEPT_THREAD_NAME: &str = "tip-accept";
 #[doc(hidden)]
 pub const QUEUE_CAP: usize = 8;
 
-/// Callers inside [`hold_lane_mutex_for_tests`] after the lock is taken.
+/// Callers inside `hold_lane_mutex_for_tests` after the lock is taken.
 /// Condvar waiters do not increment this.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub static LANE_MUTEX_HOLDERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -443,6 +443,7 @@ pub fn try_enqueue(job: Job) -> Result<(), TrySendError<Job>> {
 
 /// Hold the permit mutex without releasing it on the exclusive condvar.
 /// Async polls use `try_lock` and must time out while this runs.
+#[cfg(feature = "testutil")]
 #[doc(hidden)]
 pub fn hold_lane_mutex_for_tests(release: &std::sync::Arc<(Mutex<bool>, Condvar)>) {
     #[cfg(debug_assertions)]
@@ -599,6 +600,7 @@ fn lane_held_after_revoke() -> u32 {
 }
 
 /// Test read of the permit hold on this thread.
+#[cfg(feature = "testutil")]
 #[doc(hidden)]
 pub fn lane_held_for_tests() -> u32 {
     #[cfg(debug_assertions)]

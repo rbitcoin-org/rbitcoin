@@ -50,7 +50,7 @@ use rbitcoin_primitives::Network;
 use rbitcoin_query::{ApiSurface, StorePermit};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -843,7 +843,7 @@ pub enum WaitKind {
     New(String),
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn store_budget_waiters(ctx: &RpcContext) -> Arc<AtomicUsize> {
     Arc::clone(
         &ctx.active
@@ -860,7 +860,7 @@ async fn acquire_store_budget(ctx: &RpcContext, surface: ApiSurface) -> StorePer
     if let Some(permit) = budget.try_acquire(surface) {
         return permit;
     }
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     let _waiting = rbitcoin_net::StoreBudgetWait::enter(store_budget_waiters(ctx));
     budget.acquire(surface).await
 }
@@ -1010,10 +1010,10 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
             .as_ref()
             .map(|cancel| ScanCancel(Arc::clone(cancel)));
         let budget = ctx.query.api_read_budget();
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         let waiters = store_budget_waiters(&ctx);
         let rpc = exec_http_rpc_async(&state, parsed, scan_cancel);
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         let rpc = rbitcoin_net::with_store_budget_waiters(waiters, rpc);
         let out = rbitcoin_net::with_store_budget(budget, ApiSurface::Rpc, rpc).await;
         return match out {

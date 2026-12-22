@@ -18,7 +18,7 @@ use rbitcoin_test::journey_node::JourneyNode;
 use rbitcoin_test::jsonrpc::write_rpc_token;
 use rbitcoin_test::mine::regtest_genesis;
 use rbitcoin_test::{llvm_cov_wall, TestDatadir};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
@@ -27,9 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-async fn jsonrpc(addr: SocketAddr, method: &str, params: Value) -> Value {
-    rbitcoin_test::jsonrpc::jsonrpc(addr, method, params).await
-}
+use rbitcoin_test::jsonrpc::jsonrpc;
 
 fn spawn_trusting_node(dir: &Path, peer: SocketAddr) -> JourneyNode {
     // Cargo 1.99 keeps the hyphen in `CARGO_BIN_EXE_journey-node`.

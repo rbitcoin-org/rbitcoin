@@ -114,10 +114,7 @@ fn legacy_1in() -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_000)],
     }
 }
 
@@ -142,10 +139,10 @@ fn two_input_witness() -> Transaction {
     });
     tx.input[0].script_sig = ScriptBuf::new();
     tx.input[0].witness = Witness::from_slice(&[vec![0x30; 71], vec![0x02; 33]]);
-    tx.output.push(TxOut {
-        value: Amount::from_sat(9),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51, 0x52]),
-    });
+    tx.output.push(rbitcoin_consensus::testutil::tx_out(
+        9,
+        ScriptBuf::from_bytes(vec![0x51, 0x52]),
+    ));
     tx
 }
 
@@ -159,65 +156,30 @@ fn coinbase_witness_nonce() -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![0xab; 32]]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     }
 }
 
 #[test]
-fn tx_precompute_matches_legacy() {
-    assert_matches_rust_bitcoin(&legacy_1in());
-}
-
-#[test]
-fn tx_precompute_matches_p2wpkh_witness() {
-    assert_matches_rust_bitcoin(&p2wpkh_like());
-}
-
-#[test]
-fn tx_precompute_matches_zero_input_bip144() {
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    assert_matches_rust_bitcoin(&tx);
-    assert!(TxPrecompute::from_tx(&tx).has_witness);
-}
-
-/// A connect row is stored at the connect size. A script row still
-/// carries `sha_prevouts`.
-#[test]
-fn connect_row_is_the_connect_size() {
-    assert_eq!(size_of::<TxPrecompute>(), size_of::<TxConnectPrecompute>(),);
-    let tx = p2wpkh_like();
-    let row = TxPrecompute::from_tx(&tx);
-    assert_eq!(row.sha_prevouts(), Some(oracle_sha_prevouts(&tx)));
-}
-
-#[test]
-fn from_tx_connect_omits_sighash_midstates() {
-    assert_connect_matches_ids(&legacy_1in());
-    assert_connect_matches_ids(&p2wpkh_like());
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    assert_connect_matches_ids(&tx);
+fn tx_precompute_and_connect_match_rust_bitcoin() {
+    let zero_in = rbitcoin_consensus::testutil::tx_v2(
+        vec![],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
+    for tx in [legacy_1in(), p2wpkh_like(), zero_in.clone()] {
+        assert_matches_rust_bitcoin(&tx);
+        assert_connect_matches_ids(&tx);
+    }
+    assert!(TxPrecompute::from_tx(&zero_in).has_witness);
     assert_eq!(
-        TxPrecompute::from_tx_connect(&tx).wtxid,
-        tx.compute_wtxid().to_byte_array()
+        TxPrecompute::from_tx_connect(&zero_in).wtxid,
+        zero_in.compute_wtxid().to_byte_array()
+    );
+    assert_eq!(size_of::<TxPrecompute>(), size_of::<TxConnectPrecompute>());
+    let p2 = p2wpkh_like();
+    assert_eq!(
+        TxPrecompute::from_tx(&p2).sha_prevouts(),
+        Some(oracle_sha_prevouts(&p2))
     );
 }
 
@@ -397,45 +359,59 @@ fn sighash_midstates_come_from_wire_spans() {
 }
 
 #[test]
-fn block_tx_count_fits_uses_ten_byte_floor() {
-    assert!(block_tx_count_fits(1, 10));
-    assert!(block_tx_count_fits(0, 0));
-    assert!(!block_tx_count_fits(2, 15));
-    assert!(!block_tx_count_fits(1, 9));
-}
-
-#[test]
-fn decode_block_precomputes_rejects_tx_count_past_payload() {
-    // Header plus a u64 tx count. No transaction bytes follow.
-    let mut payload = vec![0u8; 80];
-    payload.push(0xff);
-    payload.extend_from_slice(&u64::MAX.to_le_bytes());
-    assert!(decode_block_precomputes(&payload, false).is_none());
-}
-
-#[test]
-fn decode_block_precomputes_accepts_minimum_serialized_tx() {
+fn decode_block_precomputes_bounds_and_wire_len() {
     use bitcoin::consensus::encode::serialize;
-    let tx = Transaction {
-        version: Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![],
-    };
-    let raw_tx = serialize(&tx);
-    assert!(
-        (10..20).contains(&raw_tx.len()),
-        "one tx must sit on the 10-byte floor, got {}",
-        raw_tx.len()
+
+    for (count, bytes, ok) in [(1, 10, true), (0, 0, true), (2, 15, false), (1, 9, false)] {
+        assert_eq!(block_tx_count_fits(count, bytes), ok);
+    }
+    let mut bad = vec![0u8; 80];
+    bad.push(0xff);
+    bad.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(decode_block_precomputes(&bad, false).is_none());
+
+    let min_tx = rbitcoin_consensus::testutil::tx_v1(vec![], vec![]);
+    let raw_min = serialize(&min_tx);
+    assert!((10..20).contains(&raw_min.len()));
+    let mut min_blk = vec![0u8; 80];
+    min_blk.push(1);
+    min_blk.extend_from_slice(&raw_min);
+    let (block, pres, _) = decode_block_precomputes(&min_blk, false).expect("one minimum tx");
+    assert_eq!((block.txdata.len(), pres.len()), (1, 1));
+    assert!(block.txdata[0].input.is_empty() && block.txdata[0].output.is_empty());
+
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let raw = serialize(&genesis);
+    let (block, pres, _) = decode_block_precomputes(&raw, false).expect("decode");
+    let want = TxPrecompute::from_tx_connect(&genesis.txdata[0]);
+    assert_eq!(
+        (
+            block.header,
+            pres.len(),
+            pres[0].txid,
+            pres[0].wtxid,
+            pres[0].sha_prevouts()
+        ),
+        (
+            genesis.header,
+            genesis.txdata.len(),
+            want.txid,
+            want.wtxid,
+            None
+        )
     );
-    let mut payload = vec![0u8; 80];
-    payload.push(1);
-    payload.extend_from_slice(&raw_tx);
-    let (block, pres, _) = decode_block_precomputes(&payload, false).expect("one minimum tx");
-    assert_eq!(block.txdata.len(), 1);
-    assert_eq!(pres.len(), 1);
-    assert!(block.txdata[0].input.is_empty());
-    assert!(block.txdata[0].output.is_empty());
+
+    let mut wblk = genesis;
+    wblk.txdata = vec![p2wpkh_like(), legacy_1in()];
+    let wraw = serialize(&wblk);
+    let (decoded, wpres, _) = decode_block_precomputes(&wraw, false).expect("decode");
+    assert!(
+        wpres[0].has_witness && wpres[0].total_size > wpres[0].base_size && !wpres[1].has_witness
+    );
+    assert_eq!(
+        block_wire_len_from_pres(decoded.txdata.len(), &wpres),
+        wraw.len()
+    );
 }
 
 /// Core's `UnserializeTransaction` reads an empty vin and flag 0 as a tx
@@ -468,97 +444,54 @@ fn flag_zero_tx_decodes_with_core_txid() {
 }
 
 #[test]
-fn decode_block_precomputes_hashes_payload_slices() {
-    use bitcoin::blockdata::constants::genesis_block;
-    use bitcoin::consensus::encode::serialize;
-    use bitcoin::Network;
-    let genesis = genesis_block(Network::Regtest);
-    let raw = serialize(&genesis);
-    let (block, pres, _ns) = decode_block_precomputes(&raw, false).expect("decode");
-    assert_eq!(block.header, genesis.header);
-    assert_eq!(pres.len(), genesis.txdata.len());
-    let want = TxPrecompute::from_tx_connect(&genesis.txdata[0]);
-    assert_eq!(pres[0].txid, want.txid);
-    assert_eq!(pres[0].wtxid, want.wtxid);
-    assert_eq!(pres[0].sha_prevouts(), None);
-}
-
-/// Queue-depth bytes are header + tx-count + each pres wire length.
-/// A witness tx's `total_size` includes the witness; `base_size` does not.
-#[test]
-fn witness_block_wire_len_matches_payload() {
-    use bitcoin::blockdata::constants::genesis_block;
-    use bitcoin::consensus::encode::serialize;
-    use bitcoin::Network;
-    let mut block = genesis_block(Network::Regtest);
-    block.txdata = vec![p2wpkh_like(), legacy_1in()];
-    let raw = serialize(&block);
-    let (decoded, pres, _) = decode_block_precomputes(&raw, false).expect("decode");
-    assert!(pres[0].has_witness);
-    assert!(pres[0].total_size > pres[0].base_size);
-    assert!(!pres[1].has_witness);
-    assert_eq!(
-        block_wire_len_from_pres(decoded.txdata.len(), &pres),
-        raw.len()
-    );
-}
-
-#[test]
-fn pres_for_tip_connects_live_and_hashes_the_rest() {
+fn pres_for_tip_from_connect_and_finish_spent() {
     let live = p2wpkh_like();
     let other = legacy_1in();
     let live_id = live.compute_txid().to_byte_array();
-    let (pres, skip) = pres_for_tip(&[live.clone(), other.clone()], false, |tid| tid == live_id);
-    assert_eq!(pres.len(), 2);
-    assert_eq!(pres[0].txid, live_id);
+    let (pres, skip) = pres_for_tip(&[live.clone(), other], false, |tid| tid == live_id);
     assert_eq!(
-        pres[0].sha_prevouts(),
-        None,
-        "live tx must skip sighash midstates"
+        (
+            pres.len(),
+            pres[0].txid,
+            pres[0].sha_prevouts(),
+            pres[1].sha_prevouts(),
+            skip.len()
+        ),
+        (2, live_id, None, None, 1)
     );
-    assert_eq!(
-        pres[1].sha_prevouts(),
-        None,
-        "legacy non-live stores no bip143 midstates"
-    );
-    assert_eq!(skip.len(), 1);
     assert!(skip.contains(&live_id));
-}
 
-#[test]
-fn pres_for_tip_empty_live_set_uses_from_tx() {
-    let tx = p2wpkh_like();
-    let (pres, skip) = pres_for_tip(std::slice::from_ref(&tx), true, |_| {
+    let (pres, skip) = pres_for_tip(std::slice::from_ref(&live), true, |_| {
         panic!("empty live-set must not probe")
     });
-    assert!(skip.is_empty());
-    assert_eq!(pres[0].sha_prevouts(), Some(oracle_sha_prevouts(&tx)));
-}
+    assert!(skip.is_empty() && pres[0].sha_prevouts() == Some(oracle_sha_prevouts(&live)));
 
-#[test]
-fn from_connect_midstates_match_from_tx() {
-    let tx = p2wpkh_like();
-    let c = TxPrecompute::from_tx_connect(&tx);
+    let c = TxPrecompute::from_tx_connect(&live);
     assert!(c.sha_prevouts().is_none());
-    let filled = TxScriptPrecompute::from_connect(c.into_connect(), &tx);
-    let full = TxScriptPrecompute::from_tx(&tx);
-    assert_eq!(filled.txid, full.txid);
-    assert_eq!(filled.wtxid, full.wtxid);
-    assert_eq!(filled.sha_prevouts, full.sha_prevouts);
-    assert_eq!(filled.sha_sequences, full.sha_sequences);
-    assert_eq!(filled.sha_outputs, full.sha_outputs);
-}
-
-#[test]
-fn tx_precompute_finish_spent_matches_amount_spk_walk() {
-    let tx = p2wpkh_like();
-    let prev = TxOut {
-        value: Amount::from_sat(100_000),
-        script_pubkey: ScriptBuf::from_bytes(
-            vec![0x00, 0x14].into_iter().chain([0xab; 20]).collect(),
+    let filled = TxScriptPrecompute::from_connect(c.into_connect(), &live);
+    let full = TxScriptPrecompute::from_tx(&live);
+    assert_eq!(
+        (
+            filled.txid,
+            filled.wtxid,
+            filled.sha_prevouts,
+            filled.sha_sequences,
+            filled.sha_outputs
         ),
-    };
-    let mut p = TxPrecompute::from_tx(&tx);
+        (
+            full.txid,
+            full.wtxid,
+            full.sha_prevouts,
+            full.sha_sequences,
+            full.sha_outputs
+        )
+    );
+
+    let prev = rbitcoin_consensus::testutil::tx_out(
+        100_000,
+        ScriptBuf::from_bytes(vec![0x00, 0x14].into_iter().chain([0xab; 20]).collect()),
+    );
+    let mut p = TxPrecompute::from_tx(&live);
     p.finish_spent(std::slice::from_ref(&prev));
     let mut ea = sha256::Hash::engine();
     let mut es = sha256::Hash::engine();

@@ -3,124 +3,270 @@
 #define P521_CURVE_SECP521R1_FIELD_MUL_H
 
 #if defined(SECP256K1_WIDEMUL_INT64)
-static void p521_fe_mul_inner(uint32_t *r, const uint32_t *a, const uint32_t *b) {
-    const uint64_t M = 0x01ffffffULL;
-    const uint64_t MTOP = 0x001fffffULL;
-    uint32_t t[21];
-    uint64_t c = 0;
-    int k, i;
-    for (k = 0; k < 21; k++) {
-        uint64_t lo = c;
-        uint64_t hi = 0;
-        for (i = 0; i <= k; i++) {
-            lo += (uint64_t)a[i] * b[k - i];
-        }
-        for (i = k + 1; i < 21; i++) {
-            hi += (uint64_t)a[i] * b[k + 21 - i];
-        }
-        lo += (hi & M) << 4;
-        if (k < 20) {
-            t[k] = (uint32_t)(lo & M);
-            c = (lo >> 25) + ((hi >> 25) << 4);
-        } else {
-            t[20] = (uint32_t)(lo & MTOP);
-            c = lo >> 21;
-        }
-    }
-    c += t[0];
-    t[0] = (uint32_t)(c & M);
-    t[1] += (uint32_t)(c >> 25);
-    for (k = 0; k < 21; k++) {
-        r[k] = t[k];
+/* 18x29 9+9 Karatsuba field multiplication and squaring adapted from
+ * earonesty/libsecp521r1 (Copyright (c) 2026 Erik Aronesty, MIT license;
+ * see p521/LICENSES/earonesty-libsecp521r1-MIT.txt). */
+static SECP256K1_INLINE void p521_fe32_pack29(uint32_t d[18], const uint32_t a[21]) {
+    uint64_t acc = 0;
+    acc = (uint64_t)a[0];
+    acc += (uint64_t)a[1] << 25;
+    d[0] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[2] << 21;
+    d[1] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[3] << 17;
+    d[2] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[4] << 13;
+    d[3] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[5] << 9;
+    d[4] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[6] << 5;
+    d[5] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[7] << 1;
+    acc += (uint64_t)a[8] << 26;
+    d[6] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[9] << 22;
+    d[7] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[10] << 18;
+    d[8] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[11] << 14;
+    d[9] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[12] << 10;
+    d[10] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[13] << 6;
+    d[11] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[14] << 2;
+    acc += (uint64_t)a[15] << 27;
+    d[12] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[16] << 23;
+    d[13] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[17] << 19;
+    d[14] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[18] << 15;
+    d[15] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[19] << 11;
+    d[16] = (uint32_t)(acc & 0x1fffffffULL); acc >>= 29;
+    acc += (uint64_t)a[20] << 7;
+    d[17] = (uint32_t)(acc & 0x0fffffffULL);
+    d[0] += (uint32_t)(acc >> 28);
+}
+
+static SECP256K1_INLINE void p521_fe32_unpack25(uint32_t r[21], const uint64_t cols[18]) {
+    uint32_t d[18];
+    uint64_t c = cols[0], acc;
+    d[0] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[1]; d[1] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[2]; d[2] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[3]; d[3] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[4]; d[4] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[5]; d[5] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[6]; d[6] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[7]; d[7] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[8]; d[8] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[9]; d[9] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[10]; d[10] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[11]; d[11] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[12]; d[12] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[13]; d[13] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[14]; d[14] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[15]; d[15] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[16]; d[16] = (uint32_t)(c & 0x1fffffffULL); c >>= 29;
+    c += cols[17]; d[17] = (uint32_t)(c & 0x0fffffffULL); acc = c >> 28;
+    acc += (uint64_t)d[0];
+    r[0] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[1] << 4;
+    r[1] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[2] << 8;
+    r[2] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[3] << 12;
+    r[3] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[4] << 16;
+    r[4] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[5] << 20;
+    r[5] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[6] << 24;
+    r[6] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    r[7] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[7] << 3;
+    r[8] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[8] << 7;
+    r[9] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[9] << 11;
+    r[10] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[10] << 15;
+    r[11] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[11] << 19;
+    r[12] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[12] << 23;
+    r[13] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    r[14] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[13] << 2;
+    r[15] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[14] << 6;
+    r[16] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[15] << 10;
+    r[17] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[16] << 14;
+    r[18] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    acc += (uint64_t)d[17] << 18;
+    r[19] = (uint32_t)(acc & 0x01ffffffULL); acc >>= 25;
+    r[20] = (uint32_t)(acc & 0x001fffffULL);
+    r[0] += (uint32_t)(acc >> 21);
+}
+
+static SECP256K1_INLINE void p521_fe32_mul9(uint64_t out[18], const uint32_t x[9], const uint32_t y[9]) {
+    out[0] = (uint64_t)x[0] * y[0];
+    out[1] = (uint64_t)x[0] * y[1] + (uint64_t)x[1] * y[0];
+    out[2] = (uint64_t)x[0] * y[2] + (uint64_t)x[1] * y[1] + (uint64_t)x[2] * y[0];
+    out[3] = (uint64_t)x[0] * y[3] + (uint64_t)x[1] * y[2] + (uint64_t)x[2] * y[1] + (uint64_t)x[3] * y[0];
+    out[4] = (uint64_t)x[0] * y[4] + (uint64_t)x[1] * y[3] + (uint64_t)x[2] * y[2] + (uint64_t)x[3] * y[1] + (uint64_t)x[4] * y[0];
+    out[5] = (uint64_t)x[0] * y[5] + (uint64_t)x[1] * y[4] + (uint64_t)x[2] * y[3] + (uint64_t)x[3] * y[2] + (uint64_t)x[4] * y[1] + (uint64_t)x[5] * y[0];
+    out[6] = (uint64_t)x[0] * y[6] + (uint64_t)x[1] * y[5] + (uint64_t)x[2] * y[4] + (uint64_t)x[3] * y[3] + (uint64_t)x[4] * y[2] + (uint64_t)x[5] * y[1] + (uint64_t)x[6] * y[0];
+    out[7] = (uint64_t)x[0] * y[7] + (uint64_t)x[1] * y[6] + (uint64_t)x[2] * y[5] + (uint64_t)x[3] * y[4] + (uint64_t)x[4] * y[3] + (uint64_t)x[5] * y[2] + (uint64_t)x[6] * y[1] + (uint64_t)x[7] * y[0];
+    out[8] = (uint64_t)x[0] * y[8] + (uint64_t)x[1] * y[7] + (uint64_t)x[2] * y[6] + (uint64_t)x[3] * y[5] + (uint64_t)x[4] * y[4] + (uint64_t)x[5] * y[3] + (uint64_t)x[6] * y[2] + (uint64_t)x[7] * y[1] + (uint64_t)x[8] * y[0];
+    out[9] = (uint64_t)x[1] * y[8] + (uint64_t)x[2] * y[7] + (uint64_t)x[3] * y[6] + (uint64_t)x[4] * y[5] + (uint64_t)x[5] * y[4] + (uint64_t)x[6] * y[3] + (uint64_t)x[7] * y[2] + (uint64_t)x[8] * y[1];
+    out[10] = (uint64_t)x[2] * y[8] + (uint64_t)x[3] * y[7] + (uint64_t)x[4] * y[6] + (uint64_t)x[5] * y[5] + (uint64_t)x[6] * y[4] + (uint64_t)x[7] * y[3] + (uint64_t)x[8] * y[2];
+    out[11] = (uint64_t)x[3] * y[8] + (uint64_t)x[4] * y[7] + (uint64_t)x[5] * y[6] + (uint64_t)x[6] * y[5] + (uint64_t)x[7] * y[4] + (uint64_t)x[8] * y[3];
+    out[12] = (uint64_t)x[4] * y[8] + (uint64_t)x[5] * y[7] + (uint64_t)x[6] * y[6] + (uint64_t)x[7] * y[5] + (uint64_t)x[8] * y[4];
+    out[13] = (uint64_t)x[5] * y[8] + (uint64_t)x[6] * y[7] + (uint64_t)x[7] * y[6] + (uint64_t)x[8] * y[5];
+    out[14] = (uint64_t)x[6] * y[8] + (uint64_t)x[7] * y[7] + (uint64_t)x[8] * y[6];
+    out[15] = (uint64_t)x[7] * y[8] + (uint64_t)x[8] * y[7];
+    out[16] = (uint64_t)x[8] * y[8];
+    out[17] = 0;
+}
+
+static SECP256K1_INLINE void p521_fe32_sqr9(uint64_t out[18], const uint32_t x[9]) {
+    out[0] = (uint64_t)x[0] * x[0];
+    out[1] = (uint64_t)(x[0] << 1) * x[1];
+    out[2] = (uint64_t)(x[0] << 1) * x[2] + (uint64_t)x[1] * x[1];
+    out[3] = (uint64_t)(x[0] << 1) * x[3] + (uint64_t)(x[1] << 1) * x[2];
+    out[4] = (uint64_t)(x[0] << 1) * x[4] + (uint64_t)(x[1] << 1) * x[3] + (uint64_t)x[2] * x[2];
+    out[5] = (uint64_t)(x[0] << 1) * x[5] + (uint64_t)(x[1] << 1) * x[4] + (uint64_t)(x[2] << 1) * x[3];
+    out[6] = (uint64_t)(x[0] << 1) * x[6] + (uint64_t)(x[1] << 1) * x[5] + (uint64_t)(x[2] << 1) * x[4] + (uint64_t)x[3] * x[3];
+    out[7] = (uint64_t)(x[0] << 1) * x[7] + (uint64_t)(x[1] << 1) * x[6] + (uint64_t)(x[2] << 1) * x[5] + (uint64_t)(x[3] << 1) * x[4];
+    out[8] = (uint64_t)(x[0] << 1) * x[8] + (uint64_t)(x[1] << 1) * x[7] + (uint64_t)(x[2] << 1) * x[6] + (uint64_t)(x[3] << 1) * x[5] + (uint64_t)x[4] * x[4];
+    out[9] = (uint64_t)(x[1] << 1) * x[8] + (uint64_t)(x[2] << 1) * x[7] + (uint64_t)(x[3] << 1) * x[6] + (uint64_t)(x[4] << 1) * x[5];
+    out[10] = (uint64_t)(x[2] << 1) * x[8] + (uint64_t)(x[3] << 1) * x[7] + (uint64_t)(x[4] << 1) * x[6] + (uint64_t)x[5] * x[5];
+    out[11] = (uint64_t)(x[3] << 1) * x[8] + (uint64_t)(x[4] << 1) * x[7] + (uint64_t)(x[5] << 1) * x[6];
+    out[12] = (uint64_t)(x[4] << 1) * x[8] + (uint64_t)(x[5] << 1) * x[7] + (uint64_t)x[6] * x[6];
+    out[13] = (uint64_t)(x[5] << 1) * x[8] + (uint64_t)(x[6] << 1) * x[7];
+    out[14] = (uint64_t)(x[6] << 1) * x[8] + (uint64_t)x[7] * x[7];
+    out[15] = (uint64_t)(x[7] << 1) * x[8];
+    out[16] = (uint64_t)x[8] * x[8];
+    out[17] = 0;
+}
+
+static SECP256K1_INLINE void p521_fe32_combine(uint64_t cols[18], const uint64_t lo[18], const uint64_t hi[18], const uint64_t sm[18]) {
+    int i;
+    for (i = 0; i < 9; i++) {
+        int j = i + 9;
+        uint64_t ml = sm[i] - lo[i] - hi[i];
+        uint64_t mh = sm[j] - lo[j] - hi[j];
+        cols[i] = lo[i] + ((hi[i] + mh) << 1);
+        cols[j] = lo[j] + (hi[j] << 1) + ml;
     }
 }
 
+static void p521_fe_mul_inner(uint32_t *r, const uint32_t *a, const uint32_t *b) {
+    uint32_t x[18], y[18], xs[9], ys[9];
+    uint64_t lo[18], hi[18], sm[18], cols[18];
+    int i;
+    p521_fe32_pack29(x, a);
+    p521_fe32_pack29(y, b);
+    for (i = 0; i < 9; i++) {
+        xs[i] = x[i] + x[i + 9];
+        ys[i] = y[i] + y[i + 9];
+    }
+    p521_fe32_mul9(lo, x, y);
+    p521_fe32_mul9(hi, x + 9, y + 9);
+    p521_fe32_mul9(sm, xs, ys);
+    p521_fe32_combine(cols, lo, hi, sm);
+    p521_fe32_unpack25(r, cols);
+}
+
 static void p521_fe_sqr_inner(uint32_t *r, const uint32_t *a) {
-    const uint64_t M = 0x01ffffffULL;
-    const uint64_t MTOP = 0x001fffffULL;
-    uint32_t t[21];
-    uint64_t c = 0;
-    int k, i;
-    for (k = 0; k < 21; k++) {
-        uint64_t lo = c;
-        uint64_t hi = 0;
-        int half_lo = k >> 1;
-        int hi_start = k + 1;
-        int hi_mid = (k + 21) >> 1;
-        for (i = 0; i < half_lo; i++) {
-            lo += ((uint64_t)a[i] * a[k - i]) << 1;
-        }
-        if ((k & 1) == 0) {
-            lo += (uint64_t)a[half_lo] * a[half_lo];
-        } else {
-            lo += ((uint64_t)a[half_lo] * a[half_lo + 1]) << 1;
-        }
-        for (i = hi_start; i < hi_mid; i++) {
-            hi += ((uint64_t)a[i] * a[k + 21 - i]) << 1;
-        }
-        if (hi_start < 21) {
-            if (((k + 21) & 1) == 0) {
-                hi += (uint64_t)a[hi_mid] * a[hi_mid];
-            } else if (hi_mid < 20) {
-                hi += ((uint64_t)a[hi_mid] * a[hi_mid + 1]) << 1;
-            }
-        }
-        lo += (hi & M) << 4;
-        if (k < 20) {
-            t[k] = (uint32_t)(lo & M);
-            c = (lo >> 25) + ((hi >> 25) << 4);
-        } else {
-            t[20] = (uint32_t)(lo & MTOP);
-            c = lo >> 21;
-        }
+    uint32_t x[18], xs[9];
+    uint64_t lo[18], hi[18], sm[18], cols[18];
+    int i;
+    p521_fe32_pack29(x, a);
+    for (i = 0; i < 9; i++) {
+        xs[i] = x[i] + x[i + 9];
     }
-    c += t[0];
-    t[0] = (uint32_t)(c & M);
-    t[1] += (uint32_t)(c >> 25);
-    for (k = 0; k < 21; k++) {
-        r[k] = t[k];
-    }
+    p521_fe32_sqr9(lo, x);
+    p521_fe32_sqr9(hi, x + 9);
+    p521_fe32_sqr9(sm, xs);
+    p521_fe32_combine(cols, lo, hi, sm);
+    p521_fe32_unpack25(r, cols);
 }
 #else
-/* Invariant: at contractual max input magnitude 8 (limbs <= 16*M, top <= 16*MTOP),
- * worst mul/sqr accumulator rows reach 15 * 2^124 = 93.75% of 2^128 (6.25% headroom).
- * Do not widen limb counts or input magnitude bounds without re-deriving check_bounds(). */
+/* 4+5 Karatsuba field multiplication schedule adapted from earonesty/libsecp521r1
+ * (Copyright (c) 2026 Erik Aronesty, MIT license; see p521/LICENSES/earonesty-libsecp521r1-MIT.txt).
+ * Invariant: at contractual max input magnitude 8 (limbs <= 16*M, top <= 16*MTOP),
+ * Karatsuba sum digits stay < 2^63, cross-product columns stay < 2^128, and
+ * folded accumulator rows stay <= 93.75% of 2^128. Re-verified in check_bounds(). */
 #if defined(SECP256K1_INT128_NATIVE)
-static SECP256K1_INLINE void p521_fe_mul_inner(uint64_t *r, const uint64_t *a, const uint64_t *b) {
+static void p521_fe_mul_inner(uint64_t *r, const uint64_t *a, const uint64_t *b) {
     const uint64_t M = 0x03ffffffffffffffULL;
     const uint64_t MTOP = 0x01ffffffffffffffULL;
     const uint64_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4],
                    a5 = a[5], a6 = a[6], a7 = a[7], a8 = a[8];
     const uint64_t b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3], b4 = b[4],
                    b5 = b[5], b6 = b[6], b7 = b[7], b8 = b[8];
-    const uint64_t d1 = a1 << 1, d2 = a2 << 1, d3 = a3 << 1, d4 = a4 << 1,
-                   d5 = a5 << 1, d6 = a6 << 1, d7 = a7 << 1, d8 = a8 << 1;
+    const uint64_t xs0 = a0 + a4, xs1 = a1 + a5, xs2 = a2 + a6, xs3 = a3 + a7, xs4 = a8;
+    const uint64_t ys0 = b0 + b4, ys1 = b1 + b5, ys2 = b2 + b6, ys3 = b3 + b7, ys4 = b8;
+    secp256k1_uint128 lo0, lo1, lo2, lo3, lo4, lo5, lo6;
+    secp256k1_uint128 hi0, hi1, hi2, hi3, hi4, hi5, hi6, hi7, hi8;
+    secp256k1_uint128 cr0, cr1, cr2, cr3, cr4, cr5, cr6, cr7, cr8;
     uint64_t t0, t1, t2, t3, t4, t5, t6, t7, t8;
-    secp256k1_uint128 c = 0;
-    c += (secp256k1_uint128)a0 * b0 + (secp256k1_uint128)d1 * b8 + (secp256k1_uint128)d2 * b7 + (secp256k1_uint128)d3 * b6 + (secp256k1_uint128)d4 * b5 + (secp256k1_uint128)d5 * b4 + (secp256k1_uint128)d6 * b3 + (secp256k1_uint128)d7 * b2 + (secp256k1_uint128)d8 * b1;
+    secp256k1_uint128 c;
+    lo0 = (secp256k1_uint128)a0 * b0;
+    lo1 = (secp256k1_uint128)a0 * b1 + (secp256k1_uint128)a1 * b0;
+    lo2 = (secp256k1_uint128)a0 * b2 + (secp256k1_uint128)a1 * b1 + (secp256k1_uint128)a2 * b0;
+    lo3 = (secp256k1_uint128)a0 * b3 + (secp256k1_uint128)a1 * b2 + (secp256k1_uint128)a2 * b1 + (secp256k1_uint128)a3 * b0;
+    lo4 = (secp256k1_uint128)a1 * b3 + (secp256k1_uint128)a2 * b2 + (secp256k1_uint128)a3 * b1;
+    lo5 = (secp256k1_uint128)a2 * b3 + (secp256k1_uint128)a3 * b2;
+    lo6 = (secp256k1_uint128)a3 * b3;
+    hi0 = (secp256k1_uint128)a4 * b4;
+    hi1 = (secp256k1_uint128)a4 * b5 + (secp256k1_uint128)a5 * b4;
+    hi2 = (secp256k1_uint128)a4 * b6 + (secp256k1_uint128)a5 * b5 + (secp256k1_uint128)a6 * b4;
+    hi3 = (secp256k1_uint128)a4 * b7 + (secp256k1_uint128)a5 * b6 + (secp256k1_uint128)a6 * b5 + (secp256k1_uint128)a7 * b4;
+    hi4 = (secp256k1_uint128)a4 * b8 + (secp256k1_uint128)a5 * b7 + (secp256k1_uint128)a6 * b6 + (secp256k1_uint128)a7 * b5 + (secp256k1_uint128)a8 * b4;
+    hi5 = (secp256k1_uint128)a5 * b8 + (secp256k1_uint128)a6 * b7 + (secp256k1_uint128)a7 * b6 + (secp256k1_uint128)a8 * b5;
+    hi6 = (secp256k1_uint128)a6 * b8 + (secp256k1_uint128)a7 * b7 + (secp256k1_uint128)a8 * b6;
+    hi7 = (secp256k1_uint128)a7 * b8 + (secp256k1_uint128)a8 * b7;
+    hi8 = (secp256k1_uint128)a8 * b8;
+    cr0 = (secp256k1_uint128)xs0 * ys0 - (lo0 + hi0);
+    cr1 = (secp256k1_uint128)xs0 * ys1 + (secp256k1_uint128)xs1 * ys0 - (lo1 + hi1);
+    cr2 = (secp256k1_uint128)xs0 * ys2 + (secp256k1_uint128)xs1 * ys1 + (secp256k1_uint128)xs2 * ys0 - (lo2 + hi2);
+    cr3 = (secp256k1_uint128)xs0 * ys3 + (secp256k1_uint128)xs1 * ys2 + (secp256k1_uint128)xs2 * ys1 + (secp256k1_uint128)xs3 * ys0 - (lo3 + hi3);
+    cr4 = (secp256k1_uint128)xs0 * ys4 + (secp256k1_uint128)xs1 * ys3 + (secp256k1_uint128)xs2 * ys2 + (secp256k1_uint128)xs3 * ys1 + (secp256k1_uint128)xs4 * ys0 - (lo4 + hi4);
+    cr5 = (secp256k1_uint128)xs1 * ys4 + (secp256k1_uint128)xs2 * ys3 + (secp256k1_uint128)xs3 * ys2 + (secp256k1_uint128)xs4 * ys1 - (lo5 + hi5);
+    cr6 = (secp256k1_uint128)xs2 * ys4 + (secp256k1_uint128)xs3 * ys3 + (secp256k1_uint128)xs4 * ys2 - (lo6 + hi6);
+    cr7 = (secp256k1_uint128)xs3 * ys4 + (secp256k1_uint128)xs4 * ys3 - (hi7);
+    cr8 = (secp256k1_uint128)xs4 * ys4 - (hi8);
+    c = lo0 + ((cr5 + hi1) << 1);
     t0 = (uint64_t)c & M; c >>= 58;
-    c += (secp256k1_uint128)a0 * b1 + (secp256k1_uint128)a1 * b0 + (secp256k1_uint128)d2 * b8 + (secp256k1_uint128)d3 * b7 + (secp256k1_uint128)d4 * b6 + (secp256k1_uint128)d5 * b5 + (secp256k1_uint128)d6 * b4 + (secp256k1_uint128)d7 * b3 + (secp256k1_uint128)d8 * b2;
+    c += lo1 + ((cr6 + hi2) << 1);
     t1 = (uint64_t)c & M; c >>= 58;
-    c += (secp256k1_uint128)a0 * b2 + (secp256k1_uint128)a1 * b1 + (secp256k1_uint128)a2 * b0 + (secp256k1_uint128)d3 * b8 + (secp256k1_uint128)d4 * b7 + (secp256k1_uint128)d5 * b6 + (secp256k1_uint128)d6 * b5 + (secp256k1_uint128)d7 * b4 + (secp256k1_uint128)d8 * b3;
+    c += lo2 + ((cr7 + hi3) << 1);
     t2 = (uint64_t)c & M; c >>= 58;
-    c += (secp256k1_uint128)a0 * b3 + (secp256k1_uint128)a1 * b2 + (secp256k1_uint128)a2 * b1 + (secp256k1_uint128)a3 * b0 + (secp256k1_uint128)d4 * b8 + (secp256k1_uint128)d5 * b7 + (secp256k1_uint128)d6 * b6 + (secp256k1_uint128)d7 * b5 + (secp256k1_uint128)d8 * b4;
+    c += lo3 + ((cr8 + hi4) << 1);
     t3 = (uint64_t)c & M; c >>= 58;
-    c += (secp256k1_uint128)a0 * b4 + (secp256k1_uint128)a1 * b3 + (secp256k1_uint128)a2 * b2 + (secp256k1_uint128)a3 * b1 + (secp256k1_uint128)a4 * b0 + (secp256k1_uint128)d5 * b8 + (secp256k1_uint128)d6 * b7 + (secp256k1_uint128)d7 * b6 + (secp256k1_uint128)d8 * b5;
+    c += lo4 + cr0 + (hi5 << 1);
     t4 = (uint64_t)c & M; c >>= 58;
-    c += (secp256k1_uint128)a0 * b5 + (secp256k1_uint128)a1 * b4 + (secp256k1_uint128)a2 * b3 + (secp256k1_uint128)a3 * b2 + (secp256k1_uint128)a4 * b1 + (secp256k1_uint128)a5 * b0 + (secp256k1_uint128)d6 * b8 + (secp256k1_uint128)d7 * b7 + (secp256k1_uint128)d8 * b6;
+    c += lo5 + cr1 + (hi6 << 1);
     t5 = (uint64_t)c & M; c >>= 58;
-    c += (secp256k1_uint128)a0 * b6 + (secp256k1_uint128)a1 * b5 + (secp256k1_uint128)a2 * b4 + (secp256k1_uint128)a3 * b3 + (secp256k1_uint128)a4 * b2 + (secp256k1_uint128)a5 * b1 + (secp256k1_uint128)a6 * b0 + (secp256k1_uint128)d7 * b8 + (secp256k1_uint128)d8 * b7;
+    c += lo6 + cr2 + (hi7 << 1);
     t6 = (uint64_t)c & M; c >>= 58;
-    c += (secp256k1_uint128)a0 * b7 + (secp256k1_uint128)a1 * b6 + (secp256k1_uint128)a2 * b5 + (secp256k1_uint128)a3 * b4 + (secp256k1_uint128)a4 * b3 + (secp256k1_uint128)a5 * b2 + (secp256k1_uint128)a6 * b1 + (secp256k1_uint128)a7 * b0 + (secp256k1_uint128)d8 * b8;
+    c += cr3 + (hi8 << 1);
     t7 = (uint64_t)c & M; c >>= 58;
-    c += (secp256k1_uint128)a0 * b8 + (secp256k1_uint128)a1 * b7 + (secp256k1_uint128)a2 * b6 + (secp256k1_uint128)a3 * b5 + (secp256k1_uint128)a4 * b4 + (secp256k1_uint128)a5 * b3 + (secp256k1_uint128)a6 * b2 + (secp256k1_uint128)a7 * b1 + (secp256k1_uint128)a8 * b0;
+    c += cr4 + hi0;
     t8 = (uint64_t)c & MTOP; c >>= 57;
     c += t0; t0 = (uint64_t)c & M; t1 += (uint64_t)(c >> 58);
     r[0] = t0; r[1] = t1; r[2] = t2; r[3] = t3; r[4] = t4;
     r[5] = t5; r[6] = t6; r[7] = t7; r[8] = t8;
 }
 
-static SECP256K1_INLINE void p521_fe_sqr_inner(uint64_t *r, const uint64_t *a) {
+static void p521_fe_sqr_inner(uint64_t *r, const uint64_t *a) {
     const uint64_t M = 0x03ffffffffffffffULL;
     const uint64_t MTOP = 0x01ffffffffffffffULL;
     const uint64_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4],
@@ -154,107 +300,131 @@ static SECP256K1_INLINE void p521_fe_sqr_inner(uint64_t *r, const uint64_t *a) {
     r[5] = t5; r[6] = t6; r[7] = t7; r[8] = t8;
 }
 #else /* SECP256K1_INT128_STRUCT */
-static SECP256K1_INLINE void p521_fe_mul_inner(uint64_t *r, const uint64_t *a, const uint64_t *b) {
+static SECP256K1_INLINE void p521_u128_add(secp256k1_uint128 *r, const secp256k1_uint128 *a) {
+    r->lo += a->lo;
+    r->hi += a->hi + (r->lo < a->lo);
+}
+static SECP256K1_INLINE void p521_u128_add2(secp256k1_uint128 *r, const secp256k1_uint128 *a) {
+    uint64_t lo2 = a->lo << 1;
+    uint64_t hi2 = (a->hi << 1) | (a->lo >> 63);
+    r->lo += lo2;
+    r->hi += hi2 + (r->lo < lo2);
+}
+static SECP256K1_INLINE void p521_u128_sub(secp256k1_uint128 *r, const secp256k1_uint128 *a) {
+    uint64_t borrow = (r->lo < a->lo);
+    r->lo -= a->lo;
+    r->hi -= a->hi + borrow;
+}
+static void p521_fe_mul_inner(uint64_t *r, const uint64_t *a, const uint64_t *b) {
     const uint64_t M = 0x03ffffffffffffffULL;
     const uint64_t MTOP = 0x01ffffffffffffffULL;
     const uint64_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4],
                    a5 = a[5], a6 = a[6], a7 = a[7], a8 = a[8];
     const uint64_t b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3], b4 = b[4],
                    b5 = b[5], b6 = b[6], b7 = b[7], b8 = b[8];
-    const uint64_t d1 = a1 << 1, d2 = a2 << 1, d3 = a3 << 1, d4 = a4 << 1,
-                   d5 = a5 << 1, d6 = a6 << 1, d7 = a7 << 1, d8 = a8 << 1;
+    const uint64_t xs0 = a0 + a4, xs1 = a1 + a5, xs2 = a2 + a6, xs3 = a3 + a7, xs4 = a8;
+    const uint64_t ys0 = b0 + b4, ys1 = b1 + b5, ys2 = b2 + b6, ys3 = b3 + b7, ys4 = b8;
+    secp256k1_uint128 lo[7], hi[9], cr[9], c;
     uint64_t t0, t1, t2, t3, t4, t5, t6, t7, t8;
-    secp256k1_uint128 c;
-    secp256k1_u128_from_u64(&c, 0);
-    secp256k1_u128_accum_mul(&c, a0, b0);
-    secp256k1_u128_accum_mul(&c, d1, b8);
-    secp256k1_u128_accum_mul(&c, d2, b7);
-    secp256k1_u128_accum_mul(&c, d3, b6);
-    secp256k1_u128_accum_mul(&c, d4, b5);
-    secp256k1_u128_accum_mul(&c, d5, b4);
-    secp256k1_u128_accum_mul(&c, d6, b3);
-    secp256k1_u128_accum_mul(&c, d7, b2);
-    secp256k1_u128_accum_mul(&c, d8, b1);
+    secp256k1_u128_mul(&lo[0], a0, b0);
+    secp256k1_u128_mul(&lo[1], a0, b1);
+    secp256k1_u128_accum_mul(&lo[1], a1, b0);
+    secp256k1_u128_mul(&lo[2], a0, b2);
+    secp256k1_u128_accum_mul(&lo[2], a1, b1);
+    secp256k1_u128_accum_mul(&lo[2], a2, b0);
+    secp256k1_u128_mul(&lo[3], a0, b3);
+    secp256k1_u128_accum_mul(&lo[3], a1, b2);
+    secp256k1_u128_accum_mul(&lo[3], a2, b1);
+    secp256k1_u128_accum_mul(&lo[3], a3, b0);
+    secp256k1_u128_mul(&lo[4], a1, b3);
+    secp256k1_u128_accum_mul(&lo[4], a2, b2);
+    secp256k1_u128_accum_mul(&lo[4], a3, b1);
+    secp256k1_u128_mul(&lo[5], a2, b3);
+    secp256k1_u128_accum_mul(&lo[5], a3, b2);
+    secp256k1_u128_mul(&lo[6], a3, b3);
+    secp256k1_u128_mul(&hi[0], a4, b4);
+    secp256k1_u128_mul(&hi[1], a4, b5);
+    secp256k1_u128_accum_mul(&hi[1], a5, b4);
+    secp256k1_u128_mul(&hi[2], a4, b6);
+    secp256k1_u128_accum_mul(&hi[2], a5, b5);
+    secp256k1_u128_accum_mul(&hi[2], a6, b4);
+    secp256k1_u128_mul(&hi[3], a4, b7);
+    secp256k1_u128_accum_mul(&hi[3], a5, b6);
+    secp256k1_u128_accum_mul(&hi[3], a6, b5);
+    secp256k1_u128_accum_mul(&hi[3], a7, b4);
+    secp256k1_u128_mul(&hi[4], a4, b8);
+    secp256k1_u128_accum_mul(&hi[4], a5, b7);
+    secp256k1_u128_accum_mul(&hi[4], a6, b6);
+    secp256k1_u128_accum_mul(&hi[4], a7, b5);
+    secp256k1_u128_accum_mul(&hi[4], a8, b4);
+    secp256k1_u128_mul(&hi[5], a5, b8);
+    secp256k1_u128_accum_mul(&hi[5], a6, b7);
+    secp256k1_u128_accum_mul(&hi[5], a7, b6);
+    secp256k1_u128_accum_mul(&hi[5], a8, b5);
+    secp256k1_u128_mul(&hi[6], a6, b8);
+    secp256k1_u128_accum_mul(&hi[6], a7, b7);
+    secp256k1_u128_accum_mul(&hi[6], a8, b6);
+    secp256k1_u128_mul(&hi[7], a7, b8);
+    secp256k1_u128_accum_mul(&hi[7], a8, b7);
+    secp256k1_u128_mul(&hi[8], a8, b8);
+    secp256k1_u128_mul(&cr[0], xs0, ys0);
+    p521_u128_sub(&cr[0], &lo[0]);
+    p521_u128_sub(&cr[0], &hi[0]);
+    secp256k1_u128_mul(&cr[1], xs0, ys1);
+    secp256k1_u128_accum_mul(&cr[1], xs1, ys0);
+    p521_u128_sub(&cr[1], &lo[1]);
+    p521_u128_sub(&cr[1], &hi[1]);
+    secp256k1_u128_mul(&cr[2], xs0, ys2);
+    secp256k1_u128_accum_mul(&cr[2], xs1, ys1);
+    secp256k1_u128_accum_mul(&cr[2], xs2, ys0);
+    p521_u128_sub(&cr[2], &lo[2]);
+    p521_u128_sub(&cr[2], &hi[2]);
+    secp256k1_u128_mul(&cr[3], xs0, ys3);
+    secp256k1_u128_accum_mul(&cr[3], xs1, ys2);
+    secp256k1_u128_accum_mul(&cr[3], xs2, ys1);
+    secp256k1_u128_accum_mul(&cr[3], xs3, ys0);
+    p521_u128_sub(&cr[3], &lo[3]);
+    p521_u128_sub(&cr[3], &hi[3]);
+    secp256k1_u128_mul(&cr[4], xs0, ys4);
+    secp256k1_u128_accum_mul(&cr[4], xs1, ys3);
+    secp256k1_u128_accum_mul(&cr[4], xs2, ys2);
+    secp256k1_u128_accum_mul(&cr[4], xs3, ys1);
+    secp256k1_u128_accum_mul(&cr[4], xs4, ys0);
+    p521_u128_sub(&cr[4], &lo[4]);
+    p521_u128_sub(&cr[4], &hi[4]);
+    secp256k1_u128_mul(&cr[5], xs1, ys4);
+    secp256k1_u128_accum_mul(&cr[5], xs2, ys3);
+    secp256k1_u128_accum_mul(&cr[5], xs3, ys2);
+    secp256k1_u128_accum_mul(&cr[5], xs4, ys1);
+    p521_u128_sub(&cr[5], &lo[5]);
+    p521_u128_sub(&cr[5], &hi[5]);
+    secp256k1_u128_mul(&cr[6], xs2, ys4);
+    secp256k1_u128_accum_mul(&cr[6], xs3, ys3);
+    secp256k1_u128_accum_mul(&cr[6], xs4, ys2);
+    p521_u128_sub(&cr[6], &lo[6]);
+    p521_u128_sub(&cr[6], &hi[6]);
+    secp256k1_u128_mul(&cr[7], xs3, ys4);
+    secp256k1_u128_accum_mul(&cr[7], xs4, ys3);
+    p521_u128_sub(&cr[7], &hi[7]);
+    secp256k1_u128_mul(&cr[8], xs4, ys4);
+    p521_u128_sub(&cr[8], &hi[8]);
+    c = lo[0]; p521_u128_add2(&c, &cr[5]); p521_u128_add2(&c, &hi[1]);
     t0 = secp256k1_u128_to_u64(&c) & M; secp256k1_u128_rshift(&c, 58);
-    secp256k1_u128_accum_mul(&c, a0, b1);
-    secp256k1_u128_accum_mul(&c, a1, b0);
-    secp256k1_u128_accum_mul(&c, d2, b8);
-    secp256k1_u128_accum_mul(&c, d3, b7);
-    secp256k1_u128_accum_mul(&c, d4, b6);
-    secp256k1_u128_accum_mul(&c, d5, b5);
-    secp256k1_u128_accum_mul(&c, d6, b4);
-    secp256k1_u128_accum_mul(&c, d7, b3);
-    secp256k1_u128_accum_mul(&c, d8, b2);
+    p521_u128_add(&c, &lo[1]); p521_u128_add2(&c, &cr[6]); p521_u128_add2(&c, &hi[2]);
     t1 = secp256k1_u128_to_u64(&c) & M; secp256k1_u128_rshift(&c, 58);
-    secp256k1_u128_accum_mul(&c, a0, b2);
-    secp256k1_u128_accum_mul(&c, a1, b1);
-    secp256k1_u128_accum_mul(&c, a2, b0);
-    secp256k1_u128_accum_mul(&c, d3, b8);
-    secp256k1_u128_accum_mul(&c, d4, b7);
-    secp256k1_u128_accum_mul(&c, d5, b6);
-    secp256k1_u128_accum_mul(&c, d6, b5);
-    secp256k1_u128_accum_mul(&c, d7, b4);
-    secp256k1_u128_accum_mul(&c, d8, b3);
+    p521_u128_add(&c, &lo[2]); p521_u128_add2(&c, &cr[7]); p521_u128_add2(&c, &hi[3]);
     t2 = secp256k1_u128_to_u64(&c) & M; secp256k1_u128_rshift(&c, 58);
-    secp256k1_u128_accum_mul(&c, a0, b3);
-    secp256k1_u128_accum_mul(&c, a1, b2);
-    secp256k1_u128_accum_mul(&c, a2, b1);
-    secp256k1_u128_accum_mul(&c, a3, b0);
-    secp256k1_u128_accum_mul(&c, d4, b8);
-    secp256k1_u128_accum_mul(&c, d5, b7);
-    secp256k1_u128_accum_mul(&c, d6, b6);
-    secp256k1_u128_accum_mul(&c, d7, b5);
-    secp256k1_u128_accum_mul(&c, d8, b4);
+    p521_u128_add(&c, &lo[3]); p521_u128_add2(&c, &cr[8]); p521_u128_add2(&c, &hi[4]);
     t3 = secp256k1_u128_to_u64(&c) & M; secp256k1_u128_rshift(&c, 58);
-    secp256k1_u128_accum_mul(&c, a0, b4);
-    secp256k1_u128_accum_mul(&c, a1, b3);
-    secp256k1_u128_accum_mul(&c, a2, b2);
-    secp256k1_u128_accum_mul(&c, a3, b1);
-    secp256k1_u128_accum_mul(&c, a4, b0);
-    secp256k1_u128_accum_mul(&c, d5, b8);
-    secp256k1_u128_accum_mul(&c, d6, b7);
-    secp256k1_u128_accum_mul(&c, d7, b6);
-    secp256k1_u128_accum_mul(&c, d8, b5);
+    p521_u128_add(&c, &lo[4]); p521_u128_add(&c, &cr[0]); p521_u128_add2(&c, &hi[5]);
     t4 = secp256k1_u128_to_u64(&c) & M; secp256k1_u128_rshift(&c, 58);
-    secp256k1_u128_accum_mul(&c, a0, b5);
-    secp256k1_u128_accum_mul(&c, a1, b4);
-    secp256k1_u128_accum_mul(&c, a2, b3);
-    secp256k1_u128_accum_mul(&c, a3, b2);
-    secp256k1_u128_accum_mul(&c, a4, b1);
-    secp256k1_u128_accum_mul(&c, a5, b0);
-    secp256k1_u128_accum_mul(&c, d6, b8);
-    secp256k1_u128_accum_mul(&c, d7, b7);
-    secp256k1_u128_accum_mul(&c, d8, b6);
+    p521_u128_add(&c, &lo[5]); p521_u128_add(&c, &cr[1]); p521_u128_add2(&c, &hi[6]);
     t5 = secp256k1_u128_to_u64(&c) & M; secp256k1_u128_rshift(&c, 58);
-    secp256k1_u128_accum_mul(&c, a0, b6);
-    secp256k1_u128_accum_mul(&c, a1, b5);
-    secp256k1_u128_accum_mul(&c, a2, b4);
-    secp256k1_u128_accum_mul(&c, a3, b3);
-    secp256k1_u128_accum_mul(&c, a4, b2);
-    secp256k1_u128_accum_mul(&c, a5, b1);
-    secp256k1_u128_accum_mul(&c, a6, b0);
-    secp256k1_u128_accum_mul(&c, d7, b8);
-    secp256k1_u128_accum_mul(&c, d8, b7);
+    p521_u128_add(&c, &lo[6]); p521_u128_add(&c, &cr[2]); p521_u128_add2(&c, &hi[7]);
     t6 = secp256k1_u128_to_u64(&c) & M; secp256k1_u128_rshift(&c, 58);
-    secp256k1_u128_accum_mul(&c, a0, b7);
-    secp256k1_u128_accum_mul(&c, a1, b6);
-    secp256k1_u128_accum_mul(&c, a2, b5);
-    secp256k1_u128_accum_mul(&c, a3, b4);
-    secp256k1_u128_accum_mul(&c, a4, b3);
-    secp256k1_u128_accum_mul(&c, a5, b2);
-    secp256k1_u128_accum_mul(&c, a6, b1);
-    secp256k1_u128_accum_mul(&c, a7, b0);
-    secp256k1_u128_accum_mul(&c, d8, b8);
+    p521_u128_add(&c, &cr[3]); p521_u128_add2(&c, &hi[8]);
     t7 = secp256k1_u128_to_u64(&c) & M; secp256k1_u128_rshift(&c, 58);
-    secp256k1_u128_accum_mul(&c, a0, b8);
-    secp256k1_u128_accum_mul(&c, a1, b7);
-    secp256k1_u128_accum_mul(&c, a2, b6);
-    secp256k1_u128_accum_mul(&c, a3, b5);
-    secp256k1_u128_accum_mul(&c, a4, b4);
-    secp256k1_u128_accum_mul(&c, a5, b3);
-    secp256k1_u128_accum_mul(&c, a6, b2);
-    secp256k1_u128_accum_mul(&c, a7, b1);
-    secp256k1_u128_accum_mul(&c, a8, b0);
+    p521_u128_add(&c, &cr[4]); p521_u128_add(&c, &hi[0]);
     t8 = secp256k1_u128_to_u64(&c) & MTOP; secp256k1_u128_rshift(&c, 57);
     secp256k1_u128_accum_u64(&c, t0); t0 = secp256k1_u128_to_u64(&c) & M;
     secp256k1_u128_rshift(&c, 58); t1 += secp256k1_u128_to_u64(&c);
@@ -262,7 +432,7 @@ static SECP256K1_INLINE void p521_fe_mul_inner(uint64_t *r, const uint64_t *a, c
     r[5] = t5; r[6] = t6; r[7] = t7; r[8] = t8;
 }
 
-static SECP256K1_INLINE void p521_fe_sqr_inner(uint64_t *r, const uint64_t *a) {
+static void p521_fe_sqr_inner(uint64_t *r, const uint64_t *a) {
     const uint64_t M = 0x03ffffffffffffffULL;
     const uint64_t MTOP = 0x01ffffffffffffffULL;
     const uint64_t a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4],

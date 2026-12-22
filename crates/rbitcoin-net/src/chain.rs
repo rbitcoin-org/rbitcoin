@@ -965,7 +965,7 @@ pub struct ChainHub {
     /// Debug-only counter incremented when `trim_prealloc_for_tip` or
     /// `flush_for_shutdown` observes `connect_lock` already held (used by
     /// contention tests).
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     connect_lock_waiters: std::sync::atomic::AtomicU64,
     /// A tip-pair script race (and its single-block commit) is running.
     /// Readers see the old tip and do not join the lane job.
@@ -1225,7 +1225,7 @@ impl ChainHub {
             tip_tx,
             connect_lock: std::sync::Mutex::new(()),
             shutdown_closed: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             connect_lock_waiters: std::sync::atomic::AtomicU64::new(0),
             generate_lock: tokio::sync::Mutex::new(()),
             #[cfg(debug_assertions)]
@@ -1767,7 +1767,7 @@ impl ChainHub {
     }
 
     fn lock_connect_with_contention_note(&self) -> std::sync::MutexGuard<'_, ()> {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         {
             match self.connect_lock.try_lock() {
                 Ok(guard) => return guard,
@@ -1780,7 +1780,7 @@ impl ChainHub {
         self.connect_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn connect_lock_waiters_for_tests(&self) -> u64 {
         self.connect_lock_waiters.load(Ordering::Acquire)
@@ -5532,7 +5532,7 @@ impl ChainHub {
         mp.evict_after_reorg();
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn test_chain_work_prefix_len(&self) -> usize {
         self.chain_work_prefix.read().unwrap().len()
     }
@@ -5624,7 +5624,7 @@ impl ChainHub {
         *self.tip_wtx.lock().unwrap_or_else(|e| e.into_inner()) = Some(index);
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn test_clear_chain_work_prefix(&self) {
         self.chain_work_prefix.write().unwrap().clear();
     }
@@ -6402,18 +6402,13 @@ pub fn log_tip_accept_sh(
 
 use crate::most_work::work_better;
 
-/// Tiny-head regtest [`ChainHub`] for tests. Not an operator API.
-#[cfg(debug_assertions)]
-pub fn tiny_regtest_hub_labeled(label: &str) -> (rbitcoin_query::testutil::TempDir, ChainHub) {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
-    (dir, hub)
-}
+#[cfg(all(debug_assertions, feature = "testutil"))]
+pub use crate::testutil::tiny_regtest_hub_labeled;
 
 /// The body a merkle-ambiguity attacker sends: one 64-byte non-coinbase tx
 /// whose txid is the header's merkle root. With a ground block `[cb, t1]`
 /// those 64 bytes are `txid(cb) || txid(t1)` and the header is the real one.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub fn sixty_four_byte_body(prev: BlockHash, time: u32) -> Block {
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};

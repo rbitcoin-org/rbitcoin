@@ -55,8 +55,7 @@ fn read_at(t: &VarTable, off: u64, len: u64) -> Vec<u8> {
 
 #[test]
 fn body_read_past_published_end_is_corrupt() {
-    let dir = rbitcoin_store::testutil::fresh_path("var-pub-end");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-pub-end").unwrap();
     let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
     let err = t
         .with_bytes_at(FILE_HEADER_LEN as u64, 16, |_| Ok(()))
@@ -65,16 +64,11 @@ fn body_read_past_published_end_is_corrupt() {
         StoreError::Corrupt(msg) => assert!(msg.contains("published"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn body_read_above_the_cap_is_refused() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("rbitcoin-var-cap-{id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-cap").unwrap();
     let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
     let len = 64 * 1024 * 1024 + 8;
     let err = t
@@ -91,18 +85,13 @@ fn body_read_above_the_cap_is_refused() {
         StoreError::Rejected(msg) => assert!(msg.contains("too large"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A caller that already paired `(count, end)` still reads inside that
 /// end after a later shrink. A fresh load of the shrunk end is corrupt.
 #[test]
 fn body_read_uses_the_caller_published_end() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("rbitcoin-var-snap-{id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-snap").unwrap();
     let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
     let (_fks, starts, _) = put_batch(&t, 1, 64, |_i, buf| {
         buf.extend_from_slice(&[0xab; 16]);
@@ -122,7 +111,6 @@ fn body_read_uses_the_caller_published_end() {
         StoreError::Corrupt(msg) => assert!(msg.contains("published"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The file end moves before `finish_prepared` releases the locator count.
@@ -130,11 +118,7 @@ fn body_read_uses_the_caller_published_end() {
 /// the same bytes.
 #[test]
 fn point_read_follows_body_hwm_ahead_of_the_locator_seqlock() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("rbitcoin-var-hwm-{id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-hwm").unwrap();
     let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
     let seqlock_end = t.body_published_len();
     assert_eq!(seqlock_end, FILE_HEADER_LEN as u64);
@@ -165,16 +149,11 @@ fn point_read_follows_body_hwm_ahead_of_the_locator_seqlock() {
         StoreError::Corrupt(msg) => assert!(msg.contains("published"), "{msg}"),
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn put_batch_fd_append_roundtrip() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("rbitcoin-var-fd-{id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-fd").unwrap();
     let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
     let (fks, starts, _) = put_batch(&t, 3, 64, |i, buf| {
         buf.extend_from_slice(&[i as u8 + 1; 16]);
@@ -189,7 +168,6 @@ fn put_batch_fd_append_roundtrip() {
         assert!(body.len() >= 16);
         assert_eq!(&body[..16], &[i as u8 + 1; 16]);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -197,8 +175,7 @@ fn put_batch_publish_visible_to_concurrent_readers() {
     let _stress = rbitcoin_store::file::TEST_MMAP_STRESS_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dir = rbitcoin_store::testutil::fresh_path("var-pub-readers");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-pub-readers").unwrap();
     let t = Arc::new(VarTable::create(&dir, "tx", TableKind::TxOut).unwrap());
 
     let barrier = Arc::new(Barrier::new(5));
@@ -260,20 +237,11 @@ fn put_batch_publish_visible_to_concurrent_readers() {
     let start = FILE_HEADER_LEN as u64 + (c - 1) * 128;
     let raw = read_at(&t, start, end - start);
     assert!(raw.len() >= 128);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn published_meta_seqlock_matches_last_record_len() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-var-seqlock-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-seqlock").unwrap();
     let t = Arc::new(VarTable::create(&dir, "tx", TableKind::TxOut).unwrap());
     let stop = Arc::new(AtomicU64::new(0));
     let t_w = Arc::clone(&t);
@@ -304,21 +272,12 @@ fn published_meta_seqlock_matches_last_record_len() {
     }
     stop.store(1, AtomicOrdering::Release);
     writer.join().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[allow(clippy::cognitive_complexity)] // one fixture, many surface arms
 #[test]
 fn var_table_surface_helpers_and_errors() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-var-surface-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-surface").unwrap();
     let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
     assert_eq!(t.count(), 0);
     assert!(t.body_logical_len() >= FILE_HEADER_LEN as u64);
@@ -375,20 +334,11 @@ fn var_table_surface_helpers_and_errors() {
     drop(t);
     let t = VarTable::open_body_only(&dir, "tx", TableKind::TxOut, 0).unwrap();
     assert_eq!(t.count(), 0, "open_body_only without loc count is 0");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn with_bytes_at_into_overwrites_dirty_capacity() {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-var-into-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-into").unwrap();
     let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
     let (_fks, starts, _) = put_batch(&t, 2, 64, |i, buf| {
         buf.extend_from_slice(&[(i as u8).saturating_add(0x5a); 16]);
@@ -406,16 +356,11 @@ fn with_bytes_at_into_overwrites_dirty_capacity() {
         Ok(())
     })
     .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn truncate_and_empty_helpers() {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("rbitcoin-var-trunc-{id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = rbitcoin_store::testutil::TempDir::labeled("var-trunc").unwrap();
     let t = VarTable::create(&dir, "tx", TableKind::TxOut).unwrap();
     let (fks, starts, _) = put_batch(&t, 5, 64, |i, buf| {
         buf.extend_from_slice(&[i as u8; 16]);
@@ -433,5 +378,4 @@ fn truncate_and_empty_helpers() {
     let _ = t.body_logical_len();
     let empty = put_batch(&t, 0, 0, |_, _| {}).unwrap().0;
     assert!(empty.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }

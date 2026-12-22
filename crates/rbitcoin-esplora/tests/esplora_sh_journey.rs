@@ -198,7 +198,7 @@ async fn multi_page_is_one_newest_window_per_script() {
     let (_b, spk_b) = regtest_p2wpkh_sk(9);
     let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
     let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
-    let (dir, q) = temp_query("multi-window");
+    let (_dir, q) = temp_query("multi-window");
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let mut parent = h0.hash;
@@ -267,7 +267,6 @@ async fn multi_page_is_one_newest_window_per_script() {
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page2[24])).await;
     assert_eq!(row_txids(&rows), page3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Shared confirmed batch transactions across many scripts are deduplicated
@@ -309,7 +308,7 @@ async fn multi_shared_confirmed_tx_rebuilds_once() {
             outputs,
         }
     };
-    let (dir, q) = temp_query("multi-shared-confirmed");
+    let (_dir, q) = temp_query("multi-shared-confirmed");
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let old_tx = batch_pay(0x11, 111_000, 222_000);
@@ -358,15 +357,22 @@ async fn multi_shared_confirmed_tx_rebuilds_once() {
         assert_eq!(q.store().txs.sample_reset_outputs_decoded(), 20);
     }
 
+    // One row per tx, its value summed over all 20 scripts, as
+    // mempool/electrs `summary_group`.
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
+    assert_eq!(row_txids(&rows), vec![new_id.as_str(), old_id.as_str()]);
+    assert_eq!(rows[0]["value"], 333_000 + 19 * 444_000);
+    assert_eq!(rows[1]["value"], 111_000 + 19 * 222_000);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(&new_id)).await;
+    assert_eq!(row_txids(&rows), vec![old_id.as_str()]);
+    assert_eq!(rows[0]["value"], 111_000 + 19 * 222_000);
+    // The first script posted alone keeps its own value.
+    let first = serde_json::to_vec(&shs[..1]).unwrap();
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &first, None).await;
     assert_eq!(row_txids(&rows), vec![new_id.as_str(), old_id.as_str()]);
     assert_eq!(rows[0]["value"], 333_000);
     assert_eq!(rows[1]["value"], 111_000);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(&new_id)).await;
-    assert_eq!(row_txids(&rows), vec![old_id.as_str()]);
-    assert_eq!(rows[0]["value"], 111_000);
 
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn same_height_pay(mark: u8, second: u8, spk: bitcoin::ScriptBuf) -> TxApply {
@@ -385,7 +391,7 @@ fn same_height_pay(mark: u8, second: u8, spk: bitcoin::ScriptBuf) -> TxApply {
 async fn multi_page_same_height_follows_internal_txid() {
     let (_a, spk) = regtest_p2wpkh();
     let sh = hex_encode(script_hash(spk.as_bytes()));
-    let (dir, q) = temp_query("same-height-page");
+    let (_dir, q) = temp_query("same-height-page");
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let w = same_height_pay(0x10, 0x00, spk.clone());
@@ -403,7 +409,60 @@ async fn multi_page_same_height_follows_internal_txid() {
         let rows = post_wallet_rows(&app, path, &body, Some(&ids[2])).await;
         assert!(row_txids(&rows).is_empty(), "{path} page 2: {rows:?}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// mempool/electrs `e55bd2a` `summary_group` collates the history rows of
+/// every posted script by txid and sums funding minus spending over all of
+/// them (`collate_summaries`, `src/new_index/schema.rs:657-754`). A tx that
+/// spends 5 BTC of A and pays 3 BTC to B and 1 BTC back to A is one row
+/// worth -1 BTC on `POST /scripthashes/txs/summary [A, B]`; the 5 BTC
+/// funding of A is one row worth 5 BTC. Each script posted alone keeps its
+/// own net value.
+#[tokio::test]
+async fn multi_summary_sums_a_shared_tx_over_the_scripts() {
+    let (_a, spk_a) = regtest_p2wpkh();
+    let (_b, spk_b) = regtest_p2wpkh_sk(9);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+    let (_dir, q) = temp_query("multi-summary-sum");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let mut fund = same_height_pay(0x31, 0x00, spk_a.clone());
+    fund.outputs = vec![OutputRecord::unspent(5_0000_0000, spk_a.to_bytes())];
+    let fund_txid = fund.tx.txid;
+    let prev = q.connect_block(Height(0), &h0, &[cb0, fund]).unwrap();
+    let fund_fk = q.block_tx_fks(Height(0)).unwrap()[1];
+    let mut spend = same_height_pay(0x32, 0x00, spk_a.clone());
+    spend.inputs[0].prev_txid = fund_txid;
+    spend.inputs[0].parent = rbitcoin_store::InputParent::Prevout {
+        create_fk: fund_fk,
+        vout: 0,
+    };
+    spend.outputs = vec![
+        OutputRecord::unspent(3_0000_0000, spk_b.to_bytes()),
+        OutputRecord::unspent(1_0000_0000, spk_a.to_bytes()),
+    ];
+    spend.tx.output_count = 2;
+    let spend_txid = spend.tx.txid;
+    let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
+    q.connect_block(Height(1), &h1, &[cb1, spend]).unwrap();
+    let app = app_with_join(Arc::new(q), Arc::new(Mutex::new(JoinCache::default())), true);
+    let ids = [spend_txid, fund_txid].map(|id| block_hash_hex(&id));
+
+    let both = serde_json::to_vec(&json!([sh_a, sh_b])).unwrap();
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &both, None).await;
+    assert_eq!(row_txids(&rows), vec![ids[0].as_str(), ids[1].as_str()]);
+    assert_eq!(rows[0]["value"], -1_0000_0000, "{rows:?}");
+    assert_eq!(rows[1]["value"], 5_0000_0000, "{rows:?}");
+    let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &both, Some(&ids[0])).await;
+    assert_eq!(row_txids(&rows), vec![ids[1].as_str()]);
+    assert_eq!(rows[0]["value"], 5_0000_0000, "{rows:?}");
+
+    for (sh, net) in [(&sh_a, -4_0000_0000i64), (&sh_b, 3_0000_0000)] {
+        let one = serde_json::to_vec(&json!([sh])).unwrap();
+        let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &one, None).await;
+        assert_eq!(rows[0]["txid"], ids[0].as_str(), "{rows:?}");
+        assert_eq!(rows[0]["value"], net, "{sh}: {rows:?}");
+    }
 }
 
 async fn untrusted_header_is_ignored(q: Arc<Query>, sh1: [u8; 32]) {
@@ -526,7 +585,6 @@ async fn template_build_is_shared_and_keeps_through_pool_churn() {
         "a pool change within 5 s keeps the template"
     );
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A miss that waits for another request's build holds no store permit,
@@ -583,11 +641,10 @@ async fn template_waiter_holds_no_store_permit() {
         assert_eq!(st, 200, "{body}");
     }
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 async fn template_missing_tip_or_knob() {
-    let (dir, empty) = temp_query("gbt-notip");
+    let (_dir, empty) = temp_query("gbt-notip");
     let mut cfg = EsploraConfig::new("127.0.0.1:0".parse().unwrap());
     cfg.block_template = Some(BlockTemplateFn(Arc::new(|| Ok(json!({"height": 1})))));
     let handle = run_esplora(cfg, Arc::new(empty), None)
@@ -596,9 +653,8 @@ async fn template_missing_tip_or_knob() {
     let (st, body) = http_get(handle.local_addr, "/block-template").await;
     assert_eq!(st, 503, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, q) = temp_query("gbt-404");
+    let (_dir, q) = temp_query("gbt-404");
     let cfg = EsploraConfig::new("127.0.0.1:0".parse().unwrap());
     let handle = run_esplora(cfg, Arc::new(q), None)
         .await
@@ -606,7 +662,6 @@ async fn template_missing_tip_or_knob() {
     let (st, body) = http_get(handle.local_addr, "/block-template").await;
     assert_eq!(st, 404, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Cap below the create count: chain stats stay 503, and `/txs` matches
@@ -614,7 +669,7 @@ async fn template_missing_tip_or_knob() {
 #[tokio::test]
 async fn address_page_under_cap_matches_summary() {
     let (addr, spk) = regtest_p2wpkh();
-    let (dir, q) = temp_query("esplora-addr-page");
+    let (_dir, q) = temp_query("esplora-addr-page");
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     let pay0 = two_script_pay(0x11, spk.clone());
     let pay0_txid = pay0.tx.txid;
@@ -671,7 +726,6 @@ async fn address_page_under_cap_matches_summary() {
     assert_eq!(sums[2]["value"], 1_0000_0000);
     assert_eq!(sums[3]["value"], 1_0000_0000);
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The coinbase and header of a second block at `h` on the same parent as
@@ -700,7 +754,7 @@ fn competing_coinbase(h: u32, prev: Fk, parent_hash: [u8; 32]) -> (HeaderRecord,
 #[tokio::test]
 async fn a_replaced_block_leaves_no_output_in_the_chain_stats() {
     let (addr, spk) = regtest_p2wpkh();
-    let (dir, q) = temp_query("esplora-replaced-block-stats");
+    let (_dir, q) = temp_query("esplora-replaced-block-stats");
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
     let mut parent = h0.hash;
@@ -748,7 +802,6 @@ async fn a_replaced_block_leaves_no_output_in_the_chain_stats() {
     assert!(!txids.contains(&block_hash_hex(&stale_txid).as_str()), "{txs_body}");
     assert_eq!(txids.len(), 5, "{txs_body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A read that finds a torn extent key answers 503 `scripthash index
@@ -758,7 +811,7 @@ async fn a_replaced_block_leaves_no_output_in_the_chain_stats() {
 async fn torn_key_read_is_503_for_every_script_until_rebuilt() {
     let display = |s: &[u8]| hex_encode(script_hash(s));
     use rbitcoin_query::testutil::{heavy_sh_extent_query, tear_sh_extent_head, SH_HEAVY_SCRIPT};
-    let (dir, q, key) = heavy_sh_extent_query("esplora-torn", 0);
+    let (_dir, q, key) = heavy_sh_extent_query("esplora-torn", 0);
     let q = Arc::new(q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, q.clone(), None).await.expect("listen");
@@ -780,7 +833,6 @@ async fn torn_key_read_is_503_for_every_script_until_rebuilt() {
     let (st, body) = http_get(handle.local_addr, &heavy).await;
     assert_eq!(st, 200, "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A request the timeout layer drops (or whose client left) must keep its SH
@@ -788,7 +840,7 @@ async fn torn_key_read_is_503_for_every_script_until_rebuilt() {
 /// under that read.
 #[tokio::test]
 async fn dropped_request_keeps_its_sh_guard_until_the_blocking_read_ends() {
-    let (dir, q, _key) = rbitcoin_query::testutil::heavy_sh_extent_query("esplora-guard", 0);
+    let (_dir, q, _key) = rbitcoin_query::testutil::heavy_sh_extent_query("esplora-guard", 0);
     let q = Arc::new(q);
     let state = join_only_state(q.clone(), Arc::new(Mutex::new(JoinCache::default())));
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
@@ -836,7 +888,6 @@ async fn dropped_request_keeps_its_sh_guard_until_the_blocking_read_ends() {
         assert!(Instant::now() < end, "guard never released");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -845,7 +896,7 @@ async fn esplora_sh_join_and_template() {
     let (a2, spk2) = regtest_p2wpkh_sk(9);
     let sh1 = script_hash(spk1.as_bytes());
     let sh2 = script_hash(spk2.as_bytes());
-    let (dir, q) = temp_query("sh-join");
+    let (_dir, q) = temp_query("sh-join");
     let (h0, t0) = coinbase(0, Fk::NULL, None);
     let prev = q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
@@ -874,7 +925,6 @@ async fn esplora_sh_join_and_template() {
     template_cached_until_tip_moves(q, prev, h2.hash).await;
     template_missing_tip_or_knob().await;
     template_build_is_shared_and_keeps_through_pool_churn().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One transaction paying `spk` with `outputs` outputs.
@@ -915,7 +965,7 @@ async fn output_cap_counts_outputs_not_transactions() {
         0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1, 0xa1];
     let over: &[u8] = &[0x00, 0x14, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
         0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2];
-    let (dir, q) = temp_query("esplora-output-cap");
+    let (_dir, q) = temp_query("esplora-output-cap");
     q.set_max_sh_creates(cap);
     assert_eq!(q.max_sh_creates(), cap);
     assert_eq!(q.heavy_sh_creates(), rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
@@ -962,7 +1012,6 @@ async fn output_cap_counts_outputs_not_transactions() {
     assert_eq!(st, 503, "{body}");
     assert!(body.contains(&refusal), "{body}");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A transaction paying the script once among more outputs than
@@ -974,7 +1023,7 @@ async fn transaction_past_the_output_cap_is_503() {
         0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3, 0xc3];
     let other: &[u8] = &[0x00, 0x14, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4,
         0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4, 0xd4];
-    let (dir, q) = temp_query("esplora-tx-output-cap");
+    let (_dir, q) = temp_query("esplora-tx-output-cap");
     q.set_max_sh_creates(4);
     let mut mixed = pay_outputs(1, 5, other);
     mixed.outputs[0] = OutputRecord::unspent(1, paid.to_vec());
@@ -993,5 +1042,4 @@ async fn transaction_past_the_output_cap_is_503() {
         "{body}"
     );
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }

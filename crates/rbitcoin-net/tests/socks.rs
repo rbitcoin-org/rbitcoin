@@ -12,8 +12,7 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn socks5_connect_ipv4_against_fake_proxy() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let target = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 8333));
 
     let server = tokio::spawn(async move {
@@ -57,8 +56,7 @@ async fn socks5_connect_ipv4_against_fake_proxy() {
 
 #[tokio::test]
 async fn socks5_connect_domain_does_not_resolve_locally() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let host = "seed.example";
     let port = 8333u16;
 
@@ -97,8 +95,7 @@ async fn socks5_connect_domain_does_not_resolve_locally() {
 
 #[tokio::test]
 async fn socks_creds_offer_only_userpass() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let target = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 8333));
     let server = tokio::spawn(async move {
         let (mut s, _) = listener.accept().await.unwrap();
@@ -185,8 +182,7 @@ async fn dialer_connect_domain_covers_socks_and_direct() {
     let host = "seed.example";
     let port = 8333u16;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(accept_domain_connect(listener, b"seed.example", port));
     Dialer::socks(proxy, true)
         .connect_domain(host, port)
@@ -194,8 +190,7 @@ async fn dialer_connect_domain_covers_socks_and_direct() {
         .unwrap();
     server.await.unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(accept_domain_connect(listener, b"seed.example", port));
     Dialer::socks(proxy, false)
         .connect_domain(host, port)
@@ -203,8 +198,7 @@ async fn dialer_connect_domain_covers_socks_and_direct() {
         .unwrap();
     server.await.unwrap();
 
-    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo.local_addr().unwrap();
+    let (echo, echo_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(async move {
         let (mut s, _) = echo.accept().await.unwrap();
         let mut b = [0u8; 1];
@@ -230,8 +224,7 @@ async fn proxy_dns_seed_reaches_socks_as_core_fqdn() {
         .into_iter()
         .next()
         .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(accept_domain_connect(
         listener,
         b"dnsseed.bluematt.me.",
@@ -286,8 +279,7 @@ async fn serve_userpass_ipv4(
 
 #[tokio::test]
 async fn socks5_username_password_seen_by_fake_proxy() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let target = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), 8333));
     let creds = ProxyCreds {
         username: b"alice".to_vec(),
@@ -305,8 +297,7 @@ async fn socks5_username_password_seen_by_fake_proxy() {
 
 #[tokio::test]
 async fn dial_isolated_uses_new_creds_each_call() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let target = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 2), 8333));
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let server = tokio::spawn(async move {
@@ -327,8 +318,7 @@ async fn dial_isolated_uses_new_creds_each_call() {
 
 #[tokio::test]
 async fn randomize_off_reuses_stable_userpass_per_dialer() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let target = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 3), 8333));
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let server = tokio::spawn(async move {
@@ -396,8 +386,7 @@ async fn outbound_dial_uses_proxy_when_set() {
     use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy, HANDSHAKE_TIMEOUT};
     use std::time::Duration;
 
-    let bitcoin_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer_addr = bitcoin_l.local_addr().unwrap();
+    let (bitcoin_l, peer_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let inbound = tokio::spawn(async move {
         let (stream, from) = bitcoin_l.accept().await.unwrap();
         connect_and_handshake_timed(
@@ -415,8 +404,7 @@ async fn outbound_dial_uses_proxy_when_set() {
         .await
     });
 
-    let socks_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = socks_l.local_addr().unwrap();
+    let (socks_l, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let (saw_tx, saw_rx) = tokio::sync::oneshot::channel();
     let splice = tokio::spawn(splice_one_socks(socks_l, saw_tx));
 
@@ -440,8 +428,7 @@ async fn outbound_dial_uses_proxy_when_set() {
     inbound.await.unwrap().unwrap();
     splice.abort();
 
-    let direct_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let direct_addr = direct_l.local_addr().unwrap();
+    let (direct_l, direct_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let inbound = tokio::spawn(async move {
         let (stream, from) = direct_l.accept().await.unwrap();
         connect_and_handshake_timed(
@@ -482,8 +469,7 @@ async fn dial_onion_uses_socks_domain_connect() {
         "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
             .parse()
             .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let (listener, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(accept_domain_connect(
         listener,
         b"pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion",
@@ -507,10 +493,8 @@ async fn onion_only_dialer_keeps_clearnet_direct() {
         "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
             .parse()
             .unwrap();
-    let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let onion_proxy = socks.local_addr().unwrap();
-    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = echo.local_addr().unwrap();
+    let (socks, onion_proxy) = rbitcoin_net::testutil::bind_loopback().await;
+    let (echo, echo_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let echo_task = tokio::spawn(async move {
         let _ = echo.accept().await;
     });
@@ -529,17 +513,10 @@ async fn onion_only_dialer_keeps_clearnet_direct() {
 
 #[tokio::test]
 async fn connect_isolated_net_never_dials_direct() {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::Version;
     use rbitcoin_net::ephemeral::send_tx_isolated;
     use rbitcoin_net::NetAddr;
 
-    let tx = bitcoin::Transaction {
-        version: Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![],
-        output: vec![],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v1(vec![], vec![]);
     let magic = bitcoin::Network::Bitcoin.magic();
     let onion = NetAddr::Onion {
         pk: [0x11; 32],
@@ -587,8 +564,7 @@ async fn connect_isolated_net_never_dials_direct() {
         "{err}"
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ip = listener.local_addr().unwrap();
+    let (listener, ip) = rbitcoin_net::testutil::bind_loopback().await;
     let onion_only = Dialer::with_proxies(None, Some(ip), true);
     for dialer in [&Dialer::Direct, &onion_only] {
         let err = dialer
@@ -606,8 +582,7 @@ async fn connect_isolated_net_never_dials_direct() {
         port: 18444,
     };
     let host = onion.host_str();
-    let socks = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = socks.local_addr().unwrap();
+    let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(accept_domain_connect(socks, host.into_bytes(), 18444));
     let stream = Dialer::socks(proxy, true)
         .connect_isolated_net(onion)
@@ -644,8 +619,7 @@ async fn connect_isolated_net_never_dials_direct() {
 }
 
 async fn tcp_pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let client = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
     let (server, _) = listener.accept().await.unwrap();
     (client.await.unwrap(), server)

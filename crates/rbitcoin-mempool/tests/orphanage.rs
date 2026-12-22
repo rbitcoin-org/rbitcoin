@@ -1,7 +1,6 @@
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
-use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, ScriptBuf, Witness};
 use bitcoin::{Transaction, Txid};
 use rbitcoin_mempool::orphanage::*;
 use std::collections::BTreeSet;
@@ -11,25 +10,13 @@ fn txid_n(n: u8) -> Txid {
 }
 
 fn make_orphan(parent: Txid, mark: u8) -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: parent,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1000 + mark as u64),
-            script_pubkey: ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array(
-                [mark; 20],
-            )),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(parent, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            1000 + mark as u64,
+            ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([mark; 20])),
+        )],
+    )
 }
 
 #[test]

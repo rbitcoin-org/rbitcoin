@@ -1026,11 +1026,7 @@ fn pin_megakey_block_disconnect(q: &Query, tip: Height, tip_hash: [u8; 32]) {
 
 fn copy_flat_dir(from: &std::path::Path, to: &std::path::Path) {
     let _ = std::fs::remove_dir_all(to);
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-    }
+    rbitcoin_store::testutil::copy_store_tree(from, to);
 }
 
 /// Tweak-index crash states, each followed by a reopen: a disconnect whose
@@ -1403,7 +1399,7 @@ fn confirm_survives_partial_class_c_without_tip_advance() {
     q.store()
         .strong_tx
         .set_strong_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             first,
             tx_fks.len() as u32,
             header_fk,
@@ -1452,7 +1448,7 @@ fn confirm_survives_partial_class_c_without_tip_advance() {
     q.store()
         .strong_tx
         .set_strong_range(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             fks2[0],
             fks2.len() as u32,
             hfk2,
@@ -1651,7 +1647,7 @@ fn pin_plan_none_stamp_of_archived_spend(
     let n = fks.len() as u32;
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], n + 1)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), hfk, fks[0], n + 1)
         .unwrap();
     match confirm_wire_lookup_stamp(q, params, ms, &items, None) {
         Err(rbitcoin_query::ConfirmError::Store(StoreError::Corrupt(m))) => {
@@ -1662,7 +1658,7 @@ fn pin_plan_none_stamp_of_archived_spend(
     }
     q.store()
         .header_txs
-        .put_range(&rbitcoin_store::ClassCWrite::for_test(), hfk, fks[0], n)
+        .put_range(&rbitcoin_store::ClassCWrite::new(), hfk, fks[0], n)
         .unwrap();
 }
 
@@ -2157,7 +2153,7 @@ fn pin_archived_sibling_bodies(
     double_spend: &Block,
 ) {
     use bitcoin::consensus::encode::serialize;
-    use bitcoin::{ScriptBuf, TxOut};
+    use bitcoin::ScriptBuf;
     use rbitcoin_query::testutil::commit_class_a_block;
 
     let tip_h = chain.tip_height();
@@ -2180,14 +2176,8 @@ fn pin_archived_sibling_bodies(
         Amount::from_sat(1_0000_0000),
     );
     split.output = vec![
-        TxOut {
-            value: Amount::from_sat(1_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(p2tr),
-        },
-        TxOut {
-            value: Amount::from_sat(240),
-            script_pubkey: ScriptBuf::from_bytes(p2a),
-        },
+        rbitcoin_consensus::testutil::tx_out(1_0000_0000, ScriptBuf::from_bytes(p2tr)),
+        rbitcoin_consensus::testutil::tx_out(240, ScriptBuf::from_bytes(p2a)),
     ];
     let tip = chain.blocks.last().unwrap();
     let sibling = mine_regtest_block(
@@ -2592,9 +2582,6 @@ fn pin_both_vouts_of_one_input_parent(
     cb: bitcoin::Txid,
     split_h: u32,
 ) -> (BlockHash, u32) {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
     use rbitcoin_query::confirm_wire_run;
     use rbitcoin_query::testutil::{commit_class_a_block, commit_class_a_run};
     use rbitcoin_test::mine::{spend_many_anyone_can_spend, split_anyone_can_spend};
@@ -2610,40 +2597,16 @@ fn pin_both_vouts_of_one_input_parent(
     let b_split = mine_regtest_block(tip, tip_time + 600, split_h, vec![split]);
     let parent_txid = b_split.txdata[1].compute_txid();
     let merge_h = split_h + 1;
-    let t1 = Transaction {
-        version: TxVersion::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_txid,
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
-            TxIn {
-                previous_output: OutPoint {
-                    txid: parent_txid,
-                    vout: 1,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            },
+    let t1 = rbitcoin_consensus::testutil::tx_v1(
+        vec![
+            rbitcoin_consensus::testutil::tx_in_max(parent_txid, 0),
+            rbitcoin_consensus::testutil::tx_in_max(parent_txid, 1),
         ],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(28_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
+        vec![
+            rbitcoin_consensus::testutil::op_true_out(20_0000_0000),
+            rbitcoin_consensus::testutil::op_true_out(28_0000_0000),
         ],
-    };
+    );
     let t1_txid = t1.compute_txid();
     let t2 = spend_many_anyone_can_spend(
         &[(t1_txid, 0), (t1_txid, 1)],

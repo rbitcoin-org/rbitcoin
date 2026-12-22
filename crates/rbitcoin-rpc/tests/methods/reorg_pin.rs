@@ -519,8 +519,11 @@ fn assert_blockstats_changed_err(err: serde_json::Value, label: &str) {
 fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
     let (ctx, dir, _hub) = ctx_from_mature_pad(300_000_000);
     let parent_sat = generated_coinbase_value(&ctx, 1);
-    let (spend_hex, _) =
-        mature_coinbase_spend(&ctx, parent_sat - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend_hex, _) = mature_coinbase_spend(
+        &ctx,
+        parent_sat - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     dispatch(&ctx, "sendrawtransaction", vec![json!(spend_hex)]).unwrap();
     let hash_a = mine_one(&ctx, "raw(51)");
     let height = dispatch(&ctx, "getblockcount", vec![])
@@ -598,7 +601,7 @@ fn getblockstats_pins_block_across_reorgs_by_hash_and_by_height() {
             &ctx,
             cb_h,
             cb_val - 2_000,
-            ScriptBuf::from_bytes(vec![0x51]),
+            rbitcoin_consensus::testutil::op_true_script(),
         );
         dispatch(&ctx, "sendrawtransaction", vec![json!(tx_hex)]).unwrap();
         let blk_hash = mine_one(&ctx, &format!("raw({})", 61 + idx * 2));
@@ -679,7 +682,7 @@ fn coinbase_spend_with_op_return(ctx: &RpcContext, height: u32) -> (String, Stri
         ctx,
         height,
         parent_sat - 2_000,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
     );
     tx.output.push(TxOut {
         value: Amount::ZERO,
@@ -766,8 +769,12 @@ fn assert_gettxout_non_coinbase_reorg(ctx: &RpcContext) -> String {
 fn assert_gettxout_mempool_spend_and_restore(ctx: &RpcContext) -> (String, String, String) {
     let cb2_txid = height_coinbase_txid(ctx, 2);
     let cb2_val = generated_coinbase_value(ctx, 2);
-    let (spend2_hex, _) =
-        spend_generated_coinbase(ctx, 2, cb2_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend2_hex, _) = spend_generated_coinbase(
+        ctx,
+        2,
+        cb2_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     dispatch(ctx, "sendrawtransaction", vec![json!(spend2_hex)]).unwrap();
     after_next_gettxout_fk_lookup(|ctx: &RpcContext| {
         let _ = mine_one(ctx, "raw(59)");
@@ -825,8 +832,12 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
     let mp = &ctx.mempool;
     let cb3_txid = height_coinbase_txid(ctx, 3);
     let cb3_val = generated_coinbase_value(ctx, 3);
-    let (spend3_hex, _) =
-        spend_generated_coinbase(ctx, 3, cb3_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend3_hex, _) = spend_generated_coinbase(
+        ctx,
+        3,
+        cb3_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let waited = std::thread::scope(|scope| {
         let hold = mp.template_hold();
         let reader = scope.spawn(|| {
@@ -951,8 +962,12 @@ fn rest_getutxos_json(ctx: &RpcContext, path: &str) -> serde_json::Value {
 fn assert_rest_getutxos_reorg_cases(ctx: &RpcContext) {
     let cb1_txid = height_coinbase_txid(ctx, 1);
     let cb1_val = generated_coinbase_value(ctx, 1);
-    let (spend1_hex, _) =
-        spend_generated_coinbase(ctx, 1, cb1_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend1_hex, _) = spend_generated_coinbase(
+        ctx,
+        1,
+        cb1_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let hash_a = mine_one(ctx, "raw(51)");
     let height_a = tip_height_u32(ctx);
     let cb_a = block_coinbase_txid(ctx, &hash_a);
@@ -1018,8 +1033,12 @@ fn assert_rest_getutxos_tip_advance_cases(ctx: &RpcContext) -> (u32, String, Str
 
     let cb4_txid = height_coinbase_txid(ctx, 4);
     let cb4_val = generated_coinbase_value(ctx, 4);
-    let (spend4_hex, _) =
-        spend_generated_coinbase(ctx, 4, cb4_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend4_hex, _) = spend_generated_coinbase(
+        ctx,
+        4,
+        cb4_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     before_next_utxo_batch_continue(move |ctx: &RpcContext| {
         dispatch(
             ctx,
@@ -1044,8 +1063,12 @@ fn assert_rest_getutxos_checkmempool_and_stable(
 ) {
     let cb5_txid = height_coinbase_txid(ctx, 5);
     let cb5_val = generated_coinbase_value(ctx, 5);
-    let (spend5_hex, spend5_tx) =
-        spend_generated_coinbase(ctx, 5, cb5_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (spend5_hex, spend5_tx) = spend_generated_coinbase(
+        ctx,
+        5,
+        cb5_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let m_txid = spend5_tx.compute_txid().to_string();
     dispatch(ctx, "sendrawtransaction", vec![json!(spend5_hex)]).unwrap();
     before_next_utxo_batch_continue(|ctx: &RpcContext| {
@@ -1063,8 +1086,12 @@ fn assert_rest_getutxos_checkmempool_and_stable(
     assert_eq!(got["utxos"][1]["height"], json!(mined_h), "{got}");
 
     let cb6_val = generated_coinbase_value(ctx, 6);
-    let (tx6_hex, tx6) =
-        spend_generated_coinbase(ctx, 6, cb6_val - 1_500, ScriptBuf::from_bytes(vec![0x51]));
+    let (tx6_hex, tx6) = spend_generated_coinbase(
+        ctx,
+        6,
+        cb6_val - 1_500,
+        rbitcoin_consensus::testutil::op_true_script(),
+    );
     let tx6_id = tx6.compute_txid().to_string();
     let hash_a6 = dispatch(
         ctx,

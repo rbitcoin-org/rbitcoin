@@ -92,7 +92,7 @@ impl ConfirmedTable {
 
     /// Write a raw slot, including 0. For tests that need a tip length with
     /// no header fk. Production `set` refuses 0.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn set_raw_for_test(
         &self,
@@ -593,19 +593,19 @@ pub struct HeaderTxsTable {
     write: Mutex<()>,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static FAIL_AHEAD: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static FAIL_AFTER_FIRST: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static FAIL_AFTER_PAYLOAD: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Leave the next Class C group mark for `path` behind and fail before the
 /// payload flush, as a power cut would.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn fail_next_array_flush_after_ahead(path: &Path) {
     FAIL_AHEAD
@@ -615,7 +615,7 @@ pub fn fail_next_array_flush_after_ahead(path: &Path) {
 }
 
 /// Fail after `first` is durable and before `count` is written.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn fail_next_header_txs_flush_after_first(path: &Path) {
     FAIL_AFTER_FIRST
@@ -624,13 +624,13 @@ pub fn fail_next_header_txs_flush_after_first(path: &Path) {
         .insert(path.to_path_buf());
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static FAIL_FD_BEFORE_LIVE: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Fail the next fd-only write of `path` after its mark is armed and just
 /// before its live bytes, as a power cut would.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn fail_next_fd_write_before_live(path: &Path) {
     FAIL_FD_BEFORE_LIVE
@@ -639,7 +639,7 @@ pub fn fail_next_fd_write_before_live(path: &Path) {
         .insert(path.to_path_buf());
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub(crate) fn take_fail_fd_before_live(path: &Path) -> bool {
     FAIL_FD_BEFORE_LIVE
         .lock()
@@ -648,7 +648,7 @@ pub(crate) fn take_fail_fd_before_live(path: &Path) -> bool {
 }
 
 /// Fail after the payload flush of `path`, before the sidecars are removed.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn fail_next_array_flush_after_payload(path: &Path) {
     FAIL_AFTER_PAYLOAD
@@ -657,7 +657,7 @@ pub fn fail_next_array_flush_after_payload(path: &Path) {
         .insert(path.to_path_buf());
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_fail_ahead(path: &Path) -> bool {
     FAIL_AHEAD
         .lock()
@@ -665,7 +665,7 @@ fn take_fail_ahead(path: &Path) -> bool {
         .remove(path)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_fail_after_first(path: &Path) -> bool {
     FAIL_AFTER_FIRST
         .lock()
@@ -673,7 +673,7 @@ fn take_fail_after_first(path: &Path) -> bool {
         .remove(path)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_fail_after_payload(path: &Path) -> bool {
     FAIL_AFTER_PAYLOAD
         .lock()
@@ -1034,7 +1034,7 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
         })
         .collect();
     page_guard::arm_store_group(dir, page_guard::CLASS_C_MARK, &refs)?;
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     {
         for t in tables {
             if take_fail_ahead(t.file.path()) {
@@ -1048,7 +1048,7 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
     let mut spans = Vec::with_capacity(dirty.len());
     for (t, _, imaged) in &dirty {
         spans.push((*t, t.persist_dirty(imaged)?));
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if take_fail_after_first(t.file.path()) {
             return Err(StoreError::io(
                 t.file.path(),
@@ -1056,7 +1056,7 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
             ));
         }
         t.file.flush()?;
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if take_fail_after_payload(t.file.path()) {
             return Err(StoreError::io(
                 t.file.path(),

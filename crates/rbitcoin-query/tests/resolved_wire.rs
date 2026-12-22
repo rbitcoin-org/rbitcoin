@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 #[test]
 fn resolved_wire_stamps_n_inputs() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let n = genesis
         .txdata
         .iter()
@@ -105,7 +105,7 @@ fn a_heap_charge_follows_the_value_that_carries_it() {
 #[test]
 fn the_owned_snapshot_leaves_the_heap_meters_to_the_perf_line() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("heap-meters-split");
-    let block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let block = rbitcoin_consensus::testutil::regtest_genesis();
     let pres: Arc<[TxPrecompute]> = block
         .txdata
         .iter()

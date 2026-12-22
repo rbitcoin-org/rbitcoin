@@ -54,9 +54,7 @@ fn plant_valid_tip_child_from_no_tip_to_connected_headers() {
     use bitcoin::block::{Header, Version};
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness,
-    };
+    use bitcoin::{Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, Witness};
 
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-tip-child");
     let mut st = IbdWorkState::new(Vec::new(), None, None);
@@ -79,10 +77,7 @@ fn plant_valid_tip_child_from_no_tip_to_connected_headers() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
         };
         let mut block = Block {
             header: Header {
@@ -95,7 +90,7 @@ fn plant_valid_tip_child_from_no_tip_to_connected_headers() {
             },
             txdata: vec![coinbase],
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         rbitcoin_consensus::grind_regtest_pow(&mut block.header);
         block
     };
@@ -125,9 +120,7 @@ fn plant_valid_tip_child_uses_stored_prev_without_path_prev() {
     use bitcoin::block::{Header, Version};
     use bitcoin::script::ScriptBuf;
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{
-        Amount, Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness,
-    };
+    use bitcoin::{Block, CompactTarget, OutPoint, Sequence, Transaction, TxIn, Witness};
 
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("plant-stored-prev");
     hub.ensure_genesis().unwrap();
@@ -145,10 +138,7 @@ fn plant_valid_tip_child_uses_stored_prev_without_path_prev() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
         };
         let mut block = Block {
             header: Header {
@@ -161,7 +151,7 @@ fn plant_valid_tip_child_uses_stored_prev_without_path_prev() {
             },
             txdata: vec![coinbase],
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         rbitcoin_consensus::grind_regtest_pow(&mut block.header);
         block
     };

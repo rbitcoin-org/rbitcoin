@@ -67,10 +67,7 @@ fn make_script_path_spend_with(
     wit.push(leaf.as_bytes());
     wit.push(ctrl.as_slice());
 
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
     let tx = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
@@ -80,10 +77,7 @@ fn make_script_path_spend_with(
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::from_slice(&wit),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let job = {
         let txid = [0u8; 32];
@@ -112,7 +106,7 @@ fn script_path_job(leaf_ver: u8, mut stack: Vec<Vec<u8>>, annex: bool) -> Script
     let internal_sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
     let internal_kp = Keypair::from_secret_key(&secp, &internal_sk);
     let (internal, _) = internal_kp.x_only_public_key();
-    let leaf = ScriptBuf::from_bytes(vec![0x51]);
+    let leaf = rbitcoin_consensus::testutil::op_true_script();
     let mut eng = TapLeafHash::engine();
     leaf_ver.consensus_encode(&mut eng).expect("engine");
     leaf.as_script().consensus_encode(&mut eng).expect("engine");
@@ -132,10 +126,7 @@ fn script_path_job(leaf_ver: u8, mut stack: Vec<Vec<u8>>, annex: bool) -> Script
         stack.push(vec![0x50, 0x01]);
     }
     let refs: Vec<&[u8]> = stack.iter().map(|v| v.as_slice()).collect();
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
     let tx = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
@@ -145,10 +136,7 @@ fn script_path_job(leaf_ver: u8, mut stack: Vec<Vec<u8>>, annex: bool) -> Script
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::from_slice(&refs),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     ScriptCheckJob::with_txid([0u8; 32], vec![prevout], tx, super::super::standard_flags())
 }
@@ -323,7 +311,7 @@ fn script_path_accepts_two_merkle_nodes() {
     let internal_sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
     let internal_kp = Keypair::from_secret_key(&secp, &internal_sk);
     let (internal_xonly, _) = internal_kp.x_only_public_key();
-    let leaf = ScriptBuf::from_bytes(vec![0x51]);
+    let leaf = rbitcoin_consensus::testutil::op_true_script();
     let spend_info = TaprootBuilder::new()
         .add_leaf(2, leaf.clone())
         .expect("leaf")
@@ -402,24 +390,14 @@ fn empty_witness_and_bad_sig_len() {
     spk.extend([0u8; 32]);
     let job = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        }];
-        let tx = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes(spk),
+        )];
+        let tx = rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+            vec![rbitcoin_consensus::testutil::op_true_out(1)],
+        );
         let flags = super::super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)
     };
@@ -466,24 +444,11 @@ fn key_path_accepts_valid_schnorr() {
     let tweaked: TweakedKeypair = kp.tap_tweak(&secp, None);
     let output_key = tweaked.to_keypair().x_only_public_key().0;
 
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
-    let mut tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
+    );
 
     let mut cache = SighashCache::new(&tx);
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
@@ -514,24 +479,11 @@ fn key_path_rejects_65_byte_sighash_byte_zero() {
     let tweaked: TweakedKeypair = kp.tap_tweak(&secp, None);
     let output_key = tweaked.to_keypair().x_only_public_key().0;
 
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
-    let mut tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
+    );
 
     let mut cache = SighashCache::new(&tx);
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
@@ -583,24 +535,11 @@ fn key_path_annex_must_enter_sighash() {
     let kp = Keypair::from_secret_key(&secp, &sk);
     let tweaked: TweakedKeypair = kp.tap_tweak(&secp, None);
     let output_key = tweaked.to_keypair().x_only_public_key().0;
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
-    let mut tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
+    );
     let annex_bytes: &[u8] = &[0x50, 0x00, 0xde, 0xad]; // Libre-legal payload
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
 
@@ -666,25 +605,12 @@ fn key_path_empty_annex_payload() {
     let kp = Keypair::from_secret_key(&secp, &sk);
     let tweaked: TweakedKeypair = kp.tap_tweak(&secp, None);
     let output_key = tweaked.to_keypair().x_only_public_key().0;
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
     let annex_bytes: &[u8] = &[0x50];
-    let mut tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
+    );
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
     let annex = Annex::new(annex_bytes).unwrap();
     let mut cache = SighashCache::new(&tx);
@@ -741,25 +667,12 @@ fn script_path_annex_checksig() {
         .control_block(&(leaf.clone(), LeafVersion::TapScript))
         .expect("control");
 
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
     let annex_bytes: &[u8] = &[0x50, 0x00];
-    let mut tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
+    );
     let leaf_hash = TapLeafHash::from_script(leaf.as_script(), LeafVersion::TapScript);
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
     let annex = Annex::new(annex_bytes).unwrap();
@@ -838,26 +751,19 @@ fn script_path_many_sigs_hash_leaf_annex_and_output_once() {
     let control = spend_info
         .control_block(&(leaf.clone(), LeafVersion::TapScript))
         .expect("control");
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(spend_info.output_key().to_x_only_public_key()),
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(
+        50_000,
+        p2tr_spk(spend_info.output_key().to_x_only_public_key()),
+    );
     let mut annex_bytes = vec![0x50];
     annex_bytes.resize(PAD, 0xcd);
-    let mut tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x6a; PAD]),
-        }],
-    };
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            49_000,
+            ScriptBuf::from_bytes(vec![0x6a; PAD]),
+        )],
+    );
     let sighash = SighashCache::new(&tx)
         .taproot_signature_hash(
             0,
@@ -922,10 +828,10 @@ fn script_path_many_inputs_hash_spent_outputs_once() {
         .control_block(&(leaf.clone(), LeafVersion::TapScript))
         .expect("control")
         .serialize();
-    let tap_prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(spend_info.output_key().to_x_only_public_key()),
-    };
+    let tap_prevout = rbitcoin_consensus::testutil::tx_out(
+        50_000,
+        p2tr_spk(spend_info.output_key().to_x_only_public_key()),
+    );
     // `OP_0 OP_IF <520-byte push>×19 OP_ENDIF OP_1`: a 9941-byte bare
     // scriptPubKey that an empty scriptSig spends.
     let mut big_spk = vec![0x00, 0x63];
@@ -934,33 +840,22 @@ fn script_path_many_inputs_hash_spent_outputs_once() {
         big_spk.extend_from_slice(&[0xab; 520]);
     }
     big_spk.extend_from_slice(&[0x68, 0x51]);
-    let big_prevout = TxOut {
-        value: Amount::from_sat(1_000),
-        script_pubkey: ScriptBuf::from_bytes(big_spk),
-    };
+    let big_prevout = rbitcoin_consensus::testutil::tx_out(1_000, ScriptBuf::from_bytes(big_spk));
 
     let prevouts: Vec<TxOut> = std::iter::repeat_n(tap_prevout, TAP_INPUTS)
         .chain(std::iter::repeat_n(big_prevout, BIG_INPUTS))
         .collect();
-    let mut tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: (0..prevouts.len())
-            .map(|i| TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array([1; 32]),
-                    vout: i as u32,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        (0..prevouts.len())
+            .map(|i| {
+                rbitcoin_consensus::testutil::tx_in_rbf(
+                    bitcoin::Txid::from_byte_array([1; 32]),
+                    i as u32,
+                )
             })
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+        vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+    );
     let leaf_hash = TapLeafHash::from_script(&leaf, LeafVersion::TapScript);
     let mut cache = SighashCache::new(tx.clone());
     let witnesses: Vec<Witness> = (0..TAP_INPUTS)
@@ -1024,7 +919,7 @@ fn script_path_two_leaf_merkle_path() {
 
     // DFS order: left then right at depth 1.
     let left = ScriptBuf::from_bytes(vec![0x51, 0x51]); // OP_TRUE OP_TRUE (not used)
-    let right = ScriptBuf::from_bytes(vec![0x51]); // OP_TRUE
+    let right = rbitcoin_consensus::testutil::op_true_script(); // OP_TRUE
     let builder = TaprootBuilder::new()
         .add_leaf(1, left)
         .unwrap()
@@ -1038,10 +933,7 @@ fn script_path_two_leaf_merkle_path() {
     assert!(!control.merkle_branch.is_empty(), "expect sibling in path");
     assert!(control.verify_taproot_commitment(&secp, output_key, right.as_script()));
 
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
     let tx = Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
@@ -1051,10 +943,7 @@ fn script_path_two_leaf_merkle_path() {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::from_slice(&[right.as_bytes(), control.serialize().as_slice()]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let job = {
         let txid = [0u8; 32];
@@ -1106,24 +995,11 @@ fn script_path_codeseparator_checksig_chain() {
         .control_block(&(leaf.clone(), LeafVersion::TapScript))
         .expect("control");
 
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
-    let mut tx = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
+    let mut tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_out_rbf(OutPoint::null())],
+        vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
+    );
 
     let leaf_hash = TapLeafHash::from_script(leaf.as_script(), LeafVersion::TapScript);
     let prevouts = Prevouts::All(std::slice::from_ref(&prevout));
@@ -1180,10 +1056,7 @@ fn key_path_rejects_bad_sig() {
     let tweaked: TweakedKeypair = kp.tap_tweak(&secp, None);
     let output_key = tweaked.to_keypair().x_only_public_key().0;
 
-    let prevout = TxOut {
-        value: Amount::from_sat(50_000),
-        script_pubkey: p2tr_spk(output_key),
-    };
+    let prevout = rbitcoin_consensus::testutil::tx_out(50_000, p2tr_spk(output_key));
     // 64 zero bytes is not a valid Schnorr sig for this key.
     let tx = Transaction {
         version: bitcoin::transaction::Version::TWO,
@@ -1194,10 +1067,7 @@ fn key_path_rejects_bad_sig() {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[[0u8; 64].as_slice()]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     };
     let job = {
         let txid = [0u8; 32];
@@ -1212,25 +1082,18 @@ fn key_path_rejects_bad_sig() {
 #[test]
 fn script_path_rejects_a_witness_shorter_than_script_and_control() {
     let job = ScriptCheckJob::new(
-        vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes({
+        vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            ScriptBuf::from_bytes({
                 let mut spk = vec![0x51, 0x20];
                 spk.extend([2u8; 32]);
                 spk
             }),
-        }],
-        Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![],
-        },
+        )],
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],
+            vec![],
+        ),
         rbitcoin_consensus::block::ScriptVerifyFlags::buried(false, false, false, true, true),
     );
     let err = {

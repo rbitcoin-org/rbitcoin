@@ -7,8 +7,8 @@ use bitcoin::hashes::Hash;
 use bitcoin::script::ScriptBuf;
 use bitcoin::transaction::Version as TxVersion;
 use bitcoin::{
-    Amount, Block, BlockHash, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn,
-    TxMerkleNode, TxOut, Witness,
+    Block, BlockHash, CompactTarget, OutPoint, Sequence, Target, Transaction, TxIn, TxMerkleNode,
+    Witness,
 };
 use rbitcoin_ibd::ibd::confirm::{ConfirmRejectClass, RejectParent};
 use rbitcoin_ibd::ibd::events::{
@@ -106,10 +106,7 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     };
     let header = Header {
         version: Version::from_consensus(4),
@@ -123,7 +120,7 @@ fn mine(prev: BlockHash, time: u32, height: u32) -> Block {
         header,
         txdata: vec![coinbase],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     let target = Target::from_compact(bits);
     for nonce in 0..u32::MAX {
         block.header.nonce = nonce;
@@ -405,7 +402,7 @@ fn framed_body_keeps_the_height_window_and_a_side_block() {
     offer_framed(&mut st, &hub, rejected, 2, &payload, 0);
     assert!(!hub.query.block_queue_has_hash(&rejected.to_byte_array()));
 
-    let genesis_block = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis_block = rbitcoin_consensus::testutil::regtest_genesis();
     let genesis = genesis_block.block_hash();
     assert_eq!(genesis, gen);
     offer_framed(&mut st, &hub, genesis, 0, &serialize(&genesis_block), 0);

@@ -39,7 +39,7 @@ fn orphan_body(prev: BlockHash, nonce: u32) -> bitcoin::Block {
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
     use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, CompactTarget, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    use bitcoin::{CompactTarget, OutPoint, Sequence, Transaction, TxIn, Witness};
     let coinbase = Transaction {
         version: TxVersion::ONE,
         lock_time: LockTime::ZERO,
@@ -49,10 +49,7 @@ fn orphan_body(prev: BlockHash, nonce: u32) -> bitcoin::Block {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(50_0000_0000, op_true())],
     };
     let mut block = bitcoin::Block {
         header: Header {
@@ -65,7 +62,7 @@ fn orphan_body(prev: BlockHash, nonce: u32) -> bitcoin::Block {
         },
         txdata: vec![coinbase],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     block
 }
 
@@ -592,7 +589,7 @@ async fn unknown_parent_bodies(
     peer.note_awaiting_headers();
     let mut child = block.clone();
     child.header.prev_blockhash = block.block_hash();
-    child.header.merkle_root = child.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut child);
     rbitcoin_consensus::grind_regtest_pow(&mut child.header);
     let child_hsi = HeaderAndShortIds::from_block(&child, 1, 2, &[0]).unwrap();
     push(
@@ -1569,27 +1566,14 @@ async fn manual_peer_is_asked_again_after_a_mutated_copy(
     hub: &rbitcoin_net::chain::ChainHub,
     peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
 ) {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::{OutPoint, Sequence, TxIn, TxOut, Version};
-    use bitcoin::{Amount, ScriptBuf, Transaction, Witness};
+    
+    use bitcoin::transaction::OutPoint;
+    use bitcoin::{Amount, Witness};
 
     let tip = hub.tip_hash().unwrap();
     let time = hub.tip_header().unwrap().time.saturating_add(4);
     let height = hub.tip_height().unwrap().saturating_add(1);
-    let spend = |n: u32| Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(bitcoin::Txid::from_byte_array([7u8; 32]), n),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: op_true(),
-        }],
-    };
+    let spend = |n: u32| rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::new(bitcoin::Txid::from_byte_array([7u8; 32]), n))], vec![rbitcoin_consensus::testutil::tx_out(1_000, op_true())]);
     // Three transactions: repeating the last keeps the merkle root.
     let block = rbitcoin_consensus::mine_regtest_paying(
         tip,
@@ -1805,8 +1789,8 @@ async fn duplicate_pair_disconnects(
     peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
 ) {
     use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::{OutPoint, Sequence, TxIn, TxOut, Version};
-    use bitcoin::{Amount, ScriptBuf, Transaction, Witness};
+    use bitcoin::transaction::{OutPoint, Sequence, TxIn, Version};
+    use bitcoin::{ScriptBuf, Transaction, Witness};
 
     let cb = Transaction {
         version: Version::TWO,
@@ -1817,10 +1801,7 @@ async fn duplicate_pair_disconnects(
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
     };
     let mut block = bitcoin::Block {
         header: bitcoin::block::Header {
@@ -1833,7 +1814,7 @@ async fn duplicate_pair_disconnects(
         },
         txdata: vec![cb.clone(), cb],
     };
-    block.header.merkle_root = block.compute_merkle_root().expect("pair");
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     assert!(
         block.check_merkle_root(),
         "the duplicated pair still matches the header root"
@@ -2226,26 +2207,33 @@ fn self_announce_nets(peer: &rbitcoin_net::peers::LivePeer) -> Vec<&'static str>
         .collect()
 }
 
-#[test]
-fn native_i2p_and_tor_announce_on_logical_networks() {
-    use rbitcoin_net::net_permissions::NetPermTable;
-    use rbitcoin_net::peers::PeerConnType::Inbound;
-    use rbitcoin_net::NetAddr;
-
-    let peers = rbitcoin_net::PeerHub::new();
+fn self_announce_base(port: u16) -> std::sync::Arc<rbitcoin_net::peers::PeerHub> {
+    let peers = rbitcoin_net::peers::PeerHub::new();
     peers.set_discover(true);
     peers.set_clearnet_listen(true);
-    peers.set_listen_port(18444);
-    peers.set_external_endpoints(vec!["42.42.42.42:18444".parse().unwrap()]);
-    peers.set_p2p_onion(
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion".into(),
-        18444,
-    );
-    let local_i2p = NetAddr::I2p {
-        dest: [0x11; 32],
+    peers.set_listen_port(port);
+    peers
+}
+
+const TEST_ONION: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333";
+const TEST_ONION_2: &str = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333";
+
+fn test_i2p(byte: u8) -> rbitcoin_net::NetAddr {
+    rbitcoin_net::NetAddr::I2p {
+        dest: [byte; 32],
         port: 0,
-    };
-    peers.set_p2p_i2p(local_i2p);
+    }
+}
+
+fn assert_native_i2p_tor_logical() {
+    use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peers::PeerConnType::Inbound;
+
+    let peers = self_announce_base(18444);
+    peers.set_external_endpoints(vec!["42.42.42.42:18444".parse().unwrap()]);
+    let onion: rbitcoin_net::NetAddr = TEST_ONION.parse().unwrap();
+    peers.set_p2p_onion(onion.host_str(), 18444);
+    peers.set_p2p_i2p(test_i2p(0x11));
     let tor = "127.0.0.1:18445".parse().unwrap();
     let localhost = "127.0.0.1:18444".parse().unwrap();
     let loopback = "127.0.0.1:51000".parse().unwrap();
@@ -2255,14 +2243,7 @@ fn native_i2p_and_tor_announce_on_logical_networks() {
             onion_bind_is_implicit: true,
             ..Default::default()
         });
-        let native = overlay_peer(
-            &peers,
-            NetAddr::I2p {
-                dest: [0x22; 32],
-                port: 0,
-            },
-            Inbound,
-        );
+        let native = overlay_peer(&peers, test_i2p(0x22), Inbound);
         assert_eq!(self_announce_nets(&native), ["i2p"]);
         assert_eq!(native.snapshot(1_000).network, "i2p");
         let tor_peer = overlay_peer_at(&peers, loopback, Inbound, Some(onion_bind));
@@ -2281,28 +2262,16 @@ fn native_i2p_and_tor_announce_on_logical_networks() {
     );
 }
 
-/// Onion, I2P and `--external-ip` all set. Each link announces only the
-/// address of its own network, so no peer can tie two of them together.
-#[test]
-fn self_announce_stays_on_the_link_network() {
+fn assert_self_announce_link_network() {
     use std::net::{IpAddr, Ipv4Addr};
 
-    let onion: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
-    let i2p = rbitcoin_net::NetAddr::I2p {
-        dest: [0x11; 32],
-        port: 0,
-    };
+    let onion: rbitcoin_net::NetAddr = TEST_ONION.parse().unwrap();
+    let i2p = test_i2p(0x11);
     let external = IpAddr::V4(Ipv4Addr::new(42, 42, 42, 42));
     let clearnet_peer = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([93, 184, 216, 34], 8333)));
     let loopback_inbound = rbitcoin_net::NetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 51000)));
     let hub_with = |with_onion: bool, with_i2p: bool| {
-        let peers = rbitcoin_net::peers::PeerHub::new();
-        peers.set_discover(true);
-        peers.set_clearnet_listen(true);
-        peers.set_listen_port(8333);
+        let peers = self_announce_base(8333);
         peers.set_external_endpoints(vec![ExternalEndpoint::BareIp(external)]);
         if with_onion {
             peers.set_p2p_onion(onion.host_str(), onion.port());
@@ -2312,18 +2281,10 @@ fn self_announce_stays_on_the_link_network() {
         }
         peers
     };
-
     let out = rbitcoin_net::peers::PeerConnType::OutboundFullRelay;
     let inbound = rbitcoin_net::peers::PeerConnType::Inbound;
     let starting = hub_with(true, false);
-    let starting_peer = overlay_peer(
-        &starting,
-        rbitcoin_net::NetAddr::I2p {
-            dest: [0x44; 32],
-            port: 0,
-        },
-        inbound,
-    );
+    let starting_peer = overlay_peer(&starting, test_i2p(0x44), inbound);
     assert!(
         self_announce_nets(&starting_peer).is_empty(),
         "native I2P cannot announce a clearnet address while starting"
@@ -2332,135 +2293,59 @@ fn self_announce_stays_on_the_link_network() {
     assert_eq!(self_announce_nets(&starting_peer), ["i2p"]);
 
     let peers = hub_with(true, true);
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, clearnet_peer, out)),
-        ["ipv4"],
-        "a clearnet peer gets neither the onion nor the i2p address"
-    );
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, clearnet_peer, inbound)),
-        ["ipv4"]
-    );
-    let other_onion: rbitcoin_net::NetAddr =
-        "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333"
-            .parse()
-            .unwrap();
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, other_onion, out)),
-        ["onion"],
-        "an onion peer gets the onion and not the clearnet IP"
-    );
-    let other_i2p = rbitcoin_net::NetAddr::I2p {
-        dest: [0x44; 32],
-        port: 0,
-    };
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, other_i2p, out)),
-        ["i2p"]
-    );
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, loopback_inbound, inbound)),
-        ["ipv4"]
-    );
+    assert_eq!(self_announce_nets(&overlay_peer(&peers, clearnet_peer, out)), ["ipv4"], "a clearnet peer gets neither the onion nor the i2p address");
+    assert_eq!(self_announce_nets(&overlay_peer(&peers, clearnet_peer, inbound)), ["ipv4"]);
+    assert_eq!(self_announce_nets(&overlay_peer(&peers, TEST_ONION_2.parse().unwrap(), out)), ["onion"], "an onion peer gets the onion and not the clearnet IP");
+    assert_eq!(self_announce_nets(&overlay_peer(&peers, test_i2p(0x44), out)), ["i2p"]);
+    assert_eq!(self_announce_nets(&overlay_peer(&peers, loopback_inbound, inbound)), ["ipv4"]);
 
     let tor_only = hub_with(true, false);
     tor_only.set_net_perms(rbitcoin_net::net_permissions::NetPermTable {
         onion_bind: loopback_inbound.socket_addr(),
         ..Default::default()
     });
-    let tor_inbound = overlay_peer(&tor_only, loopback_inbound, inbound);
-    assert_eq!(
-        self_announce_nets(&tor_inbound),
-        ["onion"],
-        "inbound on the onion listener gets the onion and not the clearnet IP"
-    );
-    let v1_tor_inbound = live_peer(&tor_only, 51000, 41, true);
-    assert!(
-        v1_tor_inbound.take_self_announce_msg().is_none(),
-        "v1 ADDR on the onion listener must not carry the clearnet IP"
-    );
+    assert_eq!(self_announce_nets(&overlay_peer(&tor_only, loopback_inbound, inbound)), ["onion"], "inbound on the onion listener gets the onion and not the clearnet IP");
+    assert!(live_peer(&tor_only, 51000, 41, true).take_self_announce_msg().is_none(), "v1 ADDR on the onion listener must not carry the clearnet IP");
 
     let proxied = hub_with(true, true);
     proxied.set_proxies(rbitcoin_net::NetProxies {
         dialer: rbitcoin_net::socks::Dialer::socks(SocketAddr::from(([127, 0, 0, 1], 9050)), true),
         i2p_sam: None,
     });
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&proxied, clearnet_peer, out)),
-        ["onion"],
-        "a clearnet peer dialled through the proxy gets the onion only"
-    );
+    assert_eq!(self_announce_nets(&overlay_peer(&proxied, clearnet_peer, out)), ["onion"], "a clearnet peer dialled through the proxy gets the onion only");
 
     let i2p_only = hub_with(false, true);
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&i2p_only, loopback_inbound, inbound)),
-        ["ipv4"]
-    );
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&i2p_only, clearnet_peer, out)),
-        ["ipv4"]
-    );
+    assert_eq!(self_announce_nets(&overlay_peer(&i2p_only, loopback_inbound, inbound)), ["ipv4"]);
+    assert_eq!(self_announce_nets(&overlay_peer(&i2p_only, clearnet_peer, out)), ["ipv4"]);
 
     let cjdns_bind = std::net::Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 7);
-    let cjdns_peer = rbitcoin_net::NetAddr::Cjdns {
-        ip: std::net::Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 9),
-        port: 8333,
-    };
+    let cjdns_peer = rbitcoin_net::NetAddr::Cjdns { ip: std::net::Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 9), port: 8333 };
     let with_cjdns = hub_with(false, false);
     with_cjdns.set_cjdns_reachable(true);
     with_cjdns.set_external_endpoints(vec![ExternalEndpoint::BareIp(external), ExternalEndpoint::BareIp(IpAddr::V6(cjdns_bind))]);
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&with_cjdns, cjdns_peer, inbound)),
-        ["cjdns"],
-        "a CJDNS peer gets the fc00::/8 address and not the public IP"
-    );
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&with_cjdns, clearnet_peer, out)),
-        ["ipv4"]
-    );
+    assert_eq!(self_announce_nets(&overlay_peer(&with_cjdns, cjdns_peer, inbound)), ["cjdns"], "a CJDNS peer gets the fc00::/8 address and not the public IP");
+    assert_eq!(self_announce_nets(&overlay_peer(&with_cjdns, clearnet_peer, out)), ["ipv4"]);
     let cjdns_only = hub_with(false, false);
     cjdns_only.set_cjdns_reachable(true);
     cjdns_only.set_external_endpoints(vec![ExternalEndpoint::BareIp(IpAddr::V6(cjdns_bind))]);
-    assert!(
-        self_announce_nets(&overlay_peer(&cjdns_only, clearnet_peer, out)).is_empty(),
-        "a clearnet peer is never sent the CJDNS address"
-    );
+    assert!(self_announce_nets(&overlay_peer(&cjdns_only, clearnet_peer, out)).is_empty(), "a clearnet peer is never sent the CJDNS address");
 }
 
-/// Dual-stack `--external-ip` advertises IPv4 to IPv4 peers and IPv6 to IPv6
-/// peers regardless of config order, falling back to the other clearnet family
-/// when only one is set and never leaking CJDNS onto clearnet.
-#[test]
-fn dual_stack_external_endpoints_announce_matching_ip_family() {
+fn assert_dual_stack_external_family() {
     use rbitcoin_net::peers::PeerConnType::{Inbound, OutboundFullRelay as Out};
 
     let v4_ext: SocketAddr = "42.42.42.42:8333".parse().unwrap();
     let v6_ext: SocketAddr = "[2606:4700::1]:28333".parse().unwrap();
     let cjdns_ext: SocketAddr = "[fc00::7]:8333".parse().unwrap();
     let v4_peer: rbitcoin_net::NetAddr = "93.184.216.34:8333".parse().unwrap();
-    let v4_mapped_peer =
-        rbitcoin_net::NetAddr::from_socket("[::ffff:93.184.216.34]:51000".parse().unwrap());
+    let v4_mapped_peer = rbitcoin_net::NetAddr::from_socket("[::ffff:93.184.216.34]:51000".parse().unwrap());
     let v6_peer: rbitcoin_net::NetAddr = "[2606:4700:4700::1111]:8333".parse().unwrap();
     let cjdns_peer: rbitcoin_net::NetAddr = "[fc00::9]:8333".parse().unwrap();
-
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    peers.set_discover(true);
-    peers.set_clearnet_listen(true);
+    let peers = self_announce_base(8333);
     peers.set_cjdns_reachable(true);
-    peers.set_listen_port(8333);
-
     let v1_announced = |sock: SocketAddr| {
-        let ver = VersionMessage::new(
-            ServiceFlags::NETWORK | ServiceFlags::WITNESS,
-            0,
-            Address::new(&sock, ServiceFlags::NONE),
-            Address::new(&sock, ServiceFlags::NONE),
-            0,
-            "/rbitcoin:test/".into(),
-            0,
-        );
-        let peer = peers.register(sock, sock, &ver, false, Out);
-        match peer.take_self_announce_msg().expect("v1 announce") {
+        let ver = VersionMessage::new(ServiceFlags::NETWORK | ServiceFlags::WITNESS, 0, Address::new(&sock, ServiceFlags::NONE), Address::new(&sock, ServiceFlags::NONE), 0, "/rbitcoin:test/".into(), 0);
+        match peers.register(sock, sock, &ver, false, Out).take_self_announce_msg().expect("v1 announce") {
             NetworkMessage::Addr(rows) => {
                 assert_eq!(rows.len(), 1, "{rows:?}");
                 rows[0].1.socket_addr().unwrap()
@@ -2468,107 +2353,58 @@ fn dual_stack_external_endpoints_announce_matching_ip_family() {
             other => panic!("expected v1 Addr, got {other:?}"),
         }
     };
-
     for order in [
         vec!["42.42.42.42", "[2606:4700::1]:28333", "fc00::7"],
         vec!["[2606:4700::1]:28333", "42.42.42.42", "fc00::7"],
         vec!["fc00::7", "[2606:4700::1]:28333", "42.42.42.42"],
     ] {
         peers.set_external_endpoints(order.iter().map(|s| s.parse().unwrap()).collect());
-        assert_eq!(
-            announced_ips(&overlay_peer(&peers, v4_peer, Out)),
-            [v4_ext],
-            "IPv4 outbound gets IPv4 for {order:?}"
-        );
-        assert_eq!(
-            announced_ips(&overlay_peer(&peers, v4_mapped_peer, Inbound)),
-            [v4_ext],
-            "IPv4-mapped dual-stack inbound gets IPv4 for {order:?}"
-        );
-        assert_eq!(
-            announced_ips(&overlay_peer(&peers, v6_peer, Out)),
-            [v6_ext],
-            "IPv6 outbound gets IPv6 for {order:?}"
-        );
-        assert_eq!(
-            announced_ips(&overlay_peer(&peers, v6_peer, Inbound)),
-            [v6_ext],
-            "IPv6 inbound gets IPv6 for {order:?}"
-        );
-        assert_eq!(
-            v1_announced(v4_peer.socket_addr().unwrap()),
-            v4_ext,
-            "v1 Addr on IPv4 peer gets IPv4 for {order:?}"
-        );
-        assert_eq!(
-            v1_announced(v6_peer.socket_addr().unwrap()),
-            v6_ext,
-            "v1 Addr on IPv6 peer gets IPv6 for {order:?}"
-        );
-        match overlay_peer(&peers, cjdns_peer, Out)
-            .take_self_announce_msg()
-            .expect("cjdns announce")
-        {
-            NetworkMessage::AddrV2(v) => {
-                assert_eq!(v.len(), 1);
-                assert_eq!(
-                    rbitcoin_net::NetAddr::from_addrv2(&v[0]).and_then(|a| a.socket_addr()),
-                    Some(cjdns_ext)
-                );
-            }
-            other => panic!("expected CJDNS AddrV2, got {other:?}"),
-        }
+        assert_eq!(announced_ips(&overlay_peer(&peers, v4_peer, Out)), [v4_ext], "IPv4 outbound for {order:?}");
+        assert_eq!(announced_ips(&overlay_peer(&peers, v4_mapped_peer, Inbound)), [v4_ext], "IPv4-mapped inbound for {order:?}");
+        assert_eq!(announced_ips(&overlay_peer(&peers, v6_peer, Out)), [v6_ext], "IPv6 outbound for {order:?}");
+        assert_eq!(announced_ips(&overlay_peer(&peers, v6_peer, Inbound)), [v6_ext], "IPv6 inbound for {order:?}");
+        assert_eq!(v1_announced(v4_peer.socket_addr().unwrap()), v4_ext, "v1 IPv4 for {order:?}");
+        assert_eq!(v1_announced(v6_peer.socket_addr().unwrap()), v6_ext, "v1 IPv6 for {order:?}");
+        let NetworkMessage::AddrV2(v) = overlay_peer(&peers, cjdns_peer, Out).take_self_announce_msg().expect("cjdns announce") else {
+            panic!("expected CJDNS AddrV2");
+        };
+        assert_eq!(v.len(), 1);
+        assert_eq!(rbitcoin_net::NetAddr::from_addrv2(&v[0]).and_then(|a| a.socket_addr()), Some(cjdns_ext));
     }
-
-    // IPv4-mapped external endpoint alongside native IPv6 encodes as IPv4 on IPv4 peers.
-    peers.set_external_endpoints(vec![
-        "[2606:4700::1]:28333".parse().unwrap(),
-        "[::ffff:42.42.42.42]:28333".parse().unwrap(),
-    ]);
-    match overlay_peer(&peers, v4_peer, Out)
-        .take_self_announce_msg()
-        .expect("mapped v4 addrv2")
-    {
-        NetworkMessage::AddrV2(v) => {
-            assert_eq!(v.len(), 1);
-            assert_eq!(v[0].addr, AddrV2::Ipv4(Ipv4Addr::new(42, 42, 42, 42)));
-            assert_eq!(v[0].port, 28333);
-        }
-        other => panic!("expected AddrV2 Ipv4, got {other:?}"),
-    }
+    peers.set_external_endpoints(vec!["[2606:4700::1]:28333".parse().unwrap(), "[::ffff:42.42.42.42]:28333".parse().unwrap()]);
+    let NetworkMessage::AddrV2(v) = overlay_peer(&peers, v4_peer, Out).take_self_announce_msg().expect("mapped v4 addrv2") else {
+        panic!("expected AddrV2 Ipv4");
+    };
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].addr, AddrV2::Ipv4(Ipv4Addr::new(42, 42, 42, 42)));
+    assert_eq!(v[0].port, 28333);
     assert_eq!(announced_ips(&overlay_peer(&peers, v6_peer, Out)), [v6_ext]);
-
-    // Only IPv4 (+ CJDNS): IPv6 peer falls back to IPv4 and never gets CJDNS.
     peers.set_external_endpoints(vec!["fc00::7".parse().unwrap(), "42.42.42.42".parse().unwrap()]);
     assert_eq!(announced_ips(&overlay_peer(&peers, v6_peer, Out)), [v4_ext]);
-
-    // Only IPv6 (+ unroutable IPv4): IPv4 peer falls back to IPv6, and explicit
-    // external IPv6 still wins over `--discover-from-peers`.
     peers.set_discover_from_peers(true);
-    peers.set_external_endpoints(vec![
-        "127.0.0.1".parse().unwrap(),
-        "[2606:4700::1]:28333".parse().unwrap(),
-    ]);
-    let seen = IpAddr::V4(Ipv4Addr::new(81, 2, 69, 160));
-    assert_eq!(
-        announced_ips(&reporting_peer(&peers, v4_peer, Out, seen)),
-        [v6_ext]
-    );
+    peers.set_external_endpoints(vec!["127.0.0.1".parse().unwrap(), "[2606:4700::1]:28333".parse().unwrap()]);
+    assert_eq!(announced_ips(&reporting_peer(&peers, v4_peer, Out, IpAddr::V4(Ipv4Addr::new(81, 2, 69, 160)))), [v6_ext]);
 }
 
+/// Self-announcement routing across logical I2P/Tor networks, link-network
+/// isolation, dual-stack IP family matching, external onion ports, shared
+/// loopback suppression, startup permission gating, and marked Tor listeners.
 #[test]
-fn external_onion_announcement_uses_the_configured_or_listen_port_on_tor() {
+fn self_announce_network_isolation_and_ports() {
+    assert_native_i2p_tor_logical();
+    assert_self_announce_link_network();
+    assert_dual_stack_external_family();
+    assert_external_onion_and_loopback();
+    assert_local_endpoints_wait_and_marked_tor();
+}
+
+fn assert_external_onion_and_loopback() {
+    use rbitcoin_net::net_permissions::{parse_whitelist, NetPermTable};
     use rbitcoin_net::peers::PeerConnType::{Inbound, OutboundFullRelay as Out};
 
-    let native: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
+    let native: rbitcoin_net::NetAddr = TEST_ONION.parse().unwrap();
     let public = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion";
-    let tor: rbitcoin_net::NetAddr =
-        "3zvhyy5nu2tes4mi2znnie2fl2mv425udfrl6esnuxixpzb56twisrad.onion:8333"
-            .parse()
-            .unwrap();
+    let tor: rbitcoin_net::NetAddr = "3zvhyy5nu2tes4mi2znnie2fl2mv425udfrl6esnuxixpzb56twisrad.onion:8333".parse().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     peers.set_p2p_onion(native.host_str(), native.port());
     peers.set_listen_port(18445);
@@ -2587,49 +2423,25 @@ fn external_onion_announcement_uses_the_configured_or_listen_port_on_tor() {
     peers.set_external_endpoints(vec![ip.parse().unwrap(), public.parse().unwrap()]);
     assert_eq!(announce(), format!("{public}:18445").parse().unwrap());
     assert_eq!(self_announce_nets(&overlay_peer(&peers, direct, Out)), ["ipv4"]);
-    assert_eq!(
-        announced_ips(&overlay_peer(&peers, direct, Inbound)),
-        [ip.parse::<SocketAddr>().unwrap()]
-    );
-
-    peers.set_external_endpoints(vec![
-        "42.42.42.42:28332".parse().unwrap(),
-        public.parse().unwrap(),
-        format!("{}:28334", native.host_str()).parse().unwrap(),
-        format!("{public}:28333").parse().unwrap(),
-    ]);
+    assert_eq!(announced_ips(&overlay_peer(&peers, direct, Inbound)), [ip.parse::<SocketAddr>().unwrap()]);
+    peers.set_external_endpoints(vec!["42.42.42.42:28332".parse().unwrap(), public.parse().unwrap(), format!("{}:28334", native.host_str()).parse().unwrap(), format!("{public}:28333").parse().unwrap()]);
     assert_eq!(announce(), format!("{public}:28333").parse().unwrap());
     peers.set_external_endpoints(vec![public.parse().unwrap()]);
-
     peers.set_clearnet_listen(false);
     peers.set_tor_only_public_port(18444);
     assert_eq!(announce(), format!("{public}:18444").parse().unwrap());
-
     peers.set_discover(false);
     assert_eq!(announce(), native);
     peers.set_discover(true);
     peers.set_listen_port(0);
     assert_eq!(announce(), native);
-}
-
-#[test]
-fn external_onion_withholds_self_announcements_on_shared_loopback() {
-    use rbitcoin_net::net_permissions::{parse_whitelist, NetPermTable};
-    use rbitcoin_net::peers::PeerConnType::Inbound;
 
     let peers = rbitcoin_net::PeerHub::new();
     peers.set_listen_port(18445);
-    peers.set_external_endpoints(vec![
-        "42.42.42.42:28332".parse().unwrap(),
-        "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:28333"
-            .parse()
-            .unwrap(),
-    ]);
+    peers.set_external_endpoints(vec![ip.parse().unwrap(), TEST_ONION_2.parse().unwrap()]);
     let loopback = "127.0.0.1:51000".parse().unwrap();
     let inbound = || overlay_peer(&peers, loopback, Inbound);
-
     assert!(inbound().take_self_announce_msg().is_none());
-
     peers.set_net_perms(NetPermTable {
         onion_bind: Some("127.0.0.1:18446".parse().unwrap()),
         onion_bind_is_implicit: true,
@@ -2638,36 +2450,23 @@ fn external_onion_withholds_self_announcements_on_shared_loopback() {
     });
     assert!(inbound().take_self_announce_msg().is_none());
     assert!(inbound().snapshot(1_000).permissions.is_empty());
-
-    peers.set_p2p_i2p(rbitcoin_net::NetAddr::I2p {
-        dest: [0x11; 32],
-        port: 0,
-    });
+    peers.set_p2p_i2p(test_i2p(0x11));
     assert!(inbound().take_self_announce_msg().is_none());
 }
 
-#[test]
-fn local_endpoints_wait_for_startup_listener_permissions() {
+fn assert_local_endpoints_wait_and_marked_tor() {
     use rbitcoin_net::net_permissions::NetPermTable;
+    use rbitcoin_net::peers::PeerConnType::Inbound;
+    use rbitcoin_net::NetAddr;
 
     let peers = rbitcoin_net::PeerHub::new();
     let endpoint = "42.42.42.42:28332";
     let external = endpoint.parse().unwrap();
-    let onion_bind = "127.0.0.1:8334".parse().unwrap();
-    let direct = "93.184.216.34:8333".parse().unwrap();
-    let direct_peer = overlay_peer(&peers, direct, rbitcoin_net::peers::PeerConnType::OutboundFullRelay);
+    let direct_peer = overlay_peer(&peers, "93.184.216.34:8333".parse().unwrap(), rbitcoin_net::peers::PeerConnType::OutboundFullRelay);
     std::thread::scope(|scope| {
-        // Hold the permission table while the startup path publishes the endpoints.
         let held = peers.net_perms.lock().unwrap();
         let startup = scope.spawn(|| {
-            peers.publish_local_endpoints(
-                8333,
-                vec![endpoint.parse().unwrap()],
-                NetPermTable {
-                    onion_bind: Some(onion_bind),
-                    ..NetPermTable::default()
-                },
-            );
+            peers.publish_local_endpoints(8333, vec![endpoint.parse().unwrap()], NetPermTable { onion_bind: Some("127.0.0.1:8334".parse().unwrap()), ..NetPermTable::default() });
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !peers.is_own_address(external) {
@@ -2678,43 +2477,19 @@ fn local_endpoints_wait_for_startup_listener_permissions() {
         drop(held);
         startup.join().unwrap();
     });
-    assert_eq!(
-        announced_ips(&direct_peer),
-        vec![external.socket_addr().unwrap()]
-    );
-}
-
-#[test]
-fn marked_tor_listener_announces_the_public_onion() {
-    use rbitcoin_net::net_permissions::NetPermTable;
-    use rbitcoin_net::peers::PeerConnType::Inbound;
-    use rbitcoin_net::NetAddr;
+    assert_eq!(announced_ips(&direct_peer), vec![external.socket_addr().unwrap()]);
 
     let peers = rbitcoin_net::PeerHub::new();
     let tor_bind = "[::1]:8334".parse().unwrap();
     let normal_bind = "127.0.0.1:8333".parse().unwrap();
-    peers.set_net_perms(NetPermTable {
-        onion_bind: Some(tor_bind),
-        ..NetPermTable::default()
-    });
+    peers.set_net_perms(NetPermTable { onion_bind: Some(tor_bind), ..NetPermTable::default() });
     peers.set_listen_port(8333);
-    let native: NetAddr = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-        .parse()
-        .unwrap();
+    let native: NetAddr = TEST_ONION.parse().unwrap();
     peers.set_p2p_onion(native.host_str(), native.port());
-    let ip = "42.42.42.42:28332";
-    peers.set_external_endpoints(vec![ip.parse().unwrap()]);
+    peers.set_external_endpoints(vec![endpoint.parse().unwrap()]);
     let announce = |bind: SocketAddr| {
         let source = SocketAddr::new(bind.ip(), 51000);
-        let ver = VersionMessage::new(
-            ServiceFlags::NETWORK | ServiceFlags::WITNESS,
-            0,
-            Address::new(&bind, ServiceFlags::NONE),
-            Address::new(&source, ServiceFlags::NONE),
-            0,
-            "/rbitcoin:test/".into(),
-            0,
-        );
+        let ver = VersionMessage::new(ServiceFlags::NETWORK | ServiceFlags::WITNESS, 0, Address::new(&bind, ServiceFlags::NONE), Address::new(&source, ServiceFlags::NONE), 0, "/rbitcoin:test/".into(), 0);
         let peer = peers.register(source, bind, &ver, true, Inbound);
         peer.set_wants_addrv2();
         let Some(NetworkMessage::AddrV2(addrs)) = peer.take_self_announce_msg() else {
@@ -2723,25 +2498,18 @@ fn marked_tor_listener_announces_the_public_onion() {
         assert_eq!(addrs.len(), 1);
         NetAddr::from_addrv2(&addrs[0]).unwrap()
     };
-
     assert_eq!(announce(tor_bind), native);
-    assert_eq!(announce(normal_bind), ip.parse().unwrap());
+    assert_eq!(announce(normal_bind), endpoint.parse().unwrap());
     let public = "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:28333";
-    peers.set_external_endpoints(vec![ip.parse().unwrap(), public.parse().unwrap()]);
+    peers.set_external_endpoints(vec![endpoint.parse().unwrap(), public.parse().unwrap()]);
     assert_eq!(announce(tor_bind), public.parse().unwrap());
-    assert_eq!(announce(normal_bind), ip.parse().unwrap());
-
-    let i2p = NetAddr::I2p {
-        dest: [0x11; 32],
-        port: 0,
-    };
-    peers.set_p2p_i2p(i2p);
+    assert_eq!(announce(normal_bind), endpoint.parse().unwrap());
+    peers.set_p2p_i2p(test_i2p(0x11));
     assert_eq!(announce(tor_bind), public.parse().unwrap());
-    assert_eq!(announce(normal_bind), ip.parse().unwrap());
+    assert_eq!(announce(normal_bind), endpoint.parse().unwrap());
 }
 
-#[test]
-fn a_down_i2p_address_is_not_advertised_but_stays_our_own() {
+fn assert_down_i2p_and_onion() {
     let i2p = rbitcoin_net::NetAddr::I2p {
         dest: [0x11; 32],
         port: 0,
@@ -2777,23 +2545,9 @@ fn a_down_i2p_address_is_not_advertised_but_stays_our_own() {
         ["i2p"]
     );
     assert!(lists_i2p(&peers));
-}
 
-#[test]
-fn a_down_onion_is_not_advertised_but_stays_our_own() {
-    let onion: rbitcoin_net::NetAddr =
-        "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
-            .parse()
-            .unwrap();
-    let i2p = rbitcoin_net::NetAddr::I2p {
-        dest: [0x11; 32],
-        port: 0,
-    };
-    let other_onion: rbitcoin_net::NetAddr =
-        "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd.onion:8333"
-            .parse()
-            .unwrap();
-    let out = rbitcoin_net::peers::PeerConnType::OutboundFullRelay;
+    let onion: rbitcoin_net::NetAddr = TEST_ONION.parse().unwrap();
+    let other_onion: rbitcoin_net::NetAddr = TEST_ONION_2.parse().unwrap();
     let inbound = rbitcoin_net::peers::PeerConnType::Inbound;
     let tor_wallet: rbitcoin_net::NetAddr =
         "3zvhyy5nu2tes4mi2znnie2fl2mv425udfrl6esnuxixpzb56twisrad.onion:50001"
@@ -2808,54 +2562,20 @@ fn a_down_onion_is_not_advertised_but_stays_our_own() {
     let lists = |peers: &rbitcoin_net::peers::PeerHub, host: String| {
         peers.rpc_local_addresses().iter().any(|row| row.0 == host)
     };
-    let lists_onion = |peers: &rbitcoin_net::peers::PeerHub| lists(peers, onion.host_str());
-
     peers.set_tor_onions_down(true);
-    assert!(
-        self_announce_nets(&overlay_peer(&peers, other_onion, out)).is_empty(),
-        "a down onion is not announced"
-    );
-    assert!(!lists_onion(&peers), "getnetworkinfo leaves out a down onion");
-    assert!(
-        !lists(&peers, tor_wallet.host_str()),
-        "getnetworkinfo leaves out a down wallet onion"
-    );
-    assert!(
-        peers.is_own_address(onion),
-        "a down onion is still filtered from address replies"
-    );
-    assert!(
-        peers.is_own_address(tor_wallet),
-        "a down wallet onion is still filtered from address replies"
-    );
-    assert_eq!(
-        self_announce_nets(&overlay_peer(
-            &peers,
-            rbitcoin_net::NetAddr::I2p {
-                dest: [0x44; 32],
-                port: 0
-            },
-            inbound
-        )),
-        ["i2p"],
-        "the I2P announcement continues while native Tor is down"
-    );
-
+    assert!(self_announce_nets(&overlay_peer(&peers, other_onion, out)).is_empty(), "a down onion is not announced");
+    assert!(!lists(&peers, onion.host_str()), "getnetworkinfo leaves out a down onion");
+    assert!(!lists(&peers, tor_wallet.host_str()), "getnetworkinfo leaves out a down wallet onion");
+    assert!(peers.is_own_address(onion), "a down onion is still filtered from address replies");
+    assert!(peers.is_own_address(tor_wallet), "a down wallet onion is still filtered from address replies");
+    assert_eq!(self_announce_nets(&overlay_peer(&peers, test_i2p(0x44), inbound)), ["i2p"], "the I2P announcement continues while native Tor is down");
     peers.set_external_endpoints(vec![external_onion.parse().unwrap()]);
     assert!(lists(&peers, external_onion.to_string()));
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, other_onion, out)),
-        ["onion"],
-        "the external onion stays eligible while the Tor controller is down"
-    );
-
+    assert_eq!(self_announce_nets(&overlay_peer(&peers, other_onion, out)), ["onion"], "the external onion stays eligible while the Tor controller is down");
     peers.set_external_endpoints(Vec::new());
     peers.set_tor_onions_down(false);
-    assert_eq!(
-        self_announce_nets(&overlay_peer(&peers, other_onion, out)),
-        ["onion"]
-    );
-    assert!(lists_onion(&peers));
+    assert_eq!(self_announce_nets(&overlay_peer(&peers, other_onion, out)), ["onion"]);
+    assert!(lists(&peers, onion.host_str()));
     assert!(lists(&peers, tor_wallet.host_str()));
 }
 
@@ -2910,8 +2630,18 @@ fn announced_ips(peer: &rbitcoin_net::peers::LivePeer) -> Vec<SocketAddr> {
 /// peer, which anyone can be; never on an overlay or proxied link; an
 /// unroutable or CJDNS report is ignored; a clearnet `--external-ip` wins;
 /// `--no-discover` and no clearnet listener stop it.
+/// Down overlay addresses stay owned but unadvertised, `--discover-from-peers`
+/// records announced reports at our listen port up to `MAX_DISCOVERED_IPS`, and
+/// `getaddr` omits own addresses (including cached replies).
 #[test]
-fn discover_from_peers_announces_the_reported_address() {
+fn self_announce_down_discover_and_getaddr_filter() {
+    assert_down_i2p_and_onion();
+    assert_discover_from_peers();
+    assert_discovered_reports_own();
+    assert_getaddr_omits_own();
+}
+
+fn assert_discover_from_peers() {
     use rbitcoin_net::peers::PeerConnType::{Inbound, OutboundFullRelay as Out};
 
     let seen = IpAddr::V4(Ipv4Addr::new(81, 2, 69, 160));
@@ -3038,8 +2768,7 @@ fn outbound_reporting(
 /// `MAX_DISCOVERED_IPS` are kept, a repeat keeps its place, and turning the
 /// flag off forgets them. The connecting placeholder, whose `receiver` is
 /// the peer's own socket, reports nothing.
-#[test]
-fn discovered_reports_are_own_addresses_at_our_port() {
+fn assert_discovered_reports_own() {
     use rbitcoin_net::peers::{PeerConnType, MAX_DISCOVERED_IPS};
     let own_at = |peers: &rbitcoin_net::peers::PeerHub, n: u8, port: u16| {
         peers.is_own_address(rbitcoin_net::NetAddr::Ip(SocketAddr::new(reported(n), port)))
@@ -3089,8 +2818,7 @@ fn discovered_reports_are_own_addresses_at_our_port() {
 
 /// A peer gossips this node's own onion, I2P and external addresses back.
 /// The `getaddr` reply still leaves them out.
-#[test]
-fn getaddr_reply_omits_own_addresses() {
+fn assert_getaddr_omits_own() {
     let onion: rbitcoin_net::NetAddr =
         "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion:8333"
             .parse()
@@ -3354,14 +3082,15 @@ async fn outbound_low_work_headers_disconnect_during_ibd() {
 
 }
 
-/// Core keeps `pindexBestKnownBlock` at the higher-work header. A later
-/// short fork under the floor must not drop that outbound peer.
-#[tokio::test]
-async fn known_good_chain_survives_a_later_low_work_fork() {
-    use rbitcoin_net::peers::PeerConnType;
-    use std::sync::atomic::Ordering;
-
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-best-known");
+/// Stale-IBD height-4 hub whose tip meets `-minimumchainwork`: verifies that
+fn best_known_hub(
+    label: &str,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    std::sync::Arc<ChainHub>,
+    BlockHash,
+) {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
     let hub = std::sync::Arc::new(hub);
     let mut floor = [0u8; 32];
     floor[30] = 0x10;
@@ -3373,338 +3102,198 @@ async fn known_good_chain_survives_a_later_low_work_fork() {
     let tip_time = u64::from(hub.tip_header().unwrap().time);
     hub.clock
         .set_mock(i64::try_from(tip_time + hub.max_tip_age_secs() + 1).unwrap());
-    assert!(
-        hub.in_ibd(),
-        "a stale tip stays in initial block download"
-    );
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let peer = live_peer_as(&peers, 18511, 91, PeerConnType::OutboundFullRelay);
-    peer.note_best_known(hub.tip_hash().unwrap());
-    let fork = regtest_header_chain(header_at(&hub, 0).block_hash(), 1);
-    let (out_tx, _rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    rbitcoin_log::capture_logs(true);
-    push(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        NetworkMessage::Headers(fork),
-    )
-    .await;
-    assert!(
-        !peer.stop.load(Ordering::SeqCst),
-        "a later low-work fork keeps a peer whose best known meets the floor"
-    );
-    assert!(!logs_have(
-        "outbound peer headers chain has insufficient work"
-    ));
-    assert_eq!(
-        peer.best_known(),
-        Some(hub.tip_hash().unwrap()),
-        "a low-work fork does not replace a best known header that meets the floor"
-    );
-    let again = regtest_header_chain(header_at(&hub, 0).block_hash(), 1);
-    rbitcoin_log::capture_logs(true);
-    push(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        NetworkMessage::Headers(again),
-    )
-    .await;
-    assert!(
-        !peer.stop.load(Ordering::SeqCst),
-        "a second low-work fork keeps the peer"
-    );
-    assert!(!logs_have(
-        "outbound peer headers chain has insufficient work"
-    ));
-    assert_eq!(peer.best_known(), Some(hub.tip_hash().unwrap()));
+    assert!(hub.in_ibd(), "a stale tip stays in initial block download");
+    let tip = hub.tip_hash().unwrap();
+    (dir, hub, tip)
 }
 
-/// Inv, block, and compact must not replace a best-known header that has
-/// more work. A later short fork then still keeps the outbound peer.
+/// a later low-work fork, earlier inv/block/compact announcements, and an
+/// equal-work fork dropped from `pending_headers` never lose `best_known` work.
 #[tokio::test]
-async fn earlier_block_does_not_replace_best_known() {
+async fn best_known_work_survives_low_forks_and_earlier_blocks() {
     use bitcoin::bip152::HeaderAndShortIds;
     use bitcoin::p2p::message_blockdata::Inventory;
     use rbitcoin_net::peers::PeerConnType;
     use std::sync::atomic::Ordering;
 
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-best-known-inv");
-    let hub = std::sync::Arc::new(hub);
-    let mut floor = [0u8; 32];
-    floor[30] = 0x10;
-    hub.set_minimum_chain_work(Some(floor));
-    hub.ensure_genesis().unwrap();
-    hub.mine(4, op_true(), vec![]).unwrap();
-    let met = hub.chain_work().unwrap().to_be_bytes();
-    hub.set_minimum_chain_work(Some(met));
-    let tip_time = u64::from(hub.tip_header().unwrap().time);
-    hub.clock
-        .set_mock(i64::try_from(tip_time + hub.max_tip_age_secs() + 1).unwrap());
-    assert!(hub.in_ibd(), "a stale tip stays in initial block download");
-    let tip = hub.tip_hash().unwrap();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let peer = live_peer_as(&peers, 18512, 92, PeerConnType::OutboundFullRelay);
-    peer.note_best_known(tip);
-    let (out_tx, _rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    let unknown = BlockHash::from_byte_array([0xab; 32]);
-    on_inv(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        &[Inventory::Block(unknown)],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        peer.best_known(),
-        Some(tip),
-        "an unknown inv does not replace a best known header"
-    );
-    let early = hub
-        .query
-        .reconstruct_block_at_height(Height(1))
-        .unwrap();
-    on_inv(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        &[Inventory::WitnessBlock(early.block_hash())],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        peer.best_known(),
-        Some(tip),
-        "an earlier block inv does not replace a best known header"
-    );
-    on_block(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        &early,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        peer.best_known(),
-        Some(tip),
-        "an earlier block does not replace a best known header"
-    );
-    follow.cmpct_version = 2;
-    let hsi = HeaderAndShortIds::from_block(&early, 1, 2, &[0]).unwrap();
-    on_cmpctblock_reject_early(
-        &hub,
-        &mut follow,
-        Some(peer.as_ref()),
-        &hsi,
-        early.block_hash(),
-    )
-    .unwrap();
-    assert_eq!(
-        peer.best_known(),
-        Some(tip),
-        "an earlier compact block does not replace a best known header"
-    );
-    peer.note_best_known(early.block_hash());
-    let tip_block = hub.query.reconstruct_block_at_height(Height(4)).unwrap();
-    on_block(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        &tip_block,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        peer.best_known(),
-        Some(tip),
-        "a higher-work block still becomes best known"
-    );
-    let fork = regtest_header_chain(header_at(&hub, 0).block_hash(), 1);
-    rbitcoin_log::capture_logs(true);
-    push(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        NetworkMessage::Headers(fork),
-    )
-    .await;
-    assert!(
-        !peer.stop.load(Ordering::SeqCst),
-        "a short low-work fork keeps the peer after an earlier block"
-    );
-    assert!(!logs_have(
-        "outbound peer headers chain has insufficient work"
-    ));
+    // 1. Repeated low-work forks keep a peer whose best known meets the floor.
+    {
+        let (_dir, hub, tip) = best_known_hub("ibd-low-work-fork");
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let p1 = live_peer_as(&peers, 18511, 91, PeerConnType::OutboundFullRelay);
+        p1.note_best_known(tip);
+        let (out_tx, _rx) = peer_out_channel();
+        let mut follow = PeerFollowState::new();
+        for msg in ["a later low-work fork", "a second low-work fork"] {
+            let fork = regtest_header_chain(header_at(&hub, 0).block_hash(), 1);
+            rbitcoin_log::capture_logs(true);
+            push(&hub, &out_tx, &mut follow, Some(p1.as_ref()), NetworkMessage::Headers(fork)).await;
+            assert!(!p1.stop.load(Ordering::SeqCst), "{msg} keeps the peer");
+            assert!(!logs_have("outbound peer headers chain has insufficient work"));
+            assert_eq!(p1.best_known(), Some(tip));
+        }
+    }
+
+    // 2. Unknown inv, earlier inv/block/cmpct never lower best_known; tip block raises it.
+    {
+        let (_dir, hub, tip) = best_known_hub("ibd-best-known-inv");
+        let early = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+        let tip_block = hub.query.reconstruct_block_at_height(Height(4)).unwrap();
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let p2 = live_peer_as(&peers, 18512, 92, PeerConnType::OutboundFullRelay);
+        p2.note_best_known(tip);
+        let (out_tx, _rx) = peer_out_channel();
+        let mut follow = PeerFollowState::new();
+        on_inv(&hub, &out_tx, &mut follow, Some(p2.as_ref()), &[Inventory::Block(BlockHash::from_byte_array([0xab; 32]))])
+            .await
+            .unwrap();
+        assert_eq!(p2.best_known(), Some(tip), "an unknown inv does not replace a best known header");
+        on_inv(&hub, &out_tx, &mut follow, Some(p2.as_ref()), &[Inventory::WitnessBlock(early.block_hash())])
+            .await
+            .unwrap();
+        assert_eq!(p2.best_known(), Some(tip), "an earlier block inv does not replace a best known header");
+        on_block(&hub, &out_tx, &mut follow, Some(p2.as_ref()), &early).await.unwrap();
+        assert_eq!(p2.best_known(), Some(tip), "an earlier block does not replace a best known header");
+        follow.cmpct_version = 2;
+        let hsi = HeaderAndShortIds::from_block(&early, 1, 2, &[0]).unwrap();
+        on_cmpctblock_reject_early(&hub, &mut follow, Some(p2.as_ref()), &hsi, early.block_hash()).unwrap();
+        assert_eq!(p2.best_known(), Some(tip), "an earlier compact block does not replace a best known header");
+        p2.note_best_known(early.block_hash());
+        on_block(&hub, &out_tx, &mut follow, Some(p2.as_ref()), &tip_block).await.unwrap();
+        assert_eq!(p2.best_known(), Some(tip), "a higher-work block still becomes best known");
+        rbitcoin_log::capture_logs(true);
+        push(&hub, &out_tx, &mut follow, Some(p2.as_ref()), NetworkMessage::Headers(regtest_header_chain(header_at(&hub, 0).block_hash(), 1))).await;
+        assert!(!p2.stop.load(Ordering::SeqCst), "a short low-work fork keeps the peer after an earlier block");
+        assert!(!logs_have("outbound peer headers chain has insufficient work"));
+    }
+
+    // 3. Equal-work fork keeps its work after leaving pending_headers.
+    {
+        let (_dir, hub, tip) = best_known_hub("ibd-equal-work");
+        let early = hub.query.reconstruct_block_at_height(Height(1)).unwrap();
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let p3 = live_peer_as(&peers, 18513, 93, PeerConnType::OutboundFullRelay);
+        p3.note_best_known(tip);
+        let (out_tx, _rx) = peer_out_channel();
+        let parent_hdr = header_at(&hub, 3);
+        let mut fork_hdr = parent_hdr;
+        fork_hdr.prev_blockhash = parent_hdr.block_hash();
+        fork_hdr.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x44; 32]);
+        fork_hdr.time = parent_hdr.time.saturating_add(600);
+        fork_hdr.bits = bitcoin::CompactTarget::from_consensus(0x207f_ffff);
+        fork_hdr.nonce = 0;
+        rbitcoin_consensus::grind_regtest_pow(&mut fork_hdr);
+        let fork_hash = fork_hdr.block_hash();
+        let mut follow = PeerFollowState::new();
+        push(&hub, &out_tx, &mut follow, Some(p3.as_ref()), NetworkMessage::Headers(vec![fork_hdr])).await;
+        assert!(hub.query.get_header_by_hash(&fork_hash.to_byte_array()).unwrap().is_some(), "the equal-work fork is stored");
+        assert_eq!(p3.best_known(), Some(fork_hash), "an equal-work fork becomes best known");
+        assert!(!p3.stop.load(Ordering::SeqCst), "the equal-work fork itself stays connected");
+        follow.pending_headers.remove(&fork_hash);
+        on_inv(&hub, &out_tx, &mut follow, Some(p3.as_ref()), &[Inventory::Block(early.block_hash())]).await.unwrap();
+        assert_eq!(p3.best_known(), Some(fork_hash), "a lower block does not replace an equal-work fork after it leaves pending");
+        let low_parent = header_at(&hub, 2);
+        let mut low_hdr = low_parent;
+        low_hdr.prev_blockhash = low_parent.block_hash();
+        low_hdr.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x45; 32]);
+        low_hdr.time = low_parent.time.saturating_add(600);
+        low_hdr.bits = bitcoin::CompactTarget::from_consensus(0x207f_ffff);
+        low_hdr.nonce = 0;
+        rbitcoin_consensus::grind_regtest_pow(&mut low_hdr);
+        rbitcoin_log::capture_logs(true);
+        push(&hub, &out_tx, &mut follow, Some(p3.as_ref()), NetworkMessage::Headers(vec![low_hdr])).await;
+        assert!(!p3.stop.load(Ordering::SeqCst), "a short low-work headers message keeps the peer");
+        assert!(!logs_have("outbound peer headers chain has insufficient work"));
+    }
 }
 
-/// An equal-work fork is stored, then dropped from the pending map when the
-/// body loses the tie. Its work must still count, or the next short low-work
-/// headers message drops the outbound peer.
-#[tokio::test]
-async fn equal_work_fork_keeps_its_work_after_pending_drop() {
-    use bitcoin::p2p::message_blockdata::Inventory;
-    use rbitcoin_net::peers::PeerConnType;
-    use std::sync::atomic::Ordering;
-
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("ibd-equal-work");
-    let hub = std::sync::Arc::new(hub);
-    let mut floor = [0u8; 32];
-    floor[30] = 0x10;
-    hub.set_minimum_chain_work(Some(floor));
-    hub.ensure_genesis().unwrap();
-    hub.mine(4, op_true(), vec![]).unwrap();
-    let met = hub.chain_work().unwrap().to_be_bytes();
-    hub.set_minimum_chain_work(Some(met));
-    let tip_time = u64::from(hub.tip_header().unwrap().time);
-    hub.clock
-        .set_mock(i64::try_from(tip_time + hub.max_tip_age_secs() + 1).unwrap());
-    assert!(hub.in_ibd(), "a stale tip stays in initial block download");
-    let tip = hub.tip_hash().unwrap();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let peer = live_peer_as(&peers, 18513, 93, PeerConnType::OutboundFullRelay);
-    peer.note_best_known(tip);
-    let parent_hdr = header_at(&hub, 3);
-    let mut fork_hdr = parent_hdr;
-    fork_hdr.prev_blockhash = parent_hdr.block_hash();
-    fork_hdr.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x44; 32]);
-    fork_hdr.time = parent_hdr.time.saturating_add(600);
-    fork_hdr.bits = bitcoin::CompactTarget::from_consensus(0x207f_ffff);
-    fork_hdr.nonce = 0;
-    rbitcoin_consensus::grind_regtest_pow(&mut fork_hdr);
-    let fork_hash = fork_hdr.block_hash();
-    let (out_tx, _rx) = peer_out_channel();
-    let mut follow = PeerFollowState::new();
-    push(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        NetworkMessage::Headers(vec![fork_hdr]),
-    )
-    .await;
-    assert!(
-        hub.query
-            .get_header_by_hash(&fork_hash.to_byte_array())
-            .unwrap()
-            .is_some(),
-        "the equal-work fork is stored"
-    );
-    assert_eq!(
-        peer.best_known(),
-        Some(fork_hash),
-        "an equal-work fork becomes best known"
-    );
-    assert!(
-        !peer.stop.load(Ordering::SeqCst),
-        "the equal-work fork itself stays connected"
-    );
-    follow.pending_headers.remove(&fork_hash);
-    let early = hub
-        .query
-        .reconstruct_block_at_height(Height(1))
-        .unwrap();
-    on_inv(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        &[Inventory::Block(early.block_hash())],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        peer.best_known(),
-        Some(fork_hash),
-        "a lower block does not replace an equal-work fork after it leaves pending"
-    );
-    let low_parent = header_at(&hub, 2);
-    let mut low_hdr = low_parent;
-    low_hdr.prev_blockhash = low_parent.block_hash();
-    low_hdr.merkle_root = bitcoin::TxMerkleNode::from_byte_array([0x45; 32]);
-    low_hdr.time = low_parent.time.saturating_add(600);
-    low_hdr.bits = bitcoin::CompactTarget::from_consensus(0x207f_ffff);
-    low_hdr.nonce = 0;
-    rbitcoin_consensus::grind_regtest_pow(&mut low_hdr);
-    let low = vec![low_hdr];
-    rbitcoin_log::capture_logs(true);
-    push(
-        &hub,
-        &out_tx,
-        &mut follow,
-        Some(peer.as_ref()),
-        NetworkMessage::Headers(low),
-    )
-    .await;
-    assert!(
-        !peer.stop.load(Ordering::SeqCst),
-        "a short low-work headers message keeps the peer"
-    );
-    assert!(!logs_have(
-        "outbound peer headers chain has insufficient work"
-    ));
-}
-
+/// Pure sync header checks: full-page insufficient-work guard, 3-day side block
+/// serving, cached-body `getheaders` with no store tip, `pending_root` stop/walk
+/// limit, and `PathWorkMemo::work_of_header_path` dropping bad PoW.
 #[test]
-fn full_headers_page_is_not_an_insufficient_work_disconnect() {
+fn sync_header_work_serve_and_pending_root_helpers() {
     use rbitcoin_net::codec::MAX_HEADERS_RESULTS;
+    use rbitcoin_net::peer::{pending_root, PENDING_WALK_LIMIT};
     use rbitcoin_net::peers::PeerConnType;
-    assert!(
-        !outbound_insufficient_work_disconnect(
-            true,
-            MAX_HEADERS_RESULTS,
-            PeerConnType::OutboundFullRelay,
-            true,
-            false,
-        ),
-        "a full page is not the peer's tip"
-    );
-    assert!(outbound_insufficient_work_disconnect(
-        true,
-        MAX_HEADERS_RESULTS - 1,
-        PeerConnType::BlockRelay,
-        true,
-        false,
-    ));
-    assert!(!outbound_insufficient_work_disconnect(
-        true,
-        MAX_HEADERS_RESULTS - 1,
-        PeerConnType::OutboundFullRelay,
-        true,
-        true,
-    ));
-    assert!(!outbound_insufficient_work_disconnect(
-        false,
-        1,
-        PeerConnType::OutboundFullRelay,
-        true,
-        false,
-    ));
-    assert!(!outbound_insufficient_work_disconnect(
-        true,
-        1,
-        PeerConnType::Manual,
-        true,
-        false,
-    ));
-    assert!(!outbound_insufficient_work_disconnect(
-        true,
-        0,
-        PeerConnType::OutboundFullRelay,
-        true,
-        false,
-    ));
+    use std::collections::HashMap;
+
+    assert!(!outbound_insufficient_work_disconnect(true, MAX_HEADERS_RESULTS, PeerConnType::OutboundFullRelay, true, false), "a full page is not the peer's tip");
+    assert!(outbound_insufficient_work_disconnect(true, MAX_HEADERS_RESULTS - 1, PeerConnType::BlockRelay, true, false));
+    assert!(!outbound_insufficient_work_disconnect(true, MAX_HEADERS_RESULTS - 1, PeerConnType::OutboundFullRelay, true, true));
+    assert!(!outbound_insufficient_work_disconnect(false, 1, PeerConnType::OutboundFullRelay, true, false));
+    assert!(!outbound_insufficient_work_disconnect(true, 1, PeerConnType::Manual, true, false));
+    assert!(!outbound_insufficient_work_disconnect(true, 0, PeerConnType::OutboundFullRelay, true, false));
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-serve");
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_hash().unwrap();
+    let t0 = 1_700_000_000u32;
+    hub.clock.set_mock(i64::from(t0));
+    let old = rbitcoin_consensus::mine_regtest_paying(gen, t0, 1, op_true(), vec![]);
+    hub.accept_block(old.clone()).unwrap();
+    let old_hash = old.block_hash();
+    run_on_tip_accept(|| hub.invalidate_block_inner(old_hash)).unwrap();
+    let t1 = t0 + 3 * 24 * 60 * 60;
+    hub.clock.set_mock(i64::from(t1));
+    hub.accept_block(rbitcoin_consensus::mine_regtest_paying(gen, t1, 1, op_true(), vec![])).unwrap();
+    assert!(!hub.is_connected(&old_hash));
+    let served = headers_reply_for_getheaders(&hub, &GetHeadersMessage::new(vec![], old_hash)).unwrap();
+    assert_eq!(served.len(), 1, "a side block three days behind the tip is served");
+    assert_eq!(served[0].block_hash(), old_hash);
+
+    let (_dir, cache_hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cache-serve");
+    assert!(cache_hub.tip_height().is_none());
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    cache_hub.cache.push_best(0, genesis.clone());
+    let mut prev = genesis.block_hash();
+    let mut time = genesis.header.time;
+    let mut hashes = vec![prev];
+    for h in 1..=3u32 {
+        time = time.saturating_add(600);
+        let block = rbitcoin_consensus::mine_regtest_paying(prev, time, h, op_true(), vec![]);
+        prev = block.block_hash();
+        hashes.push(prev);
+        cache_hub.cache.push_best(h, block);
+    }
+    let served = headers_reply_for_getheaders(&cache_hub, &GetHeadersMessage::new(vec![hashes[0]], hashes[2])).unwrap();
+    assert_eq!(served.len(), 2, "headers start after the locator and stop at the hash");
+    assert_eq!((served[0].block_hash(), served[1].block_hash()), (hashes[1], hashes[2]));
+
+    let mut pending = HashMap::new();
+    let oldest = dummy_hdr(BlockHash::from_byte_array([0x11; 32]), 1);
+    let oldest_hash = oldest.block_hash();
+    let child = dummy_hdr(oldest_hash, 2);
+    let child_hash = child.block_hash();
+    pending.insert(oldest_hash, oldest);
+    pending.insert(child_hash, child);
+    assert_eq!(pending_root(&pending, child_hash, &mut HashMap::new()), oldest_hash, "the walk stops on a parent that is not pending");
+
+    let mut long = HashMap::new();
+    let mut prev = BlockHash::all_zeros();
+    let mut hashes = Vec::with_capacity(PENDING_WALK_LIMIT + 1);
+    for i in 0..=PENDING_WALK_LIMIT as u32 {
+        let hdr = dummy_hdr(prev, i.saturating_add(10));
+        let hash = hdr.block_hash();
+        long.insert(hash, hdr);
+        hashes.push(hash);
+        prev = hash;
+    }
+    assert_eq!(pending_root(&long, *hashes.last().unwrap(), &mut HashMap::new()), hashes[1], "a chain longer than the walk limit cuts before the true root");
+
+    let (_pw_dir, pw_hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-work-pow");
+    pw_hub.ensure_genesis().unwrap();
+    let pw_gen = pw_hub.tip_hash().unwrap();
+    let mut bad = dummy_hdr(pw_gen, 9);
+    let start = bad.nonce;
+    while bad.validate_pow(bad.target()).is_ok() {
+        bad.nonce = bad.nonce.wrapping_add(1);
+        assert_ne!(bad.nonce, start, "regtest target rejected no nonce");
+    }
+    let hash = bad.block_hash();
+    let mut bad_map = HashMap::new();
+    bad_map.insert(hash, bad);
+    let mut memo = rbitcoin_net::peer::PathWorkMemo::default();
+    assert!(memo.work_of_header_path(&pw_hub, &bad_map, hash).is_none(), "a header that misses claimed proof of work has no path work");
 }
 
 /// Tip work meets the floor. A bad-proof-of-work compact whose parent is the
@@ -3714,7 +3303,7 @@ fn full_headers_page_is_not_an_insufficient_work_disconnect() {
 async fn bad_pow_cmpct_scores_and_asks_for_nothing() {
     use bitcoin::bip152::HeaderAndShortIds;
     use bitcoin::p2p::message_compact_blocks::CmpctBlock;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    
 
     let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cmpct-pow");
     let hub = std::sync::Arc::new(hub);
@@ -3818,23 +3407,7 @@ async fn bad_pow_cmpct_scores_and_asks_for_nothing() {
         .into_iter()
         .next()
         .unwrap();
-    let spend = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: cb.compute_txid(),
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_9000),
-            script_pubkey: op_true(),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(cb.compute_txid(), 0)], vec![rbitcoin_consensus::testutil::tx_out(49_9999_9000, op_true())]);
     let spend_id = spend.compute_txid();
     mp.admit(&spend).expect("mature coinbase spend");
     let prev = hub.tip_hash().unwrap();
@@ -3865,27 +3438,11 @@ async fn bad_pow_cmpct_scores_and_asks_for_nothing() {
 /// Next-tip compact with one short id and a nonce that fails proof of work.
 fn bad_pow_cmpct_on_tip(hub: &rbitcoin_net::chain::ChainHub) -> bitcoin::bip152::HeaderAndShortIds {
     use bitcoin::bip152::HeaderAndShortIds;
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    
     let prev = hub.tip_hash().unwrap();
     let time = hub.tip_header().unwrap().time.saturating_add(1);
     let height = hub.tip_height().unwrap().saturating_add(1);
-    let extra = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([0x44; 32]),
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: op_true(),
-        }],
-    };
+    let extra = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array([0x44; 32]), 0)], vec![rbitcoin_consensus::testutil::tx_out(1, op_true())]);
     let block = rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true(), vec![extra]);
     let mut hsi = HeaderAndShortIds::from_block(&block, 1, 2, &[0]).unwrap();
     let target = bitcoin::Target::from_compact(hsi.header.bits);
@@ -3902,7 +3459,7 @@ fn bad_pow_cmpct_on_tip(hub: &rbitcoin_net::chain::ChainHub) -> bitcoin::bip152:
 #[tokio::test]
 async fn below_floor_headers_are_not_stored_or_fetched() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let (_src_dir, src) = rbitcoin_net::chain::tiny_regtest_hub_labeled("below-floor-src");
@@ -3965,7 +3522,7 @@ async fn below_floor_headers_are_not_stored_or_fetched() {
 #[tokio::test]
 async fn below_floor_header_answers_getheaders_only_on_our_chain() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-disc");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();
     hub.mine(2, op_true(), vec![]).unwrap();
@@ -4013,7 +3570,7 @@ async fn below_floor_header_answers_getheaders_only_on_our_chain() {
 #[tokio::test]
 async fn full_pending_below_floor_batch_answers_getheaders() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-cap");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     hub.set_minimum_chain_work(Some([0xff; 32]));
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -4071,7 +3628,7 @@ fn regtest_header_chain(prev: BlockHash, n: u32) -> Vec<bitcoin::block::Header> 
 #[tokio::test]
 async fn below_floor_full_batch_does_not_page() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-full");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE);
+    let hub = rbitcoin_net::testutil::regtest_hub(q);
     hub.ensure_genesis().unwrap();
     let peers = rbitcoin_net::peers::PeerHub::new();
     let n = MAX_HEADERS_RESULTS as u32;
@@ -4123,62 +3680,6 @@ async fn below_floor_full_batch_does_not_page() {
         side_tips(&hub) > 0,
         "the chain is stored once pending work crosses the floor"
     );
-}
-
-/// A side block three days behind the best header is still served. Every
-/// `+` and `/` rewrite of the 30-day limit is shorter than three days.
-#[test]
-fn three_day_side_block_is_served() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("stale-serve");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_hash().unwrap();
-    let t0 = 1_700_000_000u32;
-    hub.clock.set_mock(i64::from(t0));
-    let old = rbitcoin_consensus::mine_regtest_paying(gen, t0, 1, op_true(), vec![]);
-    hub.accept_block(old.clone()).unwrap();
-    let old_hash = old.block_hash();
-    run_on_tip_accept(|| hub.invalidate_block_inner(old_hash)).unwrap();
-    let t1 = t0 + 3 * 24 * 60 * 60;
-    hub.clock.set_mock(i64::from(t1));
-    let tip = rbitcoin_consensus::mine_regtest_paying(gen, t1, 1, op_true(), vec![]);
-    hub.accept_block(tip).unwrap();
-    assert!(!hub.is_connected(&old_hash));
-    let served =
-        headers_reply_for_getheaders(&hub, &GetHeadersMessage::new(vec![], old_hash)).unwrap();
-    assert_eq!(
-        served.len(),
-        1,
-        "a side block three days behind the tip is served"
-    );
-    assert_eq!(served[0].block_hash(), old_hash);
-}
-
-/// The store has no tip. `getheaders` is answered from the recent body cache.
-#[test]
-fn getheaders_serves_cached_bodies_when_the_store_has_no_tip() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cache-serve");
-    assert!(hub.tip_height().is_none());
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
-    hub.cache.push_best(0, genesis.clone());
-    let mut prev = genesis.block_hash();
-    let mut time = genesis.header.time;
-    let mut hashes = vec![prev];
-    for h in 1..=3u32 {
-        time = time.saturating_add(600);
-        let block = rbitcoin_consensus::mine_regtest_paying(prev, time, h, op_true(), vec![]);
-        prev = block.block_hash();
-        hashes.push(prev);
-        hub.cache.push_best(h, block);
-    }
-    let stop = hashes[2];
-    let served = headers_reply_for_getheaders(
-        &hub,
-        &GetHeadersMessage::new(vec![hashes[0]], stop),
-    )
-    .unwrap();
-    assert_eq!(served.len(), 2, "headers start after the locator and stop at the hash");
-    assert_eq!(served[0].block_hash(), hashes[1]);
-    assert_eq!(served[1].block_hash(), stop);
 }
 
 /// Noting a later block must not forget the earlier ask. A second peer
@@ -4579,30 +4080,14 @@ fn tip_child_spending(
     time_offset: u32,
     height: u32,
 ) -> bitcoin::Block {
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+    
     let coinbase = hub
         .query
         .reconstruct_block_at_height(Height(height))
         .unwrap()
         .txdata[0]
         .compute_txid();
-    let spend = Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: coinbase,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: op_true(),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(coinbase, 0)], vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, op_true())]);
     mine_child(hub, time_offset, vec![spend])
 }
 
@@ -4749,7 +4234,7 @@ async fn cmpct_partial_of_a_connected_block_expires_without_an_ask() {
 /// `blocktxn`.
 #[tokio::test]
 async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
-    use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+    use bitcoin::Txid;
     let (_dir, hub) = open_tip_announce_hub("cmpct-partial-inflight");
     let hub = &hub;
     let peers = rbitcoin_net::peers::PeerHub::new();
@@ -4769,23 +4254,7 @@ async fn ended_cmpct_partial_leaves_getpeerinfo_inflight() {
     for (n, end) in (0u16..).zip(ends) {
         let peer = live_peer(&peers, 18650 + n, 90 + u64::from(n), false);
         let block = if end == "blocktxn fills an invalid block" {
-            let spend = Transaction {
-                version: bitcoin::transaction::Version::TWO,
-                lock_time: bitcoin::absolute::LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint {
-                        txid: Txid::from_byte_array([0x77; 32]),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(1_000),
-                    script_pubkey: op_true(),
-                }],
-            };
+            let spend = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_max(Txid::from_byte_array([0x77; 32]), 0)], vec![rbitcoin_consensus::testutil::tx_out(1_000, op_true())]);
             mine_child(hub, 600, vec![spend])
         } else {
             tip_child_spending(hub, 600, spend_height)
@@ -5620,7 +5089,7 @@ async fn drain_pending_once_clears_parked_no_base_marks() {
         ss.push(0x01);
     }
     tip_child.txdata[0].input[0].script_sig = bitcoin::ScriptBuf::from_bytes(ss);
-    tip_child.header.merkle_root = tip_child.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut tip_child);
     tip_child.header.time = tip.time + 1;
     rbitcoin_consensus::grind_regtest_pow(&mut tip_child.header);
     let tip_child_hash = tip_child.block_hash();
@@ -6179,7 +5648,7 @@ async fn block_inv_flood_bounds_header_store_lookups() {
 #[tokio::test]
 async fn below_floor_stored_root_clears_no_base_in_pending_walk() {
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("below-floor-stored-root");
-    let hub = ChainHub::new(q, ChainParams::regtest(), Milestone::NONE).into_arc();
+    let hub = rbitcoin_net::testutil::regtest_hub(q).into_arc();
     hub.ensure_genesis().unwrap();
     let genesis = hub.tip_hash().unwrap();
     let chain = regtest_header_chain(genesis, 4);
@@ -6253,64 +5722,3 @@ fn dummy_hdr(prev: bitcoin::BlockHash, n: u32) -> bitcoin::block::Header {
     }
 }
 
-#[test]
-fn pending_root_stops_at_a_missing_parent_or_the_walk_limit() {
-    use rbitcoin_net::peer::{pending_root, PENDING_WALK_LIMIT};
-    use std::collections::HashMap;
-    let mut pending = HashMap::new();
-    let oldest = dummy_hdr(BlockHash::from_byte_array([0x11; 32]), 1);
-    let oldest_hash = oldest.block_hash();
-    let child = dummy_hdr(oldest_hash, 2);
-    let child_hash = child.block_hash();
-    pending.insert(oldest_hash, oldest);
-    pending.insert(child_hash, child);
-    let mut root_of = HashMap::new();
-    assert_eq!(
-        pending_root(&pending, child_hash, &mut root_of),
-        oldest_hash,
-        "the walk stops on a parent that is not pending"
-    );
-
-    let mut long = HashMap::new();
-    let mut prev = BlockHash::all_zeros();
-    let mut hashes = Vec::with_capacity(PENDING_WALK_LIMIT + 1);
-    for i in 0..=PENDING_WALK_LIMIT as u32 {
-        let hdr = dummy_hdr(prev, i.saturating_add(10));
-        let hash = hdr.block_hash();
-        long.insert(hash, hdr);
-        hashes.push(hash);
-        prev = hash;
-    }
-    let tip = *hashes.last().unwrap();
-    let mut root_of = HashMap::new();
-    let root = pending_root(&long, tip, &mut root_of);
-    assert_eq!(
-        root,
-        hashes[1],
-        "a chain longer than the walk limit cuts before the true root"
-    );
-}
-
-#[test]
-fn work_of_header_path_drops_a_header_that_misses_claimed_pow() {
-    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("path-work-pow");
-    hub.ensure_genesis().unwrap();
-    let gen = hub.tip_header().unwrap();
-    let mut bad = dummy_hdr(gen.block_hash(), 9);
-    let start = bad.nonce;
-    loop {
-        if bad.validate_pow(bad.target()).is_err() {
-            break;
-        }
-        bad.nonce = bad.nonce.wrapping_add(1);
-        assert_ne!(bad.nonce, start, "regtest target rejected no nonce");
-    }
-    let hash = bad.block_hash();
-    let mut pending = std::collections::HashMap::new();
-    pending.insert(hash, bad);
-    let mut memo = rbitcoin_net::peer::PathWorkMemo::default();
-    assert!(
-        memo.work_of_header_path(&hub, &pending, hash).is_none(),
-        "a header that misses claimed proof of work has no path work"
-    );
-}

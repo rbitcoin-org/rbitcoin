@@ -1,3 +1,20 @@
+use rbitcoin_consensus::testutil::{op_true_out, op_true_script, tx_in_max, tx_in_out_rbf};
+
+async fn start_relay_esplora(
+    dir: &std::path::Path,
+    q: &Arc<Query>,
+) -> (Arc<rbitcoin_net::MempoolHub>, EsploraHandle) {
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    (hub, handle)
+}
+
 struct HttpPad {
     q: Arc<Query>,
     hub: Arc<rbitcoin_net::MempoolHub>,
@@ -352,30 +369,14 @@ async fn repost_answers_the_txid(pad: &HttpPad, spend: &bitcoin::Transaction) {
 
 /// A mempool-only spend is full Esplora JSON (not a stub) on every route.
 async fn mempool_spend_is_full_json(pad: &HttpPad) -> bitcoin::Transaction {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
 
     let addr = pad.addr;
-    let spend = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[0]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[0]), 0)], vec![op_true_out(50_0000_0000 - 1_000)]);
     let (st, body) = http_post(addr, "/tx", serialize_hex(&spend).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx: {body}");
     let txid_hex = display_txid(spend.compute_txid());
@@ -662,22 +663,15 @@ async fn pruned_tail_is_partial_json(pad: &mut HttpPad) {
 /// The confirmed page comes back, without that mempool tx.
 #[tokio::test(flavor = "current_thread")]
 async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
 
     let (dir, q) = temp_query("mempool-past-page");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -692,23 +686,7 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     let sh = hex_encode(script_hash(&[0x51]));
     let mut admitted = Vec::new();
     for i in 0..51u32 {
-        let tx = Transaction {
-            version: TxVersion::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(pad.cbs[i as usize]),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000 - 2_000 - u64::from(i)),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
+        let tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[i as usize]), 0)], vec![op_true_out(50_0000_0000 - 2_000 - u64::from(i))]);
         let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
         assert_eq!(st, 200, "POST /tx {i}: {body}");
         admitted.push(tx.compute_txid().to_byte_array());
@@ -774,7 +752,6 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     assert!(missing.contains("after_txid not found"), "{missing}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Bulk `/addresses/txs` and `/scripthashes/txs` deduplicate, sort, apply
@@ -782,22 +759,15 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
 /// building any tx JSON.
 #[tokio::test(flavor = "current_thread")]
 async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    use bitcoin::ScriptBuf;
 
     let (dir, q) = temp_query("multi-mempool-cap");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -849,26 +819,10 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     pad.connect(vec![c_new]);
 
     // One mempool batch tx paying all 20 distinct addresses.
-    let shared_mp_tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(fan_txid),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: shared_pairs
+    let shared_mp_tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), 0)], shared_pairs
             .iter()
-            .map(|(_, spk)| TxOut {
-                value: Amount::from_sat(249_900),
-                script_pubkey: spk.clone(),
-            })
-            .collect(),
-    };
+            .map(|(_, spk)| tx_out(249_900, spk.clone()))
+            .collect());
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&shared_mp_tx).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx shared: {body}");
     let shared_mp_id = shared_mp_tx.compute_txid().to_string();
@@ -923,23 +877,7 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     let mut distinct_mp = Vec::with_capacity(60);
     for i in 0..60usize {
         let spk = if i < 30 { spk_a.clone() } else { spk_b.clone() };
-        let tx = Transaction {
-            version: TxVersion::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array(fan_txid),
-                    vout: (1 + i) as u32,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(5_000_000 - 2_000 - i as u64),
-                script_pubkey: spk,
-            }],
-        };
+        let tx = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), (1 + i) as u32)], vec![tx_out(5_000_000 - 2_000 - i as u64, spk)]);
         let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
         assert_eq!(st, 200, "POST /tx distinct {i}: {body}");
         distinct_mp.push(tx.compute_txid().to_string());
@@ -1029,7 +967,6 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `vsize` on `/mempool/recent` and `/mempool` is BIP141 vsize,
@@ -1050,14 +987,7 @@ async fn mempool_vsize_rounds_up_as_core() {
 
     let (dir, q) = temp_query("mempool-vsize");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -1069,31 +999,12 @@ async fn mempool_vsize_rounds_up_as_core() {
     for _ in 0..102u32 {
         pad.connect(Vec::new());
     }
-    let witness_script = ScriptBuf::from_bytes(vec![0x51]);
+    let witness_script = op_true_script();
     let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
-    let parent = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(25_0000_0000),
-                script_pubkey: p2wsh.clone(),
-            },
-            TxOut {
-                value: Amount::from_sat(25_0000_0000 - 2_000),
-                script_pubkey: p2wsh,
-            },
-        ],
-    };
+    let parent = tx_v2(vec![tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![
+            tx_out(25_0000_0000, p2wsh.clone()),
+            tx_out(25_0000_0000 - 2_000, p2wsh),
+        ]);
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&parent).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx parent: {body}");
     let children: Vec<Transaction> = (0..2u32)
@@ -1111,7 +1022,7 @@ async fn mempool_vsize_rounds_up_as_core() {
             }],
             output: vec![TxOut {
                 value: parent.output[vout as usize].value - Amount::from_sat(3_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+                script_pubkey: op_true_script(),
             }],
         })
         .collect();
@@ -1153,7 +1064,6 @@ async fn mempool_vsize_rounds_up_as_core() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Position and outpoint output objects. Genesis and a mempool-only tx are
@@ -1197,30 +1107,14 @@ async fn output_misses_are_absent(addr: SocketAddr, genesis: &str, cb2: &str) {
 }
 
 async fn mempool_spend_stays_unspent(pad: &HttpPad) {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
 
     let addr = pad.addr;
-    let spend = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 1_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![op_true_out(50_0000_0000 - 1_000)]);
     let (st, body) = http_post(addr, "/tx", serialize_hex(&spend).as_bytes()).await;
     assert_eq!(st, 200, "POST spend of height-1 coinbase: {body}");
     let (st, body) = http_get(addr, "/block-height/1/tx/0/out/0").await;
@@ -1308,14 +1202,7 @@ async fn esplora_tcp_wallet_mempool_and_replace() {
 
     let (dir, q) = temp_query("esplora-tcp");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     empty_chain_has_no_tip(handle.local_addr).await;
 
     let mut pad = HttpPad {
@@ -1352,7 +1239,6 @@ async fn esplora_tcp_wallet_mempool_and_replace() {
     pruned_tail_is_partial_json(&mut pad).await;
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `max_connections` bounds the listener, not each route. Requests held on
@@ -1633,22 +1519,15 @@ async fn tx_routes(addr: SocketAddr, txid: &str) -> Vec<(String, u16, String)> {
 /// for both.
 #[tokio::test(flavor = "current_thread")]
 async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    
 
     let (dir, q) = temp_query("reorged-out-tx");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -1661,29 +1540,10 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
         pad.connect(Vec::new());
     }
     let cbs = pad.cbs.clone();
-    let spend = |cb: usize, tweak: u64| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(cbs[cb]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(30_0000_0000 - 2_000 - tweak),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-        ],
-    };
+    let spend = |cb: usize, tweak: u64| tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(cbs[cb]), 0)], vec![
+            op_true_out(20_0000_0000),
+            op_true_out(30_0000_0000 - 2_000 - tweak),
+        ]);
     // `conflicted` loses its input to `other`. `dropped` is reorged out and
     // spends a coin nobody else takes, so the mempool can hold it again.
     let conflicted = spend(0, 0);
@@ -1782,7 +1642,6 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
     assert_eq!(st, 404, "asof never answers for a txid the store never saw");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A 102 block chain with the listener and a mempool, and `spend_tx` coins.
@@ -1795,14 +1654,7 @@ async fn reorg_pad(
 ) {
     let (dir, q) = temp_query(label);
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -1824,7 +1676,7 @@ async fn reorg_pad(
 #[tokio::test(flavor = "current_thread")]
 async fn by_txid_batch_serves_pruned_rows_beside_live_ones() {
     use bitcoin::hashes::Hash;
-    let (dir, mut pad, handle) = reorg_pad("by-txid-pruned").await;
+    let (_dir, mut pad, handle) = reorg_pad("by-txid-pruned").await;
     let spend = spend_tx(&pad, 0);
     let spend_id = spend.compute_txid().to_byte_array();
     pad.connect(vec![stored_spend(&spend, pad.cbs[0])]);
@@ -1878,38 +1730,18 @@ async fn by_txid_batch_serves_pruned_rows_beside_live_ones() {
     }
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A two-output spend of coinbase `cb`.
 fn spend_tx(pad: &HttpPad, cb: usize) -> bitcoin::Transaction {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
-    Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[cb]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(20_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(30_0000_0000 - 2_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-        ],
-    }
+    
+    
+    tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(pad.cbs[cb]), 0)], vec![
+            op_true_out(20_0000_0000),
+            op_true_out(30_0000_0000 - 2_000),
+        ])
 }
 
 /// `tx` stored by a block with a witness, as a copy of it that the mempool
@@ -1978,7 +1810,7 @@ fn app_state(pad: &HttpPad) -> AppState {
 #[tokio::test(flavor = "current_thread")]
 async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
     use bitcoin::consensus::encode::serialize_hex;
-    let (dir, mut pad, handle) = reorg_pad("reorg-mempool-copy").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-mempool-copy").await;
     let tx = spend_tx(&pad, 0);
     let id = display_txid(tx.compute_txid());
     pad.connect(vec![stored_with_witness(&tx, pad.cbs[0], vec![0xdd; 100])]);
@@ -2024,7 +1856,6 @@ async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// While a connect, disconnect or reorg holds the pool (`template_hold`, odd
@@ -2034,7 +1865,7 @@ async fn reorged_out_tx_in_the_mempool_serves_the_mempool_copy() {
 /// that return the transaction answer 404 and `/status` `confirmed: false`.
 #[tokio::test(flavor = "current_thread")]
 async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("reorg-window").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-window").await;
     let tx = spend_tx(&pad, 0);
     let id = display_txid(tx.compute_txid());
     pad.connect(vec![stored_spend(&tx, pad.cbs[0])]);
@@ -2059,7 +1890,6 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
     }
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// In the same window the disconnected spend of a coin is neither confirmed
@@ -2067,7 +1897,7 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
 /// instead of calling the coin unspent, and answer once the pool settles.
 #[tokio::test(flavor = "current_thread")]
 async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("reorg-window-spends").await;
+    let (_dir, mut pad, handle) = reorg_pad("reorg-window-spends").await;
     let tx = spend_tx(&pad, 0);
     use bitcoin::hashes::Hash;
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
@@ -2102,7 +1932,6 @@ async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
     assert_eq!(slot["status"]["confirmed"], false, "{body}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A read at a named block (`?asof=`) answers from that block and never meets
@@ -2110,7 +1939,7 @@ async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
 #[tokio::test(flavor = "current_thread")]
 async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
     use bitcoin::hashes::Hash;
-    let (dir, pad, handle) = reorg_pad("asof-hold").await;
+    let (_dir, pad, handle) = reorg_pad("asof-hold").await;
     let asof = block_hash_hex(&pad.hashes[pad.hashes.len() - 1]);
     let sh = hex_encode(script_hash(&[0x51]));
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
@@ -2133,7 +1962,6 @@ async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
         );
     }
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `/utxo` read that arrives while a connect holds the pool waits, then
@@ -2143,7 +1971,7 @@ async fn reads_at_a_named_block_do_not_wait_out_a_hold() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
     use bitcoin::hashes::Hash;
-    let (dir, mut pad, handle) = reorg_pad("utxo-across-connect").await;
+    let (_dir, mut pad, handle) = reorg_pad("utxo-across-connect").await;
     let tx = spend_tx(&pad, 0);
     let cb = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[0]));
     let path = format!("/scripthash/{}/utxo", hex_encode(script_hash(&[0x51])));
@@ -2174,7 +2002,6 @@ async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
     );
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A block connected after the view was pinned spends the coin above the
@@ -2185,7 +2012,7 @@ async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
 async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     use bitcoin::hashes::Hash;
     use rbitcoin_esplora::handlers::write_outspends;
-    let (dir, pad, handle) = reorg_pad("outspend-after-pin").await;
+    let (_dir, pad, handle) = reorg_pad("outspend-after-pin").await;
     let tx = spend_tx(&pad, 0);
     let cb = pad.cbs[0];
     let settle0 = pad.hub.pool_settle_gen();
@@ -2220,7 +2047,6 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     assert_eq!(err.to_string(), "chain view moved", "{err}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `tx_status` reads the status on the view it pinned and asks the mempool
@@ -2229,7 +2055,7 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
 /// mempool lacks, and a 503 when the pool moved since the request began.
 #[tokio::test(flavor = "current_thread")]
 async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
-    let (dir, mut pad, handle) = reorg_pad("status-mid-request").await;
+    let (_dir, mut pad, handle) = reorg_pad("status-mid-request").await;
     let st = app_state(&pad);
     let ran = std::cell::Cell::new(0u32);
     let id = |tx: &bitcoin::Transaction| {
@@ -2286,7 +2112,6 @@ async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
 
     assert_eq!(ran.get(), 3, "every gap ran");
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Bulk `/addresses/txs`, `/scripthashes/txs`, and their `/summary` variants
@@ -2297,22 +2122,15 @@ async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "current_thread")]
 async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    use bitcoin::{Amount, ScriptBuf};
 
     let (dir, q) = temp_query("bulk-pin-view");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q: Arc::clone(&q),
         hub: Arc::clone(&hub),
@@ -2364,23 +2182,7 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
     pad.connect(vec![fan_tx, tx_a1, tx_b1]);
     let hash1 = pad.hashes[1];
 
-    let mp_pay = |vout: u32, spk: &ScriptBuf| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(fan_txid),
-                vout,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(4_998_000),
-            script_pubkey: spk.clone(),
-        }],
-    };
+    let mp_pay = |vout: u32, spk: &ScriptBuf| tx_v2(vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), vout)], vec![tx_out(4_998_000, spk.clone())]);
     let tx_m = mp_pay(0, &spk_a);
     let id_m = tx_m.compute_txid().to_string();
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx_m).as_bytes()).await;
@@ -2778,7 +2580,6 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
     assert!(!rows.iter().any(|r| r["txid"] == id_a4c || r["txid"] == id_b4c));
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Contract with mempool/electrs e55bd2a (Blockstream/electrs a5e1bd6 the
@@ -2788,22 +2589,15 @@ async fn bulk_history_pins_one_chain_view_across_tip_extension_and_reorg() {
 /// is the outputs plus the fee.
 #[tokio::test(flavor = "current_thread")]
 async fn mempool_recent_value_is_the_input_sum() {
-    use bitcoin::absolute::LockTime;
+    
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+    
+    use bitcoin::ScriptBuf;
 
     let (dir, q) = temp_query("mempool-recent-value");
     let q = Arc::new(q);
-    let mp_dir = dir.join("mp");
-    std::fs::create_dir_all(&mp_dir).unwrap();
-    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
-    hub.set_relay_enabled(true);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
-        .await
-        .expect("listen");
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
     let mut pad = HttpPad {
         q,
         hub,
@@ -2815,29 +2609,10 @@ async fn mempool_recent_value_is_the_input_sum() {
     for _ in 0..102u32 {
         pad.connect(Vec::new());
     }
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[1]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![
-            TxOut {
-                value: Amount::from_sat(30_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            },
-            TxOut {
-                value: Amount::from_sat(20_0000_0000 - 3_000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x52]),
-            },
-        ],
-    };
+    let tx = tx_v2(vec![tx_in_max(bitcoin::Txid::from_byte_array(pad.cbs[1]), 0)], vec![
+            op_true_out(30_0000_0000),
+            tx_out(20_0000_0000 - 3_000, ScriptBuf::from_bytes(vec![0x52])),
+        ]);
     let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
     assert_eq!(st, 200, "POST /tx: {body}");
     let (st, body) = http_get(pad.addr, "/mempool/recent").await;
@@ -2849,5 +2624,75 @@ async fn mempool_recent_value_is_the_input_sum() {
     assert_eq!(rows[0]["value"], 50_0000_0000u64, "inputs, not outputs: {body}");
 
     handle.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pool compaction renumbers the slots each pooled tx's row sits in, and a
+/// later strip marks the confirmed tx's slot DEAD on disk. After a restart a
+/// pooled spender is still there: outspend names it rather than
+/// `{"spent":false}`, and `/utxo` lists its output once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_compacted_pool_keeps_its_spenders_across_a_restart() {
+    use bitcoin::hashes::Hash;
+    use bitcoin::{OutPoint, Transaction};
+    let (dir, mut pad, handle) = reorg_pad("compact-restart").await;
+    for _ in 0..4 {
+        pad.connect(Vec::new());
+    }
+    // Slots follow admission: `first` holds slot 0 and confirms before the
+    // compaction, so every survivor moves.
+    let first = spend_tx(&pad, 0);
+    let moved = spend_tx(&pad, 1);
+    let parent = spend_tx(&pad, 2);
+    let child = tx_v2(vec![tx_in_out_rbf(OutPoint::new(parent.compute_txid(), 0))], vec![op_true_out(20_0000_0000 - 2_000)]);
+    let last = spend_tx(&pad, 3);
+    for tx in [&first, &moved, &parent, &child, &last] {
+        pad.hub.admit(tx).expect("admit");
+    }
+    let strip = |pad: &mut HttpPad, tx: &Transaction, cb: usize| {
+        pad.connect(vec![stored_spend(tx, pad.cbs[cb])]);
+        let spent: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        assert_eq!(pad.hub.remove_for_block_spent(&[tx.compute_txid()], &spent), 1);
+    };
+    strip(&mut pad, &first, 0);
+    pad.hub.compact().unwrap();
+    let stats = pad.hub.lock_read().compact_stats();
+    assert_eq!((stats.runs, stats.rebuilds), (1, 0), "renumbered in place");
+    strip(&mut pad, &moved, 1);
+    pad.hub.flush().unwrap();
+
+    // Restart: a new pool over the same files, a new listener.
+    handle.shutdown().await;
+    let q = Arc::clone(&pad.q);
+    pad.hub = rbitcoin_net::MempoolHub::open(dir.join("mp"), Arc::clone(&q)).unwrap();
+    pad.hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, q, Some(Arc::clone(&pad.hub)))
+        .await
+        .expect("listen");
+    let addr = handle.local_addr;
+    assert_eq!(pad.hub.live_count(), 3);
+
+    let txid = |tx: &Transaction| display_txid(tx.compute_txid());
+    let cb2 = display_txid(bitcoin::Txid::from_byte_array(pad.cbs[2]));
+    for (coin, spender) in [(cb2, &parent), (txid(&parent), &child)] {
+        let (st, body) = http_get(addr, &format!("/tx/{coin}/outspend/0")).await;
+        assert_eq!(st, 200, "{coin}: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["spent"], true, "{coin}: {body}");
+        assert_eq!(v["txid"], txid(spender), "{coin}: {body}");
+    }
+    let sh = hex_encode(script_hash(&[0x51]));
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh}/utxo")).await;
+    assert_eq!(st, 200, "{body}");
+    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+    let listed = |tx: &Transaction, vout: u32| {
+        rows.iter()
+            .filter(|r| r["txid"] == txid(tx) && r["vout"] == vout)
+            .count()
+    };
+    assert_eq!(listed(&child, 0), 1, "{body}");
+    assert_eq!(listed(&parent, 1), 1, "{body}");
+    assert_eq!(listed(&parent, 0), 0, "spent in the pool: {body}");
+
+    handle.shutdown().await;
 }

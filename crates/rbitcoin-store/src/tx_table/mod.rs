@@ -1320,7 +1320,7 @@ thread_local! {
 }
 
 /// Run the one-shot hook a test set with
-/// [`crate::testutil::set_before_class_a_seal`]. It runs on the sync thread
+/// `crate::testutil::set_before_class_a_seal`. It runs on the sync thread
 /// after the latch check at entry and before the writer count is read.
 fn run_before_seal_hook(txs: &TxTable) {
     #[cfg(debug_assertions)]

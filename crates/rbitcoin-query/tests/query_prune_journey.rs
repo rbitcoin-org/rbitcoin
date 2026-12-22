@@ -177,7 +177,7 @@ fn prune_life_watermark(q: Query, dir: &rbitcoin_query::testutil::TempDir, hashe
     assert!(matches!(err, StoreError::Pruned { height: 0 }), "{err:?}");
     let err = q.reconstruct_block_at_height(Height(0)).unwrap_err();
     assert!(matches!(err, StoreError::Pruned { height: 0 }), "{err:?}");
-    let _ = (prev, std::fs::remove_dir_all(dir));
+    let _ = prev;
 }
 
 fn assert_witness_stem_unwritten(q: &Query, body_len: u64) {
@@ -229,7 +229,6 @@ fn pruned_from_genesis_does_not_grow_seqsigwit_body() {
         block.txdata[0].input[0].witness.to_vec(),
         vec![vec![0x55]]
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn assert_witness_stem_cut(q: &Query) {
@@ -497,7 +496,7 @@ fn flush_tip_stats_sealed_batch_across_normal_and_reorg() {
 #[test]
 fn a_shorter_keep_seals_through_the_new_drop_before_it_advances() {
     let _gate = rbitcoin_consensus::script_pool::steal_test_gate();
-    let (dir, q) = temp_query("prune-short-keep-repair");
+    let (_dir, q) = temp_query("prune-short-keep-repair");
     let wide = Query::SEQSIGWIT_KEEP_HEIGHTS + 3;
     q.set_seqsigwit_keep_heights(wide).unwrap();
     q.set_prune_seqsigwit(true).unwrap();
@@ -545,7 +544,6 @@ fn a_shorter_keep_seals_through_the_new_drop_before_it_advances() {
         .path()
         .join(format!("seqsigwit.keep/{}.ssw", predicted + 1))
         .is_file());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Keep depth floor/raising without restoring dropped heights, archive-to-prune
@@ -880,7 +878,7 @@ fn assert_store_synced_after_window(store: &std::path::Path, dirs: &[std::path::
 #[cfg(unix)]
 fn prune_spill_and_confirm_window_dirent_fsync_order() {
     // 1. Enabling prune syncs the window dirent before cutting the stem.
-    let (dir1, q1) = temp_query("prune-fsync-parent");
+    let (_dir1, q1) = temp_query("prune-fsync-parent");
     let mut hashes = Vec::new();
     connect_range(&q1, Fk::NULL, None, 2, &[0x49], &mut hashes);
     rbitcoin_store::file::arm_fsync_dir_trace();
@@ -888,11 +886,10 @@ fn prune_spill_and_confirm_window_dirent_fsync_order() {
     let synced = rbitcoin_store::file::take_fsynced_dirs();
     assert_witness_stem_cut(&q1);
     assert_store_synced_after_window(q1.store().path(), &synced);
-    let _ = std::fs::remove_dir_all(dir1);
 
     // 2. First spill creates `seqsigwit.keep` and syncs window then `store/`;
     // a later spill syncs only the window directory.
-    let (dir2, q2) = temp_query("prune-fsync-spill");
+    let (_dir2, q2) = temp_query("prune-fsync-spill");
     hashes.clear();
     connect_range(&q2, Fk::NULL, None, 2, &[0x49], &mut hashes);
     let window2 = q2.store().path().join("seqsigwit.keep");
@@ -911,10 +908,9 @@ fn prune_spill_and_confirm_window_dirent_fsync_order() {
         later.iter().all(|p| p != q2.store().path()),
         "a later spill must not fsync store/; synced {later:?}"
     );
-    let _ = std::fs::remove_dir_all(dir2);
 
     // 3. Multi-height confirm batch syncs the window directory once, then `store/`.
-    let (dir3, q3) = temp_query("prune-fsync-batch");
+    let (_dir3, q3) = temp_query("prune-fsync-batch");
     q3.set_prune_seqsigwit(true).unwrap();
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let fk0 = q3.commit_class_a_only(&h0, std::slice::from_ref(&t0)).unwrap();
@@ -935,7 +931,6 @@ fn prune_spill_and_confirm_window_dirent_fsync_order() {
         1
     );
     assert_store_synced_after_window(q3.store().path(), &batch_synced);
-    let _ = std::fs::remove_dir_all(dir3);
 }
 
 /// Tweaks hold height-0 witness until sealed, and a held prune survives reopen
@@ -1074,7 +1069,7 @@ fn retry_committed_write(q: &Query, header_fk: Fk) {
 /// is already committed.
 #[test]
 fn pruned_retry_seals_a_missing_keep_file() {
-    let (dir, q) = temp_query("prune-retry-keep");
+    let (_dir, q) = temp_query("prune-retry-keep");
     q.set_prune_seqsigwit(true).unwrap();
     let (header, mut tx) = coinbase_block(0, Fk::NULL, None);
     tx.inputs[0].witness = vec![vec![0x42; 8]];
@@ -1106,7 +1101,6 @@ fn pruned_retry_seals_a_missing_keep_file() {
     q.clear_seqsigwit_ram_window();
     assert_eq!(witness_of(&q, tx_fk), vec![vec![0x42; 8]]);
     assert_eq!(q.tip_height(), Some(Height(0)));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1380,7 +1374,6 @@ fn pruned_keep_window_reads_prevouts_secret_and_reopen_replay() {
     let q = Query::open_or_create_tiny(dir.path()).unwrap();
     assert_eq!(q.tip_height(), Some(Height(7)));
     rbitcoin_query::confirm_run::replay_spend_annotations(&q).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Same reorg through the wire confirm path. Lookup skips Class A once the
@@ -1390,8 +1383,7 @@ fn wire_reorg_restores_the_archived_witness() {
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version};
     use bitcoin::{
-        Amount, Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
-        TxOut, Witness,
+        Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, Witness,
     };
     use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_query::accept_and_connect_block;
@@ -1408,10 +1400,7 @@ fn wire_reorg_restores_the_archived_witness() {
                 sequence: Sequence::MAX,
                 witness: Witness::new(),
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
+            output: vec![rbitcoin_consensus::testutil::op_true_out(50_0000_0000)],
         }
     }
     fn mine(prev: bitcoin::BlockHash, time: u32, height: u32, tag: u8) -> Block {
@@ -1427,7 +1416,7 @@ fn wire_reorg_restores_the_archived_witness() {
             },
             txdata: vec![coinbase(height, tag)],
         };
-        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        rbitcoin_consensus::testutil::seal_merkle(&mut block);
         let target = bitcoin::Target::from_compact(bits);
         for nonce in 0..u32::MAX {
             block.header.nonce = nonce;
@@ -1438,7 +1427,7 @@ fn wire_reorg_restores_the_archived_witness() {
         block
     }
 
-    let (dir, q) = temp_query("prune-wire-reorg");
+    let (_dir, q) = temp_query("prune-wire-reorg");
     q.set_prune_seqsigwit(true).unwrap();
     let params = ChainParams::regtest();
     let genesis = rbitcoin_consensus::genesis_block(&params);
@@ -1464,7 +1453,6 @@ fn wire_reorg_restores_the_archived_witness() {
             .ends_with(&[0x11]),
         "reconnecting A must serve A's script, not B's"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Master wrote `seqsigwit.window` in the clear. Enabling prune copies the
@@ -1504,14 +1492,13 @@ fn master_plaintext_window_is_rewritten_before_the_cut() {
     q.clear_seqsigwit_ram_window();
     let fk = q.block_tx_fks(Height(4)).unwrap()[0];
     assert_eq!(witness_of(&q, fk), vec![witness.to_vec()]);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Enabling prune writes each keep file once, re-confirming a pruned height is
 /// a no-op, and covering a multi-tx height reads that keep file once.
 #[test]
 fn pruned_keep_io_counts_and_reconfirm_pruned_height() {
-    let (dir1, q1) = temp_query("prune-one-write");
+    let (_dir1, q1) = temp_query("prune-one-write");
     let mut hashes = Vec::new();
     connect_range(&q1, Fk::NULL, None, 2, &[0x41], &mut hashes);
     rbitcoin_query::arm_keep_io_trace();
@@ -1527,9 +1514,8 @@ fn pruned_keep_io_counts_and_reconfirm_pruned_height() {
     assert_eq!(q1.tip_height(), Some(Height(1)));
     assert_eq!(q1.header_at_height(Height(0)).unwrap().unwrap().0, fk0);
     assert!(!q1.store().path().join("seqsigwit.keep/0.ssw").is_file());
-    let _ = std::fs::remove_dir_all(dir1);
 
-    let (dir2, q2) = temp_query("prune-one-read");
+    let (_dir2, q2) = temp_query("prune-one-read");
     q2.set_prune_seqsigwit(true).unwrap();
     let (header, ta) = coinbase_block(0, Fk::NULL, None);
     let mut second = ta.clone();
@@ -1539,7 +1525,6 @@ fn pruned_keep_io_counts_and_reconfirm_pruned_height() {
     rbitcoin_query::arm_keep_io_trace();
     q2.confirm_block(Height(0), &header.hash).unwrap();
     assert_eq!(rbitcoin_query::take_keep_reads(), 1);
-    let _ = std::fs::remove_dir_all(dir2);
 }
 
 /// Resubmitting an archived tip after its keep file is gone rejects mismatched
@@ -1550,7 +1535,7 @@ fn resubmit_pruned_tip_validates_txid_and_witness_then_rewrites_keep_file() {
     use rbitcoin_consensus::{ChainParams, Milestone};
     use rbitcoin_query::accept_and_connect_block;
 
-    let (dir, q) = temp_query("prune-resubmit");
+    let (_dir, q) = temp_query("prune-resubmit");
     q.set_prune_seqsigwit(true).unwrap();
     let params = ChainParams::regtest();
     let genesis = rbitcoin_consensus::genesis_block(&params);
@@ -1592,7 +1577,6 @@ fn resubmit_pruned_tip_validates_txid_and_witness_then_rewrites_keep_file() {
     assert_eq!(std::fs::read(&spill).unwrap(), before);
     assert_eq!(q.tip_height(), Some(Height(0)));
     assert_eq!(q.store().txs.body_txid(tx_fk).unwrap(), stored);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Seal falls back to keep files when the append cache is empty, rejects
@@ -1677,7 +1661,7 @@ fn prune_miss_unpin_milestone_and_bq_payload_neighborhood() {
         input_count: 1,
         output_count: 0,
     };
-    let (dir, q) = temp_query("prune-miss-misc");
+    let (_dir, q) = temp_query("prune-miss-misc");
     assert!(!q.prune_seqsigwit());
     assert!(matches!(
         q.tx_input_at_fk(Fk(1), &missing, 0).unwrap_err(),
@@ -1711,7 +1695,6 @@ fn prune_miss_unpin_milestone_and_bq_payload_neighborhood() {
     assert!(q.seqsigwit_pin_contains(0));
     assert!(q.unpin_seqsigwit_height(1).unwrap());
     assert!(!q.seqsigwit_pin_contains(1));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Prune mode is on. Nine blocks sit inside the 288-height keep window, so this drops nothing.
@@ -1742,7 +1725,7 @@ fn reopen_at(
 #[test]
 fn prune_tip_only_window_pin_sync_and_reopen_guard() {
     // 1. Uncut stem with empty locator and tip-only window fails release if tip keep is missing.
-    let (dir1, q1) = temp_query("keep-sync-tip");
+    let (_dir1, q1) = temp_query("keep-sync-tip");
     let mut hashes1 = Vec::new();
     connect_range(&q1, Fk::NULL, None, 2, b"keep-sync", &mut hashes1);
     assert_eq!(q1.tip_height(), Some(Height(1)));
@@ -1755,7 +1738,6 @@ fn prune_tip_only_window_pin_sync_and_reopen_guard() {
         StoreError::Io { path, .. } => assert!(path.ends_with("seqsigwit.keep/1.ssw")),
         other => panic!("expected the tip keep open to fail, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(dir1);
 
     // 2. Pin at the tip survives reopen.
     let (dir2, q2, hashes2) = tip_in_prune_mode("pin-at-tip");
@@ -1766,7 +1748,6 @@ fn prune_tip_only_window_pin_sync_and_reopen_guard() {
     let q2 = reopen_at(&dir2, q2, tip2).expect("a pin at the tip stays");
     assert_eq!(q2.tip_height(), Some(Height(tip2)));
     assert!(q2.seqsigwit_pin_contains(tip2));
-    let _ = std::fs::remove_dir_all(dir2);
 
     // 3. With no pins and the stem cut, removing the tip-only keep file fails open.
     let (dir3, q3, _hashes3) = tip_in_prune_mode("keep-only-tip");
@@ -1784,5 +1765,4 @@ fn prune_tip_only_window_pin_sync_and_reopen_guard() {
         matches!(err, StoreError::Corrupt("seqsigwit window miss")),
         "{err:?}"
     );
-    let _ = std::fs::remove_dir_all(dir3);
 }

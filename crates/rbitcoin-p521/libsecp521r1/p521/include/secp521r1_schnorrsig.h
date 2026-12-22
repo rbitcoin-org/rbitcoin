@@ -14,7 +14,9 @@ extern "C" {
 #define SECP521R1_SCHNORRSIG_BYTES 132
 
 /* Create a 132-byte libp521/v4 Schnorr signature.
- * aux_rand32 may be NULL (treated as 32 zero bytes, matching libp521/v4 deterministic mode). */
+ * aux_rand32 may be NULL (treated as 32 zero bytes, matching libp521/v4 deterministic
+ * mode); passing 32 bytes of fresh randomness is recommended for additional
+ * defense-in-depth against differential fault attacks. */
 SECP521R1_API SECP521R1_WARN_UNUSED_RESULT int secp521r1_schnorrsig_sign(
     const secp521r1_context *ctx,
     unsigned char *sig132,

@@ -61,7 +61,7 @@ assert_ok "Windows dry-run lists IOCP session tests" \
 assert_ok "Windows dry-run pins the IOCP default session kind" \
   grep -q "uring_session::default_kind_follows_os" <<<"$out"
 assert_ok "Windows dry-run lists the exclusive listen bind" \
-  grep -qx "net=listen::" <<<"$out"
+  grep -qx "net=reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port" <<<"$out"
 assert_ok "Windows dry-run pins loc SIMD (SSE2) vs scalar" \
   grep -qx "primitives=loc_simd::" <<<"$out"
 

@@ -17,7 +17,7 @@ fn torn_spent_ovf_replay_appends_the_delta_node() {
     let params = ChainParams::regtest();
     let ms = Milestone::NONE;
     let maturity = params.coinbase_maturity();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, ms).unwrap();
     let mut tip = genesis.block_hash();
     let mut tip_time = genesis.header.time;

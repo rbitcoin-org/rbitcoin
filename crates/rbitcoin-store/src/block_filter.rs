@@ -37,13 +37,13 @@ use rbitcoin_primitives::{bytes, le_u32, le_u64, Fk, Height, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static FAIL_REPAIR: Mutex<std::collections::BTreeMap<PathBuf, u8>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 /// Make the next `count` `repair_body` calls for `path` report that the
 /// idx slot moved, without writing.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn fail_next_block_filter_repair(path: &Path) {
     let mut armed = FAIL_REPAIR.lock().unwrap_or_else(|e| e.into_inner());
@@ -51,7 +51,7 @@ pub fn fail_next_block_filter_repair(path: &Path) {
     *n = n.saturating_add(1);
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn take_fail_repair(path: &Path) -> bool {
     let mut armed = FAIL_REPAIR.lock().unwrap_or_else(|e| e.into_inner());
     let Some(n) = armed.get_mut(path) else {
@@ -493,7 +493,7 @@ impl BlockFilterTable {
         if filter.len() != row.len as usize {
             return Err(StoreError::Corrupt("blockfilter repair length"));
         }
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, feature = "testutil"))]
         if take_fail_repair(inner.segs[si].body.path()) {
             return Ok(false);
         }

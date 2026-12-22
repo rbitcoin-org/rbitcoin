@@ -2,7 +2,8 @@
 
 use crate::error::MempoolError;
 use crate::graph::{
-    sigops_adjusted_weight, SelectBudget, Selected, TxEntry, TxGraph, MAX_BLOCK_SIGOPS_COST,
+    sigops_adjusted_weight, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
+    MAX_BLOCK_SIGOPS_COST,
 };
 use crate::orphanage::{OrphanSnapshot, Orphanage};
 use crate::packed::VinAux;
@@ -789,6 +790,40 @@ pub struct IngestedLive {
     pub trust_kept: HashSet<Txid>,
 }
 
+/// An accept that compacts the pool first holds the pool write lock for the
+/// whole compaction, and reads wait on it. One this slow logs at info
+/// ([`slow_accept_compact_line`]).
+#[doc(hidden)]
+pub const SLOW_ACCEPT_COMPACT_LOG: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The info line for a compaction an accept ran, `None` under
+/// [`SLOW_ACCEPT_COMPACT_LOG`]. `live` is the pool size after it, `rebuilt`
+/// whether it fell back to reloading the graph from disk.
+#[doc(hidden)]
+pub fn slow_accept_compact_line(wall_ns: u64, live: usize, rebuilt: bool) -> Option<String> {
+    if wall_ns < SLOW_ACCEPT_COMPACT_LOG.as_nanos() as u64 {
+        return None;
+    }
+    Some(format!(
+        "mempool: slow compact on accept ms={} live={live} rebuilt={rebuilt}",
+        wall_ns / 1_000_000
+    ))
+}
+
+/// Compactions a pool ran since open, and their summed wall time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct CompactStats {
+    /// Calls to [`ActiveMempool::compact`], including failed ones.
+    pub runs: u64,
+    /// Runs that reloaded the graph from disk instead of renumbering its
+    /// slots: the store compaction failed, or its live rows were not the
+    /// graph's entries.
+    pub rebuilds: u64,
+    /// Wall time of those calls, in nanoseconds.
+    pub wall_ns: u64,
+}
+
 /// Mempool with RAM TxGraph layered on durable store.
 pub struct ActiveMempool {
     pub store: Mempool,
@@ -805,9 +840,6 @@ pub struct ActiveMempool {
     /// Stage µs for the most recent top-level [`Self::accept_tx`] / package member
     /// (includes nested orphan promote for that accept). Sampled by MempoolHub.
     pub last_accept_stages: AcceptStageUs,
-    /// Overlay from `-limitclustercount` / `-limitclustersize` (re-applied after compact).
-    pub cluster_count_overlay: Option<u32>,
-    pub cluster_size_kvb_overlay: Option<u32>,
     /// Core `-minrelaytxfee` in sat/kvB (default Libre 100).
     pub min_relay_sat_kvb: u64,
     /// Highest evicted chunk feerate (sat/kvB). Decays toward min relay when not full.
@@ -846,6 +878,7 @@ pub struct ActiveMempool {
     /// admits that hold each one. See [`Self::is_tentative`].
     tentative: std::collections::HashMap<Txid, Vec<u64>>,
     sequence: PoolSequence,
+    compact_stats: CompactStats,
 }
 
 impl ActiveMempool {
@@ -958,12 +991,6 @@ impl ActiveMempool {
 
     /// Overlay Core `-limitclustercount` / `-limitclustersize`.
     pub fn set_cluster_limits(&mut self, count: Option<u32>, size_kvb: Option<u32>) {
-        if count.is_some() {
-            self.cluster_count_overlay = count;
-        }
-        if size_kvb.is_some() {
-            self.cluster_size_kvb_overlay = size_kvb;
-        }
         self.graph.set_cluster_limits(count, size_kvb);
     }
 
@@ -1043,7 +1070,7 @@ impl ActiveMempool {
             store.abandon_live()?;
         }
         let loaded = store.load_live_txs()?;
-        let ingested = Self::ingest_loaded(loaded, |_| (0, 0));
+        let ingested = Self::ingest_loaded(loaded, |_| (0, 0), TxGraph::new());
         store.set_live_count(ingested.graph.len() as u32);
         Ok(Self {
             store,
@@ -1053,8 +1080,6 @@ impl ActiveMempool {
             max_weight,
             orphanage: Orphanage::new(),
             last_accept_stages: AcceptStageUs::default(),
-            cluster_count_overlay: None,
-            cluster_size_kvb_overlay: None,
             min_relay_sat_kvb: rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             rolling_min_sat_kvb: rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             rolling_updated_ms: unix_ms(),
@@ -1071,6 +1096,7 @@ impl ActiveMempool {
             enforce_bip54: false,
             tentative: std::collections::HashMap::new(),
             sequence: PoolSequence::default(),
+            compact_stats: CompactStats::default(),
         })
     }
 
@@ -1207,29 +1233,102 @@ impl ActiveMempool {
         self.store.persist_due()
     }
 
-    /// Compact durable storage (drop DEAD holes) and rebuild RAM graph.
+    /// Compactions since open. A strip or an accept that compacts holds the
+    /// pool write lock for that time.
+    #[doc(hidden)]
+    pub fn compact_stats(&self) -> CompactStats {
+        self.compact_stats
+    }
+
+    /// Compact durable storage (drop DEAD holes) and point the graph at the
+    /// packed slots.
     pub fn compact(&mut self) -> Result<(u32, usize), MempoolError> {
+        let started = Instant::now();
+        let compacted = self.compact_and_remap();
+        self.compact_stats.runs += 1;
+        let wall = started.elapsed();
+        #[cfg(all(debug_assertions, feature = "testutil"))]
+        let wall = wall + self.store.testing_compact_stretch();
+        self.compact_stats.wall_ns = self
+            .compact_stats
+            .wall_ns
+            .saturating_add(wall.as_nanos() as u64);
+        compacted
+    }
+
+    fn compact_and_remap(&mut self) -> Result<(u32, usize), MempoolError> {
         let compacted = self.store.compact();
-        // The store adopts its packed images before the last fallible steps
-        // (reopen and meta). Rebuild from the slots it now reports on either
-        // outcome; an earlier failure reloads the unchanged image. Returning
-        // with the old graph and packed store would let a later removal mark
-        // the wrong slot.
-        let loaded = self.store.load_live_txs()?;
+        // Packing moves rows, it does not change them: the graph keeps every
+        // entry, edge and body, and only the slot numbers change.
+        let remapped = match &compacted {
+            Ok((packed, _)) => self.remap_slots(*packed),
+            Err(e) => Err(format!("store compaction failed: {e}")),
+        };
+        if let Err(reason) = remapped {
+            rbitcoin_log::warn!("mempool: compact rebuilds the pool graph from disk: {reason}");
+            self.compact_stats.rebuilds += 1;
+            let retired = self.rebuild_from_store()?;
+            // The installed slot table still holds a retired row LIVE: a
+            // compact that reports success has published its death.
+            if retired && compacted.is_ok() {
+                self.store.sync_deaths()?;
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.assert_graph_names_its_slots();
+        // A retired duplicate leaves fewer live rows than the store packed.
+        compacted.map(|(_, body_len)| (self.store.live_count(), body_len))
+    }
+
+    /// Give each graph entry the slot its row packed into. The store packed
+    /// its `packed` live rows into slots `0..packed`. `Err` names how those
+    /// rows differ from the graph; nothing changed then.
+    fn remap_slots(&mut self, packed: u32) -> Result<(), String> {
+        let rows = self.store.live_rows(packed);
+        if rows.len() != self.graph.len() {
+            return Err(format!(
+                "{} live rows, {} graph entries",
+                rows.len(),
+                self.graph.len()
+            ));
+        }
+        let mut seen = HashSet::with_capacity(rows.len());
+        for row in &rows {
+            if !self.graph.contains(&row.txid) {
+                return Err(format!("live row {} is not in the graph", row.txid));
+            }
+            if !seen.insert(row.txid) {
+                return Err(format!("two live rows hold {}", row.txid));
+            }
+        }
+        for row in &rows {
+            #[cfg(all(debug_assertions, feature = "testutil"))]
+            self.store.testing_remap_interrupt(row.slot, rows.len());
+            self.graph.set_slot(&row.txid, row.slot);
+            if row.trust_kept {
+                self.trust_kept.insert(row.txid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reload the graph from the store's live rows. A store compaction that
+    /// failed after it adopted its packed images leaves those slots, an
+    /// earlier failure the unchanged ones; either way the old graph names
+    /// rows the store no longer has where it thinks. `true` when it retired
+    /// a row; the death is queued, not yet on disk.
+    fn rebuild_from_store(&mut self) -> Result<bool, MempoolError> {
+        let mut loaded = self.store.load_live_txs()?;
+        // Of two LIVE rows for one txid the later one loads. Put marked rows
+        // last (a stable sort) so a marked row survives the retirement below
+        // and the trust mark stays on disk.
+        loaded.sort_by_key(|l| l.trust_kept);
         let live = loaded.len() as u32;
+        let rows: Vec<(u32, Txid)> = loaded.iter().map(|l| (l.slot, l.packed.txid)).collect();
         // The same entries in new slots: each keeps the sequence its insert
         // took and its height.
         let kept = |txid: &Txid| self.graph.get(txid).map_or((0, 0), |e| (e.seq, e.height));
-        let mut ingested = Self::ingest_loaded(loaded, kept);
-        ingested
-            .graph
-            .set_cluster_limits(self.cluster_count_overlay, self.cluster_size_kvb_overlay);
-        ingested
-            .graph
-            .set_bytes_per_sigop(self.graph.bytes_per_sigop());
-        ingested
-            .graph
-            .set_block_reserved_sigops(self.graph.block_reserved_sigops());
+        let mut ingested = Self::ingest_loaded(loaded, kept, self.graph.empty_like());
         // A rollback puts a dead victim's mark back, then restores victims one
         // at a time. A compact between two restores cannot see that DEAD slot,
         // so keep the pending marks beside the ones rebuilt from LIVE rows.
@@ -1239,17 +1338,44 @@ impl ActiveMempool {
         self.vin_aux = ingested.vin_aux;
         self.trust_kept = ingested.trust_kept;
         self.store.set_live_count(live);
-        compacted
+        // Two LIVE rows for one txid load as one entry. A removal marks only
+        // the entry's slot DEAD, so the other row would reload the tx at the
+        // next open: retire it now.
+        let mut retired = false;
+        for (slot, txid) in rows {
+            if self.graph.get(&txid).is_some_and(|e| e.slot != slot) {
+                self.store.mark_slot_dead(slot)?;
+                retired = true;
+            }
+        }
+        Ok(retired)
+    }
+
+    /// Every graph entry's slot is a LIVE row naming that entry, and the
+    /// store counts as many live rows as the graph holds. A removal marks
+    /// `entry.slot` DEAD, so a wrong slot kills another transaction on disk.
+    #[cfg(debug_assertions)]
+    fn assert_graph_names_its_slots(&self) {
+        for (txid, e) in self.graph.iter() {
+            assert_eq!(
+                self.store.live_txid_at(e.slot),
+                Some(*txid),
+                "graph entry names slot {}",
+                e.slot
+            );
+        }
+        assert_eq!(self.store.live_count() as usize, self.graph.len());
     }
 
     #[doc(hidden)]
     /// `kept` gives each entry the sequence its insert took and its height:
-    /// 0 at open, the live entry's own across a compact.
+    /// 0 at open, the live entry's own across a compact. `graph` is empty and
+    /// already carries the cluster limits and sigop knobs the index ranks on.
     pub fn ingest_loaded(
         loaded: Vec<crate::store::LiveTx>,
         kept: impl Fn(&Txid) -> (u64, u32),
+        mut graph: TxGraph,
     ) -> IngestedLive {
-        let mut graph = TxGraph::new();
         let mut bodies = std::collections::HashMap::new();
         let mut vin_aux = std::collections::HashMap::new();
         let mut items = Vec::with_capacity(loaded.len());
@@ -1784,7 +1910,19 @@ impl ActiveMempool {
         // new payload. Reclaim the dead bytes before this admit appends, while
         // no slot from this commit is live yet.
         if self.store.body_compaction_due()? {
-            let _ = self.maybe_compact()?;
+            let before = self.compact_stats;
+            // A failed compaction may have run the fallback rebuild: log
+            // its time before the error returns.
+            let compacted = self.maybe_compact();
+            let line = slow_accept_compact_line(
+                self.compact_stats.wall_ns - before.wall_ns,
+                self.graph.len(),
+                self.compact_stats.rebuilds > before.rebuilds,
+            );
+            if let Some(line) = line {
+                rbitcoin_log::info!("{line}");
+            }
+            compacted?;
         }
         let committed = self.insert_after_script(&body, prep, trim);
         if let Ok(r) = &committed {
@@ -2839,6 +2977,19 @@ impl ActiveMempool {
     /// Drop one live tx from the graph and `pwrite` its slot DEAD. No `fdatasync`.
     #[doc(hidden)]
     pub fn unlink_txid(&mut self, txid: &Txid, removal: Removal) -> Result<(), AcceptError> {
+        let mut batch = RemovalBatch::default();
+        let unlinked = self.unlink_deferred(txid, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        unlinked
+    }
+
+    /// [`Self::unlink_txid`] that leaves the cluster re-index to `batch`.
+    fn unlink_deferred(
+        &mut self,
+        txid: &Txid,
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Result<(), AcceptError> {
         let entry = self
             .graph
             .get(txid)
@@ -2851,7 +3002,7 @@ impl ActiveMempool {
             .ok_or(AcceptError::Durable("body missing".into()))?;
         self.remember_extra_compact(&tx);
         self.store.mark_slot_dead(entry.slot)?;
-        self.graph.remove(txid, &tx);
+        self.graph.remove_deferred(txid, &tx, batch);
         self.sequence.note_removed(*txid, entry.seq, removal);
         self.bodies.remove(txid);
         self.vin_aux.remove(txid);
@@ -2939,10 +3090,24 @@ impl ActiveMempool {
         txids: &[Txid],
         removal: Removal,
     ) -> Result<usize, AcceptError> {
+        let mut batch = RemovalBatch::default();
+        let unlinked = self.unlink_listed_in(txids, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        unlinked
+    }
+
+    /// [`Self::unlink_listed`] that leaves the cluster re-index to `batch`.
+    /// Stops at the first failed unlink.
+    fn unlink_listed_in(
+        &mut self,
+        txids: &[Txid],
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Result<usize, AcceptError> {
         let mut n = 0usize;
         for txid in txids {
             if self.graph.contains(txid) {
-                self.unlink_txid(txid, removal)?;
+                self.unlink_deferred(txid, removal, batch)?;
                 n += 1;
             }
         }
@@ -2955,8 +3120,18 @@ impl ActiveMempool {
         txids: &[Txid],
         spent: &[OutPoint],
     ) -> Result<(usize, Vec<Txid>), AcceptError> {
-        let stripped = self.unlink_listed(txids, Removal::Committed(RemovalReason::Block));
-        let gone = self.unlink_conflicts(spent, Removal::Committed(RemovalReason::Conflict));
+        // One batch for both phases: a cluster that lost a confirmed tx and
+        // a conflict is indexed once. A failed confirmed phase still evicts
+        // the conflicts before the error returns.
+        let mut batch = RemovalBatch::default();
+        let stripped =
+            self.unlink_listed_in(txids, Removal::Committed(RemovalReason::Block), &mut batch);
+        let gone = self.unlink_conflicts_in(
+            spent,
+            Removal::Committed(RemovalReason::Conflict),
+            &mut batch,
+        );
+        self.graph.finish_removals(batch);
         let _ = self.store.sync_deaths();
         let n = stripped?;
         if n > 0 || !gone.is_empty() {
@@ -2999,6 +3174,19 @@ impl ActiveMempool {
     /// Drop live txs (and their descendants) that spend `spent`. No sync.
     #[doc(hidden)]
     pub fn unlink_conflicts(&mut self, spent: &[OutPoint], removal: Removal) -> Vec<Txid> {
+        let mut batch = RemovalBatch::default();
+        let out = self.unlink_conflicts_in(spent, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        out
+    }
+
+    /// [`Self::unlink_conflicts`] that leaves the cluster re-index to `batch`.
+    fn unlink_conflicts_in(
+        &mut self,
+        spent: &[OutPoint],
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Vec<Txid> {
         let mut direct = Vec::new();
         for op in spent {
             if let Some(c) = self.graph.conflict_txid(op) {
@@ -3011,7 +3199,7 @@ impl ActiveMempool {
         let set = self.graph.conflict_set(&direct);
         let mut out = Vec::new();
         for id in set {
-            if self.unlink_txid(&id, removal).is_ok() {
+            if self.unlink_deferred(&id, removal, batch).is_ok() {
                 out.push(id);
             }
         }

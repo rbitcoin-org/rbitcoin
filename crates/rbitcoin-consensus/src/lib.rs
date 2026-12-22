@@ -27,6 +27,9 @@ pub mod signet;
 pub mod silent_payments;
 #[doc(hidden)]
 pub mod sync;
+#[cfg(feature = "testutil")]
+#[doc(hidden)]
+pub mod testutil;
 #[doc(hidden)]
 pub mod trust;
 #[doc(hidden)]

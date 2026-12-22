@@ -6,7 +6,6 @@ use bitcoin::block::Header;
 use bitcoin::hashes::Hash;
 use bitcoin::BlockHash;
 use bitcoin::CompactTarget;
-use bitcoin::ScriptBuf;
 use bitcoin::TxMerkleNode;
 use rbitcoin_consensus::{Milestone, MilestoneAnchor};
 use rbitcoin_ibd::ibd::header_walk::*;
@@ -443,7 +442,7 @@ fn a_match_above_the_base_is_the_confirm_lead() {
 fn the_locator_names_the_confirmed_tip_only_between_the_anchor_and_the_queue() {
     let (_dir, hub, _gen) = bare("confirmed-between");
     let hub = std::sync::Arc::new(hub);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     hub.mine(2, op_true, vec![]).unwrap();
     let tip = hub.tip_hash().unwrap();
     assert_eq!(hub.tip_height(), Some(2));
@@ -522,7 +521,7 @@ fn an_unproved_resume_keeps_the_tip_until_the_next_header_is_indexed() {
 fn the_locator_names_a_challenger_only_when_it_is_taller_than_the_tip() {
     let (_dir, hub, _gen) = bare("locator-challenger");
     let hub = std::sync::Arc::new(hub);
-    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = rbitcoin_consensus::testutil::op_true_script();
     hub.mine(2, op_true, vec![]).unwrap();
     let mut st = fresh(&hub);
     let low = BlockHash::from_byte_array([0x91; 32]);

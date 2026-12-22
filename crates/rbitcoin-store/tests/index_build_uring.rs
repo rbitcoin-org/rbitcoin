@@ -8,17 +8,8 @@ use rbitcoin_store::tx_table::{OutputRecord, TxTable};
 
 use rbitcoin_store::tx_table::{InputRecord, TxRecord};
 
-fn tmp(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "rbitcoin-index-hwm-{name}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn tmp(name: &str) -> rbitcoin_store::testutil::TempDir {
+    rbitcoin_store::testutil::TempDir::labeled(name).unwrap()
 }
 
 /// An inner error must drain leftover SQEs while `jobs` still own the buffers
@@ -53,7 +44,6 @@ fn run_on_session_drains_leftover_sqes_on_error() {
     );
     drop(jobs);
     drop(file);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -95,7 +85,7 @@ fn spend(parent: Fk) -> InputRecord {
 }
 
 /// Child fk 1 spends parent fk 2, and the parent body is written second.
-fn child_then_parent(script: Vec<u8>) -> (std::path::PathBuf, TxTable) {
+fn child_then_parent(script: Vec<u8>) -> (rbitcoin_store::testutil::TempDir, TxTable) {
     let dir = tmp("window");
     let t = TxTable::create_tiny(&dir).unwrap();
     let fks = t
@@ -149,7 +139,7 @@ fn txout_span_past_the_body_hwm_is_corrupt() {
 
 #[test]
 fn parent_txout_past_the_published_end_is_corrupt() {
-    let (dir, t) = child_then_parent(vec![0x51]);
+    let (_dir, t) = child_then_parent(vec![0x51]);
     let locs = t.create_loc.range_batch(&[Fk(1), Fk(2)]).unwrap();
     let child = locs[0].unwrap();
     let parent = locs[1].unwrap();
@@ -160,19 +150,17 @@ fn parent_txout_past_the_published_end_is_corrupt() {
     );
     t.body.truncate_body_to(2, child_end).unwrap();
     expect_published(read_index_window(&t, &one_child(false)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn seqsigwit_past_the_published_end_is_corrupt() {
     let mut script = vec![0x51, 0x20];
     script.extend_from_slice(&[0xab; 32]);
-    let (dir, t) = child_then_parent(script);
+    let (_dir, t) = child_then_parent(script);
     let range = t.seqsigwit_loc.range_batch(&[Fk(1)]).unwrap()[0].unwrap();
     assert!(range.1 > 0, "the child seqsigwit span is non-empty");
     t.seqsigwit.truncate_body_to(2, range.0).unwrap();
     expect_published(read_index_window(&t, &one_child(true)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -219,7 +207,6 @@ fn tweak_window_reads_the_parent_txid() {
         }
         Ok(_) => panic!("a short txid body was read"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The second pread starts at `off + done`. A call that already filled the
@@ -240,7 +227,6 @@ fn libc_complete_fills_a_short_job() {
     };
     libc_complete(&mut job, 2).unwrap();
     assert_eq!(job.buf, [1, 2, 3, 4]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A pread that fails before any byte is copied reports that errno, not its
@@ -265,7 +251,6 @@ fn libc_pin_pread_fault_reports_enospc() {
     // ENOSPC is 28 on Unix. Windows ERROR_DISK_FULL is 112.
     let expect = if cfg!(windows) { 112 } else { 28 };
     assert_eq!(err.into_io().raw_os_error(), Some(expect));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Filling from the first byte still returns those bytes. `done * rc` stays
@@ -285,5 +270,4 @@ fn libc_pin_complete_from_the_start() {
     };
     libc_complete(&mut job, 0).unwrap();
     assert_eq!(job.buf, [1, 2, 3, 4]);
-    let _ = std::fs::remove_dir_all(&dir);
 }

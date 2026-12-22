@@ -57,11 +57,21 @@ static void p521_fe_impl_normalize(p521_fe *r) {
     t7 += (t6 >> 58); t6 &= P521_FE_M; m &= t6;
     t8 += (t7 >> 58); t7 &= P521_FE_M; m &= t7;
 
-    /* At most a single carry at bit 57 of t8 (total < 2*p). */
+    /* At most a single carry at bit 57 of t8 (total < 2*p).
+     * After pass 1, t8 <= TOPM + 2m - 1 (TOPM + 63 at magnitude m = 32), which
+     * still fits below bit 58. The worst case is lower limbs at their maximum
+     * with the top limb equal to TOPM (setting all limbs to max cancels part of
+     * the incoming carry when masking the top limb). */
     VERIFY_CHECK((t8 >> 58) == 0);
 
-    /* T >= p = 2^521 - 1 iff (t8 >> 57) != 0 OR (t8 == TOPM && m == M). */
-    x = (t8 >> 57) | (uint64_t)((int)(t8 == P521_FE_TOPM) & (int)(m == P521_FE_M));
+    /* T >= p = 2^521 - 1 iff (t8 >> 57) != 0 OR (t8 == TOPM && m == M).
+     * Pure bit-arithmetic + volatile reload (defense against Clang branch synthesis;
+     * adapted from earonesty/libsecp521r1, Copyright (c) 2026 Erik Aronesty, MIT
+     * license; see p521/LICENSES/earonesty-libsecp521r1-MIT.txt). */
+    {
+        volatile uint64_t vx = (t8 + ((m + 1ULL) >> 58)) >> 57;
+        x = vx;
+    }
 
     /* Constant-time final reduction: T - (2^521 - 1) = (T + 1) - 2^521. */
     t0 += x;
@@ -153,7 +163,13 @@ static int p521_fe_impl_normalizes_to_zero(const p521_fe *r) {
     t8 += (t7 >> 58); t7 &= P521_FE_M; z0 |= t7; z1 &= t7;
     z0 |= t8;
 
-    return (int)(z0 == 0) | ((int)(z1 == P521_FE_M) & (int)(t8 == P521_FE_TOPM));
+    {
+        uint64_t dp = (z1 ^ P521_FE_M) | (t8 ^ P521_FE_TOPM);
+        uint64_t iz = ((z0 | (0ULL - z0)) >> 63) ^ 1ULL;
+        uint64_t ip = ((dp | (0ULL - dp)) >> 63) ^ 1ULL;
+        volatile uint64_t vr = iz | ip;
+        return (int)vr;
+    }
 }
 
 static int p521_fe_impl_normalizes_to_zero_var(const p521_fe *r) {
@@ -201,7 +217,9 @@ SECP256K1_INLINE static void p521_fe_impl_add_int(p521_fe *r, int a) {
 
 SECP256K1_INLINE static int p521_fe_impl_is_zero(const p521_fe *a) {
     const uint64_t *t = a->n;
-    return (t[0] | t[1] | t[2] | t[3] | t[4] | t[5] | t[6] | t[7] | t[8]) == 0;
+    uint64_t acc = t[0] | t[1] | t[2] | t[3] | t[4] | t[5] | t[6] | t[7] | t[8];
+    volatile uint64_t vr = ((acc | ((uint64_t)0 - acc)) >> 63) ^ (uint64_t)1;
+    return (int)vr;
 }
 
 SECP256K1_INLINE static int p521_fe_impl_is_odd(const p521_fe *a) {
@@ -353,6 +371,8 @@ static SECP256K1_INLINE void p521_fe_impl_to_storage(p521_fe_storage *r, const p
 }
 
 static SECP256K1_INLINE void p521_fe_impl_from_storage(p521_fe *r, const p521_fe_storage *a) {
+    /* Storage holds a 521-bit value: only the low 9 bits of the top word may be set. */
+    VERIFY_CHECK((a->n[8] >> 9) == 0);
     p521_fe_unpack_words(r->n, a->n);
 }
 

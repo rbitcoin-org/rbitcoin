@@ -62,7 +62,6 @@ fn v2_geometry_parsing_and_bounds_errors() {
     raw.extend_from_slice(&non_mult);
     std::fs::write(&path, &raw).unwrap();
     assert!(matches!(open_file(&path), Err(StoreError::Corrupt(_))));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn decode_body(payload: &[u8]) -> Result<BinaryFuse8, StoreError> {
@@ -123,7 +122,6 @@ fn no_false_negatives_and_roundtrip() {
     for &k in &keys {
         assert!(f2.contains(k));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -174,7 +172,6 @@ fn open_file_rejects_empty_bad_header_and_corrupt_v2_bodies() {
             "{name}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -216,5 +213,4 @@ fn fuse_key_exact_v2_serialization_and_mapped_write_refusal() {
     assert!(mapped.write_to(&copy).is_err() && mapped.write_to(&seg).is_err());
     assert_eq!(std::fs::read(&seg).unwrap(), before);
     assert!(SealedFuse8::read_from(&seg).unwrap().contains(2));
-    let _ = std::fs::remove_dir_all(&dir);
 }

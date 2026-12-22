@@ -544,7 +544,7 @@ pub struct LivePeer {
     /// [`Self::open_out`] hands out charges it.
     send_queue: Arc<SendQueue>,
     /// Times [`Self::wait_send_budget`] armed that wait. The wait, not the contract.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     send_budget_parks: AtomicUsize,
     /// Inbound `getaddr` is answered once per connection.
     pub getaddr_answered: AtomicBool,
@@ -1400,7 +1400,7 @@ impl LivePeer {
     }
 
     /// Times this peer has armed [`Self::wait_send_budget`]. The wait, not the contract.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     #[doc(hidden)]
     pub fn send_budget_parks(&self) -> usize {
         self.send_budget_parks.load(Ordering::Acquire)
@@ -1413,7 +1413,7 @@ impl LivePeer {
             if self.stop.load(Ordering::SeqCst) || !self.send_over_budget() {
                 return;
             }
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             self.send_budget_parks.fetch_add(1, Ordering::Release);
             notified.await;
         }
@@ -4327,7 +4327,7 @@ impl PeerHub {
             relay: ver.relay,
             stop: AtomicBool::new(false),
             send_queue: Arc::default(),
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, feature = "testutil"))]
             send_budget_parks: AtomicUsize::new(0),
             getaddr_answered: AtomicBool::new(false),
             hb_to: AtomicBool::new(false),

@@ -127,15 +127,13 @@ static int p521_eckey_privkey_tweak_mul(p521_scalar *key, const p521_scalar *twe
     return ret;
 }
 
-static int p521_eckey_pubkey_tweak_mul(p521_ge *key, const p521_scalar *tweak) {
+/* Caller guarantees tweak != 0 (e.g. via p521_scalar_cmov with 1 in
+ * secp521r1_ec_pubkey_tweak_mul) so this path is branch-free in tweak. */
+static void p521_eckey_pubkey_tweak_mul(p521_ge *key, const p521_scalar *tweak, const p521_ecmult_const_blind *blind) {
     p521_gej pt;
-    if (p521_scalar_is_zero(tweak)) {
-        return 0;
-    }
-    p521_ecmult_const(&pt, key, tweak);
+    p521_ecmult_const_blinded(&pt, key, tweak, blind);
     p521_ge_set_gej(key, &pt);
     p521_gej_clear(&pt);
-    return 1;
 }
 
 #endif /* P521_ECKEY_IMPL_H */

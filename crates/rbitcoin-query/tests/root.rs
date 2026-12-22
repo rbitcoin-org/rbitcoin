@@ -23,7 +23,7 @@ fn check_open_clears_strong_above_tip_and_restores_in_window() {
         h0.nonce,
     );
     let hfk = q.put_header(&h0).unwrap();
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
     q.store().confirmed.set(&w, Height(0), hfk).unwrap();
     q.store().rebuild_height_fence().unwrap();
     let leftover = Fk(99);
@@ -122,7 +122,7 @@ fn uring_recover_credit_window_cas_and_fault_neighborhood() {
     let leftover = Fk(99);
     q1.store()
         .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), leftover, Fk(1))
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), leftover, Fk(1))
         .unwrap();
     q1.store().flush_class_c_tip().unwrap();
     assert!(q1.store().strong_tx.is_strong(leftover).unwrap());
@@ -133,7 +133,7 @@ fn uring_recover_credit_window_cas_and_fault_neighborhood() {
     );
     q1.store()
         .strong_tx
-        .set_strong(&rbitcoin_store::ClassCWrite::for_test(), leftover, Fk(1))
+        .set_strong(&rbitcoin_store::ClassCWrite::new(), leftover, Fk(1))
         .unwrap();
     q1.store().flush_class_c_tip().unwrap();
     assert_eq!(q1.uring_recover("again"), UringRecover::Exhausted);
@@ -162,7 +162,7 @@ fn published_tip_height_index_and_seed_neighborhood() {
     let (_dir1, q1) = temp_query("pub-tip-index");
     q1.store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 1)
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(0), 1)
         .unwrap();
     let hash = [0xab; 32];
     q1.publish_confirmed_tip(0, hash);
@@ -179,7 +179,7 @@ fn published_tip_height_index_and_seed_neighborhood() {
     assert_eq!(q1.height_of_hash(&stale).unwrap(), None);
     q1.store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(1), 2)
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(1), 2)
         .unwrap();
     assert!(q1.extend_height_index(&[(stale, 1)], 1, Some(0), false));
     assert_eq!(q1.height_of_hash(&stale).unwrap(), Some(Height(1)));
@@ -188,7 +188,7 @@ fn published_tip_height_index_and_seed_neighborhood() {
     let (_dir2, q2) = temp_query("seed-no-header");
     q2.store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(0), 0)
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(0), 0)
         .unwrap();
     assert_eq!(q2.tip_height(), Some(Height(0)));
     let err = q2.seed_published_tip().unwrap_err();
@@ -213,7 +213,7 @@ fn check_height_index_lag_catchup_and_log() {
     assert_height(&q, &hashes[4], 4);
     q.store()
         .confirmed
-        .disconnect_tip(&rbitcoin_store::ClassCWrite::for_test(), Height(4))
+        .disconnect_tip(&rbitcoin_store::ClassCWrite::new(), Height(4))
         .unwrap();
     assert_eq!(q.tip_height(), Some(Height(3)));
     assert_eq!(q.published_height_of_hash(&hashes[1]), Some(Height(1)));
@@ -251,7 +251,7 @@ fn height_index_full_log_and_stale_snapshot_shrink() {
     let (_dir, q) = temp_query("h2h-stale");
     let hashes = h2h_pad_0_4(&q);
     q.invalidate_height_by_hash_index();
-    let w = rbitcoin_store::ClassCWrite::for_test();
+    let w = rbitcoin_store::ClassCWrite::new();
     q.store
         .confirmed
         .disconnect_tip(&w, Height(4))
@@ -287,7 +287,7 @@ fn disconnect_clears_published_tip_on_missing_or_unreadable_header() {
     assert_eq!(q1.published_tip().unwrap().hash, hashes1[4]);
     q1.store()
         .confirmed
-        .set_raw_for_test(&rbitcoin_store::ClassCWrite::for_test(), Height(3), 0)
+        .set_raw_for_test(&rbitcoin_store::ClassCWrite::new(), Height(3), 0)
         .unwrap();
     assert!(matches!(
         q1.disconnect_tip().unwrap_err(),
@@ -902,7 +902,7 @@ fn check_sh_wb_recover_requeue_and_holes() {
     assert!(q2
         .store()
         .header_txs
-        .clear_body(&rbitcoin_store::ClassCWrite::for_test(), hfk1)
+        .clear_body(&rbitcoin_store::ClassCWrite::new(), hfk1)
         .unwrap());
     let msg = q2
         .recover_sh_writebehind()
@@ -928,7 +928,7 @@ fn check_sh_wb_recover_requeue_and_holes() {
     assert!(q3
         .store()
         .header_txs
-        .clear_body(&rbitcoin_store::ClassCWrite::for_test(), hfk1)
+        .clear_body(&rbitcoin_store::ClassCWrite::new(), hfk1)
         .unwrap());
     q3.recover_sh_writebehind()
         .expect("body-less structural tip must not fail open");
@@ -1396,7 +1396,7 @@ fn milestone_path_confirmed_fallback_and_load_pack_drop() {
     let hfk = q2.put_header(&h0).unwrap();
     q2.store()
         .confirmed
-        .set(&rbitcoin_store::ClassCWrite::for_test(), Height(0), hfk)
+        .set(&rbitcoin_store::ClassCWrite::new(), Height(0), hfk)
         .unwrap();
     q2.store().rebuild_height_fence().unwrap();
     assert_eq!(q2.tip_height(), Some(Height(0)));
@@ -1502,12 +1502,9 @@ fn unstamp_txstat(q: &Query, fk: Fk) {
 
 #[test]
 fn confirm_txstat_miss_is_corrupt() {
-    use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header as BlockHeader, Version as BlockVersion};
-    use bitcoin::transaction::Version;
-    use bitcoin::{
-        Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-    };
+
+    use bitcoin::Block;
 
     let (_dir, q) = temp_query("txstat-miss-pinned");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
@@ -1515,23 +1512,13 @@ fn confirm_txstat_miss_is_corrupt() {
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let parent_fk = q.block_tx_fks(Height(0)).unwrap()[0];
 
-    let spend = Transaction {
-        version: Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(parent_txid),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array(parent_txid),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let txid = spend.compute_txid().to_byte_array();
     let block = std::sync::Arc::new(Block {
         header: BlockHeader {
@@ -1592,35 +1579,22 @@ fn confirm_txstat_miss_is_corrupt() {
 /// The invariant and the append rule stay a unit.
 #[test]
 fn archive_plan_fee_rows_follow_packed_txs() {
-    use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header as BlockHeader, Version as BlockVersion};
-    use bitcoin::transaction::Version;
-    use bitcoin::{
-        Amount, Block, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-    };
+
+    use bitcoin::Block;
 
     let (_dir, q) = temp_query("txstat-fee-rows");
     let (h0, t0) = coinbase_block(0, Fk::NULL, None);
     let parent_txid = t0.tx.txid;
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let parent_fk = q.block_tx_fks(Height(0)).unwrap()[0];
-    let spend = Transaction {
-        version: Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(parent_txid),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let spend = rbitcoin_consensus::testutil::tx_v1(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array(parent_txid),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
     let txid = spend.compute_txid().to_byte_array();
     let block = std::sync::Arc::new(Block {
         header: BlockHeader {
@@ -2677,7 +2651,7 @@ fn sh_index_off_disconnect_marks_rebuild_on_reenable() {
 #[cfg(debug_assertions)]
 #[test]
 fn sh_backfill_does_not_undo_disconnect_clamp_or_skip_new_confirm() {
-    let (dir, q) = temp_query("sh-backfill-race-f33");
+    let (_dir, q) = temp_query("sh-backfill-race-f33");
     let spk_0 = [0x51u8, 0x00];
     let spk_1 = [0x51u8, 0x11];
     let spk_2 = [0x51u8, 0x22];
@@ -2742,7 +2716,6 @@ fn sh_backfill_does_not_undo_disconnect_clamp_or_skip_new_confirm() {
     assert_eq!(q.sh_indexed_through_height(), Some(2));
     assert!(q.sh_is_tip_ready());
     assert_sh_single_tx(&q, &sh_2, txid_2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Out-of-order Class A archiving (as in parallel IBD, where a child block
@@ -2867,5 +2840,4 @@ fn sh_disconnect_and_recovery_handle_out_of_order_archived_blocks() {
     assert_eq!(q.store().scripthash.include_hwm(), fk_p.0);
     assert_sh_single_tx(&q, &sh_a, txid_a);
     assert_sh_single_tx(&q, &sh_p, txid_p);
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,1 @@
+- **Tests**: Consolidated fast (`<0.05s`) micro-tests and removed duplicated block-mining fixtures across `crates/rbitcoin-ibd/tests/ibd/header_walk.rs`, `events/confirm_reject_tests.rs`, and `assign.rs` while keeping all `>=0.05s` tests standalone.

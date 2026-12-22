@@ -1,7 +1,7 @@
 use rbitcoin_net::i2p_sam::{I2pBackoff, I2pKeeper, I2pSam, SamControl, SAM_RETRY_TEST};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 const LIMIT: Duration = Duration::from_secs(3);
 
@@ -31,8 +31,7 @@ async fn session_request(socket: &mut TcpStream) {
 
 #[tokio::test]
 async fn session_creation_answers_keepalives_before_the_status() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         session_request(&mut socket).await;
@@ -68,8 +67,7 @@ async fn session_creation_answers_keepalives_before_the_status() {
 
 #[tokio::test]
 async fn wallet_control_answers_keepalives_without_rebuilding() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let (begin, ready) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -106,8 +104,7 @@ async fn wallet_control_answers_keepalives_without_rebuilding() {
 
 #[tokio::test]
 async fn sam_line_limit_counts_carriage_returns() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         socket.write_all(&vec![b'\r'; 16 * 1024 + 1]).await.unwrap();

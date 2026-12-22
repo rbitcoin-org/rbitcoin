@@ -173,6 +173,12 @@ P521_DEFINE_ECMULT_WNAF(p521_ecmult_wnaf_i8, signed char, 6)
 /* Compact signed wNAF for WINDOW_G (int16_t for w <= 16, int32_t for 17..24). */
 P521_DEFINE_ECMULT_WNAF(p521_ecmult_wnaf_g, p521_wnaf_g_t, P521_WNAF_G_MAX_W)
 
+static int p521_coz_odd_multiples_build(int n, p521_ge *xy_out, p521_fe *h_chain,
+                                        p521_fe *z_final, const p521_ge *p);
+static void p521_coz_odd_multiples_finish(int n, p521_ge *aff_out, const p521_ge *coz_xy,
+                                          const p521_fe *h_chain, const p521_fe *z_inv_final,
+                                          const p521_ge *orig_p);
+
 static void p521_ecmult(p521_gej *r, const p521_gej *a, const p521_scalar *na, const p521_scalar *ng) {
     signed char wnaf_na[P521_WNAF_LEN];
     int bits_na = 0;
@@ -205,12 +211,25 @@ static void p521_ecmult(p521_gej *r, const p521_gej *a, const p521_scalar *na, c
 #endif
 
     if (na != NULL && !p521_scalar_is_zero(na) && a != NULL && !a->infinity) {
+        int coz_ok = 0;
         bits_na = p521_ecmult_wnaf_i8(wnaf_na, P521_WNAF_LEN, na, WINDOW_A);
         if (bits_na > bits) bits = bits_na;
-        p521_ecmult_odd_multiples_table(ECMULT_TABLE_SIZE_A, pre_a, zr, &globalz, a);
-        p521_ge_table_set_globalz(ECMULT_TABLE_SIZE_A, pre_a, zr);
-        p521_fe_inv_var(&zinv, &globalz);
-        p521_ecmult_table_apply_zinv(ECMULT_TABLE_SIZE_A, pre_a, &zinv);
+        /* Fast in-place Co-Z table build (4M+2S/entry) when input point is affine (Z == 1). */
+        if (p521_fe_equal(&a->z, &p521_fe_one)) {
+            p521_ge age;
+            p521_ge_set_xy(&age, &a->x, &a->y);
+            if (p521_coz_odd_multiples_build(ECMULT_TABLE_SIZE_A, pre_a, zr, &globalz, &age)) {
+                p521_fe_inv_var(&zinv, &globalz);
+                p521_coz_odd_multiples_finish(ECMULT_TABLE_SIZE_A, pre_a, pre_a, zr, &zinv, &age);
+                coz_ok = 1;
+            }
+        }
+        if (!coz_ok) {
+            p521_ecmult_odd_multiples_table(ECMULT_TABLE_SIZE_A, pre_a, zr, &globalz, a);
+            p521_ge_table_set_globalz(ECMULT_TABLE_SIZE_A, pre_a, zr);
+            p521_fe_inv_var(&zinv, &globalz);
+            p521_ecmult_table_apply_zinv(ECMULT_TABLE_SIZE_A, pre_a, &zinv);
+        }
     }
 
     if (ng != NULL && !p521_scalar_is_zero(ng)) {

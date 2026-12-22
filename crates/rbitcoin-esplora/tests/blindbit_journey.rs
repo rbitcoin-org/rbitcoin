@@ -218,23 +218,7 @@ async fn blindbit_v1_routes_serve_the_thin_tweak_index() {
     assert_eq!(get("/filter/spent/3").await.0, 404);
 
     // forward-tx answers the txid as a JSON string, which spdk parses.
-    let fwd = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: bitcoin::Txid::from_byte_array(spend_txid),
-                vout: 1,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(99_000),
-            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let fwd = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array(spend_txid), 1)], vec![rbitcoin_consensus::testutil::tx_out(99_000, bitcoin::ScriptBuf::from_bytes(vec![0x51]))]);
     let body = json!({ "data": bitcoin::consensus::encode::serialize_hex(&fwd) }).to_string();
     let (st, resp) = http_post(addr, "/blindbit/v1/forward-tx", body.as_bytes()).await;
     assert_eq!(st, 200, "{resp}");
@@ -782,23 +766,7 @@ async fn blindbit_forward_tx_holds_its_permit_through_the_admit() {
     };
     locked_rx.recv().unwrap();
 
-    let tx = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: bitcoin::Txid::from_byte_array([7; 32]),
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(1_000),
-            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
+    let tx = rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(bitcoin::Txid::from_byte_array([7; 32]), 0)], vec![rbitcoin_consensus::testutil::tx_out(1_000, bitcoin::ScriptBuf::from_bytes(vec![0x51]))]);
     let body = json!({ "data": bitcoin::consensus::encode::serialize_hex(&tx) }).to_string();
     let post =
         tokio::spawn(async move { http_post(addr, "/blindbit/v1/forward-tx", body.as_bytes()).await });

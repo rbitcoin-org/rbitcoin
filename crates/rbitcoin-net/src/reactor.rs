@@ -7,7 +7,7 @@ use rbitcoin_query::{ApiReadBudget, ApiSurface, StorePermit};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
@@ -19,7 +19,7 @@ tokio::task_local! {
     static API_STORE_BUDGET: (Arc<ApiReadBudget>, ApiSurface);
     /// [`rbitcoin_query::Query::heavy_sh_join`] for [`armed_blocking`].
     static API_HEAVY_TURN: Arc<Semaphore>;
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     static STORE_BUDGET_WAITERS: Arc<AtomicUsize>;
 }
 
@@ -141,7 +141,7 @@ pub async fn with_heavy_turn<R>(turn: Arc<Semaphore>, fut: impl Future<Output = 
 
 /// Same task as [`with_store_budget`]. [`acquire_armed_store_budget`] counts a
 /// caller that found the budget empty. Debug builds only: tests wait on it.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub async fn with_store_budget_waiters<R>(
     waiters: Arc<AtomicUsize>,
@@ -152,11 +152,11 @@ pub async fn with_store_budget_waiters<R>(
 
 /// One caller parked on an empty store budget, counted while it waits.
 /// Debug builds only: tests wait on the count.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub struct StoreBudgetWait(Arc<AtomicUsize>);
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 impl StoreBudgetWait {
     pub fn enter(counter: Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::SeqCst);
@@ -164,7 +164,7 @@ impl StoreBudgetWait {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 impl Drop for StoreBudgetWait {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
@@ -291,7 +291,7 @@ pub async fn acquire_armed_store_budget() -> Option<StorePermit> {
     if let Some(permit) = budget.try_acquire(surface) {
         return Some(permit);
     }
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     let _waiting = STORE_BUDGET_WAITERS
         .try_with(Arc::clone)
         .ok()

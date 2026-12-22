@@ -21,6 +21,7 @@ that VM. A small machine that is not that VM follows
 | You are about to | Open |
 |------------------|------|
 | Edit Rust | [`CONTRIBUTING.md`](CONTRIBUTING.md) principles 7–11 and [`docs/code-shape.md`](docs/code-shape.md) |
+| Write or consolidate tests | [`TESTING.md`](TESTING.md) (Canonical shared fixtures) |
 | Edit `crates/<name>/` | `crates/<name>/AGENTS.md` when it exists, then its one read-first row |
 | Touch store, IBD, schema, or IO | The matching row in [`docs/ORIENT.md`](docs/ORIENT.md) |
 | Plan more than one step | [`docs/how-we-plan.md`](docs/how-we-plan.md#agent-contract) (stop before Rationale) |

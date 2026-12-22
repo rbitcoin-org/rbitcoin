@@ -4,15 +4,9 @@ use rbitcoin_store::tx_table::{
     decode_packed_tx_outs_with_spender_rels, InputRecord, OutputRecord, TxRecord, TxTable,
 };
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-fn temp_tx() -> (std::path::PathBuf, TxTable) {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("rbitcoin-idx-body-pipe-{id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = TxTable::create_tiny(&dir).unwrap();
+fn temp_tx() -> (rbitcoin_store::testutil::TempDir, TxTable) {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("idx-body-pipe").unwrap();
+    let t = TxTable::create_tiny(dir.path()).unwrap();
     (dir, t)
 }
 
@@ -281,11 +275,10 @@ fn job_from_fk_empty_pipeline_prestamped_and_oob_ids() {
     let j = IdxBodyJob::from_fk(Fk(7), Some((16, 8))).unwrap();
     assert_eq!((j.id, j.range), (7, Some((16, 8))));
 
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     run_idx_body_pipeline(&t.body, &mut [], BodyMode::Full, false).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 3);
     let pair = t.create_loc_range_batch(&[fks[1]]).unwrap()[0].unwrap();
     let mut jobs = [IdxBodyJob::new(fks[1].0, Some(pair.txout))];
@@ -296,9 +289,8 @@ fn job_from_fk_empty_pipeline_prestamped_and_oob_ids() {
     let (tx, outs, _) =
         decode_packed_tx_outs_with_spender_rels(&jobs[0].body, jobs[0].n_out).unwrap();
     assert_eq!(tx.output_count as usize, outs.len());
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 2);
     let mut jobs = vec![
         IdxBodyJob::new(0, None),
@@ -308,12 +300,11 @@ fn job_from_fk_empty_pipeline_prestamped_and_oob_ids() {
     stamp_txout(&t, &mut jobs);
     run_idx_body_pipeline(&t.body, &mut jobs, BodyMode::Full, false).unwrap();
     assert!(!jobs[0].ok && jobs[1].ok && !jobs[2].ok);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pipeline_outs_coalesce_large_script_and_denserels() {
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 8);
     let mut jobs: Vec<_> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     stamp_txout(&t, &mut jobs);
@@ -322,9 +313,8 @@ fn pipeline_outs_coalesce_large_script_and_denserels() {
     for j in &jobs {
         assert!(j.ok, "id={}", j.id);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 5);
     let mut jobs: Vec<_> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     stamp_txout(&t, &mut jobs);
@@ -334,9 +324,8 @@ fn pipeline_outs_coalesce_large_script_and_denserels() {
         let (_tx, outs, rels) = decode_packed_tx_outs_with_spender_rels(&j.body, j.n_out).unwrap();
         assert_eq!(outs.len(), rels.len());
     }
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let tx = TxRecord {
         txid: [0x7eu8; 32],
         version: 1,
@@ -368,7 +357,6 @@ fn pipeline_outs_coalesce_large_script_and_denserels() {
     let (meta, decoded, _) =
         decode_packed_tx_outs_with_spender_rels(&jobs[0].body, jobs[0].n_out).unwrap();
     assert_eq!((meta.output_count, decoded[0].script.len()), (1, 6000));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn fat_many_outs(n_out: u32) -> (TxRecord, Vec<InputRecord>, Vec<OutputRecord>) {
@@ -434,7 +422,7 @@ fn pad_until_page_room(t: &TxTable, room_lo: u64, room_hi: u64) {
 #[test]
 fn pipeline_outs_guess_full_for_late_vout_and_page_end() {
     for (pad, n_out, need) in [(None, 120u32, 119u32), (Some((8u64, 32u64)), 80, 0)] {
-        let (dir, t) = temp_tx();
+        let (_dir, t) = temp_tx();
         if let Some((lo, hi)) = pad {
             pad_until_page_room(&t, lo, hi);
         }
@@ -466,14 +454,13 @@ fn pipeline_outs_guess_full_for_late_vout_and_page_end() {
             )
             .unwrap();
         assert_eq!((live.len(), live[0].0), (1, need));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
 #[test]
 fn pipeline_outs_first_wave_peek_and_extend_thresholds() {
     // Page remainder peek when k0 fits in 200..=400 bytes of page room.
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     pad_until_page_room(&t, 200, 400);
     let fk = t
         .put_full_batch_indexed(&[fat_many_outs(80)], true)
@@ -501,11 +488,10 @@ fn pipeline_outs_first_wave_peek_and_extend_thresholds() {
         )
         .unwrap();
     assert_eq!(live.len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Unpadded 80-out tx: need=0 skips extend; need=79 extends on wave 2.
     for (need, want_extend) in [(0u32, 0u64), (79, 1)] {
-        let (dir, t) = temp_tx();
+        let (_dir, t) = temp_tx();
         let fk = t
             .put_full_batch_indexed(&[fat_many_outs(80)], true)
             .unwrap()[0];
@@ -538,7 +524,6 @@ fn pipeline_outs_first_wave_peek_and_extend_thresholds() {
             )
             .unwrap();
         assert_eq!((meta.output_count, live.len(), live[0].0), (80, 1, need));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -546,7 +531,7 @@ fn pipeline_outs_first_wave_peek_and_extend_thresholds() {
 #[test]
 fn pipeline_body_backends_agree() {
     use rbitcoin_store::io_backend::ReadIoBackend;
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 8);
     let mut bodies: Vec<Vec<Vec<u8>>> = Vec::new();
     for backend in [ReadIoBackend::Uring, ReadIoBackend::Pread] {
@@ -561,7 +546,6 @@ fn pipeline_body_backends_agree() {
         bodies.push(batch);
     }
     assert_eq!(bodies[0], bodies[1]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 const PEEK_LEN: usize = 64;
@@ -570,7 +554,7 @@ const PEEK_GROUP_STRIDE: u64 = 300 * 1024;
 
 /// A body file holding one 3 MiB patterned script, and the offset where the
 /// script's bytes are safely under way.
-fn peek_body_file() -> (std::path::PathBuf, TxTable, u64) {
+fn peek_body_file() -> (rbitcoin_store::testutil::TempDir, TxTable, u64) {
     let (dir, t) = temp_tx();
     let tx = TxRecord {
         txid: [0x6au8; 32],
@@ -661,7 +645,7 @@ fn assert_peeked(t: &TxTable, offs: &[u64], wave: &PeekWave) {
 /// Both are counted, so the hole it copied shows on the perf line.
 #[test]
 fn grouped_peeks_count_bytes_read_and_kept() {
-    let (dir, t, base) = peek_body_file();
+    let (_dir, t, base) = peek_body_file();
     let offs = large_group(base);
     let wave = peek_wave(&t, &offs, false);
     assert_peeked(&t, &offs, &wave);
@@ -676,9 +660,8 @@ fn grouped_peeks_count_bytes_read_and_kept() {
         (lone.io.read_bytes, lone.io.kept_bytes),
         (PEEK_LEN as u64, PEEK_LEN as u64)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 8);
     let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     stamp_txout(&t, &mut jobs);
@@ -690,13 +673,12 @@ fn grouped_peeks_count_bytes_read_and_kept() {
         "read={} kept={kept}",
         stats.read_bytes
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn grouped_peeks_bounce_reuse_growth_and_short_read_isolation() {
     // Large span after many small groups.
-    let (dir, t, base) = peek_body_file();
+    let (_dir, t, base) = peek_body_file();
     let small: Vec<u64> = (0..17)
         .flat_map(|k| small_group(base + k * PEEK_GROUP_STRIDE))
         .collect();
@@ -706,10 +688,9 @@ fn grouped_peeks_bounce_reuse_growth_and_short_read_isolation() {
     assert_eq!(first.groups, 1);
     assert_peeked(&t, &large, &first);
     assert_peeked(&t, &large, &peek_wave(&t, &large, false));
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Waves over the 1 MiB bounce keep cap.
-    let (dir, t, base) = peek_body_file();
+    let (_dir, t, base) = peek_body_file();
     let one = large_group(base);
     let many: Vec<u64> = (1..=7)
         .flat_map(|k| large_group(base + k * PEEK_GROUP_STRIDE))
@@ -721,10 +702,9 @@ fn grouped_peeks_bounce_reuse_growth_and_short_read_isolation() {
     assert_eq!(many_again.groups, 7);
     assert_peeked(&t, &many, &many_again);
     assert_peeked(&t, &one, &peek_wave(&t, &one, false));
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Wave growing past kept bounce while staying <= 1 MiB.
-    let (dir, t, base) = peek_body_file();
+    let (_dir, t, base) = peek_body_file();
     let wave = |groups: u64| -> Vec<u64> {
         (0..groups)
             .flat_map(|k| large_group(base + k * PEEK_GROUP_STRIDE))
@@ -735,10 +715,9 @@ fn grouped_peeks_bounce_reuse_growth_and_short_read_isolation() {
     assert!(need > merged_bytes(&three, false) && need <= 1024 * 1024);
     peek_wave(&t, &three, false);
     assert_peeked(&t, &five, &peek_wave(&t, &five, false));
-    let _ = std::fs::remove_dir_all(&dir);
 
     // Reused bounce never fills a window past a short read.
-    let (dir, t, base) = peek_body_file();
+    let (_dir, t, base) = peek_body_file();
     peek_wave(&t, &large_group(base), false);
     let file_len = std::fs::metadata(t.body.body_file_path()).unwrap().len();
     let tail = [file_len - 200, file_len - 32];
@@ -746,7 +725,6 @@ fn grouped_peeks_bounce_reuse_growth_and_short_read_isolation() {
     assert_eq!(wave.groups, 1);
     assert_peeked(&t, &tail[..1], &wave);
     assert!(!wave.jobs[1].ok && wave.jobs[1].body == vec![0u8; PEEK_LEN]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn poison_peek(id: u64) -> IdxBodyJob {
@@ -766,7 +744,7 @@ fn poison_peek(id: u64) -> IdxBodyJob {
 fn grouped_peeks_pread_error_and_short_extend_handling() {
     let backend = rbitcoin_store::io_backend::ReadIoBackend::Pread;
 
-    let (dir, t, base) = peek_body_file();
+    let (_dir, t, base) = peek_body_file();
     let mut jobs = vec![poison_peek(1)];
     jobs[0].ok = false;
     let dests = vec![PeekDest {
@@ -788,9 +766,8 @@ fn grouped_peeks_pread_error_and_short_extend_handling() {
     )
     .expect_err("armed pread");
     assert_eq!(err.into_io().raw_os_error(), Some(libc::ENOSPC));
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t, _) = peek_body_file();
+    let (_dir, t, _) = peek_body_file();
     let file_len = std::fs::metadata(t.body.body_file_path()).unwrap().len();
     let mut jobs = vec![poison_peek(1)];
     let dests = vec![PeekDest {
@@ -811,9 +788,8 @@ fn grouped_peeks_pread_error_and_short_extend_handling() {
     .unwrap();
     assert_eq!((io.sqe_n, jobs[0].ok), (1, false));
     assert_eq!(&jobs[0].body[32..], &[0xA5; PEEK_LEN - 32]);
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t, _) = peek_body_file();
+    let (_dir, t, _) = peek_body_file();
     let file_len = std::fs::metadata(t.body.body_file_path()).unwrap().len();
     let offs = [file_len - 200, file_len - 32];
     let mut jobs = vec![poison_peek(1), poison_peek(2)];
@@ -842,12 +818,11 @@ fn grouped_peeks_pread_error_and_short_extend_handling() {
     assert_eq!((io.sqe_n, jobs[0].ok, jobs[1].ok), (1, true, false));
     assert_eq!(jobs[0].body, file[at..at + PEEK_LEN]);
     assert_eq!(jobs[1].body, vec![0xA5; PEEK_LEN]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pipeline_full_matches_sequential_decode_and_preknown_waves() {
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 12);
     let known = t.body_range(fks[3]).unwrap();
     let mut jobs: Vec<_> = fks
@@ -867,9 +842,8 @@ fn pipeline_full_matches_sequential_decode_and_preknown_waves() {
             (rels.len(), outs.len())
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 8);
     let mut jobs: Vec<_> = fks
         .iter()
@@ -892,7 +866,6 @@ fn pipeline_full_matches_sequential_decode_and_preknown_waves() {
     for (a, b) in jobs.iter().zip(jobs2.iter()) {
         assert!(b.ok && a.range == b.range && a.body == b.body);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Synthetic confirm-load-style cold batch: N Class A txs, mixed pre-known
@@ -900,7 +873,7 @@ fn pipeline_full_matches_sequential_decode_and_preknown_waves() {
 #[test]
 fn synthetic_cold_batch_timed_identity() {
     use std::time::Instant;
-    let (dir, t) = temp_tx();
+    let (_dir, t) = temp_tx();
     let fks = put_n(&t, 64);
     let mut jobs: Vec<IdxBodyJob> = fks.iter().map(|fk| IdxBodyJob::new(fk.0, None)).collect();
     let t0 = Instant::now();
@@ -934,5 +907,4 @@ fn synthetic_cold_batch_timed_identity() {
         warm_us,
         rbitcoin_store::bulk_io::io_uring_enabled()
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

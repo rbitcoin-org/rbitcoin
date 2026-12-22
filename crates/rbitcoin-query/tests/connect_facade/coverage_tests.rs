@@ -6,12 +6,10 @@ use rbitcoin_query::connect_facade::*;
 use rbitcoin_query::ConfirmError;
 use rbitcoin_query::Query;
 
-use bitcoin::absolute::LockTime;
 use bitcoin::block::Version;
 
 use bitcoin::script::ScriptBuf;
-use bitcoin::transaction::Version as TxVersion;
-use bitcoin::{Amount, OutPoint, Sequence, Target, Transaction, TxIn, TxOut, Witness};
+use bitcoin::Target;
 use rbitcoin_consensus::block::ScriptCheckJob;
 use rbitcoin_consensus::{genesis_block, mine_empty_regtest, ConsensusError};
 
@@ -25,27 +23,14 @@ fn temp_store() -> (PathBuf, Query) {
 
 #[test]
 fn verify_tx_scripts_detached_acs_job() {
-    let tx = Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([1; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let prevouts = vec![TxOut {
-        value: Amount::from_sat(10),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    }];
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_max(
+            bitcoin::Txid::from_byte_array([1; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1)],
+    );
+    let prevouts = vec![rbitcoin_consensus::testutil::op_true_out(10)];
     rbitcoin_consensus::verify_tx_scripts_detached(prevouts.clone(), tx.clone()).unwrap();
     let job = ScriptCheckJob::new(
         prevouts,
@@ -58,27 +43,17 @@ fn verify_tx_scripts_detached_acs_job() {
 #[test]
 fn verify_tx_scripts_detached_forks_op_true_and_op_return() {
     let spend = |spk: Vec<u8>| {
-        let tx = Transaction {
-            version: TxVersion::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: bitcoin::Txid::from_byte_array([1; 32]),
-                    vout: 0,
-                },
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::MAX,
-                witness: Witness::new(),
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(1),
-                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(10),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        }];
+        let tx = rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_max(
+                bitcoin::Txid::from_byte_array([1; 32]),
+                0,
+            )],
+            vec![rbitcoin_consensus::testutil::op_true_out(1)],
+        );
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+            10,
+            ScriptBuf::from_bytes(spk),
+        )];
         rbitcoin_consensus::verify_tx_scripts_detached_forks(
             prevouts, tx, true, true, true, true, true,
         )

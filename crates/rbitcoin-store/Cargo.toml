@@ -27,9 +27,13 @@ mutants = []
 # CI only: log every in-place write and length publish to `$WRITE_PROBE_OUT`
 # for `scripts/write-probe-classify.py`. See docs/crash-recovery.md.
 write-probe = []
+# Test-only fixtures (`testutil` module and `skip_flushes_before_main!`).
+# Kept off in release builds.
+testutil = []
 
 [dev-dependencies]
 bitcoin_hashes = { workspace = true }
+rbitcoin-store = { path = ".", features = ["testutil"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Bulk pread submission for head-resolve / confirm body load (Linux).

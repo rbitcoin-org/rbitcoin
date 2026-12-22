@@ -5,7 +5,7 @@ libsecp521r1 C library, as `secp256k1-sys` wraps libsecp256k1.
 
 - `libsecp521r1/` is a copy of the files the units in `c/` include, taken
   from [rbitcoin-org/libsecp521r1](https://github.com/rbitcoin-org/libsecp521r1)
-  `master` at `5576d1da62415864b2046e0e208ad63f89d95258`. That is the commit
+  `master` at `0b8f672835bba6899b8737aa1b6bd9d625a1a6f0`. That is the commit
   the reference branch of Bitcoin Core (rbitcoin-org/bitcoin
   `p521-tapscript`, `src/secp521r1`) carries. Nothing in it is edited. Most
   of its size is the two generated `precomputed_ecmult*.c` tables.
@@ -14,7 +14,7 @@ libsecp521r1 C library, as `secp256k1-sys` wraps libsecp256k1.
 - `build.rs` uses Core's compile settings: the extrakeys and schnorrsig
   modules, `ECMULT_WINDOW_SIZE=13`.
 - `tests/fixtures/test-vectors.csv` is `bip-p521-schnorr/test-vectors.csv`
-  from rbitcoin-org/bips `p521-tapscript` (`e763b36e`).
+  from rbitcoin-org/bips `p521-tapscript` (`3c264b20`).
 
 To move the pin: check out the new libsecp521r1 commit, copy the closure
 that `cc -MM -DECMULT_WINDOW_SIZE=13 -DENABLE_MODULE_EXTRAKEYS

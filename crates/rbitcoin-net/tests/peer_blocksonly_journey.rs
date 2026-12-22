@@ -37,52 +37,26 @@ fn writer_of(sess: &rbitcoin_net::peers::LivePeer) -> PeerOutRx {
 }
 
 fn spend_coinbase(hub: &rbitcoin_net::chain::ChainHub, height: u32) -> bitcoin::Transaction {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+    
+    
+    
     let cb = hub
         .query
         .reconstruct_block_at_height(Height(height))
         .unwrap()
         .txdata[0]
         .compute_txid();
-    bitcoin::Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid: cb, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_9999_0000),
-            script_pubkey: op_true(),
-        }],
-    }
+    rbitcoin_consensus::testutil::tx_v2(vec![rbitcoin_consensus::testutil::tx_in_rbf(cb, 0 )], vec![rbitcoin_consensus::testutil::tx_out(49_9999_0000, op_true())])
 }
 
 fn orphan_of(parents: &[bitcoin::OutPoint]) -> bitcoin::Transaction {
-    use bitcoin::absolute::LockTime;
-    use bitcoin::transaction::Version as TxVersion;
-    use bitcoin::{Amount, Sequence, TxIn, TxOut, Witness};
-    bitcoin::Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: parents
+    
+    
+    
+    rbitcoin_consensus::testutil::tx_v2(parents
             .iter()
-            .map(|op| TxIn {
-                previous_output: *op,
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: Witness::new(),
-            })
-            .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(1000),
-            script_pubkey: op_true(),
-        }],
-    }
+            .map(|op| rbitcoin_consensus::testutil::tx_in_out_rbf(*op))
+            .collect(), vec![rbitcoin_consensus::testutil::tx_out(1000, op_true())])
 }
 
 /// Txids INV'd to a peer that never sent `wtxidrelay` (BIP339: `MSG_TX`).

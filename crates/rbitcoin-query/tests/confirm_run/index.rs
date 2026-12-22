@@ -107,12 +107,10 @@ fn live_batch_matches_window_and_reaches_tip() {
             let child = bitcoin::Transaction {
                 version: TxVersion::TWO,
                 lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint::new(spend.compute_txid(), 0),
-                    script_sig: bitcoin::ScriptBuf::new(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                }],
+                input: vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::new(
+                    spend.compute_txid(),
+                    0,
+                ))],
                 output: vec![TxOut {
                     value: pay_value,
                     script_pubkey: p2tr.clone(),
@@ -301,12 +299,10 @@ fn seal_pruned_spend(
     let child = Transaction {
         version: TxVersion::TWO,
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(spend.compute_txid(), 0),
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::new(
+            spend.compute_txid(),
+            0,
+        ))],
         output: vec![TxOut {
             value: pay_value,
             script_pubkey: p2tr.clone(),
@@ -659,10 +655,10 @@ fn taproot_spend(
             sequence: Sequence::MAX,
             witness: Witness::from_slice(&[vec![0u8; 64].as_slice(), ser]),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1_0000_0000),
-            script_pubkey: spk.clone(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            1_0000_0000,
+            spk.clone(),
+        )],
     }
 }
 
@@ -728,10 +724,7 @@ fn index_block(
             witness: Witness::new(),
         }],
         output: (0..n_out)
-            .map(|_| TxOut {
-                value: Amount::from_sat(2_0000_0000),
-                script_pubkey: p2wpkh.clone(),
-            })
+            .map(|_| rbitcoin_consensus::testutil::tx_out(2_0000_0000, p2wpkh.clone()))
             .collect(),
     };
     let cb_txid = cb.compute_txid();

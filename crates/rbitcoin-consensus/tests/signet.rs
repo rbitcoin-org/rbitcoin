@@ -7,117 +7,92 @@ use rbitcoin_consensus::error::ConsensusError;
 use rbitcoin_consensus::script::interpreter::encode_push;
 use rbitcoin_consensus::signet::*;
 
-#[test]
-fn default_challenge_parses() {
-    let c = default_signet_challenge();
-    assert!(c.as_bytes().len() > 70);
-    assert_eq!(c.as_bytes()[0], 0x51); // OP_1
+fn signet_block_1() -> Block {
+    deserialize(include_bytes!("../tests/fixtures/signet_block_1.bin")).expect("decode")
 }
 
 #[test]
-fn extract_signet_header_payload() {
+fn signet_challenge_magic_header_and_basic_blocks() {
+    let c = default_signet_challenge();
+    assert!(c.as_bytes().len() > 70 && c.as_bytes()[0] == 0x51);
+    assert_eq!(
+        signet_magic(rbitcoin_consensus::testutil::op_true_script().as_script()),
+        [0x54, 0xd2, 0x6f, 0xbd]
+    );
+    assert_eq!(signet_magic(c.as_script()), [0x0a, 0x03, 0xcf, 0x40]);
+
     let mut push = SIGNET_HEADER.to_vec();
     push.extend_from_slice(&[0x01, 0x02, 0x03]);
-    let sol = extract_header_payload(&push).unwrap();
-    assert_eq!(sol, vec![0x01, 0x02, 0x03]);
-}
+    assert_eq!(
+        extract_header_payload(&push).unwrap(),
+        vec![0x01, 0x02, 0x03]
+    );
 
-#[test]
-fn fetch_and_clear_rewrites_push() {
-    // OP_RETURN + push(header||0xab)
     let mut spk = vec![0x6a, 0x05];
     spk.extend_from_slice(&SIGNET_HEADER);
     spk.push(0xab);
     let (sol, stripped) = fetch_and_clear_signet_section(&spk).unwrap();
-    assert_eq!(sol, vec![0xab]);
-    // stripped should still start with OP_RETURN
-    assert_eq!(stripped[0], 0x6a);
+    assert_eq!((sol, stripped[0]), (vec![0xab], 0x6a));
+
+    // Mutated solution fails, to_spend starts with OP_0, genesis prev skips challenge.
+    let block = signet_block_1();
+    let mut bad_block = block.clone();
+    let mut bad_spk = bad_block.txdata[0].output[1]
+        .script_pubkey
+        .as_bytes()
+        .to_vec();
+    *bad_spk.last_mut().unwrap() ^= 0xff;
+    bad_block.txdata[0].output[1].script_pubkey = ScriptBuf::from_bytes(bad_spk);
+    assert!(validate_signet_block_solution(&bad_block, c.as_script()).is_err());
+
+    let (to_spend, _) = signet_challenge_transactions(&block, c.as_script()).unwrap();
+    assert_eq!(to_spend.input[0].script_sig.as_bytes()[0], 0x00);
+
+    let mut gen = block.clone();
+    gen.header.prev_blockhash = bitcoin::BlockHash::from_byte_array([0u8; 32]);
+    gen.txdata.clear();
+    validate_signet_block_solution(&gen, Script::from_bytes(&[0x51])).unwrap();
+
+    // Empty block and missing commitment errors.
+    let mut empty = block.clone();
+    empty.txdata.clear();
+    assert!(matches!(
+        signet_challenge_transactions(&empty, c.as_script()),
+        Err(ConsensusError::BadBlock(_))
+    ));
+    let mut no_comm = block;
+    no_comm.txdata[0].output = vec![rbitcoin_consensus::testutil::op_true_out(1)];
+    assert!(matches!(
+        signet_challenge_transactions(&no_comm, c.as_script()),
+        Err(ConsensusError::BadBlock(_))
+    ));
 }
 
+/// `signet:` parse errors and bad solutions soften only while collecting.
 #[test]
-fn custom_challenge_derives_expected_wire_magic() {
-    let challenge = ScriptBuf::from_bytes(vec![0x51]);
-    assert_eq!(
-        signet_magic(challenge.as_script()),
-        [0x54, 0xd2, 0x6f, 0xbd]
-    );
-    assert_eq!(
-        signet_magic(default_signet_challenge().as_script()),
-        [0x0a, 0x03, 0xcf, 0x40]
-    );
-}
-
-#[test]
-fn signet_block_1_rejects_mutated_solution() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let mut block: Block = deserialize(raw).expect("decode");
-    // Flip a byte in the witness-commitment output (destroys signature).
-    let spk = block.txdata[0].output[1].script_pubkey.as_bytes().to_vec();
-    let mut bad = spk.clone();
-    *bad.last_mut().unwrap() ^= 0xff;
-    block.txdata[0].output[1].script_pubkey = ScriptBuf::from_bytes(bad);
+fn review_trust_signet_parse_and_solution_soften_only_while_collecting() {
     let challenge = default_signet_challenge();
-    assert!(validate_signet_block_solution(&block, challenge.as_script()).is_err());
-}
-
-#[test]
-fn to_spend_script_sig_starts_with_op_0() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let block: Block = deserialize(raw).unwrap();
-    let challenge = default_signet_challenge();
-    let (to_spend, _) = signet_challenge_transactions(&block, challenge.as_script()).unwrap();
-    let ss = to_spend.input[0].script_sig.as_bytes();
-    assert_eq!(ss[0], 0x00, "Core CScript(OP_0) then push(block_data)");
-}
-
-#[test]
-fn genesis_prev_skips_challenge() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let mut block: Block = deserialize(raw).unwrap();
-    block.header.prev_blockhash = bitcoin::BlockHash::from_byte_array([0u8; 32]);
-    // Empty txs would fail for non-genesis; genesis path returns Ok first.
-    block.txdata.clear();
-    validate_signet_block_solution(&block, Script::from_bytes(&[0x51])).unwrap();
-}
-
-/// `signet:` parse errors soften only while a collector is active. `signet
-/// encode` is not in that set; a missing commitment is.
-#[test]
-fn review_trust_signet_parse_softens_only_while_collecting() {
-    let challenge = default_signet_challenge();
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let mut block: Block = deserialize(raw).unwrap();
-    block.txdata[0].output.clear();
-    block.txdata[0].output.push(TxOut {
-        value: Amount::from_sat(1),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    });
-    let hard = validate_signet_block_solution(&block, challenge.as_script());
+    let mut missing = signet_block_1();
+    missing.txdata[0].output = vec![rbitcoin_consensus::testutil::op_true_out(1)];
+    let hard = validate_signet_block_solution(&missing, challenge.as_script());
     assert!(
         matches!(hard, Err(ConsensusError::BadBlock(s)) if s.contains("signet:")),
         "{hard:?}"
     );
     let guard = rbitcoin_consensus::TrustCollect::enter();
-    let soft = validate_signet_block_solution(&block, challenge.as_script());
+    assert!(validate_signet_block_solution(&missing, challenge.as_script()).is_ok());
     let warns = rbitcoin_consensus::drain_warnings();
-    drop(guard);
-    assert!(soft.is_ok(), "collected signet parse stayed hard: {soft:?}");
     assert!(
         warns
             .iter()
-            .any(|(_, e)| { matches!(e, ConsensusError::BadBlock(s) if s.starts_with("signet:")) }),
-        "warning missing: {warns:?}"
+            .any(|(_, e)| matches!(e, ConsensusError::BadBlock(s) if s.starts_with("signet:"))),
+        "{warns:?}"
     );
-}
+    drop(guard);
 
-/// A present commitment whose challenge spend fails is warn-and-apply.
-/// `signet encode` stays on the hard list in `trust_reason_class`.
-#[test]
-fn review_trust_signet_solution_softens_only_while_collecting() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let block: Block = deserialize(raw).unwrap();
-    let challenge = Script::from_bytes(&[0x00]);
-    let hard = validate_signet_block_solution(&block, challenge);
+    let block = signet_block_1();
+    let bad_chal = Script::from_bytes(&[0x00]);
+    let hard = validate_signet_block_solution(&block, bad_chal);
     assert!(
         matches!(
             hard,
@@ -126,42 +101,15 @@ fn review_trust_signet_solution_softens_only_while_collecting() {
         "{hard:?}"
     );
     let guard = rbitcoin_consensus::TrustCollect::enter();
-    let soft = validate_signet_block_solution(&block, challenge);
+    assert!(validate_signet_block_solution(&block, bad_chal).is_ok());
     let warns = rbitcoin_consensus::drain_warnings();
-    drop(guard);
-    assert!(
-        soft.is_ok(),
-        "collected signet solution stayed hard: {soft:?}"
-    );
     assert!(
         warns
             .iter()
-            .any(|(_, e)| { matches!(e, ConsensusError::BadBlock("signet solution invalid")) }),
-        "warning missing: {warns:?}"
+            .any(|(_, e)| matches!(e, ConsensusError::BadBlock("signet solution invalid"))),
+        "{warns:?}"
     );
-}
-
-#[test]
-fn empty_block_and_missing_commitment_errors() {
-    let challenge = default_signet_challenge();
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let mut block: Block = deserialize(raw).unwrap();
-    block.txdata.clear();
-    assert!(matches!(
-        signet_challenge_transactions(&block, challenge.as_script()),
-        Err(ConsensusError::BadBlock(_))
-    ));
-    let mut block: Block = deserialize(raw).unwrap();
-    // Strip commitment-looking outputs from coinbase.
-    block.txdata[0].output.clear();
-    block.txdata[0].output.push(TxOut {
-        value: Amount::from_sat(1),
-        script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-    });
-    assert!(matches!(
-        signet_challenge_transactions(&block, challenge.as_script()),
-        Err(ConsensusError::BadBlock(_))
-    ));
+    drop(guard);
 }
 
 #[test]
@@ -195,61 +143,53 @@ fn missing_signet_section_lets_challenge_script_decide() {
 }
 
 #[test]
-fn push_data_all_length_encodings() {
+fn push_data_and_section_fetch_clear_encodings() {
     let mut short = Vec::new();
     encode_push(&mut short, &[0xab]);
     assert_eq!(short, vec![0x01, 0xab]);
-
     let mid = vec![0u8; 0x4c];
     let mut out = Vec::new();
     encode_push(&mut out, &mid);
-    assert_eq!(out[0], 0x4c);
-    assert_eq!(out[1], 0x4c);
-    assert_eq!(&out[2..], mid.as_slice());
-
+    assert_eq!((out[0], out[1], &out[2..]), (0x4c, 0x4c, mid.as_slice()));
     let long = vec![0x11u8; 300];
     let mut out2 = Vec::new();
     encode_push(&mut out2, &long);
-    assert_eq!(out2[0], 0x4d);
-    assert_eq!(u16::from_le_bytes([out2[1], out2[2]]), 300);
-    assert_eq!(&out2[3..], long.as_slice());
-}
+    assert_eq!(
+        (out2[0], u16::from_le_bytes([out2[1], out2[2]]), &out2[3..]),
+        (0x4d, 300, long.as_slice())
+    );
 
-#[test]
-fn fetch_and_clear_pushdata1_and_pushdata2() {
-    // OP_RETURN + PUSHDATA1(header||payload)
     let mut payload = SIGNET_HEADER.to_vec();
     payload.extend_from_slice(&[0xde, 0xad]);
     let mut spk = vec![0x6a, 0x4c, payload.len() as u8];
     spk.extend_from_slice(&payload);
     let (sol, stripped) = fetch_and_clear_signet_section(&spk).unwrap();
-    assert_eq!(sol, vec![0xde, 0xad]);
-    assert_eq!(stripped[0], 0x6a);
+    assert_eq!((sol, stripped[0]), (vec![0xde, 0xad], 0x6a));
 
-    // PUSHDATA2 path
     let mut payload2 = SIGNET_HEADER.to_vec();
     payload2.push(0xbe);
     let mut spk2 = vec![0x6a, 0x4d];
     spk2.extend_from_slice(&(payload2.len() as u16).to_le_bytes());
     spk2.extend_from_slice(&payload2);
-    let (sol2, _) = fetch_and_clear_signet_section(&spk2).unwrap();
-    assert_eq!(sol2, vec![0xbe]);
-    // A byte after the push must survive. `pc *= n` skips it.
+    assert_eq!(fetch_and_clear_signet_section(&spk2).unwrap().0, vec![0xbe]);
     spk2.push(0x51);
     let (sol2, repl2) = fetch_and_clear_signet_section(&spk2).unwrap();
-    assert_eq!(sol2, vec![0xbe]);
-    assert!(repl2.ends_with(&[0x51]), "{repl2:?}");
+    assert!(sol2 == vec![0xbe] && repl2.ends_with(&[0x51]));
 
-    // Truncated push → None
-    assert!(fetch_and_clear_signet_section(&[0x05, 0x01]).is_none());
-    assert!(fetch_and_clear_signet_section(&[0x4c, 0x05, 0x01]).is_none());
-    assert!(fetch_and_clear_signet_section(&[0x4d, 0x05, 0x00, 0x01]).is_none());
-    // OP_0 pass-through without solution
-    assert!(fetch_and_clear_signet_section(&[0x00, 0x51]).is_none());
-    // Non-header push retained
-    let no_hdr = vec![0x03, 0xaa, 0xbb, 0xcc];
-    assert!(fetch_and_clear_signet_section(&no_hdr).is_none());
-    let _ = no_hdr;
+    for none_case in [
+        &[0x05, 0x01][..],
+        &[0x4c, 0x05, 0x01][..],
+        &[0x4d, 0x05, 0x00, 0x01][..],
+        &[0x4e, 0x05, 0x00, 0x00, 0x00, 0x01][..],
+        &[0x00, 0x51][..],
+        &[0x03, 0xaa, 0xbb, 0xcc][..],
+        &[0x6a, 0x51][..],
+    ] {
+        assert!(
+            fetch_and_clear_signet_section(none_case).is_none(),
+            "{none_case:?}"
+        );
+    }
 }
 
 #[test]
@@ -387,29 +327,57 @@ fn signet_section_reencodes_pushes_like_core_cscript() {
 }
 
 #[test]
-fn modified_merkle_odd_leaf_count() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let block: Block = deserialize(raw).unwrap();
-    // Two non-coinbase leaves force at least one pairing; invent a second dummy tx leaf
-    // by cloning block with an extra empty-ish tx for merkle shape.
+fn modified_merkle_and_witness_commitment_index() {
+    let block = signet_block_1();
+    assert!(witness_commitment_index(&block.txdata[0]).is_some());
     let cb = block.txdata[0].clone();
-    let root = modified_merkle_root(&cb, &txids_of(&block)).unwrap();
-    assert_eq!(Some(root), block.compute_merkle_root());
-    // Odd: only coinbase
+    assert_eq!(
+        Some(modified_merkle_root(&cb, &txids_of(&block)).unwrap()),
+        block.compute_merkle_root()
+    );
     let solo = Block {
         header: block.header,
         txdata: vec![cb.clone()],
     };
-    let r2 = modified_merkle_root(&cb, &txids_of(&solo)).unwrap();
-    assert_eq!(r2.to_byte_array(), cb.compute_txid().to_byte_array());
-    let _ = cb;
-}
+    assert_eq!(
+        modified_merkle_root(&cb, &txids_of(&solo))
+            .unwrap()
+            .to_byte_array(),
+        cb.compute_txid().to_byte_array()
+    );
 
-#[test]
-fn witness_commitment_index_finds_magic() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let block: Block = deserialize(raw).unwrap();
-    assert!(witness_commitment_index(&block.txdata[0]).is_some());
+    let dummy = |n: u8| {
+        rbitcoin_consensus::testutil::tx_v1(
+            vec![rbitcoin_consensus::testutil::tx_in_max(
+                bitcoin::Txid::from_byte_array([n; 32]),
+                0,
+            )],
+            vec![rbitcoin_consensus::testutil::op_true_out(1)],
+        )
+    };
+    let multi = Block {
+        header: block.header,
+        txdata: vec![cb.clone(), dummy(1), dummy(2)],
+    };
+    assert_eq!(
+        Some(modified_merkle_root(&cb, &txids_of(&multi)).unwrap()),
+        multi.compute_merkle_root()
+    );
+
+    let tx = coinbase_outputs(vec![
+        bip141_commitment_spk(0x00),
+        bip141_commitment_spk(0x11),
+    ]);
+    assert_eq!(witness_commitment_index(&tx), Some(1));
+    let sub = vec![0x6a, 0x04, 0xaa, 0x21, 0xa9, 0xed];
+    assert_eq!(
+        witness_commitment_index(&coinbase_outputs(vec![
+            sub.clone(),
+            bip141_commitment_spk(0x22)
+        ])),
+        Some(1)
+    );
+    assert!(witness_commitment_index(&coinbase_outputs(vec![sub])).is_none());
 }
 
 fn bip141_commitment_spk(hash_byte: u8) -> Vec<u8> {
@@ -438,31 +406,14 @@ fn coinbase_outputs(spks: Vec<Vec<u8>>) -> Transaction {
     }
 }
 
-#[test]
-fn witness_commitment_index_last_exact_38_byte() {
-    let first = bip141_commitment_spk(0x00);
-    let last = bip141_commitment_spk(0x11);
-    let tx = coinbase_outputs(vec![first, last]);
-    assert_eq!(witness_commitment_index(&tx), Some(1));
-
-    let substring = vec![0x6a, 0x04, 0xaa, 0x21, 0xa9, 0xed];
-    let tx = coinbase_outputs(vec![substring, bip141_commitment_spk(0x22)]);
-    assert_eq!(witness_commitment_index(&tx), Some(1));
-
-    let only_sub = coinbase_outputs(vec![vec![0x6a, 0x04, 0xaa, 0x21, 0xa9, 0xed]]);
-    assert!(witness_commitment_index(&only_sub).is_none());
-}
-
 fn challenge_pair(spk: ScriptBuf) -> (Transaction, Transaction) {
     let to_spend = Transaction {
         version: bitcoin::transaction::Version::non_standard(0),
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ZERO,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
+            Sequence::ZERO,
+        )],
         output: vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: spk,
@@ -472,80 +423,13 @@ fn challenge_pair(spk: ScriptBuf) -> (Transaction, Transaction) {
     let to_sign = Transaction {
         version: bitcoin::transaction::Version::non_standard(0),
         lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint { txid, vout: 0 },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ZERO,
-            witness: Witness::new(),
-        }],
+        input: vec![rbitcoin_consensus::testutil::tx_in(txid, 0, Sequence::ZERO)],
         output: vec![TxOut {
             value: Amount::ZERO,
             script_pubkey: ScriptBuf::from_bytes(vec![0x6a]),
         }],
     };
     (to_spend, to_sign)
-}
-
-#[test]
-fn signet_challenge_op_true_twice_is_not_cleanstack() {
-    let challenge = ScriptBuf::from_bytes(vec![0x51, 0x51]);
-    let (to_spend, to_sign) = challenge_pair(challenge.clone());
-    verify_challenge_spend(&to_spend, &to_sign, challenge.as_script()).unwrap();
-}
-
-#[test]
-fn signet_challenge_p2wpkh_empty_witness_rejected() {
-    let mut spk = vec![0x00, 0x14];
-    spk.extend([0u8; 20]);
-    let challenge = ScriptBuf::from_bytes(spk);
-    let (to_spend, to_sign) = challenge_pair(challenge.clone());
-    assert!(verify_challenge_spend(&to_spend, &to_sign, challenge.as_script()).is_err());
-}
-
-#[test]
-fn push_data_mid_and_unknown_op_passthrough() {
-    // push_data uses PUSHDATA2 for 0xff < len <= 0xffff.
-    let mid = vec![0u8; 300];
-    let mut out = Vec::new();
-    encode_push(&mut out, &mid);
-    assert_eq!(out[0], 0x4d);
-    assert_eq!(u16::from_le_bytes([out[1], out[2]]), 300);
-    // Truncated PUSHDATA4 stops the scan (no solution).
-    assert!(fetch_and_clear_signet_section(&[0x4e, 0x05, 0x00, 0x00, 0x00, 0x01]).is_none());
-    // OP_RETURN + OP_TRUE: no signet header → None.
-    assert!(fetch_and_clear_signet_section(&[0x6a, 0x51]).is_none());
-}
-
-#[test]
-fn modified_merkle_three_leaves() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_1.bin");
-    let block: Block = deserialize(raw).unwrap();
-    let cb = block.txdata[0].clone();
-    // Build block with coinbase + 2 dummy non-cb (odd non-cb count after strip).
-    let dummy = |n: u8| Transaction {
-        version: bitcoin::transaction::Version::ONE,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([n; 32]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    let multi = Block {
-        header: block.header,
-        txdata: vec![cb.clone(), dummy(1), dummy(2)],
-    };
-    let root = modified_merkle_root(&cb, &txids_of(&multi)).unwrap();
-    assert_eq!(Some(root), multi.compute_merkle_root());
-    let _ = cb;
 }
 
 fn txids_of(block: &Block) -> Vec<[u8; 32]> {
@@ -556,50 +440,39 @@ fn txids_of(block: &Block) -> Vec<[u8; 32]> {
         .collect()
 }
 
-/// Block confirm hands the check the txids it already has. The check signs
-/// over those and does not hash the block's transactions again, so a wrong
-/// txid fails the solution. The coinbase slot is replaced, so its value is
-/// not read.
 #[test]
-fn solution_check_uses_the_txids_it_is_given() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_200001.bin");
-    let block: Block = deserialize(raw).unwrap();
+fn signet_challenge_spend_and_txid_slice_contracts() {
+    let op_true2 = ScriptBuf::from_bytes(vec![0x51, 0x51]);
+    let (to_spend, to_sign) = challenge_pair(op_true2.clone());
+    verify_challenge_spend(&to_spend, &to_sign, op_true2.as_script()).unwrap();
+
+    let mut spk = vec![0x00, 0x14];
+    spk.extend([0u8; 20]);
+    let p2wpkh = ScriptBuf::from_bytes(spk);
+    let (to_spend, to_sign) = challenge_pair(p2wpkh.clone());
+    assert!(verify_challenge_spend(&to_spend, &to_sign, p2wpkh.as_script()).is_err());
+
+    let block: Block =
+        deserialize(include_bytes!("../tests/fixtures/signet_block_200001.bin")).unwrap();
     assert!(block.txdata.len() > 1);
     let challenge = default_signet_challenge();
     let mut txids = txids_of(&block);
     validate_signet_block_solution_with_txids(&block, challenge.as_script(), &txids).unwrap();
-
     txids[0] = [0xab; 32];
     validate_signet_block_solution_with_txids(&block, challenge.as_script(), &txids).unwrap();
-
     txids[1][0] ^= 1;
-    let err = validate_signet_block_solution_with_txids(&block, challenge.as_script(), &txids)
-        .unwrap_err();
-    assert!(
-        matches!(err, ConsensusError::BadBlock("signet solution invalid")),
-        "{err}"
-    );
-}
+    assert!(matches!(
+        validate_signet_block_solution_with_txids(&block, challenge.as_script(), &txids),
+        Err(ConsensusError::BadBlock("signet solution invalid"))
+    ));
 
-/// A txid slice that is not one per transaction is the caller's fault, not
-/// the block's. It fails before anything is parsed, and the trust collector
-/// does not turn it into a warning.
-#[test]
-fn solution_check_rejects_a_txid_count_that_is_not_the_blocks() {
-    let raw = include_bytes!("../tests/fixtures/signet_block_200001.bin");
-    let block: Block = deserialize(raw).unwrap();
-    let challenge = default_signet_challenge();
     let txids = txids_of(&block);
     let guard = rbitcoin_consensus::TrustCollect::enter();
     for wrong in [&txids[..0], &txids[..txids.len() - 1]] {
-        let got = validate_signet_block_solution_with_txids(&block, challenge.as_script(), wrong);
-        assert!(
-            matches!(
-                got,
-                Err(ConsensusError::Internal("invariant: signet txid count"))
-            ),
-            "{got:?}"
-        );
+        assert!(matches!(
+            validate_signet_block_solution_with_txids(&block, challenge.as_script(), wrong),
+            Err(ConsensusError::Internal("invariant: signet txid count"))
+        ));
     }
     assert!(rbitcoin_consensus::drain_warnings().is_empty());
     drop(guard);

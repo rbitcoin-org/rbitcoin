@@ -594,8 +594,7 @@ fn hs_desc_uploaded_line_is_the_stored_event() {
 
 #[tokio::test]
 async fn control_gate_holds_a_new_connection_until_release() {
-    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let up_addr = upstream.local_addr().unwrap();
+    let (upstream, up_addr) = rbitcoin_net::testutil::bind_loopback().await;
     let gate = control_gate(up_addr).await;
     gate.hold();
     let mut client = tokio::net::TcpStream::connect(gate.listen).await.unwrap();
@@ -631,8 +630,7 @@ async fn uploaded_watch_returns_only_after_the_subscription_drops() {
     let dir = TempDir::new().unwrap();
     let cookie_path = dir.path().join("cookie");
     std::fs::write(&cookie_path, [9u8; 32]).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     let id = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuv";
     let event =
         format!("650 HS_DESC UPLOADED {id} NO_AUTH $AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\n");
@@ -1070,8 +1068,7 @@ async fn ephemeral_socks_isolated_broadcast() {
 #[tokio::test]
 #[should_panic(expected = "rpc getblockcount json:")]
 async fn jsonrpc_try_panics_when_the_body_is_not_json() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
         let mut buf = vec![0u8; 2048];

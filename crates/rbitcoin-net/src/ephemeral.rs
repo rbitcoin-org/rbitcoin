@@ -27,7 +27,8 @@ pub const ISOLATED_BROADCAST_PEERS: usize = 2;
 
 /// Core `PrivateBroadcast::PickNetwork` then `AddrMan::Select`, once per target:
 /// draw a network uniformly among those with a row left that `proxies` reaches
-/// privately (onion; IPv4/IPv6 only through `--proxy`), then a row uniformly
+/// privately (onion; IPv4/IPv6 only through `--proxy`; I2P through
+/// `--i2p-sam`), then a row uniformly
 /// within it. So one tx's targets say nothing about another's. `draw(n)` is
 /// an index below `n`.
 pub fn isolated_broadcast_targets(
@@ -42,7 +43,7 @@ pub fn isolated_broadcast_targets(
             am.order
                 .iter()
                 .copied()
-                .filter(|a| proxies.dialer.proxy_for(OnlyNet::of(*a)).is_some() && !out.contains(a))
+                .filter(|a| proxies.proxy_for(OnlyNet::of(*a)).is_some() && !out.contains(a))
         };
         let mut nets: Vec<(OnlyNet, usize)> = Vec::new();
         for a in left() {
@@ -178,7 +179,7 @@ async fn hand_over_tx(
 /// What one pass of [`isolated_broadcast_known_tx`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsolatedBroadcast {
-    /// AddrMan had no onion or IP to dial.
+    /// AddrMan had no onion, IP or I2P peer to dial.
     NoTargets,
     /// Each target was attempted, or the tx left the mempool between dials.
     Finished,

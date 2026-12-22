@@ -65,7 +65,6 @@ fn tiny_head_reports_slots_unsynced_fk_and_an_open_pending_list() {
     let snap = t.head_resize_size_snapshot();
     assert_eq!(snap.primary_bits, 16);
     assert_eq!(snap.primary_slots, 65_536);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One create leaves a witness input and a txstat row. Clear drops the
@@ -106,10 +105,14 @@ fn witness_clear_fill_and_v17_input_count_follow_the_create() {
     let ok = decode_body_meta_v17(&v17_input_count(u64::from(u32::MAX))).unwrap();
     assert_eq!(ok.0.input_count, u32::MAX);
     assert!(decode_body_meta_v17(&v17_input_count(u64::from(u32::MAX) + 1)).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn table_with_one(label: &str) -> (std::path::PathBuf, rbitcoin_store::tx_table::TxTable) {
+fn table_with_one(
+    label: &str,
+) -> (
+    rbitcoin_store::testutil::TempDir,
+    rbitcoin_store::tx_table::TxTable,
+) {
     let dir = tempfile_dir(label);
     let t = create_tiny(&dir);
     t.put_full_batch_indexed(&[one_tx(1)], true).unwrap();
@@ -127,23 +130,19 @@ fn assert_stem_mismatch(t: &rbitcoin_store::tx_table::TxTable) {
 #[test]
 fn append_refuses_when_one_class_a_stem_is_short() {
     let header = FILE_HEADER_LEN as u64;
-    let (dir, t) = table_with_one("skew-seq");
+    let (_dir, t) = table_with_one("skew-seq");
     t.seqsigwit.truncate_body_to(0, header).unwrap();
     assert_stem_mismatch(&t);
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = table_with_one("skew-spent");
+    let (_dir, t) = table_with_one("skew-spent");
     t.spent.truncate_body_to(0, header).unwrap();
     assert_stem_mismatch(&t);
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = table_with_one("skew-txstat");
+    let (_dir, t) = table_with_one("skew-txstat");
     t.txstat.truncate_to_count(0).unwrap();
     assert_stem_mismatch(&t);
-    let _ = std::fs::remove_dir_all(&dir);
 
-    let (dir, t) = table_with_one("skew-input");
+    let (_dir, t) = table_with_one("skew-input");
     t.input.truncate_to_count(0).unwrap();
     assert_stem_mismatch(&t);
-    let _ = std::fs::remove_dir_all(&dir);
 }

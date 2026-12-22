@@ -5,7 +5,7 @@ use rbitcoin_consensus::ChainParams;
 
 #[test]
 fn mine_regtest_paying_sets_coinbase_script() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let script = ScriptBuf::from_bytes(vec![0x00, 0x14].into_iter().chain([0x11u8; 20]).collect());
     let b = mine_regtest_paying(
         genesis.block_hash(),
@@ -23,7 +23,9 @@ fn mine_regtest_paying_sets_coinbase_script() {
 #[test]
 fn op_true_signet_block_meets_pow_and_challenge() {
     use bitcoin::script::Script;
-    let params = ChainParams::custom_signet(ScriptBuf::from_bytes(vec![0x51]), 10 * 60).unwrap();
+    let params =
+        ChainParams::custom_signet(rbitcoin_consensus::testutil::op_true_script(), 10 * 60)
+            .unwrap();
     let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Signet);
     let block = mine_op_true_signet_paying(
         &params,
@@ -31,7 +33,7 @@ fn op_true_signet_block_meets_pow_and_challenge() {
         genesis.header.time.saturating_add(1),
         1,
         genesis.header.bits,
-        ScriptBuf::from_bytes(vec![0x51]),
+        rbitcoin_consensus::testutil::op_true_script(),
         vec![],
         0x2000_0000,
     );
@@ -44,7 +46,7 @@ fn op_true_signet_block_meets_pow_and_challenge() {
 
 #[test]
 fn mine_empty_regtest_uses_regtest_halving_subsidy() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let prev = genesis.block_hash();
     let t = genesis.header.time + 1;
     let b149 = mine_empty_regtest(prev, t, 149);
@@ -81,7 +83,7 @@ fn regtest_grind_past_one_nonce_span_is_an_error() {
     ));
     assert!(Target::from_compact(signet_retarget) <= ChainParams::signet().pow_limit);
 
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let err = try_mine_regtest_paying_bits(
         genesis.block_hash(),
         genesis.header.time + 1,
@@ -129,7 +131,7 @@ fn tip_accept_thread_is_the_named_lane() {
 
 #[test]
 fn grind_regtest_pow_changes_nonce_only() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let mut header = genesis.header;
     header.bits = CompactTarget::from_consensus(REGTEST_POW_BITS);
     header.nonce = 0;
@@ -150,7 +152,7 @@ fn grind_regtest_pow_changes_nonce_only() {
 
 #[test]
 fn prepare_regtest_candidate_keeps_version_and_txids() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let mut block = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 1, 1);
     block.header.version = Version::from_consensus(5);
     let txids: Vec<_> = block.txdata.iter().map(|t| t.compute_txid()).collect();
@@ -178,7 +180,7 @@ fn prepare_regtest_candidate_keeps_version_and_txids() {
 
 #[test]
 fn regtest_height1_fixture_matches_mine_empty() {
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let b = mine_empty_regtest(
         genesis.block_hash(),
         genesis.header.time + REGTEST_BLOCK_SPACING,

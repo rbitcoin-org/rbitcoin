@@ -1,13 +1,13 @@
 use super::tx_relay::{pad_cbs, spend_true, tmp};
 use crate::Admit;
-use bitcoin::{ScriptBuf, Transaction, Txid};
+use bitcoin::{Transaction, Txid};
 use rbitcoin_mempool::RemovedRow;
 use rbitcoin_net::tx_relay::MempoolHub;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn spend(cb: Txid, fee: u64) -> Transaction {
-    spend_true(cb, fee, ScriptBuf::from_bytes(vec![0x51]))
+    spend_true(cb, fee, rbitcoin_consensus::testutil::op_true_script())
 }
 
 fn sequence(hub: &MempoolHub) -> u64 {

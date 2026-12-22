@@ -856,7 +856,7 @@ impl SegmentedTxHead {
     }
 
     /// Rewrite this head as a meta v1 head: untagged slots, no `FLAG_TAGGED`.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn downgrade_to_v1_for_test(&self) -> Result<(), StoreError> {
         let segs = self.segments_snapshot();
         let mut descs = Vec::new();

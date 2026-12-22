@@ -41,7 +41,6 @@ fn pread_file_exact_reports_the_pread_errno() {
     let short_err = pread_file_exact(&rw, 0, &mut short).unwrap_err();
     assert_eq!(short_err.kind(), std::io::ErrorKind::UnexpectedEof);
     assert!(short_err.to_string().contains("pread short"), "{short_err}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -81,7 +80,6 @@ fn sh_mphf_two_keys_get_and_miss() {
     std::fs::write(val_path(&base), [0u8; 8]).unwrap();
     std::fs::remove_file(mphf_path(&base)).unwrap();
     assert!(!MphfHead::exists(&base), "val without mphf must not exist");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -101,7 +99,6 @@ fn sh_mphf_update_inline_to_slab() {
         } => {}
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -117,7 +114,6 @@ fn sh_mphf_empty_and_extent_last_only() {
         ShHeadValue::Extent { last_page: 8192 } => {}
         other => panic!("{other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -143,7 +139,6 @@ fn sh_mphf_write_keys_zero_val_then_rewrite_slots() {
         h.get(&k2).unwrap().unwrap(),
         ShHeadValue::inline_one(Fk(22))
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -184,7 +179,6 @@ fn sh_mphf_rewrite_val_edges_keep_middle_and_length() {
         ShHeadValue::inline_one(Fk(100 + im as u64))
     );
     assert_eq!(std::fs::metadata(val_path(&base)).unwrap().len(), 32);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -209,7 +203,6 @@ fn sh_mphf_rewrite_val_oob_does_not_tear() {
     assert_eq!(std::fs::read(val_path(&base)).unwrap(), before);
     assert_eq!(h.get(&k1).unwrap().unwrap(), a);
     assert_eq!(h.get(&k2).unwrap().unwrap(), b);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A short `.val` fails the one-image read. `len <= VAL_REWRITE_FULL_MAX`
@@ -238,7 +231,6 @@ fn rewrite_short_val_fails_the_full_image_read() {
         }
         other => panic!("short val image must fail the full read, got {other:?}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -278,7 +270,6 @@ fn rewrite_val_windows_last_duplicate_wins() {
         u64::from_le_bytes(got[15 * 8..16 * 8].try_into().unwrap()),
         7
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -294,5 +285,4 @@ fn sh_mphf_duplicate_key16_does_not_clone_sort_mix64() {
         Err(StoreError::Corrupt(_)) | Ok(_) => {}
         Err(e) => panic!("unexpected {e}"),
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

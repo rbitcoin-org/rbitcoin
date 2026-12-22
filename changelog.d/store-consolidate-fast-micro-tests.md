@@ -1,0 +1,1 @@
+- Consolidate fast micro-tests across `rbitcoin-store` (`scripthash.rs`, `tx_table/mod.rs`, and `store/mod.rs`) into shared-fixture tests without serializing slow tests or dropping assertions.

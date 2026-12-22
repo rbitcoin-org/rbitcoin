@@ -10,100 +10,135 @@ fn signet_magic() -> Magic {
 }
 
 #[test]
-fn frame_decode_verack_ignores_checksum() {
+fn frame_decode_headers_block_and_command_validation() {
+    // 1. Verack ignores checksum; command byte validation accepts null-padded digits.
     let frame = FramedMessage {
         magic: signet_magic(),
         command: *b"verack\0\0\0\0\0\0",
         payload: Vec::new(),
     };
-    assert!(!frame.decode_is_cpu_heavy());
-    assert_eq!(frame.payload_len(), 0);
+    assert!(!frame.decode_is_cpu_heavy() && frame.payload_len() == 0);
     assert!(matches!(frame.decode().payload(), NetworkMessage::Verack));
-}
+    for ok in [
+        b"version\0\0\0\0\0",
+        b"ping\0\0\0\0\0\0\0\0",
+        b"sendaddrv2\0\0",
+        b"addrv2\0\0\0\0\0\0",
+    ] {
+        assert!(command_bytes_ok(ok));
+    }
+    for bad in [
+        b"\xff\xfe\0\0\0\0\0\0\0\0\0\0".as_slice(),
+        b"ping\0x\0\0\0\0\0\0\0".as_slice(),
+        b"\x01ping\0\0\0\0\0\0\0".as_slice(),
+    ] {
+        assert!(!command_bytes_ok(bad));
+    }
 
-#[test]
-fn block_hash_from_header_matches_full_block() {
+    // 2. Block hash from header matches full block; trailing bytes are ignored.
     let magic = Magic::from(Network::Bitcoin);
     let genesis = genesis_block(Network::Bitcoin);
     let want = genesis.block_hash();
     let payload = serialize(&genesis);
-    let frame = FramedMessage {
+    let full = FramedMessage {
         magic,
         command: *b"block\0\0\0\0\0\0\0",
         payload,
     };
-    assert!(frame.is_block());
-    assert!(
-        frame.payload_len() > 1,
-        "a block frame is not a 1-byte stub"
-    );
-    assert_eq!(frame.block_hash_from_header().expect("header hash"), want);
-    match frame.decode().payload() {
-        NetworkMessage::Block(b) => assert_eq!(b.block_hash(), want),
-        _ => panic!("expected block"),
-    }
-    // The header alone is enough. One byte less is not a header.
+    assert!(full.is_block() && full.payload_len() > 1);
+    assert_eq!(full.block_hash_from_header(), Some(want));
+    assert!(matches!(
+        full.decode().payload(),
+        NetworkMessage::Block(b) if b.block_hash() == want
+    ));
     let mut header = serialize(&genesis.header);
     assert_eq!(header.len(), 80);
-    let header_only = FramedMessage {
-        magic,
-        command: *b"block\0\0\0\0\0\0\0",
-        payload: header.clone(),
-    };
-    assert_eq!(header_only.block_hash_from_header(), Some(want));
-    header.pop();
-    let short = FramedMessage {
-        magic,
-        command: *b"block\0\0\0\0\0\0\0",
-        payload: header,
-    };
-    assert_eq!(short.block_hash_from_header(), None);
-}
-
-/// Core reads a `block` message with `vRecv >> TX_WITH_WITNESS(*pblock)` and
-/// never looks at the bytes after the last transaction (bitcoin-consensus-spec
-/// quirk 7). `FramedMessage::decode` gives the same block with or without
-/// them. Decode does not touch the invalid-hash set.
-#[test]
-fn bytes_after_a_block_are_ignored() {
-    let genesis = genesis_block(Network::Regtest);
-    let payload = serialize(&genesis);
-    let clean = FramedMessage {
-        magic: Magic::from(Network::Regtest),
-        command: *b"block\0\0\0\0\0\0\0",
-        payload: payload.clone(),
-    };
-    match clean.decode().payload() {
-        NetworkMessage::Block(b) => assert_eq!(b.block_hash(), genesis.block_hash()),
-        other => panic!("expected block, got {other:?}"),
-    }
-    for extra in [vec![0u8], vec![0u8; 6], vec![0xffu8; 3]] {
-        let mut trailed = payload.clone();
-        trailed.extend_from_slice(&extra);
-        let frame = FramedMessage {
-            magic: Magic::from(Network::Regtest),
+    assert_eq!(
+        FramedMessage {
+            magic,
             command: *b"block\0\0\0\0\0\0\0",
-            payload: trailed,
-        };
-        match frame.decode().payload() {
-            NetworkMessage::Block(b) => {
-                assert_eq!(b, &genesis, "{} bytes after it", extra.len());
-            }
-            other => panic!("expected block, got {other:?}"),
+            payload: header.clone(),
         }
+        .block_hash_from_header(),
+        Some(want)
+    );
+    header.pop();
+    assert_eq!(
+        FramedMessage {
+            magic,
+            command: *b"block\0\0\0\0\0\0\0",
+            payload: header,
+        }
+        .block_hash_from_header(),
+        None
+    );
+
+    let regtest_genesis = rbitcoin_consensus::testutil::regtest_genesis();
+    let rg_payload = serialize(&regtest_genesis);
+    let rg_magic = Magic::from(Network::Regtest);
+    for extra in [&[][..], &[0u8][..], &[0u8; 6][..], &[0xffu8; 3][..]] {
+        let mut p = rg_payload.clone();
+        p.extend_from_slice(extra);
+        let f = FramedMessage {
+            magic: rg_magic,
+            command: *b"block\0\0\0\0\0\0\0",
+            payload: p,
+        };
+        assert!(matches!(
+            f.decode().payload(),
+            NetworkMessage::Block(b) if b == &regtest_genesis
+        ));
     }
+
+    check_headers_cap_and_ping_nonce();
 }
 
-#[test]
-fn command_bytes_ok_accepts_null_padded() {
-    assert!(command_bytes_ok(b"version\0\0\0\0\0"));
-    assert!(command_bytes_ok(b"ping\0\0\0\0\0\0\0\0"));
-    // Digits: BIP155 sendaddrv2 / addrv2 (long form).
-    assert!(command_bytes_ok(b"sendaddrv2\0\0"));
-    assert!(command_bytes_ok(b"addrv2\0\0\0\0\0\0"));
-    assert!(!command_bytes_ok(b"\xff\xfe\0\0\0\0\0\0\0\0\0\0"));
-    assert!(!command_bytes_ok(b"ping\0x\0\0\0\0\0\0\0")); // non-zero after null
-    assert!(!command_bytes_ok(b"\x01ping\0\0\0\0\0\0\0")); // control char
+fn check_headers_cap_and_ping_nonce() {
+    use bitcoin::consensus::encode::{Encodable, VarInt};
+    use rbitcoin_net::error::NetError;
+    // 3. Headers count cap and ping nonce parsing.
+    let count_payload = |n: u64| {
+        let mut v = Vec::new();
+        VarInt(n).consensus_encode(&mut v).unwrap();
+        v
+    };
+    let over = FramedMessage {
+        magic: signet_magic(),
+        command: *b"headers\0\0\0\0\0",
+        payload: count_payload((MAX_HEADERS_RESULTS as u64) + 1),
+    };
+    assert!(matches!(
+        over.try_decode(),
+        Err(NetError::MessageTooLarge(n)) if n == MAX_HEADERS_RESULTS + 1
+    ));
+    let at_cap = FramedMessage {
+        magic: signet_magic(),
+        command: *b"headers\0\0\0\0\0",
+        payload: count_payload(MAX_HEADERS_RESULTS as u64),
+    };
+    assert!(!matches!(
+        at_cap.try_decode(),
+        Err(NetError::MessageTooLarge(_))
+    ));
+    let nonce = 0x1122_3344_5566_7788u64;
+    assert_eq!(
+        FramedMessage {
+            magic: signet_magic(),
+            command: *b"ping\0\0\0\0\0\0\0\0",
+            payload: nonce.to_le_bytes().to_vec(),
+        }
+        .ping_nonce(),
+        Some(nonce)
+    );
+    assert_eq!(
+        FramedMessage {
+            magic: signet_magic(),
+            command: *b"ping\0\0\0\0\0\0\0\0",
+            payload: vec![1, 2, 3],
+        }
+        .ping_nonce(),
+        None
+    );
 }
 
 #[test]
@@ -168,38 +203,6 @@ fn core_limits_documented() {
     const {
         assert!(MAX_PROTOCOL_MESSAGE_LENGTH < bitcoin::p2p::message::MAX_MSG_SIZE);
     }
-}
-
-#[test]
-fn headers_count_over_2000_is_message_too_large() {
-    use bitcoin::consensus::encode::{Encodable, VarInt};
-    use rbitcoin_net::error::NetError;
-
-    fn count_payload(n: u64) -> Vec<u8> {
-        let mut v = Vec::new();
-        VarInt(n).consensus_encode(&mut v).unwrap();
-        v
-    }
-
-    let over = FramedMessage {
-        magic: signet_magic(),
-        command: *b"headers\0\0\0\0\0",
-        payload: count_payload((MAX_HEADERS_RESULTS as u64) + 1),
-    };
-    match over.try_decode() {
-        Err(NetError::MessageTooLarge(n)) => assert_eq!(n, MAX_HEADERS_RESULTS + 1),
-        other => panic!("expected MessageTooLarge, got {other:?}"),
-    }
-
-    let at_cap = FramedMessage {
-        magic: signet_magic(),
-        command: *b"headers\0\0\0\0\0",
-        payload: count_payload(MAX_HEADERS_RESULTS as u64),
-    };
-    assert!(
-        !matches!(at_cap.try_decode(), Err(NetError::MessageTooLarge(_))),
-        "n=2000 must not be MessageTooLarge"
-    );
 }
 
 #[test]
@@ -279,7 +282,7 @@ fn frame_helpers_ping_headers_notfound_and_encode_cost() {
     }
 
     assert!(!encode_is_cpu_heavy(&NetworkMessage::Verack));
-    let one = genesis_block(Network::Regtest).header;
+    let one = rbitcoin_consensus::testutil::regtest_genesis().header;
     assert!(!encode_is_cpu_heavy(&NetworkMessage::Headers(vec![])));
     assert!(!encode_is_cpu_heavy(&NetworkMessage::Headers(vec![one; 8])));
     assert!(encode_is_cpu_heavy(&NetworkMessage::Headers(vec![one; 9])));
@@ -428,15 +431,6 @@ fn peer_frames_keep_rare_commands_and_feefilter_bounds() {
     );
 }
 
-#[test]
-fn ping_nonce_reads_eight_and_ignores_short() {
-    let nonce = 0x1122_3344_5566_7788u64;
-    let full = frame(*b"ping\0\0\0\0\0\0\0\0", nonce.to_le_bytes().to_vec());
-    assert_eq!(full.ping_nonce(), Some(nonce));
-    let short = frame(*b"ping\0\0\0\0\0\0\0\0", vec![1, 2, 3]);
-    assert_eq!(short.ping_nonce(), None);
-}
-
 fn frame(command: [u8; 12], payload: Vec<u8>) -> FramedMessage {
     FramedMessage {
         magic: signet_magic(),
@@ -480,7 +474,7 @@ fn short_merkleblock_is_unknown_without_decoding() {
     use bitcoin::consensus::serialize;
     use bitcoin::MerkleBlock;
 
-    let genesis = genesis_block(Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let mb = MerkleBlock::from_block_with_predicate(&genesis, |_| true);
     let payload = serialize(&mb);
     match frame(*b"merkleblock\0", payload).try_decode() {
@@ -525,34 +519,47 @@ fn short_merkleblock_is_unknown_without_decoding() {
 }
 
 #[test]
-fn short_tx_witness_count_is_message_too_large() {
-    assert_witness_count_too_large(*b"tx\0\0\0\0\0\0\0\0\0\0", short_huge_witness_tx());
-}
+fn short_witness_counts_and_walk_bounds() {
+    let huge = short_huge_witness_tx();
+    for (cmd, prefix) in [
+        (*b"tx\0\0\0\0\0\0\0\0\0\0", Vec::new()),
+        (*b"cmpctblock\0\0", [vec![0u8; 88], vec![0, 1, 0]].concat()),
+        (*b"blocktxn\0\0\0\0", [vec![0u8; 32], vec![1]].concat()),
+        (*b"block\0\0\0\0\0\0\0", [vec![0u8; 80], vec![1]].concat()),
+    ] {
+        let mut payload = prefix;
+        payload.extend_from_slice(&huge);
+        assert_witness_count_too_large(cmd, payload);
+    }
 
-#[test]
-fn short_cmpctblock_witness_count_is_message_too_large() {
-    let mut payload = vec![0u8; 88];
-    payload.push(0);
-    payload.push(1);
-    payload.push(0);
-    payload.extend(short_huge_witness_tx());
-    assert_witness_count_too_large(*b"cmpctblock\0\0", payload);
-}
+    let mut data: &[u8] = &[1, 2, 3, 4];
+    assert!(skip(&mut data, 4) && data.is_empty());
+    let mut exact: &[u8] = &[4, 1, 2, 3, 4];
+    assert!(matches!(take_len_bytes(&mut exact), Bound::Fits) && exact.is_empty());
+    let mut over: &[u8] = &[5, 1, 2, 3, 4];
+    assert!(matches!(take_len_bytes(&mut over), Bound::TooLarge(_)));
+    let mut empty_elem: &[u8] = &[1, 0];
+    assert!(matches!(walk_witness(&mut empty_elem), Bound::Fits));
+    let mut bad_prefill = vec![0u8; 88];
+    bad_prefill.extend_from_slice(&[0, 1]);
+    bad_prefill.extend_from_slice(&[0u8; 10]);
+    let mut cur: &[u8] = &bad_prefill;
+    assert!(matches!(walk_cmpctblock(&mut cur), Bound::TooLarge(_)));
 
-#[test]
-fn short_blocktxn_witness_count_is_message_too_large() {
-    let mut payload = vec![0u8; 32];
-    payload.push(1);
-    payload.extend(short_huge_witness_tx());
-    assert_witness_count_too_large(*b"blocktxn\0\0\0\0", payload);
-}
-
-#[test]
-fn short_block_witness_count_is_message_too_large() {
-    let mut payload = vec![0u8; 80];
-    payload.push(1);
-    payload.extend(short_huge_witness_tx());
-    assert_witness_count_too_large(*b"block\0\0\0\0\0\0\0", payload);
+    for prefills in 1..=3u8 {
+        let mut payload = vec![0u8; 88];
+        payload.extend_from_slice(&[0, prefills]);
+        for _ in 0..prefills {
+            payload.push(0);
+            payload.extend_from_slice(&2024i32.to_le_bytes());
+            payload.extend_from_slice(&[0, 0]);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert!(matches!(
+            frame(*b"cmpctblock\0\0", payload).try_decode().unwrap().payload(),
+            NetworkMessage::CmpctBlock(c) if c.compact_block.prefilled_txs.len() == usize::from(prefills)
+        ));
+    }
 }
 
 #[test]
@@ -571,10 +578,10 @@ fn witness_tx_cmpctblock_and_blocktxn_still_decode() {
             sequence: bitcoin::Sequence::MAX,
             witness: bitcoin::Witness::from_slice(&[b"abcd"]),
         }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(1),
-            script_pubkey: bitcoin::ScriptBuf::new(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(
+            1,
+            bitcoin::ScriptBuf::new(),
+        )],
     };
     match frame(*b"tx\0\0\0\0\0\0\0\0\0\0", serialize(&tx))
         .try_decode()
@@ -585,7 +592,7 @@ fn witness_tx_cmpctblock_and_blocktxn_still_decode() {
         other => panic!("expected tx, got {other:?}"),
     }
 
-    let genesis = genesis_block(Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     let compact = CmpctBlock {
         compact_block: HeaderAndShortIds {
             header: genesis.header,
@@ -638,69 +645,6 @@ fn witness_tx_cmpctblock_and_blocktxn_still_decode() {
     }
 }
 
-#[test]
-fn skip_consumes_an_exact_tail() {
-    let mut data: &[u8] = &[1, 2, 3, 4];
-    assert!(skip(&mut data, 4));
-    assert!(data.is_empty());
-}
-
-#[test]
-fn take_len_bytes_exact_fit_is_fits_and_over_is_too_large() {
-    let mut exact: &[u8] = &[4, 1, 2, 3, 4];
-    assert!(matches!(take_len_bytes(&mut exact), Bound::Fits));
-    assert!(exact.is_empty());
-    let mut over: &[u8] = &[5, 1, 2, 3, 4];
-    assert!(
-        matches!(take_len_bytes(&mut over), Bound::TooLarge(_)),
-        "a length past the buffer is too large"
-    );
-}
-
-#[test]
-fn walk_witness_allows_an_empty_element_that_fills_the_tail() {
-    let mut data: &[u8] = &[1, 0];
-    assert!(
-        matches!(walk_witness(&mut data), Bound::Fits),
-        "one empty element uses the last byte"
-    );
-}
-
-#[test]
-fn walk_cmpctblock_rejects_one_prefill_in_ten_bytes() {
-    let mut data = vec![0u8; 88];
-    data.push(0);
-    data.push(1);
-    data.extend_from_slice(&[0u8; 10]);
-    let mut cur: &[u8] = &data;
-    assert!(
-        matches!(walk_cmpctblock(&mut cur), Bound::TooLarge(_)),
-        "one prefill needs an index byte and a ten-byte null tx"
-    );
-}
-
-#[test]
-fn cmpctblock_null_tx_prefills_reach_the_decoder() {
-    for prefills in 1..=3u8 {
-        let mut payload = vec![0u8; 88];
-        payload.push(0);
-        payload.push(prefills);
-        for _ in 0..prefills {
-            payload.push(0);
-            payload.extend_from_slice(&2024i32.to_le_bytes());
-            payload.extend_from_slice(&[0, 0]);
-            payload.extend_from_slice(&0u32.to_le_bytes());
-        }
-        match frame(*b"cmpctblock\0\0", payload).try_decode() {
-            Ok(m) => assert!(
-                matches!(m.payload(), NetworkMessage::CmpctBlock(c) if c.compact_block.prefilled_txs.len() == usize::from(prefills)),
-                "{prefills} null-tx prefills"
-            ),
-            Err(e) => panic!("{prefills} null-tx prefills must decode, got {e:?}"),
-        }
-    }
-}
-
 /// Each count-prefixed command outside the tx family: the bytes before its
 /// compact-size count and the fewest bytes one item can take.
 const COUNTED: [(&str, usize, u64); 10] = [
@@ -728,43 +672,28 @@ fn counted_payload(prefix: usize, count: u64, body: usize) -> Vec<u8> {
 }
 
 #[test]
-fn a_count_that_cannot_fit_is_message_too_large() {
+fn counted_message_size_bounds() {
+    use rbitcoin_net::error::NetError;
     for (name, prefix, min_each) in COUNTED {
         let body = 4 * usize::try_from(min_each).unwrap_or(usize::MAX);
-        match frame(padded(name), counted_payload(prefix, 5, body)).try_decode() {
-            Err(rbitcoin_net::error::NetError::MessageTooLarge(n)) => assert_eq!(n, 5, "{name}"),
-            other => panic!("{name}: 5 items in 4 items of bytes must be refused, got {other:?}"),
+        for (count, body_len) in [(5, body), (1_000, 2), (0x0200_0001, 0)] {
+            assert!(
+                matches!(
+                    frame(padded(name), counted_payload(prefix, count, body_len)).try_decode(),
+                    Err(NetError::MessageTooLarge(n)) if n == count as usize
+                ),
+                "{name}: count={count} body={body_len}"
+            );
         }
-        match frame(padded(name), counted_payload(prefix, 1_000, 2)).try_decode() {
-            Err(rbitcoin_net::error::NetError::MessageTooLarge(n)) => {
-                assert_eq!(n, 1_000, "{name}")
-            }
-            other => panic!("{name}: a short frame with a large count, got {other:?}"),
+        for payload in [counted_payload(prefix, 4, body), vec![0u8; prefix]] {
+            assert!(
+                !matches!(
+                    frame(padded(name), payload).try_decode(),
+                    Err(NetError::MessageTooLarge(_))
+                ),
+                "{name}: fitting or truncated before count"
+            );
         }
-        // Core p2p_invalid_messages.py test_corrupt_compactsize: MAX_SIZE + 1.
-        match frame(padded(name), counted_payload(prefix, 0x0200_0001, 0)).try_decode() {
-            Err(rbitcoin_net::error::NetError::MessageTooLarge(n)) => {
-                assert_eq!(n, 0x0200_0001, "{name}")
-            }
-            other => panic!("{name}: a count past Core's MAX_SIZE, got {other:?}"),
-        }
-    }
-}
-
-#[test]
-fn a_count_that_fits_is_left_to_the_decoder() {
-    for (name, prefix, min_each) in COUNTED {
-        let body = 4 * usize::try_from(min_each).unwrap_or(usize::MAX);
-        let r = frame(padded(name), counted_payload(prefix, 4, body)).try_decode();
-        assert!(
-            !matches!(r, Err(rbitcoin_net::error::NetError::MessageTooLarge(_))),
-            "{name}: 4 items in exactly 4 items of bytes must reach the decoder"
-        );
-        let r = frame(padded(name), vec![0u8; prefix]).try_decode();
-        assert!(
-            !matches!(r, Err(rbitcoin_net::error::NetError::MessageTooLarge(_))),
-            "{name}: a frame cut before its count is the decoder's to refuse"
-        );
     }
 }
 

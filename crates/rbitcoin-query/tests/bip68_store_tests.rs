@@ -1,7 +1,7 @@
 //! BIP68 checks that read a confirmed median from the store.
 #![cfg(test)]
 use bitcoin::absolute::LockTime;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, Sequence, Transaction};
 
 use rbitcoin_consensus::ValidationContext;
 
@@ -9,16 +9,11 @@ fn bare_tx(version: i32, lock_time: LockTime, sequence: Sequence) -> Transaction
     Transaction {
         version: bitcoin::transaction::Version(version),
         lock_time,
-        input: vec![TxIn {
-            previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
+        input: vec![rbitcoin_consensus::testutil::tx_in_out(
+            OutPoint::null(),
             sequence,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        )],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }
 
@@ -41,7 +36,7 @@ fn bip68_height_zero_time_lock_uses_the_median() {
         .store()
         .confirmed
         .set(
-            &rbitcoin_store::ClassCWrite::for_test(),
+            &rbitcoin_store::ClassCWrite::new(),
             rbitcoin_primitives::Height(0),
             header_fk,
         )
@@ -100,7 +95,7 @@ fn height_zero_timelock_block(sequence: u32) -> bitcoin::Block {
         },
         txdata: vec![coinbase, spend],
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     block
 }
 
@@ -110,17 +105,14 @@ fn seq_tx(seqs: &[u32]) -> Transaction {
         lock_time: LockTime::ZERO,
         input: seqs
             .iter()
-            .map(|seq| TxIn {
-                previous_output: OutPoint::null(),
-                script_sig: ScriptBuf::new(),
-                sequence: Sequence::from_consensus(*seq),
-                witness: Witness::new(),
+            .map(|seq| {
+                rbitcoin_consensus::testutil::tx_in_out(
+                    OutPoint::null(),
+                    Sequence::from_consensus(*seq),
+                )
             })
             .collect(),
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     }
 }
 
@@ -139,7 +131,7 @@ fn csv_block(txs: Vec<Transaction>) -> bitcoin::Block {
         },
         txdata: txs,
     };
-    block.header.merkle_root = block.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut block);
     block
 }
 
@@ -226,7 +218,7 @@ fn bip68_skips_a_coinbase_whose_relative_lock_would_fail() {
 
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("bip68-coinbase");
     let params = rbitcoin_consensus::ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest);
+    let genesis = rbitcoin_consensus::testutil::regtest_genesis();
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,

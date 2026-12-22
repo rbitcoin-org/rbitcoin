@@ -1,5 +1,6 @@
 rbitcoin_store::skip_flushes_before_main!();
 
+mod confirm_feed_wait;
 mod frontier_competing;
 mod frontier_replay;
 mod ibd;

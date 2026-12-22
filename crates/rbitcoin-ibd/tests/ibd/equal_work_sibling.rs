@@ -4,10 +4,7 @@
 //! (`UpdateBlockAvailability`), so `FindNextBlocksToDownload` asks for B.
 use bitcoin::hashes::Hash as _;
 use bitcoin::p2p::{message::NetworkMessage, message_blockdata::Inventory, Magic};
-use bitcoin::{
-    absolute::LockTime, transaction::Version, Amount, Block, BlockHash, OutPoint, ScriptBuf,
-    Sequence, Transaction, TxIn, TxOut, Txid, Witness,
-};
+use bitcoin::{Amount, Block, BlockHash, Txid};
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_ibd::ibd::IbdConfig;
 use rbitcoin_net::peer::{connect_and_handshake_timed, HandshakePolicy};
@@ -65,24 +62,14 @@ impl Fixture {
             parent.block_hash(),
             parent.time + 602,
             height,
-            ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
-            vec![Transaction {
-                version: Version::TWO,
-                lock_time: LockTime::ZERO,
-                input: vec![TxIn {
-                    previous_output: OutPoint {
-                        txid: Txid::all_zeros(),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::MAX,
-                    witness: Witness::new(),
-                }],
-                output: vec![TxOut {
-                    value: Amount::from_sat(1),
-                    script_pubkey: ScriptBuf::from_bytes(vec![rbitcoin_primitives::OP_TRUE]),
-                }],
-            }],
+            rbitcoin_consensus::testutil::op_true_script(),
+            vec![rbitcoin_consensus::testutil::tx_v2(
+                vec![rbitcoin_consensus::testutil::tx_in_max(
+                    Txid::all_zeros(),
+                    0,
+                )],
+                vec![rbitcoin_consensus::testutil::op_true_out(1)],
+            )],
         );
         assert_eq!(a.header.work(), b.header.work());
         assert_eq!(a.header.work(), bad_b.header.work());

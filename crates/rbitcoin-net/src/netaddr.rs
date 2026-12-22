@@ -431,7 +431,7 @@ impl NameId {
 
 /// Hold the process-wide name table, so a test can check that a caller of
 /// [`NameId::try_host`] does not wait for it.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn hold_name_table() -> std::sync::MutexGuard<'static, Vec<String>> {
     NAMES

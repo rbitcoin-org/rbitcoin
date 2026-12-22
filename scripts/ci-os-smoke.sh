@@ -58,8 +58,8 @@ case "${CI_OS_SMOKE_UNAME:-$(uname -s)}" in
     # Linux and Windows only: Darwin opens no session by default.
     STORE_PLATFORM_FILTERS+=(uring_session::default_kind_follows_os)
     PRIMITIVES_PLATFORM_FILTERS+=(loc_simd::)
-    # `mod listen` is #[cfg(windows)]: SO_EXCLUSIVEADDRUSE on listen sockets.
-    NET_PLATFORM_FILTERS+=(listen::)
+    # `tests/listen.rs` is its own tiny binary (SO_EXCLUSIVEADDRUSE on Windows).
+    NET_PLATFORM_FILTERS+=(reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port)
     ;;
   Darwin*)
     PRIMITIVES_PLATFORM_FILTERS+=(loc_simd::)
@@ -81,56 +81,52 @@ if [[ "${CI_OS_SMOKE_DRY_RUN:-}" == "1" ]]; then
   exit 0
 fi
 
-skip_args=()
-for s in ${STORE_PLATFORM_SKIPS[@]+"${STORE_PLATFORM_SKIPS[@]}"}; do
-  skip_args+=(--skip "$s")
-done
-
 # A filter that matches nothing is a stale filter, not a pass: libtest reports
 # "running 0 tests" and exits 0, so the gate would silently shrink on a rename.
-# Capture the list first: `grep -q` on cargo's pipe is SIGPIPE under `pipefail`.
-assert_filter_matches() {
-  local pkg="$1" f="$2"
+# List each crate binary once, verify every filter matches, then run libtest
+# once with all filters OR'd together (positional args are OR'd by libtest).
+run_filtered_bin() {
+  local pkg="$1" bin="$2"
+  shift 2
+  local filters=()
+  local skips=()
+  local in_skips=0
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "--" ]]; then
+      in_skips=1
+    elif [[ "$in_skips" -eq 1 ]]; then
+      skips+=(--skip "$arg")
+    else
+      filters+=("$arg")
+    fi
+  done
+  if [[ "${#filters[@]}" -eq 0 ]]; then
+    return 0
+  fi
   local listed
-  if ! listed="$(cargo test -q -p "$pkg" --test suite -- --list "$f")"; then
-    echo "ci-os-smoke: failed to list tests for '$f' in $pkg" >&2
+  if ! listed="$(cargo test -q -p "$pkg" --test "$bin" -- --list)"; then
+    echo "ci-os-smoke: failed to list tests in $pkg --test $bin" >&2
     exit 1
   fi
-  if ! grep -q ': test' <<<"$listed"; then
-    echo "ci-os-smoke: stale filter '$f' matches no test in $pkg" >&2
-    exit 1
-  fi
+  local tests_only
+  tests_only="$(grep ': test$' <<<"$listed" || true)"
+  local f
+  for f in "${filters[@]}"; do
+    if ! grep -Fq "$f" <<<"$tests_only"; then
+      echo "ci-os-smoke: stale filter '$f' matches no test in $pkg --test $bin" >&2
+      exit 1
+    fi
+  done
+  cargo test -p "$pkg" --test "$bin" -- "${filters[@]}" ${skips[@]+"${skips[@]}"}
 }
 
-for f in "${STORE_PLATFORM_FILTERS[@]}"; do
-  assert_filter_matches rbitcoin-store "$f"
-  cargo test -p rbitcoin-store --test suite -- "$f" ${skip_args[@]+"${skip_args[@]}"}
-done
-
-for f in "${QUERY_PLATFORM_FILTERS[@]}"; do
-  assert_filter_matches rbitcoin-query "$f"
-  cargo test -p rbitcoin-query --test suite -- "$f"
-done
-
-for f in ${PRIMITIVES_PLATFORM_FILTERS[@]+"${PRIMITIVES_PLATFORM_FILTERS[@]}"}; do
-  assert_filter_matches rbitcoin-primitives "$f"
-  cargo test -p rbitcoin-primitives --test suite -- "$f"
-done
-
-for f in ${RPC_PLATFORM_FILTERS[@]+"${RPC_PLATFORM_FILTERS[@]}"}; do
-  assert_filter_matches rbitcoin-rpc "$f"
-  cargo test -p rbitcoin-rpc --test suite -- "$f"
-done
-
-for f in ${ESPLORA_PLATFORM_FILTERS[@]+"${ESPLORA_PLATFORM_FILTERS[@]}"}; do
-  assert_filter_matches rbitcoin-esplora "$f"
-  cargo test -p rbitcoin-esplora --test suite -- "$f"
-done
-
-for f in ${NET_PLATFORM_FILTERS[@]+"${NET_PLATFORM_FILTERS[@]}"}; do
-  assert_filter_matches rbitcoin-net "$f"
-  cargo test -p rbitcoin-net --test suite -- "$f"
-done
+run_filtered_bin rbitcoin-store suite "${STORE_PLATFORM_FILTERS[@]}" -- ${STORE_PLATFORM_SKIPS[@]+"${STORE_PLATFORM_SKIPS[@]}"}
+run_filtered_bin rbitcoin-query suite "${QUERY_PLATFORM_FILTERS[@]}"
+run_filtered_bin rbitcoin-primitives suite ${PRIMITIVES_PLATFORM_FILTERS[@]+"${PRIMITIVES_PLATFORM_FILTERS[@]}"}
+run_filtered_bin rbitcoin-rpc suite ${RPC_PLATFORM_FILTERS[@]+"${RPC_PLATFORM_FILTERS[@]}"}
+run_filtered_bin rbitcoin-esplora suite ${ESPLORA_PLATFORM_FILTERS[@]+"${ESPLORA_PLATFORM_FILTERS[@]}"}
+run_filtered_bin rbitcoin-net listen ${NET_PLATFORM_FILTERS[@]+"${NET_PLATFORM_FILTERS[@]}"}
 
 for f in "${NODE_PLATFORM_FILTERS[@]}"; do
   assert_filter_matches rbitcoin-node "$f"

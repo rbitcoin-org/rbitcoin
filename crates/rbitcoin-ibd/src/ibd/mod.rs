@@ -260,6 +260,7 @@ fn settle_off_path_splits<'a>(
 }
 
 /// Same drop, read, and apply as the coordinator assign turn.
+#[cfg(feature = "testutil")]
 #[doc(hidden)]
 pub fn settle_off_path_for_test(shared: &std::sync::Mutex<state::IbdWorkState>, hub: &ChainHub) {
     let st_guard = HeldShared::lock(shared);
@@ -331,6 +332,7 @@ fn install_unproven_confirm_bounds(st: &state::IbdWorkState, feed: &confirm::Con
 }
 
 /// Drive confirm events the way the coordinator loop does.
+#[cfg(feature = "testutil")]
 #[doc(hidden)]
 pub fn apply_confirm_events_for_test(
     shared: &std::sync::Mutex<state::IbdWorkState>,
@@ -354,6 +356,7 @@ pub fn apply_confirm_events_for_test(
 }
 
 /// Same drop, header walk, and commit as the coordinator assign turn.
+#[cfg(feature = "testutil")]
 #[doc(hidden)]
 pub fn settle_disconnected_heavier_for_test(
     shared: &std::sync::Mutex<state::IbdWorkState>,
@@ -497,6 +500,7 @@ impl Default for IbdConfig {
 
 impl IbdConfig {
     /// Smaller window / short dials for tests (no multi-second connect stalls).
+    #[cfg(feature = "testutil")]
     pub fn for_test() -> Self {
         Self {
             window: 32,

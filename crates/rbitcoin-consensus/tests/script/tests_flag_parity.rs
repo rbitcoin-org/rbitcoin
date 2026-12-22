@@ -34,10 +34,7 @@ fn spend(script_sig: Vec<u8>, witness: &[Vec<u8>]) -> Transaction {
             sequence: Sequence::MAX,
             witness: Witness::from_slice(witness),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(49_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(49_000)],
     }
 }
 

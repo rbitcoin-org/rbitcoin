@@ -11,7 +11,7 @@ use crate::Admit;
 use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, Witness};
 use rbitcoin_consensus::mine_regtest_paying;
 use rbitcoin_consensus::script::interpreter::MAX_UNCONFIRMED_LEGACY_SIGHASH_BYTES;
 use rbitcoin_net::chain::tiny_regtest_hub_labeled;
@@ -42,7 +42,7 @@ const PUBKEY: [u8; 33] = [
 ];
 
 fn op_true() -> ScriptBuf {
-    ScriptBuf::from_bytes(vec![0x51])
+    rbitcoin_consensus::testutil::op_true_script()
 }
 
 fn push_sig_pubkey(ht: u8) -> Vec<u8> {
@@ -86,10 +86,7 @@ fn spend(prev: &Transaction, script_sig: ScriptBuf) -> Transaction {
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: op_true(),
-        }],
+        output: vec![rbitcoin_consensus::testutil::tx_out(value, op_true())],
     }
 }
 
@@ -107,17 +104,11 @@ fn coinbase_at(hub: &rbitcoin_net::ChainHub, height: u32) -> Transaction {
 /// sats that make the body (and so every hash of it) large.
 fn wide_spend(coins: &[Transaction], script_sig: &ScriptBuf, outputs: usize) -> Transaction {
     let total: u64 = coins.iter().map(|c| c.output[0].value.to_sat()).sum();
-    let mut output = vec![
-        TxOut {
-            value: Amount::from_sat(1_000),
-            script_pubkey: op_true(),
-        };
-        outputs
-    ];
-    output.push(TxOut {
-        value: Amount::from_sat(total - 20_000 - 1_000 * outputs as u64),
-        script_pubkey: op_true(),
-    });
+    let mut output = vec![rbitcoin_consensus::testutil::tx_out(1_000, op_true()); outputs];
+    output.push(rbitcoin_consensus::testutil::tx_out(
+        total - 20_000 - 1_000 * outputs as u64,
+        op_true(),
+    ));
     Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -250,15 +241,13 @@ fn padded_checksig(pad_chunks: usize, repeats: u64) -> (ScriptBuf, ScriptBuf) {
 fn scriptcode_decides(sig: &ScriptBuf, spk: &ScriptBuf, repeats: u64) -> usize {
     let hashes = 5 * repeats;
     for outputs in (1_000..9_000).step_by(100) {
-        let coin = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![],
-            output: vec![TxOut {
-                value: Amount::from_sat(50_0000_0000),
-                script_pubkey: op_true(),
-            }],
-        };
+        let coin = rbitcoin_consensus::testutil::tx_v2(
+            vec![],
+            vec![rbitcoin_consensus::testutil::tx_out(
+                50_0000_0000,
+                op_true(),
+            )],
+        );
         let tx = wide_spend(&vec![coin; 5], sig, outputs);
         let without = hashes * preimage_len(&tx, &[]);
         let with = hashes * preimage_len(&tx, spk.as_bytes());
@@ -409,32 +398,20 @@ fn admit_accepts_p2sh_multisig_spends_of_any_input_count_and_hash_types() {
     let mut first = 1u32;
     for (n, signers) in spends {
         let coins: Vec<Transaction> = (first..first + n).map(|h| coinbase_at(&hub, h)).collect();
-        let mut tx = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: coins
+        let mut tx = rbitcoin_consensus::testutil::tx_v2(
+            coins
                 .iter()
-                .map(|c| TxIn {
-                    previous_output: OutPoint {
-                        txid: c.compute_txid(),
-                        vout: 0,
-                    },
-                    script_sig: ScriptBuf::new(),
-                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                    witness: Witness::new(),
-                })
+                .map(|c| rbitcoin_consensus::testutil::tx_in_rbf(c.compute_txid(), 0))
                 .collect(),
-            output: vec![TxOut {
-                value: Amount::from_sat(
-                    coins
-                        .iter()
-                        .map(|c| c.output[0].value.to_sat())
-                        .sum::<u64>()
-                        - 100_000,
-                ),
-                script_pubkey: op_true(),
-            }],
-        };
+            vec![rbitcoin_consensus::testutil::tx_out(
+                coins
+                    .iter()
+                    .map(|c| c.output[0].value.to_sat())
+                    .sum::<u64>()
+                    - 100_000,
+                op_true(),
+            )],
+        );
         let sigs: Vec<Vec<Vec<u8>>> = {
             let cache = SighashCache::new(&tx);
             (0..n as usize)

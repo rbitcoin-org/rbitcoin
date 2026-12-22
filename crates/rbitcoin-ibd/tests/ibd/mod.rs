@@ -25,3 +25,14 @@ mod state;
 mod status;
 mod trust_peer;
 mod typed_width;
+
+pub(crate) fn tiny_genesis_hub(
+    label: &str,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    rbitcoin_net::chain::ChainHub,
+) {
+    let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled(label);
+    hub.ensure_genesis().unwrap();
+    (dir, hub)
+}

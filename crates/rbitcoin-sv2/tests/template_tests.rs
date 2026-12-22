@@ -3,8 +3,7 @@ use crate::Admit;
 use bitcoin::consensus::encode::serialize;
 use bitcoin::hashes::{sha256d, Hash};
 use bitcoin::{
-    absolute::LockTime, transaction::Version, Amount, OutPoint, ScriptBuf, Sequence, Transaction,
-    TxIn, TxOut, Txid, Witness,
+    absolute::LockTime, Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid, Witness,
 };
 use bitcoin::{CompactTarget, Target};
 use rbitcoin_consensus::{
@@ -33,23 +32,13 @@ fn mock_live_tip(tc: &TestChain) {
 }
 
 fn spend(coinbase: Txid, fee: u64, script_pubkey: ScriptBuf) -> Transaction {
-    Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: coinbase,
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - fee),
+    rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(coinbase, 0)],
+        vec![rbitcoin_consensus::testutil::tx_out(
+            50_0000_0000 - fee,
             script_pubkey,
-        }],
-    }
+        )],
+    )
 }
 
 /// Coinbase is leaf 0, so every fold step hashes the running value on the left.
@@ -530,10 +519,10 @@ async fn bip54_template_timelocks_the_coinbase() {
     let tc = padded_chain_with("sv2-bip54", 0, params);
     let mut first = tc
         .chain
-        .assemble_block_to_script(ScriptBuf::from_bytes(vec![0x51]), vec![])
+        .assemble_block_to_script(rbitcoin_consensus::testutil::op_true_script(), vec![])
         .unwrap();
     first.txdata[0].input[0].sequence = bitcoin::Sequence::ENABLE_LOCKTIME_NO_RBF;
-    first.header.merkle_root = first.compute_merkle_root().unwrap();
+    rbitcoin_consensus::testutil::seal_merkle(&mut first);
     rbitcoin_consensus::grind_regtest_pow(&mut first.header);
     tc.chain.accept_block(first).expect("height 1");
 
@@ -1106,13 +1095,7 @@ async fn fee_pushes_stay_an_interval_apart_under_steady_admission() {
     let outs = 4u64;
     let each = (50_0000_0000 - 10_000) / outs;
     let mut fanout = spend(tc.coinbases[0], 10_000, cheap.clone());
-    fanout.output = vec![
-        TxOut {
-            value: Amount::from_sat(each),
-            script_pubkey: cheap.clone(),
-        };
-        outs as usize
-    ];
+    fanout.output = vec![rbitcoin_consensus::testutil::tx_out(each, cheap.clone()); outs as usize];
     let tip = tc.chain.tip_header().expect("tip");
     let h = tc.chain.query.tip_height().expect("tip height").0;
     let block = mine_regtest_paying(
@@ -1151,10 +1134,10 @@ async fn fee_pushes_stay_an_interval_apart_under_steady_admission() {
                 },
                 ..fanout.input[0].clone()
             }],
-            output: vec![TxOut {
-                value: Amount::from_sat(each - FEE_DELTA),
-                script_pubkey: cheap.clone(),
-            }],
+            output: vec![rbitcoin_consensus::testutil::tx_out(
+                each - FEE_DELTA,
+                cheap.clone(),
+            )],
             ..fanout.clone()
         };
         tc.mempool.admit(&tx).expect("mempool accept");

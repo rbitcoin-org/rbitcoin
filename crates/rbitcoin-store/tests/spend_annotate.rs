@@ -5,16 +5,11 @@ use rbitcoin_store::spend_annotate::*;
 use rbitcoin_store::spender_table::SpenderTable;
 use rbitcoin_store::tx_table::{InputRecord, TxRecord};
 use rbitcoin_store::tx_table::{OutputRecord, TxTable};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-fn temp_table() -> (std::path::PathBuf, TxTable, SpenderTable) {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let id = N.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("rbitcoin-ann-known-{id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = TxTable::create_tiny(&dir).unwrap();
-    let s = SpenderTable::create(&dir).unwrap();
+fn temp_table() -> (rbitcoin_store::testutil::TempDir, TxTable, SpenderTable) {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("ann-known").unwrap();
+    let t = TxTable::create_tiny(dir.path()).unwrap();
+    let s = SpenderTable::create(dir.path()).unwrap();
     (dir, t, s)
 }
 
@@ -64,7 +59,7 @@ fn put_one(t: &TxTable) -> (Fk, u64, u64) {
 
 #[test]
 fn pure_write_known_null_mmap_and_uring() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (cfk, off, _len) = put_one(&t);
     let abs = rbitcoin_store::tx_table::spent_abs(off, 0);
     let bulk = t.get_spender_meta_at_abs_batch(&[abs]).unwrap();
@@ -83,12 +78,11 @@ fn pure_write_known_null_mmap_and_uring() {
     let (f2, fl2, _vin) = bulk2[0].unwrap();
     assert_eq!(f2, sfk);
     assert_eq!(fl2 & output_flags::MULTI_SPENDER, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pure_write_idempotent_skip() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (cfk, off, len) = put_one(&t);
     let _ = len;
     let abs = rbitcoin_store::tx_table::spent_abs(off, 0);
@@ -107,12 +101,11 @@ fn pure_write_idempotent_skip() {
         .unwrap();
     let bulk2 = t.get_spender_meta_at_abs_batch(&[abs]).unwrap();
     assert_eq!(bulk2[0].unwrap().0, sfk);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn pure_write_multi_repeat_same_spend_fk_skips() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (cfk, off, _len) = put_one(&t);
     let abs = rbitcoin_store::tx_table::spent_abs(off, 0);
     let a = Fk(11);
@@ -127,13 +120,12 @@ fn pure_write_multi_repeat_same_spend_fk_skips() {
     put_spend_batch_by_abs_meta_known(&t, &spenders, &[(abs, cfk, 0, b, 0)], &[(field, flags, 0)])
         .unwrap();
     assert_eq!(spenders.count(), n0, "repeat must not append a list node");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Two vouts on one page: both land; a third slot on that page is unchanged.
 #[test]
 fn pure_write_two_vouts_same_page_preserves_neighbor() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (cfk, off, _len) = put_n_outs(&t, 3, 0x22);
     let abs0 = rbitcoin_store::tx_table::spent_abs(off, 0);
     let abs1 = rbitcoin_store::tx_table::spent_abs(off, 1);
@@ -196,13 +188,12 @@ fn pure_write_two_vouts_same_page_preserves_neighbor() {
         hdr_before, hdr_after,
         "a tail slot write must not rewrite the file header"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Vouts whose abs straddle a 4 KiB page both persist.
 #[test]
 fn pure_write_two_pages_both_land() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     // 512 × 8 B from file offset 16 crosses 4096 (slot 510 starts at 4096).
     let (cfk, off, _len) = put_n_outs(&t, 512, 0x33);
     let abs0 = rbitcoin_store::tx_table::spent_abs(off, 0);
@@ -225,7 +216,6 @@ fn pure_write_two_pages_both_land() {
     let bulk = t.get_spender_meta_at_abs_batch(&[abs0, abs_last]).unwrap();
     assert_eq!(bulk[0].unwrap().0, Fk(1));
     assert_eq!(bulk[1].unwrap().0, Fk(2));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Same-page pair lands as slot writes. A pwrite longer than 8 bytes is armed
@@ -235,7 +225,7 @@ fn pure_write_same_page_is_one_page_write() {
     if !rbitcoin_store::bulk_io::io_uring_enabled() {
         return;
     }
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (cfk, off, _len) = put_n_outs(&t, 3, 0x44);
     let abs0 = rbitcoin_store::tx_table::spent_abs(off, 0);
     let abs2 = rbitcoin_store::tx_table::spent_abs(off, 2);
@@ -252,12 +242,11 @@ fn pure_write_same_page_is_one_page_write() {
     let bulk = t.get_spender_meta_at_abs_batch(&[abs0, abs2]).unwrap();
     assert_eq!(bulk[0].unwrap().0, Fk(3));
     assert_eq!(bulk[1].unwrap().0, Fk(4));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn unknown_meta_annotate_stays_in_the_directory() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (fk, off, _len) = put_n_outs(&t, 520, 0x44);
     let a0 = rbitcoin_store::spent_abs(off, 0);
     let a1 = rbitcoin_store::spent_abs(off, 1);
@@ -287,14 +276,13 @@ fn unknown_meta_annotate_stays_in_the_directory() {
     assert!(!m0 && f0 == Fk(10) && v0 == 1);
     assert!(!m1 && f1 == Fk(11) && v1 == 2);
     assert!(!m2 && f2 == Fk(12) && v2 == 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A logged slot stays the previous spender when the body byte is corrupt.
 /// An offset past the published body stays cold, in input order.
 #[test]
 fn batched_annotate_keeps_the_logged_slot_and_the_cold_tail() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (fk, off, len) = put_n_outs(&t, 2, 0x46);
     let a0 = rbitcoin_store::spent_abs(off, 0);
     let a1 = rbitcoin_store::spent_abs(off, 1);
@@ -322,7 +310,6 @@ fn batched_annotate_keeps_the_logged_slot_and_the_cold_tail() {
     assert!(end.is_null());
     let (m1, f1, v1) = t.get_output_spender_meta_at(off, len, 1).unwrap();
     assert!(!m1 && f1 == Fk(12) && v1 == 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A same-spender re-annotate rewrites the log when the body slot will not decode.
@@ -330,7 +317,7 @@ fn batched_annotate_keeps_the_logged_slot_and_the_cold_tail() {
 /// The log already serves the slot, so the torn body is not consulted.
 #[test]
 fn known_skip_rewrites_a_logged_slot_over_a_torn_body() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (cfk, off, len) = put_one(&t);
     let abs = rbitcoin_store::tx_table::spent_abs(off, 0);
     let sfk = Fk(77);
@@ -351,7 +338,6 @@ fn known_skip_rewrites_a_logged_slot_over_a_torn_body() {
     assert!(cold.is_empty());
     let (multi, field, vin) = t.get_output_spender_meta_at(off, len, 0).unwrap();
     assert!(!multi && field == sfk && vin == 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A published slot with no directory note and reserved flags fails the batch.
@@ -369,14 +355,13 @@ fn batched_annotate_refuses_a_corrupt_body_slot() {
         .put_spend_batch_by_abs_meta(&spenders, &[(abs, fk, 0, Fk(10), 1)])
         .unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `spent.body` bytes on a page no fold wrote are never read: a crash can
 /// leave a fold there that no commit names.
 #[test]
 fn a_body_page_no_fold_wrote_is_not_read() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (fk, off, len) = put_one(&t);
     let abs = rbitcoin_store::spent_abs(off, 0);
     t.spent
@@ -392,7 +377,6 @@ fn a_body_page_no_fold_wrote_is_not_read() {
         .unwrap()
         .is_empty());
     assert_eq!(t.get_output_spender_meta_at(off, len, 0).unwrap().1, Fk(10));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A second spend of a historical slot promotes through the directory.
@@ -401,7 +385,7 @@ fn a_body_page_no_fold_wrote_is_not_read() {
 /// on disk still returns the multi head.
 #[test]
 fn historical_second_spend_keeps_both_edges() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let (fk, off, len) = put_n_outs(&t, 520, 0x45);
     let a0 = rbitcoin_store::spent_abs(off, 0);
     let a_tail = rbitcoin_store::spent_abs(off, 510);
@@ -432,7 +416,6 @@ fn historical_second_spend_keeps_both_edges() {
     assert_eq!(bulk[0].unwrap().0, field);
     assert_ne!(bulk[0].unwrap().1 & output_flags::MULTI_SPENDER, 0);
     assert_eq!(bulk[1].unwrap().0, Fk(12));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A spend slot past the published body is refused, not noted: only open's
@@ -440,14 +423,13 @@ fn historical_second_spend_keeps_both_edges() {
 /// leave it for the next create at that offset.
 #[test]
 fn a_spend_slot_past_the_published_body_is_refused() {
-    let (dir, t, spenders) = temp_table();
+    let (_dir, t, spenders) = temp_table();
     let _ = put_one(&t);
     let end = t.spent.body_published_len();
     let err = t
         .put_spends_on_create_at(&spenders, end, 8, &[(0, Fk(9), 0)])
         .unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)), "{err}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Spend slots merged across a hole read into the thread's kept bounce, as
@@ -492,5 +474,4 @@ fn spend_slot_peeks_reuse_the_merged_bounce() {
     assert_eq!((io.sqe_n, io.read_bytes, io.kept_bytes), (1, span, 16));
     let (again, _) = read();
     assert_eq!(again, first);
-    let _ = std::fs::remove_dir_all(&dir);
 }

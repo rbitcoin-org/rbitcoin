@@ -6,9 +6,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 const P2P_ID: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd";
@@ -35,8 +34,7 @@ impl FakeTor {
         std::fs::create_dir_all(dir).unwrap();
         let cookie = dir.join("control_auth_cookie");
         std::fs::write(&cookie, [1u8; 32]).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let sessions = Arc::new(Mutex::new(Vec::new()));
         let restart = Arc::new(Notify::new());
         let up = Arc::new(AtomicBool::new(true));
@@ -190,12 +188,8 @@ fn key_of(id: &str) -> String {
     )
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("rbitcoin-tor-{tag}-{nanos}"))
+fn temp_dir(tag: &str) -> rbitcoin_store::testutil::TempDir {
+    rbitcoin_store::testutil::TempDir::labeled(tag).unwrap()
 }
 
 async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -289,7 +283,6 @@ async fn tor_restart_brings_every_onion_back_with_the_same_key() {
         2,
         "each add reports its onion once"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -326,7 +319,6 @@ async fn a_half_restored_tor_announces_nothing() {
         peers.announced_p2p_onion() == Some(onion) && lists(&peers, WALLET_ID)
     })
     .await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -356,7 +348,6 @@ async fn an_onion_asked_while_tor_is_away_is_added_when_it_returns() {
         added.load(Ordering::SeqCst) == 1 && lists(&peers, WALLET_ID)
     })
     .await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -382,7 +373,6 @@ async fn an_onion_lost_mid_add_is_added_on_reconnect() {
     })
     .await;
     assert!(tor.session(1).iter().any(|l| l.contains(WALLET_ADD)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -415,7 +405,6 @@ async fn an_onion_tor_refuses_is_an_error_and_not_kept() {
         "a refused onion is not re-added: {:?}",
         tor.session(1)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -441,7 +430,6 @@ async fn asks_during_an_outage_do_not_push_the_reconnect_back() {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

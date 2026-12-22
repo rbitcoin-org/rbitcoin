@@ -979,7 +979,7 @@ pub enum BatchStep {
     Again(usize),
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 thread_local! {
     static BATCH_TRACE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BATCH_TRACE: std::cell::RefCell<Vec<BatchStep>> =
@@ -987,7 +987,7 @@ thread_local! {
 }
 
 fn batch_mark(_step: BatchStep) {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     if BATCH_TRACE_ON.with(|on| on.get()) {
         BATCH_TRACE.with(|trace| trace.borrow_mut().push(_step));
     }
@@ -996,7 +996,7 @@ fn batch_mark(_step: BatchStep) {
 /// Start recording batch steps run on this thread, from an empty trace. A
 /// debug node schedules every batch through `batch_mark` and nothing reads
 /// the trace, so it records only after this call.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub fn batch_trace_arm() {
     BATCH_TRACE.with(|trace| trace.borrow_mut().clear());
     BATCH_TRACE_ON.with(|on| on.set(true));
@@ -1004,7 +1004,7 @@ pub fn batch_trace_arm() {
 
 /// Steps recorded on this thread, then stop. A debug build keeps nothing
 /// unless a test arms the trace again.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 pub fn batch_trace_snapshot() -> Vec<BatchStep> {
     BATCH_TRACE_ON.with(|on| on.set(false));
     BATCH_TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
@@ -2365,16 +2365,16 @@ pub enum OutpointReadStep {
     BalanceConfirmed,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 type OutpointReadHook = Box<dyn FnOnce(&Query) -> Result<(), String> + Send>;
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 static OUTPOINT_READ_HOOKS: std::sync::Mutex<Vec<(usize, OutpointReadStep, OutpointReadHook)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Run `hook` once, the next time `step` is reached on this store, on
 /// whichever thread reaches it. An `Err` fails that read. Debug builds only.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 #[doc(hidden)]
 pub fn set_outpoint_read_hook_for_test(
     query: &Query,
@@ -2387,7 +2387,7 @@ pub fn set_outpoint_read_hook_for_test(
         .push((std::ptr::from_ref(query) as usize, step, Box::new(hook)));
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "testutil"))]
 fn outpoint_read_step(query: &Query, step: OutpointReadStep) -> Result<(), String> {
     let key = std::ptr::from_ref(query) as usize;
     let hook = {
@@ -2402,7 +2402,7 @@ fn outpoint_read_step(query: &Query, step: OutpointReadStep) -> Result<(), Strin
     hook.map_or(Ok(()), |hook| hook(query))
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn outpoint_read_step(_query: &Query, _step: OutpointReadStep) -> Result<(), String> {
     Ok(())
 }

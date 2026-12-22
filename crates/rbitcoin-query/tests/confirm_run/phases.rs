@@ -2,7 +2,6 @@ use bitcoin::hashes::Hash;
 use rbitcoin_query::confirm_run::*;
 
 use bitcoin::blockdata::constants;
-use bitcoin::ScriptBuf;
 use rbitcoin_consensus::mine_empty_regtest;
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_primitives::{Fk, Height};
@@ -34,7 +33,7 @@ fn tiny() -> (rbitcoin_query::testutil::TempDir, rbitcoin_query::Query) {
 fn signet_challenge_applies_above_genesis() {
     let (_path, q) = tiny();
     let mut params = ChainParams::regtest();
-    params.signet_challenge = Some(ScriptBuf::from_bytes(vec![0x51]));
+    params.signet_challenge = Some(rbitcoin_consensus::testutil::op_true_script());
     let genesis = constants::genesis_block(bitcoin::Network::Regtest);
     accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
     let b1 = mine_empty_regtest(genesis.block_hash(), genesis.header.time + 600, 1);

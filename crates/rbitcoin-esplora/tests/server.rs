@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bitcoin::Network;
+use rbitcoin_consensus::testutil::{regtest_genesis, tx_in_rbf, tx_out, tx_v2};
 use rbitcoin_electrum::ServeLimits;
 use rbitcoin_esplora::handlers;
 use rbitcoin_esplora::server::*;
@@ -28,10 +29,22 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
 use rbitcoin_query::testutil::FixtureChain;
+
+fn connect_genesis(q: &Query) {
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+}
+
+async fn wait_until(msg: &str, mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pred() {
+        assert!(Instant::now() < deadline, "{msg}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 /// A client that stops reading a response cannot hold the connection. The
 /// write deadline cancels the response once it makes no progress. A duplex
@@ -58,26 +71,34 @@ async fn stalled_response_write_is_cancelled() {
     );
 }
 
-/// A stall followed by a client that starts reading is not cut off by the
-/// first stall's deadline. The write deadline resets when a write progresses.
-/// The pipe is in memory and every wait is a tokio timer, so the clock is
-/// paused and advances to each one.
+async fn spawn_duplex_http(
+    buf_cap: usize,
+    body_len: usize,
+    stall: Duration,
+    min_drain_rate: u64,
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    let (server, client) = tokio::io::duplex(buf_cap);
+    let app = Router::new().route("/", get(move || async move { vec![0u8; body_len] }));
+    let task = tokio::spawn(async move {
+        let _ = serve_http_connection(server, app, Duration::from_secs(30), stall, min_drain_rate)
+            .await;
+    });
+    (client, task)
+}
+
+/// Response write budget behavior under paused Tokio timers: deadline resets
+/// after write progress, trickle below `min_drain_rate` is cut while a lower
+/// floor survives, and keep-alive restarts the stall budget on each response.
 #[tokio::test(start_paused = true)]
-async fn response_write_deadline_resets_after_progress() {
-    const BODY: usize = 64 * 1024;
-    let (server, mut client) = tokio::io::duplex(128);
+async fn response_write_reset_trickle_and_keep_alive() {
+    // 1. Stall followed by reading resets the write deadline.
+    const RESET_BODY: usize = 64 * 1024;
+    let (mut client, server_task) =
+        spawn_duplex_http(128, RESET_BODY, Duration::from_millis(500), 16 * 1024).await;
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
-    let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
-    let server_task = tokio::spawn(serve_http_connection(
-        server,
-        app,
-        Duration::from_secs(30),
-        Duration::from_millis(500),
-        16 * 1024,
-    ));
     let reader = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut total = 0usize;
@@ -87,7 +108,7 @@ async fn response_write_deadline_resets_after_progress() {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     total += n;
-                    if total > BODY {
+                    if total > RESET_BODY {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -100,14 +121,83 @@ async fn response_write_deadline_resets_after_progress() {
         .await
         .expect("reader")
         .expect("read task");
-    let joined = tokio::time::timeout(Duration::from_secs(5), server_task).await;
     assert!(
-        joined.is_ok(),
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .is_ok(),
         "a write that made progress still hit the first stall's deadline"
     );
     assert!(
-        total > BODY,
+        total > RESET_BODY,
         "the response was cut after a stall: {total} bytes"
+    );
+
+    // 2. Reader draining below `min_drain_rate` is cut; slower floor survives.
+    const TRICKLE_BODY: usize = 16 * 1024;
+    async fn run_trickle(min_drain_rate: u64, reader_timeout_secs: u64) -> usize {
+        let (mut client, server_task) = spawn_duplex_http(
+            128,
+            TRICKLE_BODY,
+            Duration::from_millis(200),
+            min_drain_rate,
+        )
+        .await;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let reader = tokio::spawn(async move {
+            let mut total = 0usize;
+            let mut buf = [0u8; 64];
+            loop {
+                match client.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+            total
+        });
+        let total = tokio::time::timeout(Duration::from_secs(reader_timeout_secs), reader)
+            .await
+            .expect("reader")
+            .expect("read task");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .is_ok(),
+            "server task hung for min_drain_rate={min_drain_rate}"
+        );
+        total
+    }
+    let cut = run_trickle(64 * 1024, 5).await;
+    assert!(
+        cut < TRICKLE_BODY,
+        "the trickled response was not cut: {cut} bytes"
+    );
+    let full = run_trickle(4 * 1024, 10).await;
+    assert!(full > TRICKLE_BODY, "the response was cut: {full} bytes");
+
+    // 3. Keep-alive restarts the stall budget on each response.
+    const KA_BODY: usize = 128 * 1024;
+    let (mut client, server_task) =
+        spawn_duplex_http(64, KA_BODY, Duration::from_millis(500), 1 << 30).await;
+    for _ in 0..3 {
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(read_http_response(&mut client, KA_BODY).await, KA_BODY);
+    }
+    client.shutdown().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .is_ok(),
+        "a keep-alive connection was cut by an earlier response's stall"
     );
 }
 
@@ -143,94 +233,6 @@ async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, bod
     }
     assert_eq!(buf.len(), head_end + len, "extra bytes after the body");
     len
-}
-
-/// A reader draining below `min_drain_rate` is cut even when each write makes
-/// progress; the same trickle survives once the configured minimum rate allows
-/// it. The pipe is in memory with paused tokio timers so each 5 ms pause is exact.
-#[tokio::test(start_paused = true)]
-async fn trickled_response_write_enforces_minimum_drain_rate() {
-    const BODY: usize = 16 * 1024;
-    async fn run_trickle(min_drain_rate: u64, reader_timeout_secs: u64) -> usize {
-        let (server, mut client) = tokio::io::duplex(128);
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
-        let server_task = tokio::spawn(serve_http_connection(
-            server,
-            app,
-            Duration::from_secs(30),
-            Duration::from_millis(200),
-            min_drain_rate,
-        ));
-        let reader = tokio::spawn(async move {
-            let mut total = 0usize;
-            let mut buf = [0u8; 64];
-            loop {
-                match client.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        total += n;
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                }
-            }
-            total
-        });
-        let total = tokio::time::timeout(Duration::from_secs(reader_timeout_secs), reader)
-            .await
-            .expect("reader")
-            .expect("read task");
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), server_task)
-                .await
-                .is_ok(),
-            "server task hung for min_drain_rate={min_drain_rate}"
-        );
-        total
-    }
-
-    let cut = run_trickle(64 * 1024, 5).await;
-    assert!(cut < BODY, "the trickled response was not cut: {cut} bytes");
-
-    let full = run_trickle(4 * 1024, 10).await;
-    assert!(full > BODY, "the response was cut: {full} bytes");
-}
-
-/// A keep-alive connection starts a new budget at each response. Three
-/// responses that each stall less than the grace are served; a budget that
-/// carried the stalls over would close the second one. The pipe is in memory
-/// and every wait is a tokio timer, so the clock is paused: each response
-/// stalls exactly the client's 300 ms, and the 64-byte writes after it add
-/// no time a slow runner could push past the grace.
-#[tokio::test(start_paused = true)]
-async fn response_budget_restarts_on_each_keep_alive_response() {
-    const BODY: usize = 128 * 1024;
-    let (server, mut client) = tokio::io::duplex(64);
-    let app = Router::new().route("/", get(|| async { vec![0u8; BODY] }));
-    let server_task = tokio::spawn(serve_http_connection(
-        server,
-        app,
-        Duration::from_secs(30),
-        Duration::from_millis(500),
-        1 << 30,
-    ));
-    for _ in 0..3 {
-        client
-            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(read_http_response(&mut client, BODY).await, BODY);
-    }
-    client.shutdown().await.unwrap();
-    let joined = tokio::time::timeout(Duration::from_secs(5), server_task).await;
-    assert!(
-        joined.is_ok(),
-        "a keep-alive connection was cut by an earlier response's stall"
-    );
 }
 
 /// One unix-listener block of 50 txs with 4 KB scripts, and a connected
@@ -378,8 +380,7 @@ async fn open_capped_idle_tcp(
     idle_timeout: Duration,
 ) -> (rbitcoin_query::testutil::TempDir, EsploraHandle, TcpStream) {
     let (dir, q) = temp_query(label);
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let mut cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     cfg.limits.max_connections = max_connections;
     cfg.limits.idle_timeout = idle_timeout;
@@ -443,8 +444,7 @@ async fn listener_cap_esplora_idle_and_shutdown_close_tcp() {
 async fn esplora_shutdown_wakes_without_the_fifty_ms_poll() {
     tokio::time::pause();
     let (_dir, q) = temp_query("esplora-stop-wake");
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let mut handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
     for _ in 0..64 {
@@ -872,96 +872,83 @@ fn join_only_state(q: Arc<Query>, cache: Arc<Mutex<JoinCache>>) -> AppState {
 }
 
 #[test]
-fn with_sh_join_empty_slot_unblocks_waiter() {
-    let (_dir, q) = temp_query("join-empty-waiter");
-    let st = Arc::new(join_only_state(
-        Arc::new(q),
-        Arc::new(Mutex::new(JoinCache::default())),
-    ));
-    let sh = [0x11u8; 32];
-    let (leader_in, leader_in_rx) = std::sync::mpsc::channel::<()>();
-    let (release, release_rx) = std::sync::mpsc::channel::<()>();
-    let st_l = Arc::clone(&st);
-    let leader = std::thread::spawn(move || {
-        st_l.with_sh_join(Some("c1"), &sh, |slot| {
-            *slot = None;
-            let _ = leader_in.send(());
-            let _ = release_rx.recv();
+fn with_sh_join_empty_panic_and_oversize_last_sh() {
+    fn wait_after_leader(label: &str, sh: [u8; 32], panic_leader: bool) -> bool {
+        let (_dir, q) = temp_query(label);
+        let st = Arc::new(join_only_state(
+            Arc::new(q),
+            Arc::new(Mutex::new(JoinCache::default())),
+        ));
+        let (leader_in, leader_in_rx) = std::sync::mpsc::channel::<()>();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let st_l = Arc::clone(&st);
+        let leader = std::thread::spawn(move || {
+            st_l.with_sh_join(Some("c1"), &sh, |slot| {
+                if !panic_leader {
+                    *slot = None;
+                }
+                let _ = leader_in.send(());
+                let _ = release_rx.recv();
+                if panic_leader {
+                    panic!("join leader unwind");
+                }
+            });
         });
-    });
-    leader_in_rx.recv().expect("leader entered f");
-    let inf = st
-        .sh_join
-        .lock()
-        .unwrap()
-        .clients
-        .get("c1")
-        .and_then(|c| c.inflight.get(&sh).cloned())
-        .expect("leader inflight");
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let st_w = Arc::clone(&st);
-    let waiter = std::thread::spawn(move || {
-        st_w.with_sh_join(Some("c1"), &sh, |slot| {
-            let _ = done_tx.send(slot.is_none());
+        leader_in_rx.recv().expect("leader entered f");
+        let inf = st
+            .sh_join
+            .lock()
+            .unwrap()
+            .clients
+            .get("c1")
+            .and_then(|c| c.inflight.get(&sh).cloned())
+            .expect("leader inflight");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let st_w = Arc::clone(&st);
+        let waiter = std::thread::spawn(move || {
+            st_w.with_sh_join(Some("c1"), &sh, |slot| {
+                let _ = done_tx.send(slot.is_none());
+            });
         });
-    });
-    assert!(
-        inf.wait_queued(Duration::from_secs(2)),
-        "waiter did not queue on the empty join"
-    );
-    let _ = release.send(());
-    leader.join().expect("leader");
-    let empty = done_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("waiter unblocked after empty join");
-    assert!(empty, "finished empty slot");
-    waiter.join().expect("waiter");
-}
+        assert!(
+            inf.wait_queued(Duration::from_secs(2)),
+            "{label}: waiter did not queue"
+        );
+        let _ = release.send(());
+        if panic_leader {
+            let _ = leader.join();
+        } else {
+            leader.join().expect("leader");
+        }
+        let empty = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter unblocked");
+        waiter.join().expect("waiter");
+        empty
+    }
 
-#[test]
-fn with_sh_join_leader_panic_unblocks_waiter() {
-    let (_dir, q) = temp_query("join-panic-waiter");
-    let st = Arc::new(join_only_state(
-        Arc::new(q),
-        Arc::new(Mutex::new(JoinCache::default())),
-    ));
-    let sh = [0x22u8; 32];
-    let (leader_in, leader_in_rx) = std::sync::mpsc::channel::<()>();
-    let (release, release_rx) = std::sync::mpsc::channel::<()>();
-    let st_l = Arc::clone(&st);
-    let leader = std::thread::spawn(move || {
-        st_l.with_sh_join(Some("c1"), &sh, |_slot| {
-            let _ = leader_in.send(());
-            let _ = release_rx.recv();
-            panic!("join leader unwind");
-        });
-    });
-    leader_in_rx.recv().expect("leader entered f");
-    let inf = st
-        .sh_join
-        .lock()
-        .unwrap()
-        .clients
-        .get("c1")
-        .and_then(|c| c.inflight.get(&sh).cloned())
-        .expect("leader inflight");
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let st_w = Arc::clone(&st);
-    let waiter = std::thread::spawn(move || {
-        st_w.with_sh_join(Some("c1"), &sh, |_slot| {
-            let _ = done_tx.send(());
-        });
+    assert!(
+        wait_after_leader("join-empty-waiter", [0x11u8; 32], false),
+        "finished empty slot"
+    );
+    let _ = wait_after_leader("join-panic-waiter", [0x22u8; 32], true);
+
+    let (_dir, q) = temp_query("join-oversize-last-sh");
+    let cache = Arc::new(Mutex::new(JoinCache::default()));
+    let st = join_only_state(Arc::new(q), Arc::clone(&cache));
+    let sh = [0x33u8; 32];
+    let slot = rbitcoin_query::testutil::sh_join_slot_over_16mib();
+    assert!(
+        slot.packed_bytes() > JOIN_BULK_CAP,
+        "fixture must exceed 16 MiB packed"
+    );
+    st.with_sh_join(Some("c1"), &sh, |s| {
+        *s = Some(Arc::clone(&slot));
     });
     assert!(
-        inf.wait_queued(Duration::from_secs(2)),
-        "waiter did not queue before the leader unwound"
+        cache.lock().unwrap().last_sh_key("c1").is_none(),
+        "oversize last-1 is used then not retained"
     );
-    let _ = release.send(());
-    let _ = leader.join();
-    done_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("waiter unblocked after leader panic");
-    waiter.join().expect("waiter");
 }
 
 #[tokio::test]
@@ -1014,26 +1001,6 @@ async fn with_sh_join_last1_clone_visible_to_overlapping_get() {
     let _ = release.send(());
     holder.join().expect("holder");
     overlap.join().expect("overlap");
-}
-
-#[test]
-fn with_sh_join_drops_last_sh_over_bulk_cap() {
-    let (_dir, q) = temp_query("join-oversize-last-sh");
-    let cache = Arc::new(Mutex::new(JoinCache::default()));
-    let st = join_only_state(Arc::new(q), Arc::clone(&cache));
-    let sh = [0x33u8; 32];
-    let slot = rbitcoin_query::testutil::sh_join_slot_over_16mib();
-    assert!(
-        slot.packed_bytes() > JOIN_BULK_CAP,
-        "fixture must exceed 16 MiB packed"
-    );
-    st.with_sh_join(Some("c1"), &sh, |s| {
-        *s = Some(Arc::clone(&slot));
-    });
-    assert!(
-        cache.lock().unwrap().last_sh_key("c1").is_none(),
-        "oversize last-1 is used then not retained"
-    );
 }
 
 #[test]
@@ -1251,12 +1218,14 @@ fn five_block_history(
     (dir, Arc::new(q), walk)
 }
 
-/// A reader that leaves a history body unread past the stall limit ends the
-/// walk, and what it then reads is not a complete body.
+/// History walk body gating under paused timers: a reader that stalls past
+/// the limit ends the walk with an incomplete body, an unpolled body ends the
+/// walk with no rows, and a polled body returns all five rows.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
-async fn stalled_history_reader_ends_the_walk() {
+async fn history_walk_poll_gate_and_stall_cutoff() {
     use rbitcoin_esplora::internal::{write_history, ChunkBody};
+
     let (_dir, q, walk) = five_block_history("esplora-history-stall");
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let (start, started) = tokio::sync::oneshot::channel();
@@ -1264,15 +1233,7 @@ async fn stalled_history_reader_ends_the_walk() {
     write_history(q, walk, tx, Duration::from_secs(120), started).await;
     let body = axum::body::Body::new(ChunkBody::new(rx, tokio::sync::oneshot::channel().0));
     assert!(axum::body::to_bytes(body, 1 << 20).await.is_err());
-}
 
-/// The walk reads nothing until its body is first polled, so the create scan
-/// never runs while the response is still inside the middleware and the
-/// request timeout. A body dropped unpolled ends the walk with no rows.
-#[cfg(unix)]
-#[tokio::test(start_paused = true)]
-async fn history_walk_waits_for_the_first_body_poll() {
-    use rbitcoin_esplora::internal::{write_history, ChunkBody};
     let (_dir, q, walk) = five_block_history("esplora-history-unpolled");
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let (start, started) = tokio::sync::oneshot::channel::<()>();
@@ -1303,14 +1264,14 @@ async fn history_walk_waits_for_the_first_body_poll() {
 }
 
 /// With the SH index off, TCP leaves `/internal` unmounted (404), public
-/// address/scripthash GET and POST routes answer 503 disabled, and tip routes
-/// keep serving 200.
+/// address/scripthash routes answer 503 disabled, and tip serves 200; plus
+/// chain-view middleware empty pin, mid-handler tip disconnect (503 without
+/// `HDR_CHAIN_TIP`), moved `?asof=` (404), and bulk outspends view attachment.
 #[tokio::test]
-async fn sh_index_disabled_returns_503_public_and_404_internal() {
+async fn sh_off_and_chain_view_middleware() {
     let (_dir, q) = temp_query("esplora-sh-off");
     q.set_sh_index_enabled(false);
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
     let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
     let addr = handle.local_addr;
@@ -1340,13 +1301,7 @@ async fn sh_index_disabled_returns_503_public_and_404_internal() {
         assert_eq!((st, body.as_str()), (404, "Not Found"), "{p}");
     }
     handle.shutdown().await;
-}
 
-/// Chain-view middleware and pin helpers: empty chain pins `Ok(None)`, a tip
-/// disconnect mid-handler returns 503 without `HDR_CHAIN_TIP`, a moved `?asof=`
-/// view returns 404, and bulk outspends attaches the view its slots read on.
-#[tokio::test]
-async fn chain_view_middleware_moved_empty_asof_and_outspends() {
     let (_empty_dir, empty_q) = temp_query("pin-empty");
     assert!(
         pin_or_reject(&empty_q, rbitcoin_query::ChainViewKind::Tip, None)
@@ -1361,7 +1316,6 @@ async fn chain_view_middleware_moved_empty_asof_and_outspends() {
     q.connect_block(Height(0), &h0, &[t0]).unwrap();
     let q = Arc::new(q);
 
-    // Bulk outspends carries the view its slots were read on.
     let join_st = join_only_state(Arc::clone(&q), Arc::new(Mutex::new(JoinCache::default())));
     let resp =
         rbitcoin_esplora::internal::outspends_for_txid_opts(&join_st, vec![Some([0xab; 32])]);
@@ -1396,8 +1350,7 @@ async fn chain_view_middleware_moved_empty_asof_and_outspends() {
             stamp_chain_view_mw,
         ))
         .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -1413,7 +1366,6 @@ async fn chain_view_middleware_moved_empty_asof_and_outspends() {
         "503 must not stamp a fork tip"
     );
 
-    // Reconnect genesis so `pin_then_move` pins `hash` then disconnects it.
     let (h0_again, t0_again) = coinbase(0, Fk::NULL, None);
     q.connect_block(Height(0), &h0_again, &[t0_again]).unwrap();
     let (st, body) = http_get(
@@ -1542,8 +1494,7 @@ async fn body_at_max_is_not_413_and_300_slots_fit() {
     assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-#[test]
-fn route_asof_and_chain_view_gates() {
+fn assert_route_asof_and_chain_view_gates() {
     for path in [
         "/block-height/1/tx/0",
         "/block-height/1/tx/0/out/0",
@@ -1599,27 +1550,12 @@ fn route_asof_and_chain_view_gates() {
     assert!(parse_hash32("zz".repeat(32).as_str()).is_err());
 }
 
-/// No-hub Esplora: empty mempool, no fee estimates, POST /tx is 503.
-/// Live `esplora_broadcast` always has a hub.
-#[tokio::test]
-async fn remaining_routes_fixture() {
-    let (_dir, q) = temp_query("remain");
-    let (header, ta) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &header, &[ta]).unwrap();
-    let q = Arc::new(q);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), None)
-        .await
-        .expect("listen");
-    let addr = handle.local_addr;
-
+async fn assert_no_hub_mempool_and_fees(addr: std::net::SocketAddr, q: Arc<Query>) {
     let (st, body) = http_get(addr, "/mempool").await;
     assert_eq!(st, 200, "{body}");
     let mem: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(mem["count"], 0);
 
-    // No mempool, no estimate. Regtest returns an empty map so a client can
-    // apply its own fallback. It must not invent a sat/vB.
     let (st, raw, body) = http_get_raw(addr, "/fee-estimates").await;
     assert_eq!(st, 200, "{body}");
     let estimates: Value = serde_json::from_str(&body).expect("fee-estimates json");
@@ -1628,7 +1564,6 @@ async fn remaining_routes_fixture() {
         json!({}),
         "an empty estimator must not invent a target: {body}"
     );
-    // electrs sends every 200 here, `{}` included, with TTL_SHORT.
     assert_eq!(
         header_value(&raw, "cache-control").as_deref(),
         Some("public, max-age=10"),
@@ -1636,23 +1571,16 @@ async fn remaining_routes_fixture() {
     );
 
     let main_cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Bitcoin);
-    let main_handle = run_esplora(main_cfg, Arc::clone(&q), None)
+    let main_handle = run_esplora(main_cfg, q, None)
         .await
         .expect("mainnet listen");
     let (st, raw, body) = http_get_raw(main_handle.local_addr, "/fee-estimates").await;
     assert_eq!(st, 503, "{body}");
     assert!(body.contains("fee estimates unavailable"), "{body}");
-    // The mainnet 503 sends no `Cache-Control`.
     assert_eq!(header_value(&raw, "cache-control"), None, "{raw}");
+    main_handle.shutdown().await;
 
-    // mempool.space's tiers are its backend's /api/v1 surface, not Esplora's.
-    for path in ["/fees/recommended", "/v1/fees/recommended"] {
-        let (st, body) = http_get(addr, path).await;
-        assert_eq!(st, 404, "{path}: {body}");
-    }
-
-    // mempool.space's websocket is its backend's /api/v1/ws, not Esplora's.
-    for path in ["/ws", "/v1/ws"] {
+    for path in ["/fees/recommended", "/v1/fees/recommended", "/ws", "/v1/ws"] {
         let (st, body) = http_get(addr, path).await;
         assert_eq!(st, 404, "{path}: {body}");
     }
@@ -1669,36 +1597,85 @@ async fn remaining_routes_fixture() {
         "expected 503 without hub: {text}"
     );
 
-    handle.shutdown().await;
+    let sh_hex = hex_encode(rbitcoin_store::script_hash(&[0x51]));
+    for (path, want) in [
+        ("/mempool/txids", "[]"),
+        ("/mempool/recent", "[]"),
+        ("/mempool/removed", r#"{"oldest":1,"removed":[]}"#),
+        (&format!("/scripthash/{sh_hex}/txs/mempool"), "[]"),
+    ] {
+        let (st, body) = http_get(addr, path).await;
+        assert_eq!(st, 200, "{path}: {body}");
+        assert_eq!(body, want, "{path}");
+    }
 }
 
-/// Reconstruct meters + no-hub empty mempool lists (HTTP JSON/raw/status ride
-/// `esplora_broadcast_visible_in_rpc_and_electrum`).
-#[allow(clippy::cognitive_complexity)] // meters + leftover header/height/status needles
-#[tokio::test]
-async fn block_raw_summary_status_and_mempool_routes() {
+async fn assert_merkleblock_and_headers(
+    addr: std::net::SocketAddr,
+    q: &Query,
+    h1: &str,
+    coinbase_txid0: &[u8; 32],
+) {
     use bitcoin::consensus::encode::deserialize;
     use bitcoin::hashes::Hash;
-    use bitcoin::{Block, MerkleBlock};
+    use bitcoin::MerkleBlock;
 
-    let (_dir, q) = temp_query("p0-block");
-    let mut prev = Fk::NULL;
-    let mut parent_hash: Option<[u8; 32]> = None;
-    let mut hashes = Vec::new();
-    let mut coinbase_txids = Vec::new();
-    for h in 0..3u32 {
-        let (header, ta) = coinbase(h, prev, parent_hash);
-        parent_hash = Some(header.hash);
-        hashes.push(header.hash);
-        coinbase_txids.push(ta.tx.txid);
-        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
-    }
-    let q = Arc::new(q);
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::clone(&q), None)
-        .await
-        .expect("listen");
-    let addr = handle.local_addr;
+    let txid0 = block_hash_hex(coinbase_txid0);
+    let _ = q.sample_reset_reconstruct_archived();
+    let (st, body) = http_get(addr, &format!("/tx/{txid0}/merkleblock-proof")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(
+        q.sample_reset_reconstruct_archived(),
+        0,
+        "merkleblock-proof uses txid.body + header, not full reconstruct"
+    );
+    let mb_bytes = rbitcoin_primitives::hex_decode(&body).unwrap();
+    let mb: MerkleBlock = deserialize(&mb_bytes).expect("merkleblock");
+    let mut matches = Vec::new();
+    let mut indexes = Vec::new();
+    mb.extract_matches(&mut matches, &mut indexes).unwrap();
+    assert_eq!(indexes, vec![0]);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0], bitcoin::Txid::from_byte_array(*coinbase_txid0));
+    assert_eq!(
+        mb.header,
+        q.wire_header_at_height(Height(0)).unwrap(),
+        "merkleblock proof header is the stored block"
+    );
+
+    let (st, body) = http_get(addr, "/block-height/1").await;
+    assert_eq!(st, 200, "block-height body={body}");
+    assert_eq!(body, h1);
+    assert_eq!(http_get(addr, "/block-height/99").await.0, 404);
+
+    let (st, body) = http_get(addr, &format!("/block/{h1}/header")).await;
+    assert_eq!(st, 200, "header body len={}", body.len());
+    assert_eq!(body.len(), 160);
+    assert_eq!(
+        body,
+        encode_header_hex(&q.wire_header_at_height(Height(1)).unwrap()).unwrap()
+    );
+    assert_eq!(
+        http_get(addr, &format!("/block/{}/header", "ff".repeat(32)))
+            .await
+            .0,
+        404
+    );
+
+    let (fk, _) = q.get_tx_by_txid(coinbase_txid0).unwrap().unwrap();
+    let st_json = tx_status_json(q, fk).unwrap();
+    assert_eq!(st_json["confirmed"], true);
+    assert_eq!(st_json["block_height"], 0);
+}
+
+async fn assert_block_meters_and_proofs(
+    addr: std::net::SocketAddr,
+    q: &Query,
+    hashes: &[[u8; 32]],
+    coinbase_txids: &[[u8; 32]],
+) {
+    use bitcoin::consensus::encode::deserialize;
+    use bitcoin::Block;
 
     let _ = q.sample_reset_reconstruct_archived();
     let h1 = block_hash_hex(&hashes[1]);
@@ -1741,68 +1718,46 @@ async fn block_raw_summary_status_and_mempool_routes() {
         "/blocks summaries use stamped size/weight"
     );
 
-    let txid0 = block_hash_hex(&coinbase_txids[0]);
-    let _ = q.sample_reset_reconstruct_archived();
-    let (st, body) = http_get(addr, &format!("/tx/{txid0}/merkleblock-proof")).await;
+    assert_merkleblock_and_headers(addr, q, &h1, &coinbase_txids[0]).await;
+}
+
+/// No-hub Esplora routes: empty mempool/fee-estimates (regtest 200 + TTL,
+/// mainnet 503 without Cache-Control), 404 mempool.space paths, POST /tx 503,
+/// reconstruct meters, merkleblock proof, headers, status, and `/txs/{start}` bounds.
+#[tokio::test]
+async fn no_hub_block_and_mempool_routes() {
+    let (_dir, q) = temp_query("p0-block");
+    let mut prev = Fk::NULL;
+    let mut parent_hash: Option<[u8; 32]> = None;
+    let mut hashes = Vec::new();
+    let mut coinbase_txids = Vec::new();
+    for h in 0..3u32 {
+        let (header, ta) = coinbase(h, prev, parent_hash);
+        parent_hash = Some(header.hash);
+        hashes.push(header.hash);
+        coinbase_txids.push(ta.tx.txid);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None)
+        .await
+        .expect("listen");
+    let addr = handle.local_addr;
+
+    assert_no_hub_mempool_and_fees(addr, Arc::clone(&q)).await;
+    assert_block_meters_and_proofs(addr, &q, &hashes, &coinbase_txids).await;
+
+    let h0 = block_hash_hex(&hashes[0]);
+    let (st, body) = http_get(addr, &format!("/block/{h0}/txs/0")).await;
     assert_eq!(st, 200, "{body}");
-    assert_eq!(
-        q.sample_reset_reconstruct_archived(),
-        0,
-        "merkleblock-proof uses txid.body + header, not full reconstruct"
-    );
-    let mb_bytes = rbitcoin_primitives::hex_decode(&body).unwrap();
-    let mb: MerkleBlock = deserialize(&mb_bytes).expect("merkleblock");
-    let mut matches = Vec::new();
-    let mut indexes = Vec::new();
-    mb.extract_matches(&mut matches, &mut indexes).unwrap();
-    assert_eq!(indexes, vec![0]);
-    assert_eq!(matches.len(), 1);
-    assert_eq!(
-        matches[0],
-        bitcoin::Txid::from_byte_array(coinbase_txids[0])
-    );
-    let stored = q.wire_header_at_height(Height(0)).unwrap();
-    assert_eq!(
-        mb.header, stored,
-        "merkleblock proof header is the stored block"
-    );
-
-    let (st, body) = http_get(addr, "/mempool/txids").await;
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(body, "[]");
-    let (st, body) = http_get(addr, "/mempool/recent").await;
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(body, "[]");
-    let (st, body) = http_get(addr, "/mempool/removed").await;
-    assert_eq!(st, 200, "no mempool, no rows: {body}");
-    assert_eq!(body, r#"{"oldest":1,"removed":[]}"#);
-
-    let sh_hex = hex_encode(rbitcoin_store::script_hash(&[0x51]));
-    let (st, body) = http_get(addr, &format!("/scripthash/{sh_hex}/txs/mempool")).await;
-    assert_eq!(st, 200, "{body}");
-    assert_eq!(body, "[]");
-
-    let (st, body) = http_get(addr, "/block-height/1").await;
-    assert_eq!(st, 200, "block-height body={body}");
-    assert_eq!(body, block_hash_hex(&hashes[1]));
-    let (st, _) = http_get(addr, "/block-height/99").await;
-    assert_eq!(st, 404);
-
-    let hash_disp = block_hash_hex(&hashes[1]);
-    let (st, body) = http_get(addr, &format!("/block/{hash_disp}/header")).await;
-    assert_eq!(st, 200, "header body len={}", body.len());
-    assert_eq!(body.len(), 160);
-    let wire = q.wire_header_at_height(Height(1)).unwrap();
-    let expected = encode_header_hex(&wire).unwrap();
-    assert_eq!(body, expected);
-    let miss = "ff".repeat(32);
-    let (st, _) = http_get(addr, &format!("/block/{miss}/header")).await;
-    assert_eq!(st, 404);
-
-    let (fk, _) = q.get_tx_by_txid(&coinbase_txids[0]).unwrap().unwrap();
-    let st_json = tx_status_json(&q, fk).unwrap();
-    assert_eq!(st_json["confirmed"], true);
-    assert_eq!(st_json["block_height"], 0);
+    let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows.as_array().map(|a| a.len()), Some(1), "{body}");
+    let (st, body) = http_get(addr, &format!("/block/{h0}/txs/25")).await;
+    assert_eq!(st, 404, "{body}");
+    assert!(body.contains("start index out of range"), "{body}");
+    let (st, body) = http_get(addr, &format!("/block/{h0}/txs/1")).await;
+    assert_eq!(st, 400, "{body}");
 
     handle.shutdown().await;
 }
@@ -1827,28 +1782,6 @@ fn regtest_p2wpkh_sk(fill: u8) -> (String, bitcoin::ScriptBuf) {
 
 fn display_txid(txid: bitcoin::Txid) -> String {
     txid.to_string()
-}
-
-/// electrs: a start index at or past the last tx is 404, not an empty page.
-#[tokio::test]
-async fn block_txs_past_end_is_not_found() {
-    let (_dir, q) = temp_query("txs-range");
-    let (header, ta) = coinbase(0, Fk::NULL, None);
-    let hash = header.hash;
-    q.connect_block(Height(0), &header, &[ta]).unwrap();
-    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
-    let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
-    let h = block_hash_hex(&hash);
-    let (st, body) = http_get(handle.local_addr, &format!("/block/{h}/txs/0")).await;
-    assert_eq!(st, 200, "{body}");
-    let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(rows.as_array().map(|a| a.len()), Some(1), "{body}");
-    let (st, body) = http_get(handle.local_addr, &format!("/block/{h}/txs/25")).await;
-    assert_eq!(st, 404, "{body}");
-    assert!(body.contains("start index out of range"), "{body}");
-    let (st, body) = http_get(handle.local_addr, &format!("/block/{h}/txs/1")).await;
-    assert_eq!(st, 400, "{body}");
-    handle.shutdown().await;
 }
 
 /// Spend of `prev:vout` with the given outputs; `wit` adds a witness stack.
@@ -2097,10 +2030,7 @@ fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> std::task::P
     fut.poll(&mut cx)
 }
 
-/// Light replies encode inline while every script worker is held; heavy
-/// `Value` and self-serializing replies (`>= 4 KiB`) park until a worker frees.
-#[test]
-fn json_reply_encode_script_worker_gating() {
+fn assert_json_reply_encode_script_worker_gating() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -2160,8 +2090,7 @@ fn queued_join() -> InflightJoin {
     }
 }
 
-#[test]
-fn inflight_join_wait_queued_before_and_after_lock() {
+fn assert_inflight_join_wait_queued_before_and_after_lock() {
     let set_queued = |inf: &InflightJoin| {
         let mut queued = inf.queued.lock().unwrap_or_else(|p| p.into_inner());
         *queued = true;
@@ -2232,8 +2161,7 @@ async fn esplora_blocks_waits_on_store_budget_and_surface_ceiling() {
 async fn block_template_rebuilds_for_pool_churn_after_5s() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-5s").expect("dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.path().join("store")).unwrap());
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let mp = rbitcoin_net::MempoolHub::open(dir.path().join("mempool"), Arc::clone(&q)).unwrap();
     let calls = Arc::new(AtomicU64::new(0));
     let calls_fn = Arc::clone(&calls);
@@ -2268,10 +2196,8 @@ async fn block_template_rebuilds_for_pool_churn_after_5s() {
 #[tokio::test]
 async fn block_template_does_not_lock_the_cache_across_template_prev() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-cache-hold").expect("dir");
-    let hub = rbitcoin_net::ChainHub::new(
+    let hub = rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.path().join("store")).unwrap(),
-        rbitcoin_consensus::ChainParams::regtest(),
-        rbitcoin_consensus::Milestone::NONE,
     );
     hub.ensure_genesis().unwrap();
     let q = Arc::clone(&hub.query);
@@ -2331,8 +2257,7 @@ async fn block_template_does_not_lock_the_cache_across_template_prev() {
 async fn block_template_caches_encoded_bytes_without_reencoding_on_hit() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("gbt-bytes-hit").expect("dir");
     let q = Arc::new(Query::open_or_create_tiny(dir.path().join("store")).unwrap());
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     let pad = "a".repeat(rbitcoin_electrum::JSON_CPU_MIN);
     let pad_first = pad.clone();
     let calls = Arc::new(AtomicU64::new(0));
@@ -2527,11 +2452,10 @@ async fn block_template_cancel_during_run_cpu_keeps_holds(q: &Arc<Query>, pad: &
         let st = st.clone();
         async move { handlers::block_template(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() == budget {
-        assert!(Instant::now() < deadline, "gbt never took budget");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("gbt never took budget", || {
+        !(st.reply_bytes.available() == budget)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     task.abort();
     let _ = task.await;
@@ -2578,11 +2502,10 @@ async fn block_template_publish_unpinned_when_waiter_queued(q: &Arc<Query>, pad:
         let st = st.clone();
         async move { handlers::block_template(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "gbt never took full budget");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("gbt never took full budget", || {
+        !(st.reply_bytes.available() > 0)
+    })
+    .await;
     let follower = tokio::spawn({
         let st = st.clone();
         async move { handlers::block_template(State(st)).await }
@@ -2647,11 +2570,10 @@ async fn block_template_cache_age_starts_at_selection(q: &Arc<Query>, pad: &str)
         let st = st.clone();
         async move { handlers::block_template(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while selected.load(Ordering::SeqCst) == 0 {
-        assert!(Instant::now() < deadline, "selection never ran");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("selection never ran", || {
+        !(selected.load(Ordering::SeqCst) == 0)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     let before_publish = Instant::now();
     drop(hold);
@@ -2673,8 +2595,7 @@ async fn block_template_cache_age_starts_at_selection(q: &Arc<Query>, pad: &str)
     );
 }
 
-#[test]
-fn json_encoded_len_bound_never_underestimates_and_matches_templates() {
+fn assert_json_encoded_len_bound() {
     let samples = [
         json!(null),
         json!(true),
@@ -2833,8 +2754,7 @@ async fn post_raw(addr: SocketAddr, head: &str, body: &[u8]) -> String {
 async fn body_read_before_admission_keeps_the_size_limit() {
     const MAX: usize = 64;
     let (_dir, q) = temp_query("body-limit-wire");
-    let (h0, cb0) = coinbase(0, Fk::NULL, None);
-    q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    connect_genesis(&q);
     q.set_api_read_budget(1);
     let q = Arc::new(q);
     let store = q
@@ -2887,20 +2807,13 @@ async fn body_read_before_admission_keeps_the_size_limit() {
 }
 
 fn spend_mempool_cb(cb: bitcoin::Txid, fee: u64, tag: u8) -> bitcoin::Transaction {
-    bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint { txid: cb, vout: 0 },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: vec![bitcoin::TxOut {
-            value: bitcoin::Amount::from_sat(50_0000_0000 - fee),
-            script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x01, tag]),
-        }],
-    }
+    tx_v2(
+        vec![tx_in_rbf(cb, 0)],
+        vec![tx_out(
+            50_0000_0000 - fee,
+            bitcoin::ScriptBuf::from_bytes(vec![0x51, 0x01, tag]),
+        )],
+    )
 }
 
 fn regtest_mempool_pad(
@@ -2914,7 +2827,7 @@ fn regtest_mempool_pad(
 ) {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
     let params = rbitcoin_consensus::ChainParams::regtest();
-    let genesis = bitcoin::blockdata::constants::genesis_block(Network::Regtest);
+    let genesis = regtest_genesis();
     rbitcoin_query::accept_and_connect_block(
         &q,
         &params,
@@ -3110,11 +3023,10 @@ async fn reply_bytes_unpins_idle_caches_and_keeps_weak_sharing(
         let st = st.clone();
         tokio::spawn(async move { handlers::block_template(State(st)).await })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "gbt never waited on ReplyBytes");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("gbt never waited on ReplyBytes", || {
+        !(st.reply_bytes.available() > 0)
+    })
+    .await;
 
     // While unpinned and active, another /mempool/txids at the same sequence
     // still hits the Weak fallback without rebuilding or waiting.
@@ -3172,11 +3084,10 @@ async fn mempool_txids_singleflight_coalesces(
             tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
         })
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "leader never waited on budget");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("leader never waited on budget", || {
+        !(st.reply_bytes.available() > 0)
+    })
+    .await;
     #[cfg(debug_assertions)]
     {
         assert_eq!(
@@ -3365,20 +3276,18 @@ async fn mempool_txids_follower_recovers_after_leader_abort(
         let st = st_cancel.clone();
         tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st_cancel.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "leader never queued");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("leader never queued", || {
+        !(st_cancel.reply_bytes.available() > 0)
+    })
+    .await;
     let follower = {
         let st = st_cancel.clone();
         tokio::spawn(async move { handlers::mempool_txids(State(st)).await })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st_cancel.mempool_txids_flight.followers_joined() < 1 {
-        assert!(Instant::now() < deadline, "follower never joined flight");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("follower never joined flight", || {
+        !(st_cancel.mempool_txids_flight.followers_joined() < 1)
+    })
+    .await;
     leader.abort();
     let _ = leader.await;
     drop(blocker);
@@ -3488,11 +3397,10 @@ async fn mempool_txids_growth_past_permit_checks_budget_before_collect(
         let st = st_grow.clone();
         async move { handlers::mempool_txids(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st_grow.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "leader never waited for 135 B");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("leader never waited for 135 B", || {
+        !(st_grow.reply_bytes.available() > 0)
+    })
+    .await;
     hub.admit(tx2).expect("admit tx2 before permit release");
     drop(blocker);
     let resp = tokio::time::timeout(Duration::from_secs(5), leader)
@@ -3700,25 +3608,12 @@ async fn mempool_txids_heavy_encode_uses_script_workers_once(
 ) {
     use bitcoin::hashes::Hash;
     const N: usize = 64;
-    let fan = bitcoin::Transaction {
-        version: bitcoin::transaction::Version::TWO,
-        lock_time: bitcoin::absolute::LockTime::ZERO,
-        input: vec![bitcoin::TxIn {
-            previous_output: bitcoin::OutPoint {
-                txid: cbs[0],
-                vout: 0,
-            },
-            script_sig: bitcoin::ScriptBuf::new(),
-            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-            witness: bitcoin::Witness::new(),
-        }],
-        output: (0..N)
-            .map(|_| bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(100_000),
-                script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-            })
+    let fan = tx_v2(
+        vec![tx_in_rbf(cbs[0], 0)],
+        (0..N)
+            .map(|_| tx_out(100_000, bitcoin::ScriptBuf::from_bytes(vec![0x51])))
             .collect(),
-    };
+    );
     let fan_txid = fan.compute_txid();
     let params = rbitcoin_consensus::ChainParams::regtest();
     let tip_h = q.tip_height().unwrap().0;
@@ -3744,23 +3639,10 @@ async fn mempool_txids_heavy_encode_uses_script_workers_once(
     .unwrap();
     let mut ids = Vec::with_capacity(N);
     for vout in 0..N as u32 {
-        let tx = bitcoin::Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: bitcoin::OutPoint {
-                    txid: fan_txid,
-                    vout,
-                },
-                script_sig: bitcoin::ScriptBuf::new(),
-                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-                witness: bitcoin::Witness::new(),
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(99_000),
-                script_pubkey: bitcoin::ScriptBuf::from_bytes(vec![0x51]),
-            }],
-        };
+        let tx = tx_v2(
+            vec![tx_in_rbf(fan_txid, vout)],
+            vec![tx_out(99_000, bitcoin::ScriptBuf::from_bytes(vec![0x51]))],
+        );
         ids.push(tx.compute_txid());
         hub.admit(&tx).expect("admit fan spend");
     }
@@ -3883,11 +3765,10 @@ async fn mempool_txids_cancel_during_run_cpu_keeps_holds(
         let st = st.clone();
         async move { handlers::mempool_txids(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.mempool_txids_flight.builds() < 1 {
-        assert!(Instant::now() < deadline, "leader never reached run_cpu");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("leader never reached run_cpu", || {
+        !(st.mempool_txids_flight.builds() < 1)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     leader.abort();
     let _ = leader.await;
@@ -3901,11 +3782,10 @@ async fn mempool_txids_cancel_during_run_cpu_keeps_holds(
         "cancelling leader mid-run_cpu must keep singleflight slot held until worker exits"
     );
     drop(hold);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() != budget || st.mempool_txids_flight.in_flight() {
-        assert!(Instant::now() < deadline, "detached job never freed holds");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("detached job never freed holds", || {
+        !(st.reply_bytes.available() != budget || st.mempool_txids_flight.in_flight())
+    })
+    .await;
 }
 
 async fn mempool_txids_publish_unpinned_when_waiter_queued(
@@ -3919,11 +3799,10 @@ async fn mempool_txids_publish_unpinned_when_waiter_queued(
         let st = st.clone();
         async move { handlers::mempool_txids(State(st)).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while st.reply_bytes.available() > 0 {
-        assert!(Instant::now() < deadline, "builder never took full budget");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("builder never took full budget", || {
+        !(st.reply_bytes.available() > 0)
+    })
+    .await;
     let waiter = tokio::spawn({
         let rb = st.reply_bytes.clone();
         async move { rb.body(vec![0u8; 64]).await }
@@ -4123,10 +4002,14 @@ include!("esplora_sh_journey.rs");
 include!("esplora_http_journey.rs");
 include!("blindbit_journey.rs");
 
-/// `POST /txs/package` and `POST /txs/test` preserve sat/kvB and satoshi
-/// precision and return 400 on out-of-range or over-precision values.
+/// Pure route, JSON encoding/bound, `InflightJoin`, and fee/burn parser checks.
 #[test]
-fn package_and_txs_test_fee_and_burn_precision() {
+fn pure_route_json_and_fee_helpers() {
+    assert_route_asof_and_chain_view_gates();
+    assert_json_reply_encode_script_worker_gating();
+    assert_inflight_join_wait_queued_before_and_after_lock();
+    assert_json_encoded_len_bound();
+
     let fee_cases = [
         (Some("0.000015"), 1_500u64),
         (Some("0.00001501"), 1_501),

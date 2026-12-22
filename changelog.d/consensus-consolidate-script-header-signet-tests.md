@@ -1,0 +1,1 @@
+- Consolidate fast micro-tests across `rbitcoin-consensus` (`signet.rs`, `tx_precompute.rs`, and `script/interpreter/success_and_disabled_tests.rs`) using table-driven cases and shared helpers.

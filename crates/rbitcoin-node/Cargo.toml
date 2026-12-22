@@ -23,6 +23,8 @@ mutants = []
 # Skip file flushes in `suite` (`cargo test --workspace --features
 # skip-flushes`, TESTING.md).
 skip-flushes = []
+# Test-only hooks. Kept off in release builds.
+testutil = []
 
 [dependencies]
 rbitcoin-primitives = { workspace = true }
@@ -53,6 +55,11 @@ base64 = "0.23"
 libc = "0.2"
 
 [dev-dependencies]
+rbitcoin-consensus = { workspace = true, features = ["testutil"] }
+rbitcoin-net = { workspace = true, features = ["testutil"] }
+rbitcoin-node = { path = ".", features = ["testutil"] }
+rbitcoin-query = { workspace = true, features = ["testutil"] }
+rbitcoin-store = { workspace = true, features = ["testutil"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

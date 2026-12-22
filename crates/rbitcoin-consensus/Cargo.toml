@@ -20,6 +20,8 @@ default = ["corpus"]
 corpus = ["dep:serde_json"]
 # Nightly cargo-mutants only. Off for the node build.
 mutants = ["dep:mutants"]
+# Test-only tx/block/script builders (`testutil` module). Kept off in release builds.
+testutil = []
 
 
 [dependencies]
@@ -36,6 +38,7 @@ mutants = { version = "0.0.4", optional = true }
 # Parallel script checks use in-crate `script_pool` (std threads) — no rayon.
 
 [dev-dependencies]
+rbitcoin-consensus = { path = ".", features = ["testutil"] }
 serde_json = { workspace = true }
 # Test-only zstd decode for Floresta historical block packs (not on the node graph).
 ruzstd = "0.9"

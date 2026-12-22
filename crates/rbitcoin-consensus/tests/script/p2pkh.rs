@@ -6,7 +6,7 @@ use rbitcoin_consensus::script::p2pkh::*;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::script::ScriptBuf;
-use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+use bitcoin::{OutPoint, Sequence, TxIn, Witness};
 
 #[test]
 fn parse_two_pushes_errors() {
@@ -46,17 +46,14 @@ fn verify_pubkey_hash_mismatch() {
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
-        output: vec![TxOut {
-            value: Amount::from_sat(1),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
+        output: vec![rbitcoin_consensus::testutil::op_true_out(1)],
     };
     let job = {
         let txid = [0u8; 32];
-        let prevouts = vec![TxOut {
-            value: Amount::from_sat(10),
-            script_pubkey: ScriptBuf::from_bytes(spk),
-        }];
+        let prevouts = vec![rbitcoin_consensus::testutil::tx_out(
+            10,
+            ScriptBuf::from_bytes(spk),
+        )];
         let tx = tx.clone();
         let flags = super::standard_flags();
         ScriptCheckJob::with_txid(txid, prevouts, tx, flags)

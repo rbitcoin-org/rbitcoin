@@ -1,4 +1,3 @@
-use bitcoin::ScriptBuf;
 use rbitcoin_consensus::{ChainParams, Milestone};
 use rbitcoin_net::ChainHub;
 use rbitcoin_query::Query;
@@ -14,7 +13,7 @@ fn generate_one(hub: &Arc<ChainHub>) -> Vec<bitcoin::BlockHash> {
         .unwrap()
         .block_on(hub.generate_to_script_for_rpc_async(
             1,
-            ScriptBuf::from_bytes(vec![0x51]),
+            rbitcoin_consensus::testutil::op_true_script(),
             vec![],
             true,
         ))
@@ -29,10 +28,8 @@ fn regtest_generate_one() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("rbitcoin-node-gen-{n}"));
     std::fs::create_dir_all(&dir).unwrap();
-    let hub = Arc::new(ChainHub::new(
+    let hub = Arc::new(rbitcoin_net::testutil::regtest_hub(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
-        ChainParams::regtest(),
-        Milestone::NONE,
     ));
     let hashes = generate_one(&hub);
     assert_eq!(hashes.len(), 1);
@@ -49,7 +46,7 @@ fn op_true_signet_generate_one() {
     let dir = std::env::temp_dir().join(format!("rbitcoin-node-signet-gen-{n}"));
     std::fs::create_dir_all(&dir).unwrap();
     let mut params = ChainParams::regtest();
-    params.signet_challenge = Some(ScriptBuf::from_bytes(vec![0x51]));
+    params.signet_challenge = Some(rbitcoin_consensus::testutil::op_true_script());
     let hub = Arc::new(ChainHub::new(
         Query::open_or_create_tiny(dir.join("store")).unwrap(),
         params,
@@ -79,7 +76,7 @@ fn regtest_test_bip94_refuses_a_timewarped_period_start() {
         .enable_all()
         .build()
         .unwrap();
-    let op_true = || ScriptBuf::from_bytes(vec![0x51]);
+    let op_true = || rbitcoin_consensus::testutil::op_true_script();
     for bip94 in [false, true] {
         let mut argv = vec!["rbitcoin-node", "--network=regtest"];
         if bip94 {
