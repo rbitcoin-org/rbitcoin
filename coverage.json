@@ -4,11 +4,11 @@
   "message": "93.53%",
   "color": "brightgreen",
   "pct": 93.53,
-  "lh": 145615,
-  "lf": 155694,
+  "lh": 146034,
+  "lf": 156141,
   "gate": 92,
   "scope": "production",
-  "sha": "31fe32d03e15",
+  "sha": "b460567584bb",
   "date": "2026-12-22",
   "crates": [
     {
@@ -19,15 +19,15 @@
     },
     {
       "name": "rbitcoin-consensus",
-      "lh": 7589,
+      "lh": 7588,
       "lf": 7736,
-      "pct": 98.1
+      "pct": 98.09
     },
     {
       "name": "rbitcoin-electrum",
-      "lh": 4133,
+      "lh": 4132,
       "lf": 4422,
-      "pct": 93.46
+      "pct": 93.44
     },
     {
       "name": "rbitcoin-esplora",
@@ -37,27 +37,27 @@
     },
     {
       "name": "rbitcoin-ibd",
-      "lh": 15809,
+      "lh": 15807,
       "lf": 16820,
-      "pct": 93.99
+      "pct": 93.98
     },
     {
       "name": "rbitcoin-log",
-      "lh": 527,
+      "lh": 528,
       "lf": 543,
-      "pct": 97.05
+      "pct": 97.24
     },
     {
       "name": "rbitcoin-mempool",
-      "lh": 6401,
-      "lf": 6640,
-      "pct": 96.4
+      "lh": 6492,
+      "lf": 6733,
+      "pct": 96.42
     },
     {
       "name": "rbitcoin-net",
-      "lh": 32374,
-      "lf": 34138,
-      "pct": 94.83
+      "lh": 32721,
+      "lf": 34492,
+      "pct": 94.87
     },
     {
       "name": "rbitcoin-node",
@@ -79,9 +79,9 @@
     },
     {
       "name": "rbitcoin-query",
-      "lh": 20944,
+      "lh": 20928,
       "lf": 22410,
-      "pct": 93.46
+      "pct": 93.39
     },
     {
       "name": "rbitcoin-rpc",
