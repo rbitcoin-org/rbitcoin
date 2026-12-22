@@ -1190,27 +1190,15 @@ impl<'a> RekeyPass<'a> {
 
 #[cfg(debug_assertions)]
 thread_local! {
-    static REKEY_STOP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// One-shot stop of the re-key on this thread, after the first chunk of
-/// `seqsigwit` (else `txout`) is written ahead and before it lands in the
-/// stem: the state a crash there leaves.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn stop_rekey_after_ahead_for_test(seqsigwit: bool) {
-    let stem = if seqsigwit {
-        Stem::SeqSigWit
-    } else {
-        Stem::TxOut
-    };
-    REKEY_STOP.with(|slot| slot.set(Some(stem.as_u64())));
+    /// `Some(seqsigwit)` arms a one-shot re-key stop on this thread; see
+    /// `testutil::stop_rekey_after_ahead`.
+    pub(crate) static REKEY_STOP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(debug_assertions)]
 fn take_rekey_stop(stem: Stem) -> bool {
     REKEY_STOP.with(|slot| {
-        let hit = slot.get() == Some(stem.as_u64());
+        let hit = slot.get() == Some(stem == Stem::SeqSigWit);
         if hit {
             slot.set(None);
         }

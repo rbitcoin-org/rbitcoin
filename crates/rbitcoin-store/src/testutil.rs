@@ -325,3 +325,11 @@ pub fn set_before_class_a_seal(hook: Option<crate::tx_table::SealHook>) {
 pub fn latch_class_a_failure(txs: &crate::tx_table::TxTable) {
     txs.latch_class_a_failure();
 }
+
+/// One-shot stop of the `--assumehot` re-key on this thread, after the first
+/// chunk of `seqsigwit` (else `txout`) is written ahead and before it lands
+/// in the stem: the state a crash there leaves.
+#[cfg(debug_assertions)]
+pub fn stop_rekey_after_ahead(seqsigwit: bool) {
+    crate::assumehot::REKEY_STOP.with(|slot| slot.set(Some(seqsigwit)));
+}

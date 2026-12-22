@@ -399,7 +399,7 @@ fn adopted_copy_serves_the_chain_under_its_own_secret() {
 #[test]
 fn rekey_resumes_after_a_stop_in_the_second_stem() {
     let dst = copy_datadir("assumehot-resume");
-    rbitcoin_store::assumehot::stop_rekey_after_ahead_for_test(true);
+    rbitcoin_store::testutil::stop_rekey_after_ahead(true);
     let first = run_node(adopting(&dst, hash_at(TIP))).expect_err("stopped in the re-key");
     assert!(first.to_string().contains("test stop"), "{first}");
     assert!(dst.join("store/store.secret.old").exists());
@@ -419,7 +419,7 @@ fn rekey_resumes_after_a_stop_in_the_second_stem() {
 #[test]
 fn a_resumed_rekey_refuses_a_stem_linked_since_the_stop() {
     let dst = copy_datadir("assumehot-resume-link");
-    rbitcoin_store::assumehot::stop_rekey_after_ahead_for_test(true);
+    rbitcoin_store::testutil::stop_rekey_after_ahead(true);
     run_node(adopting(&dst, hash_at(TIP))).expect_err("stopped in the re-key");
 
     let backup = TempDir::labeled("assumehot-resume-link-backup").unwrap();
@@ -448,7 +448,7 @@ fn a_resumed_rekey_refuses_a_stem_linked_since_the_stop() {
 #[test]
 fn a_running_adoption_resumes_only_with_its_flag_in_its_datadir() {
     let dst = copy_datadir("assumehot-flagless");
-    rbitcoin_store::assumehot::stop_rekey_after_ahead_for_test(false);
+    rbitcoin_store::testutil::stop_rekey_after_ahead(false);
     run_node(adopting(&dst, hash_at(TIP))).expect_err("stopped in the re-key");
 
     let why = refused(plain(&dst));
@@ -1345,7 +1345,7 @@ fn refuses_a_block_past_the_copys_tip_seal() {
 
     // The reset has removed `tip_seal` by the time the re-key stops. A
     // restart that names a block past the seal is refused all the same.
-    rbitcoin_store::assumehot::stop_rekey_after_ahead_for_test(false);
+    rbitcoin_store::testutil::stop_rekey_after_ahead(false);
     let first = run_node(adopting(&dst, hash_at(TIP - 1))).expect_err("stopped in the re-key");
     assert!(first.to_string().contains("test stop"), "{first}");
     assert!(!dst.join("store/tip_seal").exists());

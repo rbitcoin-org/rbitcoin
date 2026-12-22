@@ -127,11 +127,7 @@ run_filtered_bin rbitcoin-primitives suite ${PRIMITIVES_PLATFORM_FILTERS[@]+"${P
 run_filtered_bin rbitcoin-rpc suite ${RPC_PLATFORM_FILTERS[@]+"${RPC_PLATFORM_FILTERS[@]}"}
 run_filtered_bin rbitcoin-esplora suite ${ESPLORA_PLATFORM_FILTERS[@]+"${ESPLORA_PLATFORM_FILTERS[@]}"}
 run_filtered_bin rbitcoin-net listen ${NET_PLATFORM_FILTERS[@]+"${NET_PLATFORM_FILTERS[@]}"}
-
-for f in "${NODE_PLATFORM_FILTERS[@]}"; do
-  assert_filter_matches rbitcoin-node "$f"
-  cargo test -p rbitcoin-node --test suite -- "$f"
-done
+run_filtered_bin rbitcoin-node suite "${NODE_PLATFORM_FILTERS[@]}"
 
 cargo build -p rbitcoin-node -p rbitcoin-cli
 
