@@ -335,3 +335,34 @@ pub fn set_before_class_a_seal(hook: Option<crate::tx_table::SealHook>) {
 pub fn latch_class_a_failure(txs: &crate::tx_table::TxTable) {
     txs.latch_class_a_failure();
 }
+
+/// Override the default cold-segment raw target size on this thread while `f`
+/// runs.
+#[cfg(debug_assertions)]
+pub fn with_cold_seg_target<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
+    crate::cold_seg::with_cold_seg_target(bytes, f)
+}
+
+/// Number of background cold-segment seals spawned by `txstat`.
+#[cfg(debug_assertions)]
+pub fn txstat_seal_spawn_count(txstat: &crate::txstat::TxStat) -> u64 {
+    txstat.seal_spawn_count()
+}
+
+/// Clear active seal/roll retry backoffs on `txstat`.
+#[cfg(debug_assertions)]
+pub fn txstat_clear_seal_backoff(txstat: &crate::txstat::TxStat) {
+    txstat.clear_seal_backoff();
+}
+
+/// Number of background cold-segment seals spawned by `input`.
+#[cfg(debug_assertions)]
+pub fn input_seal_spawn_count(input: &crate::input::Input) -> u64 {
+    input.seal_spawn_count()
+}
+
+/// Clear active seal/roll retry backoffs on `input`.
+#[cfg(debug_assertions)]
+pub fn input_clear_seal_backoff(input: &crate::input::Input) {
+    input.clear_seal_backoff();
+}

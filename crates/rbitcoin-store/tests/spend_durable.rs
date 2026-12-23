@@ -421,17 +421,19 @@ fn clean_replay_does_not_publish_the_marker_before_the_barrier() {
     SpendDurable::new(4, 4).store(s.path()).unwrap();
     let marker = s.path().join(SPEND_DURABLE_NAME);
     let before = std::fs::read(&marker).unwrap();
+    let txstat_tail = s.txs.txstat.active_tail();
+    let input_tail = s.txs.input.active_tail();
     for file in [
         &s.txs.body.body,
         &s.txs.seqsigwit.body,
         &s.txs.spent.body,
         &s.txs.txids.file,
-        &s.txs.txstat.body,
+        txstat_tail.file(),
         &s.txs.txstat.ovf,
         &s.txs.txstat.blk,
         &s.txs.input.loc,
         &s.txs.input.off,
-        &s.txs.input.body,
+        input_tail.file(),
         &s.spenders.body,
     ] {
         file.needs_sync.store(false, Ordering::Release);

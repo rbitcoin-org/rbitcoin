@@ -215,7 +215,7 @@ fn reopen_with_short_body_truncates_to_covered_prefix() {
     assert_eq!(
         (
             t.count(),
-            t.body.logical_len(),
+            t.active_tail().file().logical_len(),
             t.edges(Fk(1)).unwrap().unwrap(),
             t.edges(Fk(1023)).unwrap(),
         ),
@@ -267,7 +267,7 @@ fn reopen_with_short_locator_cuts_long_body() {
         write_hwm(&dir.path().join("input.loc"), header + keep * LOC_SLOT);
         let t = Input::open(dir.path()).expect(label);
         assert_eq!(
-            (t.count(), t.body.logical_len()),
+            (t.count(), t.active_tail().file().logical_len()),
             (keep, header + keep * REC_LEN),
             "{label}"
         );
@@ -288,7 +288,7 @@ fn append_body_enospc_reopens_at_the_prefix() {
     let t = Input::create(dir.path()).unwrap();
     let batch: Vec<_> = (0..10u32).map(|i| vec![edge(1, i)]).collect();
     t.append(&batch).unwrap();
-    let body = t.body.io_handle();
+    let body = t.active_tail().file().io_handle();
     rbitcoin_store::io_handle::arm_short_pwrite(body);
     let disarm = rbitcoin_store::io_handle::FaultGuard::handle(body);
     let more: Vec<_> = (0..5u32).map(|i| vec![edge(2, i)]).collect();

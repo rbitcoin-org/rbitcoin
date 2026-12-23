@@ -23,6 +23,8 @@ STORE_PLATFORM_FILTERS=(
   segmented_head::insert_roll_seal_lookup_roundtrip
   bdz::compact_packed_fd_is_bdz3_and_matches_ram
   pread_file_exact_reports_the_pread_errno
+  cold_seg::open_seg_file_for_session_two_sessions_smoke
+  cold_compact::ibd_roll_and_seal_bounds_raw_tail_and_serves_all_readers
 )
 # Query confirm: TableFile + Class C write-behind on the native completion
 # session (IOCP / pool). Not the full query suite. Windows and Darwin run

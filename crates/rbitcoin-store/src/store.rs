@@ -518,10 +518,10 @@ pub struct Store {
     /// Flag off never locks, so [`Self::spindle_wait`] returns immediately.
     pub spindle: Spindle,
     /// Last `size_on_disk` walk. Reused for [`DATADIR_BYTES_TTL`].
-    pub datadir_bytes_cache: std::sync::Mutex<Option<(std::time::Instant, u64)>>,
+    pub datadir_bytes_cache: std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, u64)>>>,
     /// Incremented on cache invalidation so an overlapping walk started
-    /// before prealloc trim cannot republish a pre-trim size.
-    datadir_bytes_gen: std::sync::atomic::AtomicU64,
+    /// before prealloc trim or cold-tail reclamation cannot republish a stale size.
+    datadir_bytes_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// `--datadir-hdd` write burst. The holder sets the flag; a reader waits.
@@ -750,12 +750,13 @@ impl Store {
             utxo_publish: std::sync::Mutex::new(()),
             spend_marker: std::sync::Mutex::new(()),
             spindle: Spindle::new(),
-            datadir_bytes_cache: std::sync::Mutex::new(None),
-            datadir_bytes_gen: std::sync::atomic::AtomicU64::new(0),
+            datadir_bytes_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            datadir_bytes_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             path: path.clone(),
             cold_path,
             head_scale: layout.head_scale,
         };
+        store.wire_cold_reclaim_invalidation();
         // Commit point. A kill before this rename-less write leaves no meta.
         write_meta(&path)?;
         Ok(store)
@@ -803,6 +804,13 @@ impl Store {
             }),
         )?;
         finish_spend_delta_adoption(&path, meta_ver, &confirmed, hole_cut)?;
+        if txs.needs_gen0_reclaim()? {
+            // Ensure `meta = 32` is durably synced on the hot filesystem even on
+            // resumed opens before writing `RCLM` stubs on a possibly separate
+            // cold filesystem.
+            crate::file::fsync_parent_dir(&path).map_err(|e| StoreError::io(&path, e))?;
+            txs.reclaim_legacy_gen0_bodies()?;
+        }
         if layout.is_split() {
             write_seqsigwit_reloc(&path)?;
         }
@@ -827,12 +835,13 @@ impl Store {
             utxo_publish: std::sync::Mutex::new(()),
             spend_marker: std::sync::Mutex::new(()),
             spindle: Spindle::new(),
-            datadir_bytes_cache: std::sync::Mutex::new(None),
-            datadir_bytes_gen: std::sync::atomic::AtomicU64::new(0),
+            datadir_bytes_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            datadir_bytes_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             path,
             cold_path,
             head_scale: layout.head_scale,
         };
+        store.wire_cold_reclaim_invalidation();
         store.drop_confirmed_past_creates()?;
         store.rebuild_mtp_ring()?;
         Ok(store)
@@ -943,6 +952,16 @@ impl Store {
         self.datadir_bytes_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         *slot = None;
+    }
+
+    fn wire_cold_reclaim_invalidation(&self) {
+        let cache = std::sync::Arc::clone(&self.datadir_bytes_cache);
+        let gen = std::sync::Arc::clone(&self.datadir_bytes_gen);
+        self.txs.set_cold_on_reclaim(std::sync::Arc::new(move || {
+            let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+            gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+            *slot = None;
+        }));
     }
 
     pub fn tip_height(&self) -> Option<Height> {
@@ -3079,6 +3098,7 @@ impl Store {
                  from the last seal"
             );
         }
+        step("cold seals", self.txs.finish_pending_cold_seals());
         let spenders = self.spenders.flush_async();
         step("Class A writeback", self.txs.flush_async().and(spenders));
         step("tx.head snapshot", self.txs.flush_head());
@@ -3244,6 +3264,11 @@ fn unreadable_body_has_payload(path: &Path, header: u64) -> bool {
 
 fn dir_has_chain_payload(dir: &Path) -> bool {
     let header = crate::file::FILE_HEADER_LEN as u64;
+    let reclaimed = |path: &Path, kind: rbitcoin_primitives::TableKind| {
+        crate::cold_seg::is_reclaimed_gen0_stub(path, kind).unwrap_or(true)
+    };
+    let txstat_body = dir.join("txstat.body");
+    let input_body = dir.join("input.body");
     file_has_payload(
         &dir.join("txid.body"),
         rbitcoin_primitives::TableKind::TxidBody,
@@ -3269,10 +3294,20 @@ fn dir_has_chain_payload(dir: &Path) -> bool {
         rbitcoin_primitives::TableKind::Spent,
         header,
     ) || file_has_payload(
-        &dir.join("input.body"),
-        rbitcoin_primitives::TableKind::Input,
-        header,
-    )
+        &txstat_body,
+        rbitcoin_primitives::TableKind::TxStat,
+        crate::txstat::TXSTAT_BODY_HEADER,
+    ) || reclaimed(&txstat_body, rbitcoin_primitives::TableKind::TxStat)
+        || file_has_payload(&input_body, rbitcoin_primitives::TableKind::Input, header)
+        || reclaimed(&input_body, rbitcoin_primitives::TableKind::Input)
+        || crate::cold_seg::cold_dir_has_payload(
+            &crate::txstat::TxStat::cold_dir(dir),
+            rbitcoin_primitives::TableKind::TxStat,
+        )
+        || crate::cold_seg::cold_dir_has_payload(
+            &crate::input::Input::cold_dir(dir),
+            rbitcoin_primitives::TableKind::Input,
+        )
 }
 
 /// A published `guard/` mark names pages a write was changing, so the
@@ -3486,14 +3521,13 @@ pub fn drop_leftover_tx_height(path: &Path) {
 /// the old `spent.body` ([`open_layout_rewrite_current`]).
 const SCHEMA_BEFORE_SPEND_DELTA: u16 = 29;
 
-/// `meta` 30 to [`SCHEMA_VERSION`] before open writes anything else. A 30
-/// store already has its spend delta, so nothing waits on an adoption, and
-/// no page-guard mark is ever on disk beside a `meta` a 30 binary opens.
-/// Older `meta` reaches the current schema after the adoption
-/// ([`open_layout_rewrite_current`]); open arms no mark before that.
+/// `meta` 30 to 31 before open writes anything else. A 30 store already has its
+/// spend delta, and no page-guard mark may land beside a `meta` a 30 binary
+/// opens. Moving to [`SCHEMA_VERSION`] (32) waits until after `TxTable::open`
+/// completes any legacy cold-segment migration (`open_layout_rewrite_current`).
 fn open_layout_rewrite_spend_delta(path: &Path, meta_ver: u16) -> Result<(), StoreError> {
     if meta_ver == 30 {
-        write_meta(path)?;
+        write_meta_at(path, 31)?;
     }
     Ok(())
 }

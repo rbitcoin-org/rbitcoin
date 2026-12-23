@@ -28,6 +28,8 @@ CLASS_A = (r"(txout|seqsigwit|spent|txid|txstat|input)\.body|"
 RULES = [
     (r"LEN_BEFORE_SYNC", rf"/({CLASS_A})$", r".*",
      "Class A length: open keeps only the creates class_a.synced or a header_txs range names"),
+    (r"LEN_BEFORE_SYNC", r"(^|/)(txstat|input)\.cold/tail\.\d*\.body$", r".*",
+     "Class A cold tail length: open keeps only the creates class_a.synced or a header_txs range names"),
     (r"MULTI_SECTOR", r"/spent\.body$", r"SpentFold|spend_delta::",
      "spent.body fold: open replays it from spent.delta"),
     (r"MULTI_SECTOR|LEN_BEFORE_SYNC", r"tx\.head/", r"AddressHead::write_snapshot",
