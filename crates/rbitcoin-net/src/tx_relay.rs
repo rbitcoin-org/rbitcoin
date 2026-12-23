@@ -13,6 +13,7 @@ use crate::inv_bucket::{InvBuckets, InvDirection};
 use crate::perf_meter::PerfCounter;
 use arc_swap::ArcSwap;
 use bitcoin::hashes::Hash;
+use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Wtxid};
 use rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
 use rbitcoin_mempool::{
@@ -3428,10 +3429,26 @@ impl MempoolHub {
         g.get_tx(&txid).cloned()
     }
 
-    pub fn try_get_tx_by_wtxid(&self, wtxid: &Wtxid) -> Option<Transaction> {
+    /// Session getdata: a copy of the live tx `item` names, when `may_have`
+    /// accepts its txid and wtxid. Those come from the pool entry, so a
+    /// refusal copies and hashes no body. One read covers the check and the
+    /// copy. Never parks, as [`Self::try_get_tx`]. `may_have` runs under
+    /// `inner` and may take only leaf locks.
+    pub(crate) fn try_tx_for_getdata(
+        &self,
+        item: &Inventory,
+        may_have: impl FnOnce(Txid, Wtxid) -> bool,
+    ) -> Option<(Txid, Transaction)> {
         let g = self.inner.try_read().ok()?;
-        let txid = g.graph.txid_for_wtxid(wtxid)?;
-        g.get_tx(&txid).cloned()
+        let txid = match item {
+            Inventory::WTx(wtxid) => g.graph.txid_for_wtxid(wtxid)?,
+            Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => *txid,
+            _ => return None,
+        };
+        if !may_have(txid, g.graph.get(&txid)?.wtxid) {
+            return None;
+        }
+        Some((txid, g.get_tx(&txid)?.clone()))
     }
 
     /// True if a live mempool entry has this wtxid (BIP339 inv filter).
