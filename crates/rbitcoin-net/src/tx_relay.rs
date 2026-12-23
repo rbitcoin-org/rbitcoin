@@ -8499,7 +8499,8 @@ impl MempoolHub {
         g.graph.conflict_outpoints().collect()
     }
 
-    /// Electrum `blockchain.scripthash.get_mempool` rows for `scripthash` (internal order).
+    /// Electrum `blockchain.scripthash.get_mempool` rows for `scripthash`, in
+    /// the protocol's `(-height, tx_hash)` order with the txid as displayed.
     pub fn scripthash_mempool(&self, scripthash: &[u8; 32]) -> Vec<ElectrumMempoolItem> {
         let want: Vec<Txid> = self.sh_index.lock().unwrap().txs_for(scripthash).collect();
         if want.is_empty() {
@@ -8525,7 +8526,12 @@ impl MempoolHub {
                 fee: e.fee_sat as i64,
             });
         }
-        out.sort_by_key(|a| a.txid);
+        out.sort_by(|a, b| {
+            let displayed = |i: &ElectrumMempoolItem| i.txid.into_iter().rev();
+            b.height
+                .cmp(&a.height)
+                .then_with(|| displayed(a).cmp(displayed(b)))
+        });
         out
     }
 
@@ -8540,8 +8546,9 @@ impl MempoolHub {
             .is_some_and(|set| set.contains(txid))
     }
 
-    /// Live `(txid, fee_sat)` for `scripthash`, same membership and txid order
-    /// as [`Self::scripthash_mempool`]. A graph entry with no body is skipped.
+    /// Live `(txid, fee_sat)` for `scripthash`, same membership as
+    /// [`Self::scripthash_mempool`], sorted by internal txid bytes. A graph
+    /// entry with no body is skipped.
     /// Bodies are not cloned.
     pub fn scripthash_mempool_fees(&self, scripthash: &[u8; 32]) -> Vec<([u8; 32], i64)> {
         let want: Vec<Txid> = self.sh_index.lock().unwrap().txs_for(scripthash).collect();

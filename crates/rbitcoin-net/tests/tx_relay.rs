@@ -9503,3 +9503,40 @@ fn reorg_parent_to_mempool_clears_stale_chain_coins_for_bip68() {
     let _ = std::fs::remove_dir_all(&mp);
     let _ = std::fs::remove_dir_all(&store);
 }
+
+/// Electrum protocol 1.6 orders a script's mempool rows by `(-height, tx_hash)`
+/// with the txid as displayed: every tx whose inputs are all confirmed comes
+/// before every tx with an unconfirmed input. Clients recompute the status
+/// from that order.
+#[test]
+fn scripthash_mempool_rows_follow_the_electrum_order() {
+    use rbitcoin_store::script_hash;
+    let mp = tmp();
+    let (_store, q, cbs) = pad_cbs(8);
+    let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let spk = ScriptBuf::from_bytes(vec![0x51]);
+    let mut want: Vec<(i64, String)> = Vec::new();
+    for (i, cb) in cbs.iter().take(4).enumerate() {
+        let parent = spend_true(*cb, 2_000 + i as u64, spk.clone());
+        let child = Transaction {
+            output: vec![TxOut {
+                value: parent.output[0].value - Amount::from_sat(2_000),
+                script_pubkey: spk.clone(),
+            }],
+            ..spend_vout(OutPoint::new(parent.compute_txid(), 0), 1)
+        };
+        hub.admit(&parent).expect("parent");
+        hub.admit(&child).expect("child");
+        want.push((0, parent.compute_txid().to_string()));
+        want.push((-1, child.compute_txid().to_string()));
+    }
+    want.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let got: Vec<(i64, String)> = hub
+        .scripthash_mempool(&script_hash(spk.as_bytes()))
+        .iter()
+        .map(|r| (r.height, Txid::from_byte_array(r.txid).to_string()))
+        .collect();
+    assert_eq!(got, want);
+    let _ = std::fs::remove_dir_all(&mp);
+}
