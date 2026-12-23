@@ -189,7 +189,7 @@ pub fn load_tweak_wave(table: &TxTable, fks: &[Fk]) -> Result<TweakWave, StoreEr
         .collect();
     let mut txs: Vec<LoadedTweakTx> = Vec::with_capacity(fks.len());
     for &fk in fks {
-        let txid = table.body_txid(fk).unwrap_or([0u8; 32]);
+        let txid = table.body_txid(fk)?;
         txs.push(LoadedTweakTx {
             fk,
             rec: empty_rec(txid),
@@ -291,13 +291,12 @@ pub fn load_tweak_wave(table: &TxTable, fks: &[Fk]) -> Result<TweakWave, StoreEr
             if jobs[i].buf.is_empty() {
                 continue;
             }
-            let (mut rec, outs, _) = decode_packed_tx_outs_with_spender_rels_secret(
+            let (_, outs, _) = decode_packed_tx_outs_with_spender_rels_secret(
                 &jobs[i].buf,
                 pn[i],
                 Some(&table.secret),
             )?;
-            rec.txid = table.body_txid(*fk).unwrap_or(rec.txid);
-            parents.insert(fk.0, (rec.txid, outs));
+            parents.insert(fk.0, (table.body_txid(*fk)?, outs));
         }
     }
 
