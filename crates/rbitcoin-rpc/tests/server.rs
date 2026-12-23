@@ -133,8 +133,14 @@ pub(crate) async fn pass_first_tip_reads(
     let budget = ctx.query.api_read_budget();
     for _ in 0..2 {
         wait_for_store_budget(ctx).await;
-        drop(hold);
-        hold = budget.acquire(rbitcoin_query::ApiSurface::Rpc).await;
+        // Queue for the permit before releasing it. Otherwise the wait can do
+        // both reads first, and the next turn finds nobody blocked.
+        let release = async move { drop(hold) };
+        (hold, ()) = tokio::join!(
+            biased;
+            budget.acquire(rbitcoin_query::ApiSurface::Rpc),
+            release
+        );
     }
 }
 
