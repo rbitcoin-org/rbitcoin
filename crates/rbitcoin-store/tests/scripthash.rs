@@ -4680,6 +4680,9 @@ fn check_plan_extent_suffix_and_predecessor() {
 
     let offgrid = TableFile::create(dir.join("offgrid.body"), TableKind::ScriptHash).unwrap();
     offgrid.set_logical_len(page * 3).unwrap();
+    let mut at_one = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut at_one);
+    offgrid.write_at(1, &at_one).unwrap();
     let mut mid = [0u8; SH_PAGE_SIZE];
     sh_page_init_empty(&mut mid);
     sh_page_set_next(&mut mid, page * 2).unwrap();

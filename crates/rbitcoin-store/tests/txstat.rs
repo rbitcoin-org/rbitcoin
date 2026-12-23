@@ -35,7 +35,7 @@ fn open_reopen_extend_truncate_and_leftover_txfixed_cleanup() {
     let dir = TempDir::labeled("txstat-reopen").unwrap();
     {
         let t = TxStat::create(&dir).unwrap();
-        assert_eq!(t.body.logical_len(), TXSTAT_BODY_HEADER);
+        assert_eq!(t.active_tail().file().logical_len(), TXSTAT_BODY_HEADER);
         t.extend_or_truncate_to(4).unwrap();
     }
     let t = TxStat::open(&dir).unwrap();
@@ -133,7 +133,7 @@ fn pending_sync_and_interior_stamp_sync_rules() {
         t.get_cell(Fk(600)).unwrap(),
         pack_cell(&tiny(9, 9, 9)).unwrap().0
     );
-    rbitcoin_store::io_handle::arm_fail_sync(t.body.io_handle(), 1);
+    rbitcoin_store::io_handle::arm_fail_sync(t.active_tail().file().io_handle(), 1);
     assert!(t.write_row(Fk(700), &tiny(8, 8, 8)).is_err());
 }
 

@@ -858,13 +858,13 @@ fn open_refuses_96_byte_or_forged_modern_header_body() {
         s.flush().unwrap();
     }
     widen_header_body_to_96(&dir);
-    write_store_meta_ver(&dir, 31);
+    write_store_meta_ver(&dir, SCHEMA_VERSION);
     let before = std::fs::read(dir.join("header.body")).unwrap();
     assert_refuses_header_body_size(&dir);
     assert_eq!(std::fs::read(dir.join("header.body")).unwrap(), before);
-    assert_eq!(read_store_meta_ver(&dir), 31);
+    assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
 
-    for ver in [30u16, 31] {
+    for ver in [30u16, 31, SCHEMA_VERSION] {
         let dir = tmp();
         {
             let s = Store::create_tiny(&dir).unwrap();
@@ -1009,9 +1009,10 @@ fn schema_24_27_and_30_meta_upgrade_rewrites() {
     restamp_store(&dir, 30);
     assert_eq!(read_store_meta_ver(&dir), 30);
     drop(Store::open_tiny(&dir).unwrap());
-    assert_eq!((read_store_meta_ver(&dir), SCHEMA_VERSION), (31, 31));
+    assert_eq!((read_store_meta_ver(&dir), SCHEMA_VERSION), (32, 32));
 
-    // 3. Schema 30 rewrites meta to 31 before a later open failure.
+    // 3. Schema 30 rewrites meta to 31 before a later open failure (schema 32
+    //    waits until after `TxTable::open` migration succeeds).
     let dir = tmp();
     Store::create_tiny(&dir).unwrap().flush().unwrap();
     write_store_meta_ver(&dir, 30);
@@ -1019,7 +1020,7 @@ fn schema_24_27_and_30_meta_upgrade_rewrites() {
     std::fs::remove_dir_all(&delta).unwrap();
     std::fs::write(&delta, b"x").unwrap();
     assert!(Store::open_tiny(&dir).is_err());
-    assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
+    assert_eq!(read_store_meta_ver(&dir), 31);
 }
 
 /// Pruned schema-26 durable meta rewrite, future-schema `BadSchema`, and
@@ -2892,12 +2893,14 @@ fn shutdown_flush_and_tip_trim_release_slab_prealloc() {
 
     // Pre-grow representative Slab files past their logical end.
     let slab = 4 * 1024 * 1024u64;
+    let input_tail = s.txs.input.active_tail();
+    let txstat_tail = s.txs.txstat.active_tail();
     for tf in [
         &s.txs.body.body,
         &s.txs.seqsigwit.body,
         &s.txs.txids.file,
-        &s.txs.input.body,
-        &s.txs.txstat.body,
+        input_tail.file(),
+        txstat_tail.file(),
         &s.headers.body,
         &s.spenders.body,
         &s.confirmed.arr.file,
