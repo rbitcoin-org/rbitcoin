@@ -10,7 +10,7 @@ in-process **Electrum + optional Esplora REST** (scripthash index via
 around a **relational archive (Class A/B/C)** and a **pure-Rust
 consensus/script** path.
 
-> **0.10.3** is this release. The patch line is **`v0.10.x`**.
+> **0.10.4** is this release. The patch line is **`v0.10.x`**.
 > The previous published line is **0.9.2** on **`v0.9.x`**.
 > Mainnet is the network to run. A consensus split is vanishingly
 > unlikely. **1.0** is where further hardening, a support window, and
@@ -36,9 +36,9 @@ consensus/script** path.
 | | |
 |--|--|
 | **License** | MIT OR Apache-2.0 ([`LICENSE-MIT`](./LICENSE-MIT), [`LICENSE-APACHE`](./LICENSE-APACHE)) |
-| **Version** | **0.10.3** — [`CHANGELOG.md`](./CHANGELOG.md). Patch line **`v0.10.x`**. Previous published line **0.9.2** on **`v0.9.x`**. |
+| **Version** | **0.10.4** — [`CHANGELOG.md`](./CHANGELOG.md). Patch line **`v0.10.x`**. Previous published line **0.9.2** on **`v0.9.x`**. |
 | **Platform** | **Linux musl** (x86_64 and aarch64) is the operator path. The container image is `ghcr.io/rbitcoin-org/rbitcoin`. Windows / Darwin are published snapshots (no IoRing; Darwin not notarized) |
-| **Security** | [`SECURITY.md`](./SECURITY.md) — **0.10.3** is this release, patch line **`v0.10.x`**; support window and signed binaries are 1.0 |
+| **Security** | [`SECURITY.md`](./SECURITY.md) — **0.10.4** is this release, patch line **`v0.10.x`**; support window and signed binaries are 1.0 |
 | **Design** | [`docs/architecture.md`](./docs/architecture.md) — why this node is different |
 | **Develop** | rustup 1.95, no Nix — [`CONTRIBUTING.md`](./CONTRIBUTING.md) |
 | **Coverage** | Production-file line coverage floor is 92% (`LH*100 >= LF*92`). [`TESTING.md`](./TESTING.md) |
