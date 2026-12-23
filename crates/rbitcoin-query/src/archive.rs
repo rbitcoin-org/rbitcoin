@@ -1730,23 +1730,13 @@ impl Query {
                             .push(inp.prev_index);
                     }
                 }
-                if inp.prev_index == u32::MAX {
-                    tx_edges.push(crate::SpendEdge {
-                        prev_txid: [0u8; 32],
-                        vout: u32::MAX,
-                        spend_fk: tx_fk,
-                        create_fk: Fk::NULL,
-                        vin: i as u32,
-                    });
-                } else {
-                    tx_edges.push(crate::SpendEdge {
-                        prev_txid: inp.prev_txid,
-                        vout: inp.prev_index,
-                        spend_fk: tx_fk,
-                        create_fk,
-                        vin: i as u32,
-                    });
-                }
+                tx_edges.push(crate::SpendEdge {
+                    prev_txid: inp.prev_txid,
+                    vout: inp.prev_index,
+                    spend_fk: tx_fk,
+                    create_fk,
+                    vin: i as u32,
+                });
             }
             let tx_wire = block
                 .txdata
