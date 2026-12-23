@@ -8542,6 +8542,11 @@ pub fn on_getaddr(
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
     if let Some(s) = session {
+        // Core: a peer we dialed could plant addresses in the book and read
+        // them back to recognize this node on another network.
+        if !s.inbound {
+            return Ok(());
+        }
         if !s.take_getaddr() {
             return Ok(());
         }
