@@ -1101,6 +1101,7 @@ dependencies = [
  "rbitcoin-rpc",
  "rbitcoin-store",
  "serde_json",
+ "socket2",
  "tokio",
 ]
 

@@ -1455,6 +1455,18 @@ pub fn rewind_to(st: &mut IbdWorkState, hub: &ChainHub, height: u32, dead: Optio
     // `clear_path_above` already dropped path slots above `keep`. An ordered
     // hash with no height stays unless it is the abandoned tip.
     drop_queue_above(st, keep, &keep_hashes);
+    // The abandoned high-water marks must not outlive the path they named:
+    // a stale max_ready keeps `path_high_water` at the dead end (lag 0), and
+    // a stale max_ordered hides that the walk is ahead of the stored path.
+    st.max_ready_height = st.max_ready_height.min(keep);
+    let live_path = st.height_to_hash.highest().unwrap_or(0);
+    let live_ordered = st
+        .ordered
+        .iter()
+        .filter_map(|h| st.hash_height.get(h).copied())
+        .max()
+        .unwrap_or(0);
+    st.max_ordered_height = live_path.max(live_ordered);
     // `emptied` names the tip those peers answered empty at. A rewind that
     // moves the tip invalidates every entry, whether or not a dead hash was
     // named.

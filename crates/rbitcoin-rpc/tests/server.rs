@@ -592,7 +592,18 @@ async fn jsonrpc_http_body_matches_core_line() {
 
     let (st, _, raw) = exchange_rpc(addr, auth, b"[]").await;
     assert_eq!(st, 200);
+    // Core returns an empty array for an empty batch (not -32600).
     assert_json_line(&raw, "[]\n");
+
+    let (st, _, raw) = exchange_rpc(addr, auth, br#"{"method":"getblockcount","params":[]}"#).await;
+    assert_eq!(st, 200);
+    assert_json_line(&raw, "{\"result\":0,\"error\":null,\"id\":null}\n");
+    let (st, _, raw) = exchange_rpc(addr, auth, br#"{"method":"no-such-method"}"#).await;
+    assert_eq!(st, 404);
+    assert_json_line(
+        &raw,
+        "{\"result\":null,\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":null}\n",
+    );
 
     let (st, _, raw) =
         exchange_rpc(addr, auth, br#"{"jsonrpc":"2.0","method":"getblockcount"}"#).await;
@@ -4514,4 +4525,162 @@ async fn resp_json(response: axum::response::Response, limit: usize) -> serde_js
         .await
         .expect("body");
     serde_json::from_slice(&bytes).expect("json")
+}
+
+/// Batch item cap and one shared per-POST long-poll budget.
+#[tokio::test]
+async fn rpc_batch_cap_and_shared_wait_budget() {
+    let (ctx, _dir) = http_wait_ctx();
+    let state = gbt_app(ctx);
+    let over = vec![
+        serde_json::json!({"jsonrpc":"1.0","id":0,"method":"getblockcount"});
+        RPC_MAX_BATCH_ITEMS + 1
+    ];
+    let (st, v) = post_rpc_json_body(&state, &serde_json::json!(over)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["code"], -32600, "{v}");
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Batch too large"));
+    assert_eq!(v["id"], serde_json::Value::Null, "{v}");
+
+    // Exactly the cap runs: 1000 v2 notifications answer 204 empty.
+    let at_cap =
+        vec![serde_json::json!({"jsonrpc":"2.0","method":"getblockcount"}); RPC_MAX_BATCH_ITEMS];
+    let (st, bytes) =
+        post_rpc_bytes(&state, serde_json::json!(at_cap).to_string().as_bytes()).await;
+    assert_eq!(
+        st,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(bytes.is_empty(), "{}", String::from_utf8_lossy(&bytes));
+
+    set_batch_wait_budget_ms(120);
+    let batch = serde_json::json!([
+        {"jsonrpc":"1.0","id":1,"method":"waitfornewblock","params":[400]},
+        {"jsonrpc":"1.0","id":2,"method":"waitfornewblock","params":[400]}
+    ]);
+    let t0 = Instant::now();
+    let (st, v) = timeout(Duration::from_secs(2), post_rpc_json_body(&state, &batch))
+        .await
+        .expect("budgeted batch finishes");
+    let dt = t0.elapsed();
+    set_batch_wait_budget_ms(0);
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let arr = v.as_array().expect("array");
+    assert_eq!(arr.len(), 2, "{v}");
+    assert!(arr.iter().all(|r| r["result"]["height"].is_number()), "{v}");
+    assert!(
+        dt >= Duration::from_millis(80),
+        "batch did not wait: {dt:?}"
+    );
+    assert!(
+        dt < Duration::from_millis(320),
+        "two waits exceeded the shared budget: {dt:?}"
+    );
+}
+
+/// Core accepts POST on REST; `//` is not collapsed; an unknown route is
+/// refused before a large body is read.
+#[tokio::test]
+async fn rest_post_core_parity_double_slash_and_precheck() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-rest-shape").expect("dir");
+    let q = Arc::new(Query::open_or_create_tiny(dir.join("store")).unwrap());
+    let mut cfg = regtest_rpc(dir.path());
+    cfg.rest = true;
+    let handle = start_rpc(cfg, q, None, None, None, None, None)
+        .await
+        .unwrap();
+    let addr = tcp_addr(&handle);
+    let send = |raw: String| async move {
+        let mut s = connect_tcp(addr).await;
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        timeout(Duration::from_secs(2), s.read_to_end(&mut out))
+            .await
+            .expect("response before timeout")
+            .unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let get = send(
+        "GET /rest/chaininfo.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    )
+    .await;
+    assert!(
+        get.starts_with("HTTP/1.1 200") && get.contains("regtest"),
+        "{get}"
+    );
+    let post = send(
+        "POST /rest/chaininfo.json HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_string(),
+    )
+    .await;
+    assert!(
+        post.starts_with("HTTP/1.1 200") && post.contains("regtest"),
+        "Core accepts POST: {post}"
+    );
+    let slash = send(
+        "GET /rest//chaininfo.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+    )
+    .await;
+    assert!(slash.starts_with("HTTP/1.1 404"), "{slash}");
+    // Unknown route with a 1 MiB declared body must answer without reading it.
+    let head = "POST /rest/nope HTTP/1.1\r\nHost: x\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+    let t0 = Instant::now();
+    let unknown = send(head.to_string()).await;
+    assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "body was buffered: {:?}",
+        t0.elapsed()
+    );
+    handle.shutdown().await;
+}
+
+/// While bind_unix_mode is binding, a connect either fails (pre-listen) or
+/// sees the final mode; there is no wider-mode listening window.
+#[cfg(unix)]
+#[tokio::test]
+async fn bind_unix_mode_has_no_wider_mode_connect_window() {
+    use std::os::unix::fs::PermissionsExt;
+    extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
+    let old = unsafe { umask(0) };
+    let dir = rbitcoin_store::testutil::TempDir::for_socket().expect("temp dir");
+    let mut bad = None;
+    for i in 0..200 {
+        let sock = dir.path().join(format!("race{i}.sock"));
+        let p = sock.clone();
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                if let Ok(_stream) = std::os::unix::net::UnixStream::connect(&p) {
+                    return std::fs::metadata(&p)
+                        .ok()
+                        .map(|m| m.permissions().mode() & 0o777);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::yield_now();
+            }
+        });
+        let listener = rbitcoin_rpc::server::bind_unix_mode(&sock, 0o600).expect("bind");
+        let seen = worker.join().expect("connector");
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+        if seen != Some(0o600) {
+            bad = Some((i, seen));
+            break;
+        }
+    }
+    unsafe { umask(old) };
+    assert_eq!(
+        bad, None,
+        "a client connected while the socket mode was wider than 0600"
+    );
 }

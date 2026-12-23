@@ -463,3 +463,82 @@ fn delta_loc_pin_descending_v22_rows_are_refused() {
         "{err:?}"
     );
 }
+
+/// The overflow row pairs both bytes: a slot with zero must mean that
+/// field overflowed, not that either field did.
+#[test]
+fn ovf_row_matches_slot_pair_truth_table() {
+    let row = |strides: u32, n_out: u32| {
+        let mut r = [0u8; 16];
+        r[0..8].copy_from_slice(&7u64.to_le_bytes());
+        r[8..12].copy_from_slice(&strides.to_le_bytes());
+        r[12..16].copy_from_slice(&n_out.to_le_bytes());
+        r
+    };
+    for (strides, n_out, slot, want) in [
+        (7, 3, [7, 3], true),
+        (256, 3, [0, 3], true),
+        (7, 300, [7, 0], true),
+        (256, 300, [0, 0], true),
+        (256, 1, [0, 0], false),
+        (1, 256, [0, 0], false),
+        (1, 1, [0, 0], false),
+        (8, 3, [7, 3], false),
+        (7, 4, [7, 3], false),
+        (256, 3, [7, 3], false),
+    ] {
+        assert_eq!(
+            ovf_row_matches_slot(&row(strides, n_out), &slot, true),
+            want,
+            "strides={strides} n_out={n_out} slot={slot:?}"
+        );
+    }
+    let mut single = [0u8; 16];
+    single[0..8].copy_from_slice(&3u64.to_le_bytes());
+    single[8..12].copy_from_slice(&65536u32.to_le_bytes());
+    assert!(ovf_row_matches_slot(&single, &[0, 0], false));
+    single[8..12].copy_from_slice(&65535u32.to_le_bytes());
+    assert!(!ovf_row_matches_slot(&single, &[0, 0], false));
+    assert!(!ovf_row_matches_slot(&row(7, 3), &[7, 3], false));
+}
+
+/// The crash window after the loc header shrinks but before off/ovf fit:
+/// state 3000 -> 1024 with the old off/ovf left long. Open keeps 1024 and
+/// trims the surplus instead of deriving 2047 from the checkpoint.
+#[test]
+fn delta_loc_truncate_loc_first_crash_window() {
+    let dir = TempDir::labeled("delta-trunc-order").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let fat = 65536 * IDX_STRIDE;
+    let mut starts = Vec::with_capacity(3000);
+    let mut lens = Vec::with_capacity(3000);
+    let mut cursor = FILE_HEADER_LEN as u64;
+    for i in 0..3000 {
+        let len = if i == 1023 || i == 2046 { fat } else { 8 };
+        starts.push(cursor);
+        lens.push(len);
+        cursor = cursor.saturating_add(len);
+    }
+    loc.append(&starts, &lens).unwrap();
+    assert_eq!(loc.count(), 3000);
+    // truncate_to_count publishes+syncs loc first; crash before fit leaves this.
+    loc.loc
+        .set_logical_len(FILE_HEADER_LEN as u64 + 1024 * 2)
+        .unwrap();
+    let path = dir.path().to_path_buf();
+    drop(loc);
+    let loc = DeltaLoc::open(&path, "seqsigwit").unwrap();
+    assert_eq!(loc.count(), 1024, "loc header is the prefix");
+    let rows = loc
+        .ovf_rows
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(rows, vec![(1024, 65536)]);
+    assert_eq!(
+        loc.range_batch(&[Fk(1024)]).unwrap()[0],
+        Some((starts[1023], fat))
+    );
+    assert_eq!(loc.off.logical_len(), FILE_HEADER_LEN as u64 + 8);
+    assert_eq!(loc.ovf.logical_len(), FILE_HEADER_LEN as u64 + 12);
+}

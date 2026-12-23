@@ -46,18 +46,50 @@ pub struct RestReply {
     pub body: Vec<u8>,
 }
 
-pub fn dispatch_rest(ctx: &RpcContext, path: &str, query: &str, _body: &[u8]) -> RestReply {
+/// Match the REST path exactly (`/rest/<route>.<fmt>`), collapse nothing.
+fn parse_rest_target(path: &str) -> Result<(&str, RestFmt), RestReply> {
     let path = path.split('?').next().unwrap_or(path);
-    let rest = path
-        .strip_prefix("/rest/")
-        .or_else(|| path.strip_prefix("/rest"))
-        .unwrap_or(path);
-    let rest = rest.trim_start_matches('/');
+    let Some(rest) = path.strip_prefix("/rest/") else {
+        return Err(err(axum::http::StatusCode::NOT_FOUND, "not found"));
+    };
     let Some((fmt, param)) = split_format(rest) else {
-        return err(
+        return Err(err(
             axum::http::StatusCode::NOT_FOUND,
             "output format not found (available: .bin, .hex, .json)",
-        );
+        ));
+    };
+    if !route_param_known(param) {
+        return Err(err(axum::http::StatusCode::NOT_FOUND, "not found"));
+    }
+    Ok((param, fmt))
+}
+
+fn route_param_known(param: &str) -> bool {
+    param == "chaininfo"
+        || param == "deploymentinfo"
+        || param.starts_with("deploymentinfo/")
+        || param.starts_with("mempool/")
+        || param.starts_with("blockhashbyheight/")
+        || param.starts_with("headers/")
+        || param.starts_with("block/notxdetails/")
+        || param.starts_with("block/")
+        || param.starts_with("tx/")
+        || param == "getutxos"
+        || param.starts_with("getutxos/")
+        || param.starts_with("blockfilter/")
+}
+
+/// Reject a malformed or unknown `/rest/` path before the server buffers a
+/// body for it.
+#[doc(hidden)]
+pub fn rest_path_precheck(path: &str) -> Result<(), RestReply> {
+    parse_rest_target(path).map(|_| ())
+}
+
+pub fn dispatch_rest(ctx: &RpcContext, path: &str, query: &str, _body: &[u8]) -> RestReply {
+    let (param, fmt) = match parse_rest_target(path) {
+        Ok(t) => t,
+        Err(r) => return r,
     };
     match route(ctx, fmt, param, query) {
         Ok(r) => r,

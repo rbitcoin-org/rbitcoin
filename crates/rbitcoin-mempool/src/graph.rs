@@ -1300,13 +1300,19 @@ impl TxGraph {
         }
         let delta = &delta;
         let mut scored: Vec<(u64, u64, Chunk)> = Vec::new();
+        let mut filtered: HashSet<Txid> = HashSet::new();
         for ch in self.mining_chunks_for_delta(delta) {
+            if ch.txids.iter().any(&skip) {
+                filtered.extend(ch.txids.iter().copied());
+                continue;
+            }
             let mut mf = 0i128;
             for t in &ch.txids {
                 let base = self.entries.get(t).map(|e| e.fee_sat as i128).unwrap_or(0);
                 mf = mf.saturating_add(base.saturating_add(i128::from(delta(*t))));
             }
             if mf < 0 || !meets_block_min_feerate(mf, ch.weight, min_sat_kvb) {
+                filtered.extend(ch.txids.iter().copied());
                 continue;
             }
             let fee = mf as u64;
@@ -1326,7 +1332,7 @@ impl TxGraph {
             for t in &ch.txids {
                 self.collect_selected_with_ancestors(*t, &selected, &mut add);
             }
-            if add.is_empty() || add.iter().any(&skip) {
+            if add.is_empty() || add.iter().any(|t| skip(t) || filtered.contains(t)) {
                 continue;
             }
             // `add` holds only unselected txs, so these sums are the exact

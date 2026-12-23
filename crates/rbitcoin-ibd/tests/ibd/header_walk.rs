@@ -8611,3 +8611,42 @@ fn catch_up_ends_on_a_heavier_chain_that_ends_below_the_ready_bodies() {
     );
     assert_eq!(st.max_ordered_height, 3, "the new path ends at 3");
 }
+
+/// A dead-end rewind clamps the high-water marks to the live path so lag
+/// and walk-ahead still drive the next header poll instead of latching done.
+#[test]
+fn rewind_clamps_high_water_and_asks_when_path_is_empty() {
+    let (_dir, hub, mut st, gen) = opened("rewind-high-water", false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let batch = headers_after(gen, 5, 1);
+    let tip = batch[4].block_hash();
+    apply(&mut st, &hub, 0, batch);
+    assert_eq!(st.header_walk.tip_height(), 5);
+    assert_eq!(st.header_walk.tip_hash(), Some(tip));
+    st.max_ready_height = 110;
+    st.max_ordered_height = 110;
+    st.max_peer_height = 110;
+    st.headers_done = false;
+    rewind_to(&mut st, &hub, 5, None);
+    assert_eq!(st.max_ready_height, 5);
+    assert_eq!(st.max_ordered_height, 5);
+    let lag = rbitcoin_ibd::ibd::exit::header_lag_behind_peers(&st, st.header_walk.tip_height());
+    assert_eq!(lag, 105);
+    let alive = st.slots.iter().filter(|s| s.alive).count();
+    let fan = rbitcoin_ibd::ibd::exit::empty_path_header_fan(&st, 5, alive);
+    assert!(fan > 0);
+    let poll = header_poll(
+        &st,
+        HeaderPollIn {
+            live: 0,
+            need_ready_headroom: false,
+            lag,
+            min_cache: 4096,
+            fan,
+        },
+    );
+    assert!(
+        matches!(poll, HeaderPoll::Ask),
+        "rewind kept a stale high-water and latched done"
+    );
+}

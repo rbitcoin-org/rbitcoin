@@ -892,3 +892,42 @@ fn prefill_indexes_budget_and_membership_selection() {
         vec![0, 1]
     );
 }
+
+/// A rejected blocktxn (duplicate txid or merkle mismatch) keeps the
+/// partial's slots and txids instead of draining them.
+#[test]
+fn apply_reject_preserves_partial_slots_and_txids() {
+    let (b1, b2) = (spend(11), spend(12));
+    let block = sealed_block(vec![coinbase(), b1.clone(), b2.clone()]);
+    let hsi = HeaderAndShortIds::from_block(&block, 3, 2, &[]).unwrap();
+    let mut partial = partial_with(vec![Some(coinbase()), Some(b1.clone()), None], vec![2]);
+    let before_slots = partial.slots.clone();
+    let before_txids = partial.txids.clone();
+    let dup = BlockTransactions {
+        block_hash: block.block_hash(),
+        transactions: vec![b1.clone()],
+    };
+    assert_eq!(
+        apply_block_transactions(&hsi, &mut partial, &dup).unwrap_err(),
+        vec![2]
+    );
+    assert_eq!(partial.missing(), [2]);
+    assert_eq!(partial.slots, before_slots, "duplicate drained slots");
+    assert_eq!(partial.txids, before_txids, "duplicate drained txids");
+
+    // Well-formed count but the wrong txid set fails the merkle root.
+    let mut partial = partial_with(vec![Some(coinbase()), None], vec![1]);
+    let before_slots = partial.slots.clone();
+    let before_txids = partial.txids.clone();
+    let wrong = BlockTransactions {
+        block_hash: block.block_hash(),
+        transactions: vec![spend(13)],
+    };
+    assert_eq!(
+        apply_block_transactions(&hsi, &mut partial, &wrong).unwrap_err(),
+        Vec::<u64>::new()
+    );
+    assert_eq!(partial.missing(), [1]);
+    assert_eq!(partial.slots, before_slots, "merkle error drained slots");
+    assert_eq!(partial.txids, before_txids, "merkle error drained txids");
+}

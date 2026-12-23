@@ -252,6 +252,51 @@ fn official_vectors_receiving_tweaks() {
 }
 
 #[test]
+fn mixed_unsupported_input_makes_tx_ineligible() {
+    let sk = SecretKey::from_slice(&[5u8; 32]).unwrap();
+    let pk = PublicKey::from_secret_key(secp(), &sk).serialize().to_vec();
+    let out = rbitcoin_consensus::testutil::tx_out(
+        1,
+        ScriptBuf::from_bytes({
+            let mut s = vec![0x51, 0x20];
+            s.extend_from_slice(&[1u8; 32]);
+            s
+        }),
+    );
+    let p2wpkh_prev = rbitcoin_consensus::testutil::tx_out(
+        1,
+        ScriptBuf::from_bytes({
+            let mut s = vec![0x00, 0x14];
+            s.extend_from_slice(&[0x11u8; 20]);
+            s
+        }),
+    );
+    let mut p2wpkh_in =
+        rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array([1u8; 32]), 0);
+    p2wpkh_in.witness = Witness::from_slice(&[vec![], pk.clone()]);
+    let p2pk_prev = rbitcoin_consensus::testutil::tx_out(
+        1,
+        ScriptBuf::from_bytes({
+            let mut s = vec![0x21];
+            s.extend_from_slice(&pk);
+            s.push(0xac);
+            s
+        }),
+    );
+    let p2pk_in =
+        rbitcoin_consensus::testutil::tx_in_max(bitcoin::Txid::from_byte_array([2u8; 32]), 0);
+    // Two P2WPKH inputs are eligible.
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![p2wpkh_in.clone(), p2wpkh_in.clone()],
+        vec![out.clone()],
+    );
+    assert!(tweak_from_tx(&tx, &[p2wpkh_prev.clone(), p2wpkh_prev.clone()]).is_some());
+    // One P2PK input alongside P2WPKH is not BIP-352 eligible.
+    let tx = rbitcoin_consensus::testutil::tx_v2(vec![p2wpkh_in, p2pk_in], vec![out]);
+    assert!(tweak_from_tx(&tx, &[p2wpkh_prev, p2pk_prev]).is_none());
+}
+
+#[test]
 fn skip_witness_v2_input() {
     let tx = rbitcoin_consensus::testutil::tx_v2(
         vec![rbitcoin_consensus::testutil::tx_in_out_max(OutPoint::null())],

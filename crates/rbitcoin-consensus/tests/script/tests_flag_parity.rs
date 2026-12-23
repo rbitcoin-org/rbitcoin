@@ -269,6 +269,31 @@ fn p2wpkh_applies_low_s_and_strictenc_hashtype() {
     }
 }
 
+/// Core's P2SH nested witness dispatch never CastToBool's an unknown
+/// version's program: `OP_1 <00 00>` (and v1..16 falsey programs) are
+/// anyone-can-spend on the P2SH path without DISCOURAGE_UPGRADABLE.
+#[test]
+fn p2sh_wrapped_falsey_upgradable_program_accepts() {
+    let mut cases = Vec::new();
+    for v in 1u8..=16 {
+        cases.push(vec![0x50 + v, 0x02, 0x00, 0x00]);
+    }
+    let mut v1_32 = vec![0x51, 0x20];
+    v1_32.extend_from_slice(&[0u8; 32]);
+    cases.push(v1_32);
+    for redeem in cases {
+        let mut spk = vec![0xa9, 0x14];
+        spk.extend_from_slice(&rbitcoin_consensus::script::crypto::hash160(&redeem));
+        spk.push(0x87);
+        let mut script_sig = Vec::new();
+        push(&mut script_sig, &redeem);
+        let tx = spend(script_sig, &[]);
+        let consensus = job(spk, tx, |_| {});
+        script::verify_job_all_inputs(&consensus)
+            .unwrap_or_else(|e| panic!("redeem {redeem:02x?}: {e}"));
+    }
+}
+
 /// Core passes `is_p2sh` to `VerifyWitnessProgram`: a P2SH-wrapped v1
 /// 32-byte program is not Taproot and P2SH-wrapped `0x4e73` is not an
 /// anchor, so both reach DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM.

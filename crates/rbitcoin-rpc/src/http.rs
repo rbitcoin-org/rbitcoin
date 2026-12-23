@@ -37,17 +37,41 @@ const DEFAULT_REPLY_WAIT: Duration = Duration::from_secs(30);
 /// the next slice only once its write buffer has room.
 pub const DEFAULT_REPLY_CHUNK: usize = 64 * 1024;
 
-/// Bind a unix domain socket and set its permission bits directly without
-/// touching the process-wide `umask`.
+/// Bind a unix domain socket with `mode` before `listen(2)` accepts anything,
+/// without touching the process-wide `umask`. A connect during bind gets
+/// `ECONNREFUSED` until the mode is set and listen starts.
 #[cfg(unix)]
 pub fn bind_unix_mode(
     path: &std::path::Path,
     mode: u32,
 ) -> std::io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
-    let listener = tokio::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-    Ok(listener)
+    let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    let addr = socket2::SockAddr::unix(path)?;
+    sock.bind(&addr)?;
+    if let Err(e) = std::fs::set_permissions(path, PermissionsExt::from_mode(mode)) {
+        drop(sock);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    if let Err(e) = sock.listen(1024) {
+        drop(sock);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    let listener: std::os::unix::net::UnixListener = sock.into();
+    if let Err(e) = listener.set_nonblocking(true) {
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    match tokio::net::UnixListener::from_std(listener) {
+        Ok(l) => Ok(l),
+        Err(e) => {
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        }
+    }
 }
 
 /// Serve one accepted HTTP/1 socket with header and response-write deadlines.

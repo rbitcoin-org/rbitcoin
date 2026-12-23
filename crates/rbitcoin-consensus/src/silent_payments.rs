@@ -61,15 +61,14 @@ pub fn tweak_from_tx(tx: &Transaction, prevouts: &[TxOut]) -> Option<TxTweak> {
         return None;
     }
 
-    let mut keys = Vec::new();
+    let mut keys = Vec::with_capacity(tx.input.len());
     for (vin, prev) in tx.input.iter().zip(prevouts.iter()) {
-        if let Some(pk) = extract_input_pubkey(
+        let pk = extract_input_pubkey(
             prev.script_pubkey.as_script(),
             vin.script_sig.as_script(),
             &vin.witness,
-        ) {
-            keys.push(pk);
-        }
+        )?;
+        keys.push(pk);
     }
     if keys.is_empty() {
         return None;

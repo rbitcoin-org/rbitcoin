@@ -8801,8 +8801,19 @@ fn shipped_rpc_reads_cover_fallback_and_reject_arms() {
         hps.as_f64().unwrap_or(0.0) > 0.0,
         "two headers with different times produce a hashrate: {hps}"
     );
-    let at_zero = rpc_ok(&ctx, "getnetworkhashps", vec![json!(120), json!(0)]);
-    assert_eq!(at_zero, json!(0.0), "{at_zero}");
+    let rejected = rpc_ok(&ctx, "getnetworkhashps", vec![json!(120), json!(0)]);
+    assert_eq!(rejected, json!(0.0), "{rejected}");
+    for (params, needle) in [
+        (vec![json!(4_294_967_296i64)], "out of range"),
+        (vec![json!(120), json!(4_294_967_301i64)], "out of range"),
+    ] {
+        let err = rpc_err(&ctx, "getnetworkhashps", params);
+        assert_eq!(err["code"], ERR_MISC, "{err}");
+        assert!(
+            err["message"].as_str().unwrap_or("").contains(needle),
+            "{err}"
+        );
+    }
     let info = rpc_ok0(&ctx, "getblockchaininfo");
     assert_eq!(info["chainwork"].as_str().unwrap().len(), 64, "{info}");
 
@@ -9646,6 +9657,10 @@ fn shipped_rpc_reads_cover_fallback_and_reject_arms() {
     assert_rest_ok(status, &body);
     let (status, body) = rest_text(&ctx, "/rest/nope.json", "");
     assert_rest_not_found(status, &body);
+    // No double-slash collapse: /rest//chaininfo.json is not /rest/chaininfo.json.
+    let (status, body) = rest_text(&ctx, "/rest//chaininfo.json", "");
+    assert_rest_not_found(status, &body);
+    assert!(!body.contains("regtest"), "{body}");
 }
 
 fn rest_text(ctx: &RpcContext, path: &str, query: &str) -> (axum::http::StatusCode, String) {

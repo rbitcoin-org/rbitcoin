@@ -191,18 +191,20 @@ impl CreateLoc {
         if new_count > cur {
             return Err(StoreError::Corrupt("create.loc truncate past count"));
         }
-        // Off and the overflow file never outlive the loc header.
-        self.fit_off_and_ovf(new_count)?;
-        if new_count == cur {
-            return Ok(());
+        // Publish and sync the loc header before shrinking off/ovf, so a
+        // crash leaves a short locator (the prefix) instead of a long one
+        // over a cut checkpoint that would resurrect rows.
+        if new_count != cur {
+            let loc_end = FILE_HEADER_LEN as u64 + new_count * SLOT;
+            self.loc.set_logical_len(loc_end)?;
+            self.loc.flush()?;
+            self.checkpoints
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .truncate((new_count / LOC_WINDOW) as usize);
+            self.count.store(new_count, Ordering::Release);
         }
-        let loc_end = FILE_HEADER_LEN as u64 + new_count * SLOT;
-        self.loc.set_logical_len(loc_end)?;
-        self.checkpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .truncate((new_count / LOC_WINDOW) as usize);
-        self.count.store(new_count, Ordering::Release);
+        self.fit_off_and_ovf(new_count)?;
         Ok(())
     }
 

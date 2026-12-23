@@ -57,9 +57,6 @@ pub fn try_p2sh_nested_segwit(
     if let Err(e) = check_p2sh_redeem_hash(outer, redeem) {
         return Some(Err(e));
     }
-    if !bitcoin::script::read_scriptbool(program) {
-        return Some(Err(ConsensusError::Script("EVAL_FALSE".into())));
-    }
 
     Some(match (version, classify::program_len(program)) {
         (0, classify::ProgramLen::N20(keyhash)) if super::needs_interpreted_ecdsa(job) => {

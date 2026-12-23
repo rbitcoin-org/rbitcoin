@@ -528,6 +528,9 @@ fn chain_ops_wrong_json_types(ctx: &RpcContext) {
         ),
         ("waitforblock", vec![json!(1)], "must be a string"),
         ("waitfornewblock", vec![json!("1")], "must be an integer"),
+        ("getnetworkhashps", vec![json!("120")], "expected type number"),
+        ("getdeploymentinfo", vec![json!(123)], "expected type string"),
+        ("getblocktemplate", vec![json!("template")], "expected type object"),
         ("getrawmempool", vec![json!("true")], "must be a bool"),
     ] {
         let err = dispatch(ctx, method, params).unwrap_err();

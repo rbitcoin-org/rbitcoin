@@ -27,6 +27,10 @@ use hyper::body::{Body as HttpBody, Frame, SizeHint};
 
 /// Authenticated JSON-RPC body cap. Bitcoin Core `MAX_SIZE` (32 MiB).
 pub const RPC_MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
+/// Most requests in one JSON-RPC batch array. A batch of serial long-polls
+/// otherwise pins a connection for hours; the whole batch also shares one
+/// wait budget.
+pub const RPC_MAX_BATCH_ITEMS: usize = 1000;
 /// Unauthenticated REST body cap. REST does not use [`RPC_MAX_HTTP_BODY`].
 pub const REST_MAX_HTTP_BODY: usize = 2 * 1024 * 1024;
 /// Most of a body no handler read, such as a 401's, that is read and dropped
@@ -52,9 +56,45 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+static BATCH_WAIT_BUDGET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test override for the per-batch wait budget; `0` restores the default.
+#[cfg(all(debug_assertions, feature = "testutil"))]
+#[doc(hidden)]
+pub fn set_batch_wait_budget_ms(ms: u64) {
+    BATCH_WAIT_BUDGET_MS.store(ms, Ordering::SeqCst);
+}
+
+fn batch_wait_budget_ms() -> u64 {
+    #[cfg(all(debug_assertions, feature = "testutil"))]
+    {
+        let ms = BATCH_WAIT_BUDGET_MS.load(Ordering::SeqCst);
+        if ms != 0 {
+            return ms;
+        }
+    }
+    crate::methods::RPC_WAIT_TIMEOUT_MS
+}
+
+fn batch_too_large_reply() -> serde_json::Value {
+    reply_v1(
+        None,
+        None,
+        Some(serde_json::json!({
+            "code": -32600,
+            "message": format!("Batch too large (max {RPC_MAX_BATCH_ITEMS})"),
+        })),
+    )
+}
+
+fn batch_too_large_out() -> HttpRpcOut {
+    HttpRpcOut::Json(StatusCode::BAD_REQUEST, batch_too_large_reply())
+}
 
 #[doc(hidden)]
 pub async fn serve_rpc<L>(
@@ -432,10 +472,20 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
     if !state.rest {
         return StatusCode::NOT_FOUND.into_response();
     }
-    // Body first, then the REST queue. A slow client must not hold an RPC slot,
-    // and REST does not use the RPC work queue.
+    // Validate the route/format before buffering a body; unknown paths do
+    // not read up to the 2 MiB REST cap.
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+    if let Err(reply) = crate::methods::rest::rest_path_precheck(&path) {
+        return (
+            reply.status,
+            [(header::CONTENT_TYPE, reply.content_type)],
+            reply.body,
+        )
+            .into_response();
+    }
+    // Body first, then the REST queue. A slow client must not hold an RPC slot,
+    // and REST does not use the RPC work queue.
     let body = match read_http_body(req).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -547,20 +597,22 @@ pub async fn satisfy_http_wait(
     parsed: &serde_json::Value,
 ) -> Vec<bool> {
     // Tests probe which calls waited. Production waits immediately before
-    // each call so an earlier method is not stuck behind a later long-poll.
+    // each call, under one shared per-POST budget.
+    let budget = batch_wait_budget_ms();
     if let Some(batch) = parsed.as_array() {
         let mut flags = Vec::with_capacity(batch.len());
         for item in batch {
-            flags.push(satisfy_one_http_wait(ctx, item).await.satisfied());
+            flags.push(satisfy_one_http_wait(ctx, item, budget).await.satisfied());
         }
         return flags;
     }
-    vec![satisfy_one_http_wait(ctx, parsed).await.satisfied()]
+    vec![satisfy_one_http_wait(ctx, parsed, budget).await.satisfied()]
 }
 
 async fn satisfy_one_http_wait(
     ctx: &Arc<crate::methods::RpcContext>,
     parsed: &serde_json::Value,
+    wait_budget_ms: u64,
 ) -> HttpWaitPrep {
     use crate::methods::mine::{gbt_request, GbtRequest};
     use crate::methods::{tip_hash_height, wait_timeout_ms, RpcParams};
@@ -598,7 +650,7 @@ async fn satisfy_one_http_wait(
         let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
         let ctx = Arc::clone(ctx);
         let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_millis(crate::methods::RPC_WAIT_TIMEOUT_MS);
+            + Duration::from_millis(wait_budget_ms.min(crate::methods::RPC_WAIT_TIMEOUT_MS));
         let mut wake = crate::methods::RpcWake::arm(&ctx);
         loop {
             if ctx.stop.load(Ordering::SeqCst) {
@@ -630,6 +682,7 @@ async fn satisfy_one_http_wait(
     let Ok(timeout_ms) = timeout_ms else {
         return HttpWaitPrep::Skip;
     };
+    let timeout_ms = timeout_ms.min(wait_budget_ms);
     let kind = match method {
         "waitforblock" => {
             let Ok(want) = params.req_str(0, "blockhash") else {
@@ -664,7 +717,7 @@ async fn satisfy_one_http_wait(
         _ => return HttpWaitPrep::Skip,
     };
     let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let ctx = Arc::clone(ctx);
     let mut wake = crate::methods::RpcWake::arm(&ctx);
     loop {
@@ -855,6 +908,12 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         }
     };
     let ctx = Arc::clone(&state.ctx);
+    if parsed
+        .as_array()
+        .is_some_and(|arr| arr.len() > RPC_MAX_BATCH_ITEMS)
+    {
+        return json_rpc_response(StatusCode::BAD_REQUEST, batch_too_large_reply());
+    }
     let has_scan = http_body_has_scan(&parsed);
     // A long-poll, a template, a scan, or a tip connect is ordered per
     // call. A long-poll drops the work-queue slot and the disk permit while
@@ -1027,9 +1086,8 @@ pub fn reply_v1(
     error: Option<serde_json::Value>,
 ) -> serde_json::Value {
     let mut o = serde_json::Map::new();
-    if let Some(id) = id {
-        o.insert("id".into(), id);
-    }
+    // Core always emits `id`; a v1 request without one answers `id: null`.
+    o.insert("id".into(), id.unwrap_or(serde_json::Value::Null));
     o.insert("result".into(), result.unwrap_or(serde_json::Value::Null));
     o.insert("error".into(), error.unwrap_or(serde_json::Value::Null));
     serde_json::Value::Object(o)
@@ -1293,6 +1351,7 @@ async fn prepare_ordered_call(
     state: &AppState,
     req: &serde_json::Value,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    wait_budget_ms: u64,
 ) -> Result<HttpWaitPrep, QueueFull> {
     // Refuse a full queue before any tip poll or store-budget wait.
     if hold.is_none() {
@@ -1310,7 +1369,7 @@ async fn prepare_ordered_call(
         return Ok(HttpWaitPrep::Skip);
     }
     drop(hold.take());
-    let prep = satisfy_one_http_wait(&state.ctx, req).await;
+    let prep = satisfy_one_http_wait(&state.ctx, req, wait_budget_ms).await;
     // Preserve the observed result and the order of later calls in this POST.
     *hold = Some(reacquire_work(state).await?);
     Ok(prep)
@@ -1322,6 +1381,9 @@ async fn exec_http_rpc_async(
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     if let Some(arr) = parsed.as_array() {
+        if arr.len() > RPC_MAX_BATCH_ITEMS {
+            return Ok(batch_too_large_out());
+        }
         return exec_http_batch_async(state, arr, scan_cancel).await;
     }
     if parsed.is_object() {
@@ -1344,8 +1406,14 @@ async fn exec_http_batch_async(
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
     let mut out = Vec::new();
+    let budget_ms = batch_wait_budget_ms();
+    let batch_deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
     for (i, req) in arr.iter().enumerate() {
-        let prep = match prepare_ordered_call(state, req, &mut hold).await {
+        let remaining = batch_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis() as u64;
+        let prep = match prepare_ordered_call(state, req, &mut hold, remaining.min(budget_ms)).await
+        {
             Ok(prep) => prep,
             Err(QueueFull::ReceivedTip) => {
                 out.extend(work_queue_exceeded_reply(req));
@@ -1399,7 +1467,7 @@ async fn exec_http_object_async(
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
-    let prep = prepare_ordered_call(state, &parsed, &mut hold)
+    let prep = prepare_ordered_call(state, &parsed, &mut hold, batch_wait_budget_ms())
         .await
         .map_err(|_| ())?;
     Ok(
@@ -1620,6 +1688,9 @@ async fn exec_one_async(
 #[doc(hidden)]
 pub fn exec_http_rpc(ctx: &RpcContext, parsed: serde_json::Value, waited: &[bool]) -> HttpRpcOut {
     if let Some(arr) = parsed.as_array() {
+        if arr.len() > RPC_MAX_BATCH_ITEMS {
+            return batch_too_large_out();
+        }
         let mut out = Vec::new();
         for (i, req) in arr.iter().enumerate() {
             let slot = waited.get(i).copied().unwrap_or(false);

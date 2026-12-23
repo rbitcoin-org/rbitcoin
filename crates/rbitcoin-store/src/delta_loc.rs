@@ -105,19 +105,24 @@ fn cut_for_ovf_row(
     Ok(Some(fk.saturating_sub(1)))
 }
 
-fn ovf_row_matches_slot(row: &[u8; 16], slot: &[u8; 2], pair: bool) -> bool {
+#[doc(hidden)]
+pub fn ovf_row_matches_slot(row: &[u8; 16], slot: &[u8; 2], pair: bool) -> bool {
     if pair {
         let strides = le_u32!(row, 8);
         let n_out = le_u32!(row, 12);
-        if slot[0] != 0 && u32::from(slot[0]) != strides {
-            return false;
-        }
-        if slot[1] != 0 && u32::from(slot[1]) != n_out {
-            return false;
-        }
-        let strides_ovf = slot[0] == 0 && strides >= 256;
-        let n_out_ovf = slot[1] == 0 && n_out >= 256;
-        return strides_ovf || n_out_ovf;
+        let strides_ok = if slot[0] != 0 {
+            u32::from(slot[0]) == strides
+        } else {
+            strides >= 256
+        };
+        let n_out_ok = if slot[1] != 0 {
+            u32::from(slot[1]) == n_out
+        } else {
+            n_out >= 256
+        };
+        // Both bytes must agree: a zero slot byte needs its overflow field,
+        // and a nonzero byte needs the packed value. OR accepted a mixed row.
+        return strides_ok && n_out_ok;
     }
     if slot[0] != 0 || slot[1] != 0 {
         return false;
@@ -360,10 +365,9 @@ impl DeltaLoc {
 
     /// Publish loc length 0 and sync it, then shrink the checkpoint files.
     ///
-    /// [`Self::truncate_to_count`] shrinks the checkpoint first. A crash in
-    /// that window leaves a long locator and a header-only checkpoint, and
-    /// the next open keeps only 1023 creates. Length 0 is the finished prune
-    /// cut, so a crash after this sync keeps the chain.
+    /// [`Self::truncate_to_count`] uses the same order: a crash after the
+    /// loc header lands leaves a short locator and long checkpoint files,
+    /// which the next open cuts to the locator prefix.
     pub fn truncate_to_zero_header_first(&self) -> Result<(), StoreError> {
         let header = FILE_HEADER_LEN as u64;
         if self.loc.logical_len() != header {
@@ -384,19 +388,20 @@ impl DeltaLoc {
         if new_count > cur {
             return Err(StoreError::Corrupt("seqsigwit.loc truncate past count"));
         }
-        // Off and the overflow file never outlive the loc header.
-        // Zero on the prune cut uses [`Self::truncate_to_zero_header_first`].
-        self.fit_off_and_ovf(new_count)?;
-        if new_count == cur {
-            return Ok(());
+        // Publish and sync the loc header first; off/ovf may lag and open
+        // trims the surplus. The reverse leaves a long locator over short
+        // checkpoint files, which resurrects a cut window boundary.
+        if new_count != cur {
+            self.loc
+                .set_logical_len(FILE_HEADER_LEN as u64 + new_count * 2)?;
+            self.loc.flush()?;
+            self.checkpoints
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .truncate((new_count / LOC_WINDOW) as usize);
+            self.count.store(new_count, Ordering::Release);
         }
-        self.loc
-            .set_logical_len(FILE_HEADER_LEN as u64 + new_count * 2)?;
-        self.checkpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .truncate((new_count / LOC_WINDOW) as usize);
-        self.count.store(new_count, Ordering::Release);
+        self.fit_off_and_ovf(new_count)?;
         Ok(())
     }
 

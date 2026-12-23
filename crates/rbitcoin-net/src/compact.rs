@@ -338,8 +338,8 @@ pub fn apply_block_transactions(
         return Err(Vec::new());
     }
 
-    let mut slots = std::mem::take(&mut partial.slots);
-    let mut leaves = std::mem::take(&mut partial.txids);
+    let mut slots = partial.slots.clone();
+    let mut leaves = partial.txids.clone();
     let mut placed = HashSet::new();
     for (slot, leaf) in slots.iter().zip(leaves.iter()) {
         match (slot.is_some(), leaf) {
@@ -376,7 +376,12 @@ pub fn apply_block_transactions(
             _ => return Err(partial.missing.clone()),
         }
     }
-    finish_with_txids(hsi.header, txdata, &ids)
+    let block = finish_with_txids(hsi.header, txdata, &ids)?;
+    // Only a completed block drains the partial; a refused blocktxn leaves
+    // slots/txids intact for a retry or diagnostics.
+    partial.slots.clear();
+    partial.txids.clear();
+    Ok(block)
 }
 
 /// Header merkle root and the CVE-2012-2459 mutation bit from one txid list.

@@ -30,6 +30,21 @@ fn modified_fee_clamps_to_zero_and_u64_max() {
 }
 
 #[test]
+fn fee_cap_matches_core_evaluate_fee_up() {
+    // Core v32.1 CFeeRate::GetFee uses FeePerVSize::EvaluateFeeUp (ceil).
+    // vsize 3, rate 1001 sat/kvB -> ceil(3003/1000) = 4.
+    assert!(!fee_exceeds_max(4, 12, 1001));
+    assert!(fee_exceeds_max(5, 12, 1001));
+    // Smallest nonzero cap is 1 sat for any positive rate and vsize.
+    assert!(!fee_exceeds_max(1, 4, 1));
+    assert!(fee_exceeds_max(2, 4, 1));
+    // Zero rate is unlimited; zero weight caps at zero.
+    assert!(!fee_exceeds_max(u64::MAX, 12, 0));
+    assert!(!fee_exceeds_max(0, 0, 1000));
+    assert!(fee_exceeds_max(1, 0, 1000));
+}
+
+#[test]
 fn nonstandard_version_is_version() {
     let mut tx = bare_tx(1);
     tx.version = Version::non_standard(0xffff_ffffu32 as i32);
