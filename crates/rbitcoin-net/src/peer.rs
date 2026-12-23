@@ -4933,7 +4933,8 @@ fn relay_addrv2(
             let msg = NetworkMessage::AddrV2(batch);
             let sent = bitcoin::consensus::encode::serialize(&msg).len();
             rbitcoin_log::debug!(P2p, "{}", sending_addrv2_log(sent, other.id));
-            tx.send(msg)?;
+            // A closed neighbor ends its own session, not the sender's.
+            let _ = tx.send(msg);
         }
     }
     Ok(())
