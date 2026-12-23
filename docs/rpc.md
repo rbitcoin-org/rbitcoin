@@ -589,7 +589,9 @@ All networks. Same `ChainHub::ensure_header` as P2P `headers`. Hex may be an 80-
 
 All networks. Poll tip (milliseconds timeout). `waitfornewblock` takes Core's `current_tip` (position 1, or by name): the hash the caller last saw, parsed as a hash so hex case does not matter.
 
-The call returns at once when the tip differs from it, which is what stops a block that arrived between two calls from being absorbed into the baseline. Omitted, the baseline is the tip when the call starts. `waitforblockheight` reads `height` as Core `getInt<int>`: a value outside i32 is `-1` `JSON integer out of range`, and a negative height returns the tip at once.
+The call returns as soon as it reads a tip that differs from it, which is what stops a block that arrived between two calls from being absorbed into the baseline. Omitted, the baseline is the tip when the call starts. `waitforblockheight` reads `height` as Core `getInt<int>`: a value outside i32 is `-1` `JSON integer out of range`, and a negative height returns the first tip the call reads.
+
+The waits read the tip only while no tip-accept job runs. A reorg (`invalidateblock`, a heavier branch) disconnects to the fork point before it connects the new branch, and a read in that gap would return the fork point. So a call that is already satisfied still waits for a running job to end. At the timeout or on `stop` it answers anyway, with the last tip it read between jobs, or the published tip if it read none.
 
 ### `invalidateblock` / `reconsiderblock` / `preciousblock`
 

@@ -526,14 +526,39 @@ impl HttpWaitPrep {
     fn satisfied(&self) -> bool {
         matches!(self, Self::Waited(_) | Self::Received { .. })
     }
+}
 
-    async fn tip(ctx: &Arc<crate::methods::RpcContext>) -> Self {
-        let ctx = Arc::clone(ctx);
-        let snap =
-            rbitcoin_net::off_pool_budgeted(move || crate::methods::tip_hash_height(&ctx).ok())
-                .await;
-        Self::Waited(snap)
+/// The published tip, sampled while no tip-accept job runs. A reorg on the
+/// lane (`invalidateblock`, a heavier branch) publishes the fork point before
+/// it connects the new branch. A tip read must not return that point. `None`
+/// while the publication is cleared; the method's own store read reports why.
+async fn idle_published_tip(ctx: &crate::methods::RpcContext) -> Option<(String, u32)> {
+    rbitcoin_net::tip_accept::sample_idle(|| published_tip(ctx)).await
+}
+
+fn published_tip(ctx: &crate::methods::RpcContext) -> Option<(String, u32)> {
+    ctx.query
+        .published_tip()
+        .map(|tip| (crate::methods::hash_hex_display(&tip.hash), tip.height))
+}
+
+/// `idle_published_tip`, unless `deadline` or `stop` comes first. A wait
+/// answers at its timeout even while a lane job runs, as Core does. Then the
+/// answer is `seen`, the wait's last idle sample, or the publication as it
+/// stands when the wait has none.
+async fn idle_published_tip_by(
+    ctx: &crate::methods::RpcContext,
+    deadline: tokio::time::Instant,
+    seen: Option<(String, u32)>,
+) -> Option<(String, u32)> {
+    let mut stop = ctx.stop.subscribe();
+    tokio::select! {
+        biased;
+        tip = idle_published_tip(ctx) => return tip,
+        _ = tokio::time::sleep_until(deadline) => {}
+        _ = stop.wait_for(|stopped| *stopped) => {}
     }
+    seen.or_else(|| published_tip(ctx))
 }
 
 /// `template_prev` on `rbtc-off-pool`, with no store permit.
@@ -563,7 +588,7 @@ async fn satisfy_one_http_wait(
     parsed: &serde_json::Value,
 ) -> HttpWaitPrep {
     use crate::methods::mine::{gbt_request, GbtRequest};
-    use crate::methods::{tip_hash_height, wait_timeout_ms, RpcParams};
+    use crate::methods::{wait_timeout_ms, RpcParams};
     let Some(method) = parsed.get("method").and_then(|m| m.as_str()) else {
         return HttpWaitPrep::Skip;
     };
@@ -630,6 +655,8 @@ async fn satisfy_one_http_wait(
     let Ok(timeout_ms) = timeout_ms else {
         return HttpWaitPrep::Skip;
     };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut seen = None;
     let kind = match method {
         "waitforblock" => {
             let Ok(want) = params.req_str(0, "blockhash") else {
@@ -650,13 +677,11 @@ async fn satisfy_one_http_wait(
             let start = match baseline {
                 Some(hash) => hash,
                 None => {
-                    let ctx_b = Arc::clone(ctx);
-                    let start =
-                        rbitcoin_net::off_pool_budgeted(move || tip_hash_height(&ctx_b).ok()).await;
-                    let Some((hash, _)) = start else {
-                        return HttpWaitPrep::tip(ctx).await;
+                    seen = idle_published_tip_by(ctx, deadline, None).await;
+                    let Some((hash, _)) = &seen else {
+                        return HttpWaitPrep::Waited(None);
                     };
-                    hash
+                    hash.clone()
                 }
             };
             WaitKind::New(start)
@@ -664,34 +689,21 @@ async fn satisfy_one_http_wait(
         _ => return HttpWaitPrep::Skip,
     };
     let _active = crate::methods::ActiveCall::enter(&ctx.active, method);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let ctx = Arc::clone(ctx);
     let mut wake = crate::methods::RpcWake::arm(&ctx);
     loop {
-        if ctx.stop.load(Ordering::SeqCst) {
-            return HttpWaitPrep::tip(&ctx).await;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return HttpWaitPrep::tip(&ctx).await;
-        }
-        let ready = {
-            let ctx = Arc::clone(&ctx);
-            let kind = kind.clone();
-            rbitcoin_net::off_pool_budgeted(move || {
-                let Ok((hash, height)) = tip_hash_height(&ctx) else {
-                    return true;
-                };
-                match kind {
-                    WaitKind::Block(want) => hash == want,
-                    WaitKind::Height(want) => crate::methods::chain::height_reached(height, want),
-                    WaitKind::New(start) => hash != start,
-                }
-            })
-            .await
+        let Some((hash, height)) = idle_published_tip_by(&ctx, deadline, seen.take()).await else {
+            return HttpWaitPrep::Waited(None);
         };
-        if ready || tokio::time::Instant::now() >= deadline {
-            return HttpWaitPrep::tip(&ctx).await;
+        let ready = match &kind {
+            WaitKind::Block(want) => hash == *want,
+            WaitKind::Height(want) => crate::methods::chain::height_reached(height, *want),
+            WaitKind::New(start) => hash != *start,
+        };
+        if ready || ctx.stop.load(Ordering::SeqCst) || tokio::time::Instant::now() >= deadline {
+            return HttpWaitPrep::Waited(Some((hash, height)));
         }
+        seen = Some((hash, height));
         wake.next(deadline).await;
     }
 }
@@ -1272,9 +1284,7 @@ async fn park_received_tip(
         }
         // A reorg can start during readmission. Keep the hash and height
         // from one idle, in-memory publication.
-        let snap = rbitcoin_net::tip_accept::sample_idle(|| ctx.query.published_tip())
-            .await
-            .map(|tip| (crate::methods::hash_hex_display(&tip.hash), tip.height));
+        let snap = idle_published_tip(ctx).await;
         drop(active);
         *hold = Some(reacquire_work(state).await?);
         let store_permit = if crate::methods::rpc_call_reads_store(method) {

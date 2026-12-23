@@ -2471,6 +2471,149 @@ async fn received_tip_wait_preserves_snapshot_across_work_and_store_admission() 
     );
 }
 
+/// True once a task on this thread waits in `sample_idle` behind a lane job,
+/// false if `wait` finishes first. A test holds the process-wide lane only
+/// this long, so it does not stall tip reads in other tests.
+async fn parked_on_lane(
+    seen: &std::sync::mpsc::Receiver<std::thread::ThreadId>,
+    wait: &tokio::task::JoinHandle<axum::response::Response>,
+) -> bool {
+    let me = std::thread::current().id();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if seen.try_iter().any(|id| id == me) {
+                return true;
+            }
+            if wait.is_finished() {
+                return false;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait neither returned nor parked on the lane")
+}
+
+/// Same window for plain waits. The fork point differs from the caller's
+/// tip and is at the wanted height, but the reorg has not finished, so each
+/// wait must return the tip the reorg leaves.
+#[tokio::test]
+async fn tip_waits_do_not_return_the_fork_point_mid_reorg() {
+    use serde_json::json;
+
+    for method in ["waitfornewblock", "waitforblockheight"] {
+        let (ctx, _dir) = http_wait_ctx();
+        let hub = &ctx.chain;
+        let old_tip = hub
+            .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
+            .unwrap()[0];
+        let genesis = hub.block_at_height(0).unwrap().unwrap().block_hash();
+        let t0 = hub.tip_header().unwrap().time;
+        let replacement = Arc::new(rbitcoin_consensus::mine_regtest_paying(
+            genesis,
+            t0 + 10,
+            1,
+            bitcoin::ScriptBuf::from_bytes(vec![0x52]),
+            vec![],
+        ));
+        let params = match method {
+            "waitfornewblock" => json!([60_000, old_tip.to_string()]),
+            _ => json!([0, 60_000]),
+        };
+        let lane = rbitcoin_net::tip_accept::default_lane();
+        let seen = lane.subscribe_wait_seen();
+        let reorg = lane.enter_job();
+        hub.disconnect_to(0).unwrap();
+        assert_eq!(ctx.query.tip_height().unwrap().0, 0);
+        let request = json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
+        let wait = tokio::spawn(rpc_post(
+            State(gbt_app(Arc::clone(&ctx))),
+            axum::extract::Request::new(Body::from(request.to_string())),
+        ));
+        if !parked_on_lane(&seen, &wait).await {
+            let reply = resp_json(wait.await.unwrap(), 8192).await;
+            panic!("{method} returned mid-reorg: {reply}");
+        }
+        rbitcoin_net::tip_accept::run_on_tip_accept(|| {
+            hub.accept_branch_prefix(std::slice::from_ref(&replacement))
+        })
+        .unwrap();
+        drop(reorg);
+        let response = timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply = resp_json(response, 8192).await;
+        assert_eq!(
+            reply["result"],
+            json!({"hash": replacement.block_hash().to_string(), "height": 1}),
+            "{method}: {reply}"
+        );
+    }
+}
+
+/// A lane job delays a tip read, but not past the call's timeout. Core
+/// answers at its timeout whatever validation is doing.
+#[tokio::test]
+async fn tip_waits_answer_at_their_timeout_while_the_lane_is_busy() {
+    use serde_json::json;
+
+    let (ctx, _dir) = http_wait_ctx();
+    let tip = ctx.chain.mine(1, op_true_script(), vec![]).unwrap()[0];
+    let app = gbt_app(Arc::clone(&ctx));
+    let job = rbitcoin_net::tip_accept::default_lane().enter_job();
+    for (method, params) in [
+        ("waitforblockheight", json!([100, 50])),
+        ("waitfornewblock", json!([50])),
+        ("waitfornewblock", json!([0])),
+    ] {
+        let request = json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
+        let response = timeout(
+            Duration::from_secs(5),
+            rpc_post(
+                State(app.clone()),
+                axum::extract::Request::new(Body::from(request.to_string())),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{method} {params} outlived its timeout behind a lane job"));
+        let reply = resp_json(response, 8192).await;
+        assert_eq!(
+            reply["result"],
+            json!({"hash": tip.to_string(), "height": 1}),
+            "{method} {params}: {reply}"
+        );
+    }
+    drop(job);
+}
+
+/// `stop` ends a wait that is parked behind a lane job.
+#[tokio::test]
+async fn tip_wait_answers_stop_while_the_lane_is_busy() {
+    let (ctx, _dir) = http_wait_ctx();
+    let lane = rbitcoin_net::tip_accept::default_lane();
+    let seen = lane.subscribe_wait_seen();
+    let job = lane.enter_job();
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "waitforblock",
+        "params": ["11".repeat(32), 60_000],
+        "id": 1,
+    });
+    let wait = tokio::spawn(rpc_post(
+        State(gbt_app(Arc::clone(&ctx))),
+        axum::extract::Request::new(Body::from(request.to_string())),
+    ));
+    assert!(parked_on_lane(&seen, &wait).await, "waitforblock returned");
+    ctx.stop.store(true, Ordering::SeqCst);
+    timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("waitforblock outlived stop behind a lane job")
+        .unwrap();
+    drop(job);
+}
+
 #[tokio::test]
 async fn received_tip_wait_leaves_one_slot_rpc_queue_and_store_budget_available() {
     use serde_json::json;

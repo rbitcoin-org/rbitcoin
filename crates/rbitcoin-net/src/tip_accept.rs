@@ -315,6 +315,8 @@ impl TipAcceptLane {
             idle.as_mut().enable();
             let before = i.finished.load(Ordering::SeqCst);
             if i.n.load(Ordering::SeqCst) != 0 {
+                #[cfg(feature = "testutil")]
+                i.note_wait_seen();
                 idle.await;
                 continue;
             }
