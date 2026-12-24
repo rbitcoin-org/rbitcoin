@@ -43,6 +43,23 @@ pub fn mix_key16(key: &ShHeadKey) -> u64 {
     lo ^ hi
 }
 
+/// One key for every script of an MPHF slot: the shard and the mix of `key`,
+/// and nothing else.
+///
+/// The slot and its tag come from the mix alone, so two scripts of a shard
+/// with one mix share the slot: one value, whose list holds the creates of
+/// both. Readers keep the rows that pay their own script. Anything that
+/// builds or changes a slot takes its scripts together, or they would
+/// overwrite each other.
+pub fn slot_key16(key: &ShHeadKey, n_shards: usize) -> ShHeadKey {
+    let mut slot = [0u8; SH_HEAD_KEY_LEN];
+    let shard_bits = n_shards.max(1).trailing_zeros();
+    slot[0] = key[0] & !(0xffu32 >> shard_bits) as u8;
+    let hi = mix_key16(key) ^ le_u64!(slot, 0);
+    slot[8..].copy_from_slice(&hi.to_le_bytes());
+    slot
+}
+
 pub fn mix64_keys(recs: &[(ShHeadKey, u64)]) -> Vec<u64> {
     recs.iter().map(|(k, _)| mix_key16(k)).collect()
 }

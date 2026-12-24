@@ -169,7 +169,10 @@ fn height_window_reads_spend_slots_not_blocks() {
         if h == 3 {
             let mut spend = cb.clone();
             spend.tx.txid[30] = 0x5e;
-            spend.outputs = vec![OutputRecord::unspent(1, vec![0x54])];
+            spend.outputs = vec![
+                OutputRecord::unspent(1, vec![0x54]),
+                OutputRecord::unspent(0, vec![0x6a, 0x51]),
+            ];
             spend.inputs = vec![InputRecord {
                 prev_txid: create_txid,
                 parent: rbitcoin_store::InputParent::Prevout {
@@ -190,6 +193,20 @@ fn height_window_reads_spend_slots_not_blocks() {
         parent = Some(header.hash);
     }
     q.apply_sh_pending().unwrap();
+    // The list of a script that shares an index slot holds creates that do
+    // not pay this one.
+    let foreign = q.block_tx_fks(Height(2)).unwrap()[0];
+    let rec = rbitcoin_store::ScriptHashRecord::from_fk(sh, foreign);
+    q.store.scripthash.put_create_batch_append(&[rec]).unwrap();
+    // Nor is the newest one always this script's: a script electrs does not
+    // index has no history either way.
+    let data = script_hash(&[0x6a, 0x51]);
+    assert!(q.scripthash_history(&data).unwrap().is_empty());
+    let newer = q.block_tx_fks(Height(4)).unwrap()[0];
+    let rec = rbitcoin_store::ScriptHashRecord::from_fk(data, newer);
+    q.store.scripthash.put_create_batch_append(&[rec]).unwrap();
+    assert!(q.scripthash_history(&data).unwrap().is_empty());
+    assert_eq!(q.scripthash_create_count(&sh).unwrap(), 2);
     let filter = rbitcoin_query::scripthash::HistoryFilter {
         from_height: 1,
         ..rbitcoin_query::scripthash::HistoryFilter::open()

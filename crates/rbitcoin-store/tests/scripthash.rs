@@ -3070,10 +3070,11 @@ fn unsorted_collect_merge_mphf_and_postings_pipeline() {
     }));
     let posted = decode_post_keys(&udir, si);
     assert!(
-        posted.contains(&k_multi),
+        posted.contains(&rbitcoin_store::scripthash_mphf::slot_key16(&k_multi, 1)),
         "multi creates land in post, got {posted:?}"
     );
     let k_single = head_key_from_full(&script_hash(&[0x52]));
+    let k_single = rbitcoin_store::scripthash_mphf::slot_key16(&k_single, 1);
     assert!(posted.iter().filter(|k| **k == k_single).count() <= 1);
     assert!(s.scripthash.unsealed_main_shards().contains(&si));
     s.scripthash.reinit_empty_for_cold_materialize().unwrap();
@@ -4570,6 +4571,189 @@ fn scripthash_alloc_flush_and_pack_session_neighborhood() {
         body.read_at(start + 8, &mut second).unwrap();
         assert_eq!((first, second), ([0x11; 8], [0x22; 8]));
     }
+}
+
+/// Two scripts are in main and one in the merged overflow file, which has no
+/// shards. They have one mix and three shards, so nothing is shared.
+fn check_one_mix_in_two_shards() {
+    let dir = tmp();
+    let (_sh_dir, t, udir) = sh4_unsorted(&dir);
+    std::fs::create_dir_all(udir.join("keys")).unwrap();
+    let mut low = script_hash(&[0x5a]);
+    let other = script_hash(&[0x5b]);
+    low[0] = 0;
+    let in_shard = |bits: u8| {
+        let mut sh = low;
+        sh[0] ^= bits;
+        sh[8] ^= bits;
+        sh
+    };
+    let (mid, far) = (in_shard(0x40), in_shard(0x80));
+    assert_ne!(prefix_shard_of(&low, 4), prefix_shard_of(&far, 4));
+    for (sh, fk) in [(low, 1), (mid, 9)] {
+        let key = (head_key_from_full(&sh), Some(Fk(fk)));
+        write_keys_spill_entries(&udir, prefix_shard_of(&sh, 4), 0, &[key]).unwrap();
+    }
+    materialize_sh_from_unsorted(&t, &udir, 1, None).unwrap();
+    for (sh, fk) in [(far, 2), (other, 3)] {
+        put_create(&t, rec(sh, fk, 0));
+        t.seal_ingest().unwrap();
+    }
+    t.compact_sealed_ovf().unwrap();
+    assert!(t.ovf_l1.lock().unwrap().is_some());
+    assert_eq!(
+        (create_fks(&t, &low), create_fks(&t, &far)),
+        (vec![1], vec![2])
+    );
+    put_create_batch(
+        &t,
+        [
+            rec(mid, 10, 0),
+            rec(low, 4, 0),
+            rec(low, 6, 0),
+            rec(far, 5, 0),
+        ],
+    );
+    assert_eq!(
+        (create_fks(&t, &low), create_fks(&t, &far)),
+        (vec![1, 4, 6], vec![2, 5])
+    );
+    t.unlink_creates_batch(&[(low, vec![Fk(6)]), (far, vec![Fk(5)])])
+        .unwrap();
+    assert_eq!(
+        (create_fks(&t, &low), create_fks(&t, &far)),
+        (vec![1, 4], vec![2])
+    );
+    t.unlink_creates_batch(&[(low, vec![Fk(1), Fk(4)]), (far, vec![Fk(2)])])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    assert!(create_fks(&t, &low).is_empty() && create_fks(&t, &far).is_empty());
+    assert_eq!(create_fks(&t, &mid), [9, 10]);
+}
+
+/// Two scripts of one shard with one key mix share an MPHF slot. The index
+/// builds, and appends, reorg unlinks and overflow merges keep the creates of
+/// both, and those of a third script beside them.
+#[test]
+fn scripts_that_share_a_slot_keep_every_create() {
+    let twin = |sh: &[u8; 32]| {
+        let mut t = *sh;
+        t[1] ^= 1;
+        t[9] ^= 1;
+        t
+    };
+    let a = script_hash(&[0x5a]);
+    let b = twin(&a);
+    let mut c = a;
+    c[3] ^= 1;
+    let mut other = a;
+    other[2] ^= 1;
+    let fks = |t: &ScriptHashTable, sh: &[u8; 32]| -> Vec<u64> {
+        t.create_fks(sh).unwrap().iter().map(|fk| fk.0).collect()
+    };
+    let append = |t: &ScriptHashTable, a_fks: std::ops::Range<u64>, b_fks: std::ops::Range<u64>| {
+        let mut recs: Vec<_> = a_fks.map(|fk| rec(a, fk, 0)).collect();
+        recs.extend(b_fks.map(|fk| rec(b, fk, 0)));
+        put_create_batch(t, &recs)
+    };
+
+    // A cold build over `a` at 1, `b` at 2 and a tx that pays both at 3, and
+    // a pair with one create each.
+    let dir = tmp();
+    let (_sh_dir, t, udir) = sh4_unsorted(&dir);
+    let shard = prefix_shard_of(&a, 4);
+    std::fs::create_dir_all(udir.join("keys")).unwrap();
+    let scan = [
+        (a, 1),
+        (b, 2),
+        (a, 3),
+        (b, 3),
+        (c, 5),
+        (twin(&c), 6),
+        (other, 4),
+    ];
+    let keys: Vec<_> = scan
+        .iter()
+        .map(|(sh, fk)| (head_key_from_full(sh), Some(Fk(*fk))))
+        .collect();
+    write_keys_spill_entries(&udir, shard, 0, &keys).unwrap();
+    let posts: Vec<_> = scan
+        .iter()
+        .map(|(sh, fk)| (head_key_from_full(sh), [*fk]))
+        .collect();
+    let posts: Vec<_> = posts.iter().map(|(k, fk)| (*k, &fk[..])).collect();
+    write_post_spill_entries(&udir, shard, 0, &posts[..6]).unwrap();
+    materialize_sh_from_unsorted(&t, &udir, 1, None).unwrap();
+    assert_eq!((fks(&t, &a), fks(&t, &b)), (vec![1, 2, 3], vec![1, 2, 3]));
+    assert_eq!((fks(&t, &c), fks(&t, &twin(&c))), (vec![5, 6], vec![5, 6]));
+    assert_eq!(fks(&t, &other), [4]);
+
+    // Both are paid in one batch, enough that the shared list moves to a
+    // larger block. The block it leaves is free once: the next two lists of
+    // that size have one each.
+    assert_eq!(append(&t, 10..12, 12..14), 4);
+    let all = |to: u64| -> Vec<u64> { (1..4).chain(10..to).collect() };
+    assert_eq!((fks(&t, &a), fks(&t, &b)), (all(14), all(14)));
+    append(&t, 20..30, 30..40);
+    let mut want: Vec<u64> = all(14);
+    want.extend(20..40);
+    assert_eq!((fks(&t, &a), fks(&t, &b)), (want.clone(), want.clone()));
+    put_create_batch(&t, (50..54).map(|fk| rec(other, fk, 0)).collect::<Vec<_>>());
+    assert_eq!(fks(&t, &other), [4, 50, 51, 52, 53]);
+    assert_eq!(fks(&t, &a), want);
+
+    // A reorg drops creates of both, then all of them.
+    let group = |sh, fks: &[u64]| (sh, fks.iter().copied().map(Fk).collect::<Vec<_>>());
+    t.unlink_creates_batch(&[group(a, &[20, 21]), group(b, &[38, 39])])
+        .unwrap();
+    want.retain(|fk| ![20, 21, 38, 39].contains(fk));
+    assert_eq!((fks(&t, &a), fks(&t, &b)), (want.clone(), want.clone()));
+    let (low, high) = want.split_at(want.len() / 2);
+    t.unlink_creates_batch(&[group(a, low), group(b, high)])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    assert!(fks(&t, &a).is_empty() && fks(&t, &b).is_empty());
+    assert_eq!(fks(&t, &other), [4, 50, 51, 52, 53]);
+    append(&t, 60..62, 62..64);
+    assert_eq!(fks(&t, &b), [60, 61, 62, 63]);
+
+    // Overflow files hold a key each. Two that share a mix are not merged.
+    let (_dir, t) = sh_tiny();
+    for (sh, fk) in [(a, 1), (b, 2)] {
+        put_create(&t, rec(sh, fk, 0));
+        t.seal_ingest().unwrap();
+    }
+    let merges = || {
+        rbitcoin_log::capture_logs(true);
+        t.compact_sealed_ovf().unwrap();
+        let logs = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        logs.iter()
+            .filter(|(_, m)| m.contains("not merged"))
+            .count()
+    };
+    assert_eq!((merges(), merges()), (1, 0), "tried once");
+    assert!(t.ovf_l1.lock().unwrap().is_none());
+    append(&t, 3..5, 5..7);
+    assert_eq!((fks(&t, &a), fks(&t, &b)), (vec![1, 3, 4], vec![2, 5, 6]));
+
+    // One is in the merged file, and the other comes later.
+    let (_dir, t) = sh_tiny();
+    for (sh, fk) in [(a, 1), (other, 2)] {
+        put_create(&t, rec(sh, fk, 0));
+        t.seal_ingest().unwrap();
+    }
+    t.compact_sealed_ovf().unwrap();
+    assert!(t.ovf_l1.lock().unwrap().is_some());
+    append(&t, 3..5, 5..7);
+    assert_eq!(
+        (fks(&t, &a), fks(&t, &b)),
+        (vec![1, 3, 4, 5, 6], vec![1, 3, 4, 5, 6])
+    );
+    t.unlink_creates_batch(&[group(a, &[4]), group(b, &[5])])
+        .unwrap();
+    assert_eq!((fks(&t, &a), fks(&t, &other)), (vec![1, 3, 6], vec![2]));
+    check_one_mix_in_two_shards();
 }
 
 /// Sealed overflow compaction (single L0 no-op, L1 update via `sealed_miss_try_l1`,

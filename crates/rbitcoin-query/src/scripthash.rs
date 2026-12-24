@@ -345,33 +345,6 @@ impl<'q> ShWaveScan<'q> {
         let creates = self.decode_outputs(fks, need)?;
         self.q.join_spends_wave(&creates, need, self.view)
     }
-
-    /// Spend hits of `creates` at or below `high`.
-    fn spends_of(&mut self, creates: &[(u32, Fk)], high: u32) -> Result<Vec<SpendHit>, QueryError> {
-        if creates.is_empty() || !self.q.spend_index_enabled() {
-            return Ok(Vec::new());
-        }
-        let fks: Vec<Fk> = creates.iter().map(|(_, fk)| *fk).collect();
-        let need = ShJoinNeed {
-            create_identity: false,
-            spender_identity: true,
-        };
-        let mut hits = Vec::new();
-        for row in self.join_creates(&fks, need)? {
-            for spender in row.spenders {
-                if spender.height > high {
-                    continue;
-                }
-                hits.push(SpendHit {
-                    spender: spender.fk,
-                    height: spender.height,
-                    parent: row.out.create_tx_fk,
-                    vout: row.out.vout,
-                });
-            }
-        }
-        Ok(hits)
-    }
 }
 /// Electrum Cash catch-up. About eight weeks at 144 blocks a day.
 #[doc(hidden)]
@@ -384,14 +357,6 @@ pub const NEWEST_TAIL_CHUNK: usize = 256;
 pub struct NewestPageScan {
     pub high: u32,
     pub strict: bool,
-}
-
-#[doc(hidden)]
-pub struct SpendHit {
-    pub spender: Fk,
-    pub height: u32,
-    pub parent: Fk,
-    pub vout: u32,
 }
 
 /// Strong creates that can still land on a newest-first page.
@@ -923,6 +888,8 @@ impl Query {
             };
             let height = heights[i].unwrap_or(0);
             for (vout, o) in outs.iter().enumerate() {
+                // The postings check reads one create, which can be that of
+                // another script with the same index slot.
                 if script_hash(&o.script) != *scripthash || electrs_skips_script(&o.script) {
                     continue;
                 }
@@ -1873,8 +1840,9 @@ impl Query {
     /// Durable creates and pending RAM creates from one even `publish_seq`;
     /// none for a script electrs does not index ([`electrs_skips_script`]).
     /// That script is read from one create first (a pending one, or the
-    /// newest durable one from the last page), so a skipped script never
-    /// loads its durable list.
+    /// newest durable one from the last page), so a skipped script does not
+    /// load its durable list, unless the newest create is that of another
+    /// script with the same index slot.
     fn stable_sh_postings(&self, scripthash: &[u8; 32]) -> Result<(Vec<Fk>, Vec<Fk>), QueryError> {
         self.read_stable_sh_publish(|query| {
             let pending = query.pending_sh_create_fks(scripthash);
@@ -1898,7 +1866,8 @@ impl Query {
 
     /// Whether the outputs paying `scripthash` have a script electrs does
     /// not index ([`electrs_skips_script`]), read from `fk`, one of its
-    /// creates. Every output of a scripthash has the same script.
+    /// creates. Every output of a scripthash has the same script. `false` when
+    /// `fk` does not pay it.
     ///
     /// A create past [`Self::sh_decode_cap`] is not decoded to find out. The
     /// script then counts as indexed: the read that reaches the create refuses
@@ -2253,29 +2222,28 @@ impl Query {
         let mut scan = ShWaveScan::admit(self, scripthash, view)?;
         let members = self.strong_sh_creates(scripthash, view)?;
         let heights = self.tx_heights_checked(&members)?;
-        let mut height_of: HashMap<Fk, u32> = HashMap::new();
-        for (fk, h) in members.iter().zip(&heights) {
-            let h = h.unwrap_or(0);
-            if h < from {
-                continue;
-            }
-            if h > high {
-                continue;
-            }
-            height_of.insert(*fk, h);
-        }
-        // Spends in the window come from the spend slots of this script's
-        // outputs in every create at or below `high`: work per create, which
-        // the admit above caps, not per block of the window.
-        let below: Vec<(u32, Fk)> = members
+        // Rows come from the script's outputs and their spend slots in every
+        // create at or below `high`: work per create, which the admit above
+        // caps, not per block of the window. A create alone is not a row: the
+        // list can hold those of a script that shares the slot.
+        let below: Vec<Fk> = members
             .iter()
             .zip(&heights)
-            .map(|(fk, h)| (h.unwrap_or(0), *fk))
-            .filter(|(h, _)| *h <= high)
+            .filter(|(_, h)| h.unwrap_or(0) <= high)
+            .map(|(fk, _)| *fk)
             .collect();
-        for hit in scan.spends_of(&below, high)? {
-            if hit.height >= from {
-                height_of.entry(hit.spender).or_insert(hit.height);
+        let need = ShJoinNeed {
+            create_identity: false,
+            spender_identity: true,
+        };
+        let mut height_of: HashMap<Fk, u32> = HashMap::new();
+        for row in scan.join_creates(&below, need)? {
+            let create = (row.out.create_tx_fk, row.out.create_height);
+            let spends = row.spenders.iter().map(|sp| (sp.fk, sp.height));
+            for (fk, h) in std::iter::once(create).chain(spends) {
+                if (from..=high).contains(&h) {
+                    height_of.insert(fk, h);
+                }
             }
         }
         let mut row_fks: Vec<Fk> = height_of.keys().copied().collect();
@@ -2693,7 +2661,8 @@ impl Query {
     }
 
     /// Durable SH create count plus pending write-behind for this key; 0
-    /// for a script electrs does not index ([`electrs_skips_script`]).
+    /// for a script electrs does not index ([`electrs_skips_script`]). The
+    /// creates of another script with the same index slot count too.
     pub fn scripthash_create_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {
         let (count, any) = self.read_stable_sh_publish(|query| {
             let durable = query.sh_create_count(scripthash)?;

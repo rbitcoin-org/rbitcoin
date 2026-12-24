@@ -19,7 +19,7 @@ use crate::fuse8_filter::SealedFuse8;
 use crate::scripthash::{sorted_main_shard_path, ColdProgress, ScriptHashTable, ShShardPack};
 use crate::scripthash_head::prefix_shard_of;
 use crate::scripthash_layout::{head_key_from_full, ShHeadKey, SH_HEAD_KEY_LEN};
-use crate::scripthash_mphf::{mix_key16, mphf_path, val_path, MphfHead};
+use crate::scripthash_mphf::{mix_key16, mphf_path, slot_key16, val_path, MphfHead};
 use crate::store::Store;
 use crate::tx_table::TxTable;
 use rbitcoin_primitives::{le_u32, le_u64, read_uleb128, write_uleb128, Fk};
@@ -582,6 +582,8 @@ pub fn encode_keys_spill(map: &Key16PackMap) -> Vec<u8> {
     bytes
 }
 
+/// Read a spill into `map`, one entry per MPHF slot ([`slot_key16`]). A spill
+/// is of one shard, so its bits are not kept.
 #[doc(hidden)]
 pub fn fold_keys_spill_bytes(map: &mut Key16PackMap, bytes: &[u8]) -> Result<(), StoreError> {
     let Some(head) = bytes.first_chunk::<KEYS_SPILL_HDR>() else {
@@ -600,7 +602,7 @@ pub fn fold_keys_spill_bytes(map: &mut Key16PackMap, bytes: &[u8]) -> Result<(),
         let mut k = [0u8; KEY16_LEN];
         k.copy_from_slice(&bytes[i..i + KEY16_LEN]);
         i += KEY16_LEN;
-        insert_key_word(map, k, 0);
+        insert_key_word(map, slot_key16(&k, 1), 0);
     }
     let mut prev = 0u64;
     for _ in 0..n_single {
@@ -614,7 +616,7 @@ pub fn fold_keys_spill_bytes(map: &mut Key16PackMap, bytes: &[u8]) -> Result<(),
         k.copy_from_slice(&bytes[i..i + KEY16_LEN]);
         i += KEY16_LEN;
         let fk = prev.saturating_add(delta);
-        insert_key_word(map, k, fk);
+        insert_key_word(map, slot_key16(&k, 1), fk);
         prev = fk;
     }
     if i != bytes.len() {
@@ -1025,25 +1027,21 @@ pub fn merge_sorted_unique_fks(dst: &mut Vec<u64>, src: Vec<u64>) {
     *dst = out;
 }
 
-#[doc(hidden)]
-pub fn fold_post_map(dst: &mut PostPackMap, src: PostPackMap) {
-    for (k, fks) in src.map {
-        match dst.map.entry(k) {
-            Entry::Vacant(v) => {
-                let mut f = fks;
-                f.dedup();
-                debug_assert!(fks_strictly_increasing(&f));
-                dst.n_fks = dst.n_fks.saturating_add(f.len());
-                v.insert(f);
-            }
-            Entry::Occupied(mut o) => {
-                let before = o.get().len();
-                merge_sorted_unique_fks(o.get_mut(), fks);
-                dst.n_fks = dst
-                    .n_fks
-                    .saturating_sub(before)
-                    .saturating_add(o.get().len());
-            }
+fn fold_post_fks(dst: &mut PostPackMap, key: ShHeadKey, mut fks: Vec<u64>) {
+    match dst.map.entry(key) {
+        Entry::Vacant(v) => {
+            fks.dedup();
+            debug_assert!(fks_strictly_increasing(&fks));
+            dst.n_fks = dst.n_fks.saturating_add(fks.len());
+            v.insert(fks);
+        }
+        Entry::Occupied(mut o) => {
+            let before = o.get().len();
+            merge_sorted_unique_fks(o.get_mut(), fks);
+            dst.n_fks = dst
+                .n_fks
+                .saturating_sub(before)
+                .saturating_add(o.get().len());
         }
     }
 }
@@ -1073,6 +1071,7 @@ pub fn encode_posts_spill(map: &PostPackMap) -> Vec<u8> {
     bytes
 }
 
+/// Read a spill into `map`, keyed as in [`fold_keys_spill_bytes`].
 #[doc(hidden)]
 pub fn fold_posts_spill_bytes(map: &mut PostPackMap, bytes: &[u8]) -> Result<(), StoreError> {
     if bytes.len() < POSTS_SPILL_HDR {
@@ -1085,7 +1084,6 @@ pub fn fold_posts_spill_bytes(map: &mut PostPackMap, bytes: &[u8]) -> Result<(),
     }
     let n_keys = le_u32!(hdr, 8) as usize;
     let mut i = POSTS_SPILL_HDR;
-    let mut src = PostPackMap::default();
     for _ in 0..n_keys {
         if bytes.len().saturating_sub(i) < KEY16_LEN {
             return Err(StoreError::Corrupt("scripthash posts spill truncated"));
@@ -1106,13 +1104,11 @@ pub fn fold_posts_spill_bytes(map: &mut PostPackMap, bytes: &[u8]) -> Result<(),
             fks.push(fk);
             prev = fk;
         }
-        src.map.insert(k, fks);
-        src.n_fks = src.n_fks.saturating_add(n as usize);
+        fold_post_fks(map, slot_key16(&k, 1), fks);
     }
     if i != bytes.len() {
         return Err(StoreError::Corrupt("scripthash posts spill trailing bytes"));
     }
-    fold_post_map(map, src);
     Ok(())
 }
 

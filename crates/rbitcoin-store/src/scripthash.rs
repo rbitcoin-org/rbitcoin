@@ -16,7 +16,7 @@ use crate::scripthash_layout::{
     SH_ALLOC_HEADER_LEN, SH_ALLOC_MAGIC, SH_ALLOC_VERSION, SH_INLINE_CAP, SH_MAX_CLASS,
     SH_MAX_SLAB_CLASS, SH_PAGE_SLAB_CLASS, SH_PREFIX_PAGE,
 };
-use crate::scripthash_mphf::{mix_key16, MphfHead};
+use crate::scripthash_mphf::{mix_key16, slot_key16, MphfHead};
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
     sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_entries_into,
@@ -748,6 +748,9 @@ pub struct ScriptHashTable {
     /// L1 promoted ovf (at most one MPHF+fuse per rematerialize lifetime).
     pub ovf_l1: Mutex<Option<OvfL1>>,
     pub l1_frozen_warned: AtomicBool,
+    /// Two L0 keys share a slot, so a merge cannot succeed. Not tried again
+    /// before a restart or a wipe.
+    ovf_merge_blocked: AtomicBool,
     /// At least one sealed sorted main shard is installed.
     pub sorted_main_on: std::sync::atomic::AtomicBool,
     /// Pack commit per shard. True only after `scripthash.head/NN.packed` is durable.
@@ -1458,9 +1461,36 @@ impl From<LocatedHome> for KeyHome {
     }
 }
 
+/// Value, home, and what tells the head entry apart from every other one.
+type LocatedSlot = (ShHeadValue, LocatedHome, [u8; 32]);
+
+/// A key of a batch, and the earlier key whose slot it shares.
+type SharedSlots = HashMap<[u8; 32], [u8; 32]>;
+
+type BatchHeads = HashMap<[u8; 32], (ShHeadValue, KeyHome)>;
+
+fn order_by_script(recs: &[ScriptHashRecord]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..recs.len()).collect();
+    order.sort_by(|&a, &b| recs[a].scripthash.cmp(&recs[b].scripthash));
+    order
+}
+
+/// Names one MPHF slot. Only for comparing: a lookup needs a script hash,
+/// since this one names no shard outside main.
+fn slot_id(
+    key: &crate::scripthash_layout::ShHeadKey,
+    n_shards: usize,
+    home: LocatedHome,
+) -> [u8; 32] {
+    let mut id = [0u8; 32];
+    id[..key.len()].copy_from_slice(&slot_key16(key, n_shards));
+    id[31] = 1 + home as u8;
+    id
+}
+
 /// `seal_ingest` moved every ingest row into a sealed file. Keys still
 /// tagged `Ingest` in the batch snapshot would also land in the new table.
-fn retarget_ingest_after_seal(heads: &mut HashMap<[u8; 32], (ShHeadValue, KeyHome)>) {
+fn retarget_ingest_after_seal(heads: &mut BatchHeads) {
     for (_, home) in heads.values_mut() {
         if *home == KeyHome::Ingest {
             *home = KeyHome::SealedOvf;
@@ -1507,6 +1537,7 @@ impl ScriptHashTable {
             sealed_ovf: Mutex::new(Vec::new()),
             ovf_l1: Mutex::new(None),
             l1_frozen_warned: AtomicBool::new(false),
+            ovf_merge_blocked: AtomicBool::new(false),
             sorted_main_on: std::sync::atomic::AtomicBool::new(false),
             pack_marked: std::iter::repeat_with(|| AtomicBool::new(false))
                 .take(n_shards)
@@ -1592,6 +1623,7 @@ impl ScriptHashTable {
             sealed_ovf: Mutex::new(sealed_ovf),
             ovf_l1: Mutex::new(ovf_l1),
             l1_frozen_warned: AtomicBool::new(false),
+            ovf_merge_blocked: AtomicBool::new(false),
             sorted_main_on: std::sync::atomic::AtomicBool::new(sorted_on),
             pack_marked,
             allocs,
@@ -1828,6 +1860,7 @@ impl ScriptHashTable {
         self.reset_all_bodies()?;
         self.pending_empty.lock().unwrap().clear();
         self.wipe_overflow_heads()?;
+        self.ovf_merge_blocked.store(false, Ordering::Relaxed);
         for slot in self.sorted_main.iter() {
             *slot.write().unwrap() = None;
         }
@@ -2016,10 +2049,10 @@ impl ScriptHashTable {
             .unwrap_or(KeyHome::Absent))
     }
 
-    /// Tip-mode probe: overflow first (ingest OA, then sealed ovf fuse), then main.
+    /// Tip-mode probe: ingest OA, the L0 overflow files, main, then L1.
     ///
-    /// Post-seal new keys live only on ingest / sealed ovf. Checking those
-    /// (fuse-gated ovf, small OA) avoids a 4 KiB main-page pread on every miss.
+    /// Post-seal new keys live only on ingest / sealed ovf. Checking ingest and
+    /// L0 (fuse-gated) first avoids a 4 KiB main-page pread for them.
     /// Historical keys pay a few RAM fuse checks then one main idx+page.
     /// One walk returns both value and home so seed + route share the pread.
     #[doc(hidden)]
@@ -2027,22 +2060,23 @@ impl ScriptHashTable {
         &self,
         scripthash: &[u8; 32],
     ) -> Result<Option<(ShHeadValue, LocatedHome)>, StoreError> {
+        Ok(self
+            .locate_slot(scripthash)?
+            .map(|(val, home, _)| (val, home)))
+    }
+
+    /// [`Self::locate_head`], and the entry's identity: the script hash, or in
+    /// an MPHF the slot ([`slot_id`]), which another script can have too.
+    fn locate_slot(&self, scripthash: &[u8; 32]) -> Result<Option<LocatedSlot>, StoreError> {
         if let Some(h) = self.ingest.lock().unwrap().as_ref() {
             if let Some(v) = h.get(scripthash)? {
-                return Ok(Some((v, LocatedHome::Ingest)));
+                return Ok(Some((v, LocatedHome::Ingest, *scripthash)));
             }
         }
         let hk = head_key_from_full(scripthash);
         for h in self.sealed_ovf.lock().unwrap().iter().rev() {
             if let Some(v) = h.get(&hk)? {
-                return Ok(Some((v, LocatedHome::SealedOvf)));
-            }
-        }
-        if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
-            if l1.fuse.contains(mix_key16(&hk)) {
-                if let Some(v) = l1.head.get(&hk)? {
-                    return Ok(Some((v, LocatedHome::SealedOvf)));
-                }
+                return Ok(Some((v, LocatedHome::SealedOvf, *scripthash)));
             }
         }
         if self.has_sorted_main() {
@@ -2051,8 +2085,22 @@ impl ScriptHashTable {
                 let g = slot.read().unwrap();
                 if let Some(h) = g.as_ref() {
                     if let Some(v) = h.get(&hk)? {
-                        return Ok(Some((v, LocatedHome::Main)));
+                        let slot = slot_id(&hk, self.n_shards, LocatedHome::Main);
+                        return Ok(Some((v, LocatedHome::Main, slot)));
                     }
+                }
+            }
+        }
+        // After main: L1 is one MPHF over all shards, so a key of main can
+        // share a mix with a key of another shard here.
+        if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
+            if l1.fuse.contains(mix_key16(&hk)) {
+                if let Some(v) = l1.head.get(&hk)? {
+                    return Ok(Some((
+                        v,
+                        LocatedHome::SealedOvf,
+                        slot_id(&hk, 1, LocatedHome::SealedOvf),
+                    )));
                 }
             }
         }
@@ -2278,12 +2326,22 @@ impl ScriptHashTable {
         let mut timing = AppendTiming::default();
 
         let t_sort = std::time::Instant::now();
-        let mut order: Vec<usize> = (0..recs.len()).collect();
-        order.sort_by(|&a, &b| recs[a].scripthash.cmp(&recs[b].scripthash));
+        let mut order = order_by_script(recs);
         timing.sort_ns = t_sort.elapsed().as_nanos() as u64;
 
         let t_seed = std::time::Instant::now();
-        let mut heads = self.seed_batch_heads(recs, &order)?;
+        let (mut heads, sharing) = self.seed_batch_heads(recs, &order)?;
+        let mut merged = Vec::new();
+        let recs = if sharing.is_empty() {
+            recs
+        } else {
+            merged.extend(recs.iter().map(|rec| ScriptHashRecord {
+                scripthash: *sharing.get(&rec.scripthash).unwrap_or(&rec.scripthash),
+                ..*rec
+            }));
+            order = order_by_script(&merged);
+            merged.as_slice()
+        };
         timing.seed_ns = t_seed.elapsed().as_nanos() as u64;
 
         let mut written = 0usize;
@@ -2364,14 +2422,17 @@ impl ScriptHashTable {
 
     /// Locate the durable head and home of every key the batch names. A key
     /// not in the map is absent; a cold body (no prior creates) skips the gets.
+    /// The second map names, for a key whose slot an earlier key of the batch
+    /// has too, that earlier key.
     fn seed_batch_heads(
         &self,
         recs: &[ScriptHashRecord],
         order: &[usize],
-    ) -> Result<HashMap<[u8; 32], (ShHeadValue, KeyHome)>, StoreError> {
+    ) -> Result<(BatchHeads, SharedSlots), StoreError> {
         let mut heads = HashMap::new();
+        let mut sharing = HashMap::new();
         if self.entry_count() == 0 && self.head_is_empty() {
-            return Ok(heads);
+            return Ok((heads, sharing));
         }
         let mut keys: Vec<[u8; 32]> = order
             .iter()
@@ -2381,12 +2442,19 @@ impl ScriptHashTable {
             .collect();
         keys.sort_unstable();
         keys.dedup();
+        let mut slots = HashMap::new();
         for key in keys {
-            if let Some((v, kh)) = self.locate_head(&key)? {
+            let Some((v, kh, slot)) = self.locate_slot(&key)? else {
+                continue;
+            };
+            let first = *slots.entry(slot).or_insert(key);
+            if first == key {
                 heads.insert(key, (v, KeyHome::from(kh)));
+            } else {
+                sharing.insert(key, first);
             }
         }
-        Ok(heads)
+        Ok((heads, sharing))
     }
 
     /// Pack one key's creates into its body's stage. Nothing is written to the
@@ -2982,6 +3050,9 @@ impl ScriptHashTable {
             self.warn_l1_frozen();
             return Ok(());
         }
+        if self.ovf_merge_blocked.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let mut recs: Vec<(crate::scripthash_layout::ShHeadKey, u64)> = Vec::new();
         let old_paths: Vec<PathBuf> = {
             let g = self.sealed_ovf.lock().unwrap();
@@ -3004,6 +3075,17 @@ impl ScriptHashTable {
                 ));
             }
         }
+        // Two keys with one mix cannot have a slot each. Their lists are in
+        // use, and the files work as they are, so they stay.
+        let mut fuse_keys: Vec<u64> = recs.iter().map(|(k, _)| mix_key16(k)).collect();
+        fuse_keys.sort_unstable();
+        if fuse_keys.windows(2).any(|w| w[0] == w[1]) {
+            rbitcoin_log::warn!(
+                "store: two scripts share a scripthash slot; overflow files are not merged"
+            );
+            self.ovf_merge_blocked.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
         let id = {
             let g = self.sealed_ovf.lock().unwrap();
             g.iter()
@@ -3019,9 +3101,6 @@ impl ScriptHashTable {
         };
         let path = sealed_ovf_path(&self.store_dir, id);
         let head = MphfHead::write_pack8(&path, &recs)?;
-        let mut fuse_keys: Vec<u64> = recs.iter().map(|(k, _)| mix_key16(k)).collect();
-        fuse_keys.sort_unstable();
-        fuse_keys.dedup();
         let fuse = SealedFuse8::build(&fuse_keys)?;
         {
             let mut fp = path.as_os_str().to_os_string();

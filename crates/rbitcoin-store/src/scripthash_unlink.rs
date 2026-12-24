@@ -82,6 +82,8 @@ pub struct DeferredRewrite {
 /// confirmed tip shrink is durable.
 pub(super) struct PendingEmpty {
     scripthash: [u8; 32],
+    /// [`ScriptHashTable::entry_id`] of `scripthash`.
+    entry: [u8; 32],
     home: LocatedHome,
     old: ShHeadValue,
     removed: u64,
@@ -144,26 +146,34 @@ impl ScriptHashTable {
 
     /// Unlink every group, then sync the new chains and heads once before any
     /// replaced page is freed. A full-list drop stays in memory until
-    /// [`Self::commit_deferred_empty_heads`]. Groups that name one scripthash
-    /// are merged, so each head is rewritten once with every removal.
+    /// [`Self::commit_deferred_empty_heads`]. Groups that name one scripthash,
+    /// or scripts that share a slot, are merged, so each head is rewritten
+    /// once with every removal.
     pub fn unlink_creates_batch(&self, groups: &[([u8; 32], Vec<Fk>)]) -> Result<(), StoreError> {
         if groups.is_empty() {
             return Ok(());
         }
-        let mut merged: BTreeMap<[u8; 32], Vec<Fk>> = BTreeMap::new();
+        let mut merged: BTreeMap<[u8; 32], ([u8; 32], Vec<Fk>)> = BTreeMap::new();
         for (scripthash, fks) in groups {
             merged
-                .entry(*scripthash)
-                .or_default()
+                .entry(self.entry_id(scripthash)?)
+                .or_insert_with(|| (*scripthash, Vec::new()))
+                .1
                 .extend_from_slice(fks);
         }
         self.dirty_write(|| {
             let mut batch = UnlinkBatch::default();
-            for (scripthash, fks) in &merged {
+            for (scripthash, fks) in merged.values() {
                 self.unlink_one(scripthash, fks, &mut batch)?;
             }
             self.finish_unlink_batch(batch)
         })
+    }
+
+    /// The same for two scripts only when they share a head entry.
+    fn entry_id(&self, scripthash: &[u8; 32]) -> Result<[u8; 32], StoreError> {
+        let found = self.locate_slot(scripthash)?;
+        Ok(found.map_or(*scripthash, |(_, _, id)| id))
     }
 
     #[doc(hidden)]
@@ -276,7 +286,7 @@ impl ScriptHashTable {
             return Ok(false);
         }
         if live.is_empty() {
-            self.defer_full_unlink(scripthash, home, old.clone(), before as u64);
+            self.defer_full_unlink(scripthash, home, old.clone(), before as u64)?;
             return Ok(true);
         }
         let alloc_mu = self.alloc_for(scripthash, super::KeyHome::from(home));
@@ -476,23 +486,25 @@ impl ScriptHashTable {
         home: LocatedHome,
         old: ShHeadValue,
         removed: u64,
-    ) {
+    ) -> Result<(), StoreError> {
+        let entry = self.entry_id(scripthash)?;
         let mut q = self.pending_empty.lock().unwrap();
         // A retry before the empty head is durable is the same chain. A later
         // chain, queued after that head synced, has to sit beside it or the
         // new pages are never freed.
         if let Some(job) = q
             .iter_mut()
-            .find(|job| &job.scripthash == scripthash && !job.head_synced)
+            .find(|job| (job.entry == entry || &job.scripthash == scripthash) && !job.head_synced)
         {
             job.home = home;
             job.old = old;
             job.removed = removed;
             job.pages_left = None;
-            return;
+            return Ok(());
         }
         q.push(PendingEmpty {
             scripthash: *scripthash,
+            entry,
             home,
             old,
             removed,
@@ -500,6 +512,7 @@ impl ScriptHashTable {
             pages_left: None,
             live_applied: false,
         });
+        Ok(())
     }
 
     /// True while a full-list unlink is waiting for the tip shrink.
@@ -680,7 +693,7 @@ impl ScriptHashTable {
     ) -> Result<bool, StoreError> {
         match plan {
             SuffixPlan::DropAll { removed } => {
-                self.defer_full_unlink(scripthash, home, old.clone(), removed);
+                self.defer_full_unlink(scripthash, home, old.clone(), removed)?;
                 Ok(removed > 0)
             }
             SuffixPlan::Rewrite {

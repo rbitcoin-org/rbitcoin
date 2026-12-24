@@ -794,6 +794,9 @@ pages if `n ≥ 257`). One write per key. No half-empty 4 KiB.
   8-aligned, so rank popcounts bytes). MPHF maps into `[0, n)`; a miss fails the
   tag check (no main `.fuse8`). Record count is immutable after seal. Existing
   keys pwrite pack8 at `i×8`. New keys are **not** punched into main.
+  Slot and tag come from the mix alone, so two scripts of a shard with one mix
+  share a slot and its list (`slot_key16`); readers filter rows by script. L0
+  files that hold two such keys are not merged into L1.
 - pack8 (LE u64): bits 63–62 mode; `00` = 1-fk `create_fk`; `01` = slab
   `off:u40 \| used:u16 \| class:u6`; `10` = paged `last_page_off` (schema 18;
   first page lives in the LAST page header); `11` = **extent** `last_page_off`

@@ -3,7 +3,7 @@ use rbitcoin_store::error::StoreError;
 use rbitcoin_store::fuse8_filter::SealedFuse8;
 use rbitcoin_store::scripthash_layout::{ShHeadKey, ShHeadValue};
 use rbitcoin_store::scripthash_materialize::*;
-use rbitcoin_store::scripthash_mphf::{mix_key16, MphfHead};
+use rbitcoin_store::scripthash_mphf::{mix_key16, slot_key16, MphfHead};
 use rbitcoin_store::testutil::TempDir;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -135,9 +135,9 @@ fn keys_spill_encode_fold_and_mphf_roundtrip() {
     assert_eq!(&bytes[0..8], KEYS_SPILL_MAGIC);
     let mut got = Key16PackMap::default();
     fold_keys_spill_bytes(&mut got, &bytes).unwrap();
-    assert_eq!(got.get(&prefix_key(1)).copied(), Some(0));
-    assert_eq!(got.get(&prefix_key(2)).copied(), Some(20));
-    assert_eq!(got.get(&prefix_key(3)).copied(), Some(100));
+    assert_eq!(got.get(&slot_key16(&prefix_key(1), 1)).copied(), Some(0));
+    assert_eq!(got.get(&slot_key16(&prefix_key(2), 1)).copied(), Some(20));
+    assert_eq!(got.get(&slot_key16(&prefix_key(3), 1)).copied(), Some(100));
 
     let mut reused = Key16PackMap::default();
     let k7 = prefix_key(7);
@@ -157,7 +157,7 @@ fn keys_spill_encode_fold_and_mphf_roundtrip() {
     hdr.extend_from_slice(&key);
     let mut hmap = Key16PackMap::default();
     fold_keys_spill_bytes(&mut hmap, &hdr).unwrap();
-    assert_eq!(hmap.get(&key).copied(), Some(0));
+    assert_eq!(hmap.get(&slot_key16(&key, 1)).copied(), Some(0));
     assert!(matches!(
         fold_keys_spill_bytes(&mut hmap, &hdr[..15]),
         Err(StoreError::Corrupt(_))
@@ -221,8 +221,8 @@ fn keys_spill_channel_writer_two_spills_and_budget() {
     });
     assert!(err.lock().unwrap().is_none());
     let got_w = load_keys_shard_map(dir_w.path(), 0).unwrap();
-    assert_eq!(got_w.get(&prefix_key(1)).copied(), Some(1));
-    assert_eq!(got_w.get(&prefix_key(2)).copied(), Some(9));
+    assert_eq!(got_w.get(&slot_key16(&prefix_key(1), 1)).copied(), Some(1));
+    assert_eq!(got_w.get(&slot_key16(&prefix_key(2), 1)).copied(), Some(9));
 
     let dir_two = TempDir::labeled("sh-two-spill").expect("temp");
     let (a, b) = (prefix_key(1), prefix_key(2));
@@ -233,11 +233,11 @@ fn keys_spill_channel_writer_two_spills_and_budget() {
     assert!(unsorted_keys_path(dir_two.path(), 0).is_dir());
     let folded = load_keys_shard_map(dir_two.path(), 0).unwrap();
     assert_eq!(
-        folded.get(&a).copied(),
+        folded.get(&slot_key16(&a, 1)).copied(),
         Some(0),
         "cross-spill repeat is multi"
     );
-    assert_eq!(folded.get(&b).copied(), Some(5));
+    assert_eq!(folded.get(&slot_key16(&b, 1)).copied(), Some(5));
     assert_eq!(folded.len(), 2);
 
     let dir_b = TempDir::labeled("sh-spill-largest").expect("temp");
@@ -310,7 +310,7 @@ fn posts_spill_encode_merge_and_budget() {
     let mut round = PostPackMap::default();
     fold_posts_spill_bytes(&mut round, &encode_posts_spill(&map)).unwrap();
     assert_eq!(
-        round.map.get(&k4).map(|v| v.as_slice()),
+        round.map.get(&slot_key16(&k4, 1)).map(|v| v.as_slice()),
         Some(&[1u64, 3][..])
     );
 
@@ -334,7 +334,7 @@ fn posts_spill_encode_merge_and_budget() {
     let mut cap_round = PostPackMap::default();
     fold_posts_spill_bytes(&mut cap_round, &bytes).unwrap();
     assert_eq!(
-        cap_round.map.get(&k7).map(|v| v.as_slice()),
+        cap_round.map.get(&slot_key16(&k7, 1)).map(|v| v.as_slice()),
         Some(&[2u64, 11][..])
     );
 
@@ -356,11 +356,11 @@ fn posts_spill_encode_merge_and_budget() {
     .unwrap();
     let merged = load_post_shard_map(dir_m.path(), 0).unwrap();
     assert_eq!(
-        merged.map.get(&k8).map(|v| v.as_slice()),
+        merged.map.get(&slot_key16(&k8, 1)).map(|v| v.as_slice()),
         Some(&[1u64, 3, 5, 9][..])
     );
     assert_eq!(
-        merged.map.get(&k9).map(|v| v.as_slice()),
+        merged.map.get(&slot_key16(&k9, 1)).map(|v| v.as_slice()),
         Some(&[1u64, 3, 5][..])
     );
     assert_eq!(merged.n_fks, 7);
@@ -380,7 +380,10 @@ fn posts_spill_encode_merge_and_budget() {
     assert_eq!(maps[1].map.len(), 1);
     let folded_l = load_post_shard_map(dir_l.path(), 0).unwrap();
     assert_eq!(
-        folded_l.map.get(&prefix_key(1)).map(|v| v.as_slice()),
+        folded_l
+            .map
+            .get(&slot_key16(&prefix_key(1), 1))
+            .map(|v| v.as_slice()),
         Some(&[1u64, 2][..])
     );
 
@@ -405,11 +408,17 @@ fn posts_spill_encode_merge_and_budget() {
     assert!(unsorted_post_path(dir_t.path(), 0).is_dir());
     let folded_t = load_post_shard_map(dir_t.path(), 0).unwrap();
     assert_eq!(
-        folded_t.map.get(&prefix_key(1)).map(|v| v.as_slice()),
+        folded_t
+            .map
+            .get(&slot_key16(&prefix_key(1), 1))
+            .map(|v| v.as_slice()),
         Some(&[1u64, 2][..])
     );
     assert_eq!(
-        folded_t.map.get(&prefix_key(2)).map(|v| v.as_slice()),
+        folded_t
+            .map
+            .get(&slot_key16(&prefix_key(2), 1))
+            .map(|v| v.as_slice()),
         Some(&[3u64, 4][..])
     );
 }
@@ -453,7 +462,7 @@ fn posts_spill_corrupt_padding_and_leftover_refuse() {
     let mut round = PostPackMap::default();
     fold_posts_spill_bytes(&mut round, &bytes).unwrap();
     assert_eq!(
-        round.map.get(&k).map(|v| v.as_slice()),
+        round.map.get(&slot_key16(&k, 1)).map(|v| v.as_slice()),
         Some(&[4u64, 9][..])
     );
     match fold_posts_spill_bytes(&mut PostPackMap::default(), &bytes[..POSTS_SPILL_HDR]) {
