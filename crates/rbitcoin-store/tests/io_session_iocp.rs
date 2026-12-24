@@ -28,15 +28,22 @@ fn open_overlapped(path: &Path) -> std::fs::File {
         .expect("overlapped tmp")
 }
 
-/// Closing overlapped files leaves their HANDLE values in the bind set.
-/// The next open gets one of those values for a new file. That file must be
-/// bound again, or its read never posts a completion.
-#[test]
-fn recycled_handle_pread_completes() {
+fn read_one(eng: &mut IocpEngine, h: IoHandle, what: &str) {
+    let mut buf = [0u8; 5];
+    eng.push_pread(h, 0, &mut buf, 7).unwrap();
+    assert!(eng.wait_one_cqe_timeout(2000), "{what}: no completion");
+    assert_eq!(eng.harvest_ready(), vec![(7, 5)], "{what}");
+    assert_eq!(&buf, b"hello", "{what}");
+}
+
+/// A HANDLE value `eng` bound for a file that is closed now, naming a new one.
+/// The other files stay open: they keep their slots taken.
+type Files = Vec<(std::path::PathBuf, std::fs::File)>;
+
+fn recycled_handle(eng: &mut IocpEngine) -> (IoHandle, Files) {
     // Fill the low free slots, bind each file, then close them. The next
     // CreateFile gets one of those values (a lower hole would already have
-    // been consumed). That value is in the bind set and names a new file.
-    let mut eng = IocpEngine::open(8).unwrap();
+    // been consumed).
     let mut held = Vec::new();
     let mut bound = Vec::new();
     for i in 0..64 {
@@ -47,76 +54,94 @@ fn recycled_handle_pread_completes() {
         bound.push(h.as_raw_handle());
         held.push((p, f));
     }
-    for (p, f) in held {
-        drop(f);
-        let _ = std::fs::remove_file(&p);
-    }
+    remove(held);
 
     // Tests on other threads open and close handles too, so the first open
-    // can land in a slot one of them just freed. Files that miss stay open,
-    // which keeps their slots taken, until an open gets a closed value.
-    let mut missed = Vec::new();
-    let (path, f) = loop {
-        let path = tmp(&format!("recycle-reused-{}", missed.len()));
+    // can land in a slot one of them just freed. Files that miss stay open
+    // until an open gets a closed value.
+    let mut files = Vec::new();
+    loop {
+        let path = tmp(&format!("recycle-reused-{}", files.len()));
         let f = open_overlapped(&path);
-        if bound.contains(&IoHandle::from_file(&f).as_raw_handle()) {
-            break (path, f);
+        let h = IoHandle::from_file(&f);
+        files.push((path, f));
+        if bound.contains(&h.as_raw_handle()) {
+            assert!(h.pwrite(0, b"hello") > 0);
+            return (h, files);
         }
-        missed.push((path, f));
         assert!(
-            missed.len() < 1024,
+            files.len() < 1024,
             "no open got one of the closed values {bound:?}"
         );
-    };
-    let h = IoHandle::from_file(&f);
-    assert!(h.pwrite(0, b"hello") > 0);
-    let mut buf = [0u8; 5];
-    eng.push_pread(h, 0, &mut buf, 7).unwrap();
-    assert!(
-        eng.wait_one_cqe_timeout(2000),
-        "recycled HANDLE was not rebound; the completion never arrived"
-    );
-    assert_eq!(eng.harvest_ready(), vec![(7, 5)]);
-    assert_eq!(&buf, b"hello");
-    missed.push((path, f));
-    for (p, f) in missed {
+    }
+}
+
+fn remove(files: Files) {
+    for (p, f) in files {
         drop(f);
         let _ = std::fs::remove_file(&p);
     }
 }
 
+/// A new file under a HANDLE value the engine bound before must be bound
+/// again, or its read never posts a completion here. When another engine bound
+/// it first, the packet would go to that one.
 #[test]
-fn associate_twice_same_port_ok() {
-    let path = tmp("twice");
-    let f = open_overlapped(&path);
-    let h = IoHandle::from_file(&f);
-    assert!(h.pwrite(0, b"ab") > 0);
+fn recycled_handle_pread_completes() {
     let mut eng = IocpEngine::open(8).unwrap();
-    eng.associate(h).unwrap();
-    eng.associate(h).unwrap();
-    drop(f);
-    let _ = std::fs::remove_file(&path);
+    let (h, files) = recycled_handle(&mut eng);
+    read_one(&mut eng, h, "new file under an old value");
+    remove(files);
+
+    let mut other = IocpEngine::open(8).unwrap();
+    let (h, files) = recycled_handle(&mut eng);
+    read_one(&mut other, h, "first engine to read it");
+    read_one(&mut eng, h, "bound to the other engine");
+    assert!(
+        other.harvest_ready().is_empty(),
+        "a packet that is not its own"
+    );
+    remove(files);
 }
 
+/// A file is bound once, to the first engine that reads it. It stays that
+/// engine's, also through a duplicate handle. The others, and every engine for
+/// a file opened without the overlapped flag, still get their completion.
 #[test]
-fn associate_non_overlapped_is_error() {
-    let path = tmp("sync");
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .expect("sync tmp");
+fn every_engine_reads_every_file() {
+    let path = tmp("engines");
+    let f = open_overlapped(&path);
     let h = IoHandle::from_file(&f);
-    let mut eng = IocpEngine::open(8).unwrap();
-    let err = eng.associate(h).unwrap_err();
-    let s = err.to_string();
-    assert!(
-        s.contains("FILE_FLAG_OVERLAPPED"),
-        "expected overlapped hint, got {s}"
-    );
-    drop(f);
+    assert!(h.pwrite(0, b"hello") > 0);
+    let mut first = IocpEngine::open(8).unwrap();
+    let mut second = IocpEngine::open(8).unwrap();
+    first.associate(h).unwrap();
+    first.associate(h).unwrap();
+    let dup = f.try_clone().unwrap();
+    let dup_h = IoHandle::from_file(&dup);
+    first.associate(dup_h).unwrap();
+    read_one(&mut first, h, "first engine");
+    read_one(&mut first, dup_h, "first engine, duplicate");
+    read_one(&mut second, h, "second engine");
+    let mut wrote = *b"HELLO";
+    second.push_pwrite(h, 0, &wrote, 8).unwrap();
+    assert!(second.wait_one_cqe_timeout(2000));
+    assert_eq!(second.harvest_ready(), vec![(8, 5)]);
+    wrote.fill(0);
+    first.push_pread(h, 0, &mut wrote, 9).unwrap();
+    assert!(first.wait_one_cqe_timeout(2000));
+    assert_eq!(first.harvest_ready(), vec![(9, 5)]);
+    assert_eq!(&wrote, b"HELLO");
+    // The engine that bound it is gone, and so is its port.
+    drop(first);
+    assert!(h.pwrite(0, b"hello") > 0);
+    read_one(&mut second, h, "after the first engine closed");
+    drop((dup, f));
+
+    let plain = std::fs::File::open(&path).unwrap();
+    let plain_h = IoHandle::from_file(&plain);
+    read_one(&mut second, plain_h, "plain file");
+    drop(plain);
     let _ = std::fs::remove_file(&path);
 }
 
