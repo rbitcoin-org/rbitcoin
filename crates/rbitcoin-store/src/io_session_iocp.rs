@@ -242,39 +242,7 @@ impl IocpEngine {
             self.ready.push_back((user_data, res));
             return Ok(());
         }
-        let ov = Box::into_raw(Box::new(Overlapped {
-            internal: 0,
-            internal_high: 0,
-            off: offset as u32,
-            off_high: (offset >> 32) as u32,
-            event: null_mut(),
-            user_data,
-        }));
-        let h = handle.as_raw_handle() as *mut core::ffi::c_void;
-        let mut got = 0u32;
-        let ovp = ov as *mut core::ffi::c_void;
-        let ok = if write {
-            // SAFETY: `ov` is a heap `Overlapped` live until harvest. `ptr` is the caller buffer.
-            unsafe { WriteFile(h, ptr, len as u32, &mut got, ovp) }
-        } else {
-            // SAFETY: same as the write arm, reading into the caller buffer.
-            unsafe { ReadFile(h, ptr, len as u32, &mut got, ovp) }
-        };
-        if ok == 0 {
-            // SAFETY: reads the Win32 last-error for this thread.
-            let err = unsafe { GetLastError() };
-            if err != ERROR_IO_PENDING {
-                // SAFETY: the issue failed before the kernel took `ov`, so we own it again.
-                unsafe {
-                    drop(Box::from_raw(ov));
-                }
-                return Err(StoreError::io(
-                    Path::new("iocp"),
-                    std::io::Error::from_raw_os_error(err as i32),
-                ));
-            }
-        }
-        Ok(())
+        issue_overlapped(handle, offset, ptr, len, user_data, write)
     }
 
     pub fn harvest_ready(&mut self) -> Vec<(u64, i32)> {
@@ -327,6 +295,50 @@ impl IocpEngine {
             return;
         }
     }
+}
+
+/// Queue one transfer on the port `handle` is bound to.
+fn issue_overlapped(
+    handle: IoHandle,
+    offset: u64,
+    ptr: *mut u8,
+    len: usize,
+    user_data: u64,
+    write: bool,
+) -> Result<(), StoreError> {
+    let ov = Box::into_raw(Box::new(Overlapped {
+        internal: 0,
+        internal_high: 0,
+        off: offset as u32,
+        off_high: (offset >> 32) as u32,
+        event: null_mut(),
+        user_data,
+    }));
+    let h = handle.as_raw_handle() as *mut core::ffi::c_void;
+    let mut got = 0u32;
+    let ovp = ov as *mut core::ffi::c_void;
+    let ok = if write {
+        // SAFETY: `ov` is a heap `Overlapped` live until harvest. `ptr` is the caller buffer.
+        unsafe { WriteFile(h, ptr, len as u32, &mut got, ovp) }
+    } else {
+        // SAFETY: same as the write arm, reading into the caller buffer.
+        unsafe { ReadFile(h, ptr, len as u32, &mut got, ovp) }
+    };
+    if ok == 0 {
+        // SAFETY: reads the Win32 last-error for this thread.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            // SAFETY: the issue failed before the kernel took `ov`, so we own it again.
+            unsafe {
+                drop(Box::from_raw(ov));
+            }
+            return Err(StoreError::io(
+                Path::new("iocp"),
+                std::io::Error::from_raw_os_error(err as i32),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for IocpEngine {
