@@ -329,8 +329,8 @@ impl UringSession {
     /// Closing a Windows IOCP completion port leaves previously associated file
     /// handles permanently bound to that closed port, so recreating the port on
     /// a larger `min_entries` request (`bulk_io` 128 followed by
-    /// `index_build_uring` 256 on the same thread) would make later
-    /// `CreateIoCompletionPort` calls fail with `ERROR_INVALID_PARAMETER`.
+    /// `index_build_uring` 256 on the same thread) would make every
+    /// later read of those files a positional one.
     #[doc(hidden)]
     pub fn grow_entries_in_place(&mut self, min_entries: u32) -> bool {
         if self.is_poisoned() {

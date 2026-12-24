@@ -2,21 +2,23 @@
 //!
 //! Associates file handles with one completion port. `push_*` issues
 //! overlapped ReadFile/WriteFile; `harvest_ready` drains
-//! `GetQueuedCompletionStatus`.
+//! `GetQueuedCompletionStatus`. A file stays bound to the first port that
+//! took it, and each thread has its own, so a transfer on a file this port
+//! cannot have is done at once, positionally, and its result queued.
 
 use crate::error::StoreError;
-use crate::io_handle::IoHandle;
-use std::collections::{HashSet, VecDeque};
+use crate::io_handle::{win_xfer, IoHandle};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 pub struct IocpEngine {
     pub port: *mut core::ffi::c_void,
     pub ready: VecDeque<(u64, i32)>,
-    /// HANDLE values for which `CreateIoCompletionPort` has succeeded on this
-    /// port. The value stays after the file is closed. Windows then reuses it
-    /// for a new file, so a hit is not proof the live object is bound.
-    pub associated: HashSet<isize>,
+    /// This engine's own mark, kept as the file position of each file it has
+    /// bound ([`file_mark`]).
+    mark: i64,
 }
 
 // SAFETY: the port is used only from the machine thread, same as the uring TLS session.
@@ -55,6 +57,68 @@ extern "system" {
 }
 
 #[repr(C)]
+struct IoStatusBlock {
+    status: usize,
+    information: usize,
+}
+
+/// `FILE_INFORMATION_CLASS::FilePositionInformation`.
+const FILE_POSITION_INFORMATION: u32 = 14;
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationFile(
+        file: *mut core::ffi::c_void,
+        status: *mut IoStatusBlock,
+        info: *mut i64,
+        len: u32,
+        class: u32,
+    ) -> i32;
+    fn NtSetInformationFile(
+        file: *mut core::ffi::c_void,
+        status: *mut IoStatusBlock,
+        info: *const i64,
+        len: u32,
+        class: u32,
+    ) -> i32;
+}
+
+/// Marks start above any real file position.
+static NEXT_MARK: AtomicI64 = AtomicI64::new(1 << 62);
+
+/// The current position of an open file.
+///
+/// A completion port is bound to the open file, not to the HANDLE: Windows
+/// gives the value of a closed handle to the next file, and a duplicate handle
+/// has another value for the same open file. The position belongs to the open
+/// file too, and an overlapped file never uses it, since every transfer names
+/// its offset. So it says which engine bound the file. A new file starts at 0.
+fn file_mark(h: *mut core::ffi::c_void) -> Option<i64> {
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let mut at = 0i64;
+    // SAFETY: `h` is the caller's handle. `at` is the 8-byte
+    // `FILE_POSITION_INFORMATION`, and both out pointers outlive the call.
+    let res =
+        unsafe { NtQueryInformationFile(h, &mut status, &mut at, 8, FILE_POSITION_INFORMATION) };
+    (res == 0).then_some(at)
+}
+
+fn set_file_mark(h: *mut core::ffi::c_void, mark: i64) {
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: as in `file_mark`. A failure leaves the file unmarked, and later
+    // transfers on it are positional.
+    unsafe {
+        NtSetInformationFile(h, &mut status, &mark, 8, FILE_POSITION_INFORMATION);
+    }
+}
+
+#[repr(C)]
 #[doc(hidden)]
 pub struct Overlapped {
     pub internal: usize,
@@ -90,43 +154,33 @@ impl IocpEngine {
         Ok(Self {
             port,
             ready: VecDeque::new(),
-            associated: HashSet::new(),
+            mark: NEXT_MARK.fetch_add(1, Ordering::Relaxed),
         })
     }
 
+    /// Bind the open file to this port. `false` when it is not known to be
+    /// bound here: another port has it, it was opened without
+    /// `FILE_FLAG_OVERLAPPED`, or its mark was not kept.
     #[doc(hidden)]
-    pub fn associate(&mut self, handle: IoHandle) -> Result<(), StoreError> {
-        let raw = handle.as_raw_handle();
-        let known = self.associated.contains(&raw);
-        let h = raw as *mut core::ffi::c_void;
+    pub fn associate(&mut self, handle: IoHandle) -> Result<bool, StoreError> {
+        let h = handle.as_raw_handle() as *mut core::ffi::c_void;
+        if file_mark(h) == Some(self.mark) {
+            return Ok(true);
+        }
         // SAFETY: `h` is the caller's handle. `self.port` is open.
-        // Always call. A cached value is not the live file: after close,
-        // Windows reuses the HANDLE. Skipping the call leaves the new file
-        // off this port, `ReadFile` returns `ERROR_IO_PENDING`, and the
-        // packet is never queued, so `drain_all` waits until the hard cap.
-        // Success binds that new object. `ERROR_INVALID_PARAMETER` on a
-        // value we already bound is the same live file still on this port.
-        // The same error on an unknown value is not overlapped, or it is
-        // bound to some other port.
         let p = unsafe { CreateIoCompletionPort(h, self.port, 0, 0) };
         if !p.is_null() {
-            self.associated.insert(raw);
-            return Ok(());
+            set_file_mark(h, self.mark);
+            return Ok(true);
         }
         // SAFETY: reads the Win32 last-error for this thread.
         let err = unsafe { GetLastError() };
-        if err == ERROR_INVALID_PARAMETER && known {
-            return Ok(());
+        if err == ERROR_INVALID_PARAMETER {
+            return Ok(false);
         }
         Err(StoreError::io(
             Path::new("iocp"),
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "CreateIoCompletionPort associate failed (os error {err}); \
-                     file handle must be opened with FILE_FLAG_OVERLAPPED"
-                ),
-            ),
+            std::io::Error::from_raw_os_error(err as i32),
         ))
     }
 
@@ -182,7 +236,12 @@ impl IocpEngine {
         user_data: u64,
         write: bool,
     ) -> Result<(), StoreError> {
-        self.associate(handle)?;
+        if !self.associate(handle)? {
+            // The caller's buffer is live for this call, as for a queued one.
+            let res = win_xfer(handle.as_raw_handle(), offset, ptr, len, write);
+            self.ready.push_back((user_data, res));
+            return Ok(());
+        }
         let ov = Box::into_raw(Box::new(Overlapped {
             internal: 0,
             internal_high: 0,
@@ -232,7 +291,10 @@ impl IocpEngine {
 
     pub fn wait_idle(&mut self) -> Result<(), StoreError> {
         // Caller harvests until pending is empty; one long wait then drain.
-        self.poll(100);
+        // What is ready already may be all there is.
+        if self.ready.is_empty() {
+            self.poll(100);
+        }
         Ok(())
     }
 

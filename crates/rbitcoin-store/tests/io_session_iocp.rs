@@ -115,11 +115,12 @@ fn every_engine_reads_every_file() {
     assert!(h.pwrite(0, b"hello") > 0);
     let mut first = IocpEngine::open(8).unwrap();
     let mut second = IocpEngine::open(8).unwrap();
-    first.associate(h).unwrap();
-    first.associate(h).unwrap();
+    assert!(first.associate(h).unwrap());
+    assert!(first.associate(h).unwrap(), "bound here, asked again");
     let dup = f.try_clone().unwrap();
     let dup_h = IoHandle::from_file(&dup);
-    first.associate(dup_h).unwrap();
+    assert!(first.associate(dup_h).unwrap(), "same open file");
+    assert!(!second.associate(h).unwrap(), "bound to the first engine");
     read_one(&mut first, h, "first engine");
     read_one(&mut first, dup_h, "first engine, duplicate");
     read_one(&mut second, h, "second engine");
@@ -140,6 +141,7 @@ fn every_engine_reads_every_file() {
 
     let plain = std::fs::File::open(&path).unwrap();
     let plain_h = IoHandle::from_file(&plain);
+    assert!(!second.associate(plain_h).unwrap(), "not overlapped");
     read_one(&mut second, plain_h, "plain file");
     drop(plain);
     let _ = std::fs::remove_file(&path);

@@ -47,10 +47,12 @@ Unknown tokens (including deleted `mmap`) fall through to the platform default.
 Windows **IOCP**. Windows IoRing is not supported.
 
 **Windows table handles** are `FILE_FLAG_OVERLAPPED` so IOCP can bind.
-A `HANDLE` value is reused after close. Binding it again calls
-`CreateIoCompletionPort` even when that value was bound before. Skipping
-the call posts the new file's packets nowhere, and the drain waits until
-the hard cap.
+A file is bound to the first port that takes it and stays there, and each
+thread has its own port. A transfer on a file another port has, or on one
+opened without the flag, is done positionally at once and its result queued.
+The `HANDLE` value does not say which file is bound: a closed value is reused
+for the next file, and a duplicate has another one. The engine keeps its mark
+in the open file's position, which overlapped IO does not use.
 
 Create, open, header/trailer, and grow use positional `IoHandle`
 pread/pwrite and `SetFileInformationByHandle(FileEndOfFileInfo)`. Do
