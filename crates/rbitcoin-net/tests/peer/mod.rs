@@ -15443,14 +15443,8 @@ mod peer_session_pins {
             "the tx this peer sent is not inv'd back"
         );
         let (serve_tx, mut serve_rx) = peer_out_channel();
-        let served = serve_mempool_getdata(
-            &hub,
-            &serve_tx,
-            Some(&live),
-            &Inventory::WTx(older_tx.compute_wtxid()),
-            Some(older_tx),
-        )
-        .expect("getdata");
+        let served = serve_mempool_getdata(&hub, &serve_tx, Some(&live), &Inventory::WTx(older_w))
+            .expect("getdata");
         assert!(
             served,
             "an older tx becomes servable once a later one is inv'd"
@@ -15461,6 +15455,82 @@ mod peer_session_pins {
         {
             Ok(PeerOut::Msg(NetworkMessage::Tx(tx))) => assert_eq!(tx.compute_txid(), older),
             other => panic!("served the older tx, got {other:?}"),
+        }
+    }
+
+    /// A peer asks many times for a pool tx it was never told about. Every
+    /// ask is `notfound`, and none copies the transaction. Once the tx is
+    /// announced to that peer, each kind of ask copies it once and serves it.
+    /// A copy asks the allocator for the output table's exact size, so one
+    /// made anywhere on the way is counted.
+    #[test]
+    fn a_refused_pool_tx_getdata_copies_no_transaction() {
+        use rbitcoin_net::peer::serve_getdata;
+
+        let (dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("getdata-refused");
+        hub.ensure_genesis().expect("genesis");
+        hub.confirm_empty_regtest(101).expect("mature coinbase");
+        let mp = rbitcoin_net::tx_relay::MempoolHub::open(
+            dir.path().join("pool"),
+            std::sync::Arc::clone(&hub.query),
+        )
+        .expect("mempool");
+        if hub.attach_mempool(std::sync::Arc::clone(&mp)).is_err() {
+            panic!("attach");
+        }
+        let mut tx = spend_height(&hub, 1);
+        let n_out = 211;
+        tx.output[0].value /= n_out;
+        tx.output = vec![tx.output[0].clone(); n_out as usize];
+        let (txid, wtxid) = (tx.compute_txid(), tx.compute_wtxid());
+        mp.admit(&tx).expect("admit");
+        let (_peers, session) = peer(PeerConnType::Inbound);
+        session.set_wtxid_relay();
+        let (out_tx, mut out_rx) = peer_out_channel();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::alloc_count::watch(std::mem::size_of_val(tx.output.as_slice()));
+        let mut ask = |items: Vec<Inventory>| {
+            let _ = crate::alloc_count::take_hits();
+            rt.block_on(serve_getdata(
+                &hub,
+                &out_tx,
+                &mut PeerFollowState::new(),
+                Some(session.as_ref()),
+                items,
+            ))
+            .expect("getdata");
+            let copies = crate::alloc_count::take_hits();
+            let mut replies = Vec::new();
+            while let Ok(msg) = out_rx.try_recv() {
+                replies.push(msg.expect_msg());
+            }
+            (copies, replies)
+        };
+
+        let kinds = [
+            Inventory::WTx(wtxid),
+            Inventory::Transaction(txid),
+            Inventory::WitnessTransaction(txid),
+        ];
+        let items: Vec<Inventory> = kinds.into_iter().cycle().take(300).collect();
+        let (copies, replies) = ask(items.clone());
+        assert!(
+            matches!(replies.as_slice(), [NetworkMessage::NotFound(nf)] if *nf == items),
+            "every refused ask is notfound: {replies:?}"
+        );
+        assert_eq!(copies, 0, "a refused ask copies no transaction");
+
+        session.note_announced_tx(txid, wtxid);
+        for item in kinds {
+            let (copies, replies) = ask(vec![item]);
+            assert!(
+                matches!(replies.as_slice(), [NetworkMessage::Tx(got)] if *got == tx),
+                "an announced tx is served for {item:?}: {replies:?}"
+            );
+            assert_eq!(copies, 1, "{item:?}");
         }
     }
 

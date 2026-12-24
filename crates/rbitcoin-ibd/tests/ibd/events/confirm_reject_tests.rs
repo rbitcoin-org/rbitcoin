@@ -4558,14 +4558,40 @@ fn a_block_too_far_ahead_waits_and_then_connects() {
 /// not halt, and it follows the other valid tip+1.
 #[test]
 fn ibd_spend_of_an_unknown_txid_is_invalid() {
+    missing_prevout_is_invalid_and_ibd_follows_the_valid_block("unknown-parent", |_| {
+        WireRig::spend(bitcoin::Txid::from_byte_array([0xab; 32]))
+    });
+}
+
+/// tip+1 spends output `0xffffffff` of a confirmed coinbase. Only the null
+/// outpoint has a zero txid as well, so this names an output the parent does
+/// not have, and the block is invalid in the same way.
+#[test]
+fn ibd_spend_of_the_max_vout_is_invalid() {
+    missing_prevout_is_invalid_and_ibd_follows_the_valid_block("max-vout", |cb| {
+        let mut tx = WireRig::spend(cb);
+        tx.input[0].previous_output.vout = u32::MAX;
+        tx
+    });
+}
+
+fn missing_prevout_is_invalid_and_ibd_follows_the_valid_block(
+    label: &str,
+    bad_spend: impl Fn(bitcoin::Txid) -> bitcoin::Transaction,
+) {
     use bitcoin::ScriptBuf;
     use rbitcoin_consensus::mine_regtest_paying;
 
-    let mut rig = WireRig::new("unknown-parent", 2);
+    let mut rig = WireRig::new(label, 2);
     let (t, cbs) = (rig.t, rig.cbs.clone());
     let spk = ScriptBuf::from_bytes(vec![0x51]);
-    let ghost = WireRig::spend(bitcoin::Txid::from_byte_array([0xab; 32]));
-    let bad = mine_regtest_paying(rig.tip, rig.tip_time + 600, t + 1, spk.clone(), vec![ghost]);
+    let bad = mine_regtest_paying(
+        rig.tip,
+        rig.tip_time + 600,
+        t + 1,
+        spk.clone(),
+        vec![bad_spend(cbs[1])],
+    );
     let good = mine_regtest_paying(
         rig.tip,
         rig.tip_time + 900,

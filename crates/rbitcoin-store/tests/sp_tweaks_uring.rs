@@ -60,3 +60,59 @@ fn filter_marks_only_p2tr_need_seqsigwit() {
     assert_eq!(wave.txs[1].inputs.as_ref().map(Vec::len), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A txid is an input to the tweak, so a wave whose own or parent txid cannot
+/// be read fails. It does not go on with a zero or empty txid.
+#[test]
+fn an_unreadable_txid_fails_the_wave() {
+    let dir = tmp_dir();
+    let t = tiny_table(&dir);
+    let p2tr = {
+        let mut s = vec![0x51, 0x20];
+        s.extend_from_slice(&[3u8; 32]);
+        s
+    };
+    let rec = |b: u8| TxRecord {
+        txid: [b; 32],
+        version: 1,
+        locktime: 0,
+        input_count: 1,
+        output_count: 1,
+    };
+    // The parent is the last row, so cutting the sidefile loses its txid only.
+    let spend = InputRecord::prevout(
+        [2u8; 32],
+        rbitcoin_primitives::Fk(2),
+        0,
+        0xffff_ffff,
+        Vec::new(),
+        Vec::new(),
+    );
+    let coinbase = InputRecord::coinbase(u32::MAX, vec![0x01], vec![]);
+    let fks = t
+        .put_full_batch_indexed(
+            &[
+                (rec(1), vec![spend], vec![OutputRecord::unspent(1, p2tr)]),
+                (
+                    rec(2),
+                    vec![coinbase],
+                    vec![OutputRecord::unspent(2, vec![0x51])],
+                ),
+            ],
+            true,
+        )
+        .unwrap();
+    let wave = load_tweak_wave(&t, &fks[..1]).unwrap();
+    assert_eq!(wave.parents.get(&2).map(|p| p.0), Some([2u8; 32]));
+
+    t.txid_sidefile().truncate_to_count(1).unwrap();
+    assert!(
+        load_tweak_wave(&t, &fks[..1]).is_err(),
+        "the parent's txid cannot be read"
+    );
+    assert!(
+        load_tweak_wave(&t, &fks[1..]).is_err(),
+        "the wave's own txid cannot be read"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

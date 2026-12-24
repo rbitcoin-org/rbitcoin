@@ -9,6 +9,57 @@ before 1.0).
 
 ## [Unreleased]
 
+## [0.10.4] — 2026-12-24
+
+### Highlights
+
+- **A block that spends output `0xffffffff` no longer halts initial block
+  download.** It is rejected as invalid instead of failing as a store
+  fault that came back after every restart.
+- **A peer can no longer make the node copy a large pool transaction
+  50,000 times with one `getdata`.** A transaction the peer may not have
+  is refused before it is copied.
+- **A transaction in isolated broadcast is not served to a peer that asks
+  for it by hash.** The answer showed which node the transaction came
+  from.
+- **Electrum history and mempool rows follow the protocol 1.6 order,** so
+  the status hash matches what clients compute for a script with several
+  unconfirmed transactions.
+
+### Fixed
+
+
+- **Electrum mempool rows follow the protocol 1.6 order.**
+  `blockchain.scripthash.get_history` and `get_mempool` list transactions
+  with confirmed inputs first, then by txid as displayed, and the status
+  hash uses the same order. Clients that check it could reject the history
+  of a script with several unconfirmed transactions.
+- **A silent-payment tweak is no longer computed from a txid that could not
+  be read.** The request fails instead of returning a wrong tweak.
+- **An address relay to a peer whose connection has closed no longer
+  disconnects the peer that sent the address.**
+
+
+### Security
+
+
+- **A block that spends output `0xffffffff` of an existing transaction is
+  rejected as invalid.** Such an input was planned as a coinbase, so the
+  block failed as a store fault instead of
+  `bad-txns-inputs-missingorspent`. It was never marked invalid, and
+  initial block download halted on it, again after each restart.
+- **A `getdata` for a pool transaction the peer may not have is refused
+  before the transaction is copied.** One message could make the node copy
+  and hash a large transaction 50,000 times.
+- **`getaddr` is answered on inbound connections only,** as in Bitcoin
+  Core. A peer the node dialed could plant addresses and read them back to
+  recognize the node.
+- **A local transaction in isolated broadcast is not served to a peer that
+  asks for it by hash.** Once the node had announced a later transaction to
+  that peer, it answered the `getdata`, which showed that the transaction
+  came from this node. Isolated broadcast is on when the node uses a proxy
+  or onion without a trusted peer.
+
 ## [0.10.3] — 2026-12-15
 
 ### Highlights

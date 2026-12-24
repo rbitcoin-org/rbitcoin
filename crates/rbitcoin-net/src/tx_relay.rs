@@ -13,6 +13,7 @@ use crate::inv_bucket::{InvBuckets, InvDirection};
 use crate::perf_meter::PerfCounter;
 use arc_swap::ArcSwap;
 use bitcoin::hashes::Hash;
+use bitcoin::p2p::message_blockdata::Inventory;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Wtxid};
 use rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
 use rbitcoin_mempool::{
@@ -3428,10 +3429,26 @@ impl MempoolHub {
         g.get_tx(&txid).cloned()
     }
 
-    pub fn try_get_tx_by_wtxid(&self, wtxid: &Wtxid) -> Option<Transaction> {
+    /// Session getdata: a copy of the live tx `item` names, when `may_have`
+    /// accepts its txid and wtxid. Those come from the pool entry, so a
+    /// refusal copies and hashes no body. One read covers the check and the
+    /// copy. Never parks, as [`Self::try_get_tx`]. `may_have` runs under
+    /// `inner` and may take only leaf locks.
+    pub(crate) fn try_tx_for_getdata(
+        &self,
+        item: &Inventory,
+        may_have: impl FnOnce(Txid, Wtxid) -> bool,
+    ) -> Option<(Txid, Transaction)> {
         let g = self.inner.try_read().ok()?;
-        let txid = g.graph.txid_for_wtxid(wtxid)?;
-        g.get_tx(&txid).cloned()
+        let txid = match item {
+            Inventory::WTx(wtxid) => g.graph.txid_for_wtxid(wtxid)?,
+            Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => *txid,
+            _ => return None,
+        };
+        if !may_have(txid, g.graph.get(&txid)?.wtxid) {
+            return None;
+        }
+        Some((txid, g.get_tx(&txid)?.clone()))
     }
 
     /// True if a live mempool entry has this wtxid (BIP339 inv filter).
@@ -6915,6 +6932,13 @@ impl MempoolHub {
             .is_some_and(|s| *s < last_inv_seq)
     }
 
+    /// A peer may ask for this tx without an announcement: its INV sequence is
+    /// past the entry, and the tx is not in isolated broadcast. A later tx
+    /// moves the sequence past one that is.
+    pub(crate) fn serves_unannounced(&self, txid: &Txid, wtxid: &Wtxid, last_inv: u64) -> bool {
+        !self.skip_standing_inv(txid) && self.is_relay_servable(wtxid, last_inv)
+    }
+
     /// Entry sequence for a live wtxid, if we assigned one.
     pub fn relay_seq_of(&self, wtxid: &Wtxid) -> Option<u64> {
         self.relay_index
@@ -8482,7 +8506,8 @@ impl MempoolHub {
         g.graph.conflict_outpoints().collect()
     }
 
-    /// Electrum `blockchain.scripthash.get_mempool` rows for `scripthash` (internal order).
+    /// Electrum `blockchain.scripthash.get_mempool` rows for `scripthash`, in
+    /// the protocol's `(-height, tx_hash)` order with the txid as displayed.
     pub fn scripthash_mempool(&self, scripthash: &[u8; 32]) -> Vec<ElectrumMempoolItem> {
         let want: Vec<Txid> = self.sh_index.lock().unwrap().txs_for(scripthash).collect();
         if want.is_empty() {
@@ -8508,7 +8533,12 @@ impl MempoolHub {
                 fee: e.fee_sat as i64,
             });
         }
-        out.sort_by_key(|a| a.txid);
+        out.sort_by(|a, b| {
+            let displayed = |i: &ElectrumMempoolItem| i.txid.into_iter().rev();
+            b.height
+                .cmp(&a.height)
+                .then_with(|| displayed(a).cmp(displayed(b)))
+        });
         out
     }
 
@@ -8523,8 +8553,9 @@ impl MempoolHub {
             .is_some_and(|set| set.contains(txid))
     }
 
-    /// Live `(txid, fee_sat)` for `scripthash`, same membership and txid order
-    /// as [`Self::scripthash_mempool`]. A graph entry with no body is skipped.
+    /// Live `(txid, fee_sat)` for `scripthash`, same membership as
+    /// [`Self::scripthash_mempool`], sorted by internal txid bytes. A graph
+    /// entry with no body is skipped.
     /// Bodies are not cloned.
     pub fn scripthash_mempool_fees(&self, scripthash: &[u8; 32]) -> Vec<([u8; 32], i64)> {
         let want: Vec<Txid> = self.sh_index.lock().unwrap().txs_for(scripthash).collect();

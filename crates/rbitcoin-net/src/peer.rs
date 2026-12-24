@@ -4020,30 +4020,33 @@ impl PeerFollowState {
     }
 }
 
+/// Serve one tx `getdata` item from the pool. `true` = queued.
+///
+/// A tx this peer may not have is refused from its ids alone. One `getdata`
+/// can name the same large tx in every item, so a refusal must not copy or
+/// hash the body.
 #[doc(hidden)]
 pub fn serve_mempool_getdata(
     hub: &ChainHub,
     out_tx: &PeerOutTx,
     session: Option<&crate::peers::LivePeer>,
     item: &Inventory,
-    tx: Option<bitcoin::Transaction>,
 ) -> Result<bool, NetError> {
     let Some(mp) = hub.mempool() else {
         return Ok(false);
     };
-    let Some(tx) = tx else {
+    let may_have = |txid, wtxid| {
+        session.is_some_and(|s| s.has_announced(&s.tx_announcement(txid, wtxid))) || {
+            let last_inv = session.map(|s| s.last_inv_sequence()).unwrap_or(1);
+            mp.serves_unannounced(&txid, &wtxid, last_inv)
+        }
+    };
+    let Some((txid, tx)) = mp.try_tx_for_getdata(item, may_have) else {
         return Ok(false);
     };
-    let txid = tx.compute_txid();
-    let wtxid = tx.compute_wtxid();
-    let announced = session.is_some_and(|s| s.has_announced(&s.tx_announcement(txid, wtxid)));
-    let last_inv = session.map(|s| s.last_inv_sequence()).unwrap_or(1);
-    if announced || mp.is_relay_servable(&wtxid, last_inv) {
-        mp.mark_broadcast(&txid);
-        out_tx.send(NetworkMessage::Tx(getdata_tx(item, tx)))?;
-        return Ok(true);
-    }
-    Ok(false)
+    mp.mark_broadcast(&txid);
+    out_tx.send(NetworkMessage::Tx(getdata_tx(item, tx)))?;
+    Ok(true)
 }
 
 fn note_block_request_window(
@@ -4930,7 +4933,8 @@ fn relay_addrv2(
             let msg = NetworkMessage::AddrV2(batch);
             let sent = bitcoin::consensus::encode::serialize(&msg).len();
             rbitcoin_log::debug!(P2p, "{}", sending_addrv2_log(sent, other.id));
-            tx.send(msg)?;
+            // A closed neighbor ends its own session, not the sender's.
+            let _ = tx.send(msg);
         }
     }
     Ok(())
@@ -5210,9 +5214,8 @@ pub async fn serve_getdata_tail(
             {
                 break;
             }
-            Inventory::Transaction(txid) | Inventory::WitnessTransaction(txid) => {
-                let tx = hub.mempool().and_then(|mp| mp.try_get_tx(txid));
-                let served = serve_mempool_getdata(hub, out_tx, session, &item, tx)?
+            Inventory::Transaction(_) | Inventory::WitnessTransaction(_) => {
+                let served = serve_mempool_getdata(hub, out_tx, session, &item)?
                     || serve_announced_tip_tx(hub, out_tx, session, &item).await?;
                 if !served && hub.mempool().is_some() {
                     notfound.push(item);
@@ -5447,8 +5450,7 @@ pub async fn serve_getdata_wtx(
     if let Some(s) = session {
         rbitcoin_log::trace!(Txrelay, "{}", received_getdata_wtx_log(wtxid, s.id));
     }
-    let tx = hub.mempool().and_then(|mp| mp.try_get_tx_by_wtxid(wtxid));
-    if serve_mempool_getdata(hub, out_tx, session, &item, tx)?
+    if serve_mempool_getdata(hub, out_tx, session, &item)?
         || serve_announced_tip_tx(hub, out_tx, session, &item).await?
     {
         return Ok(());
@@ -8540,6 +8542,11 @@ pub fn on_getaddr(
     session: Option<&crate::peers::LivePeer>,
 ) -> Result<(), NetError> {
     if let Some(s) = session {
+        // Core: a peer we dialed could plant addresses in the book and read
+        // them back to recognize this node on another network.
+        if !s.inbound {
+            return Ok(());
+        }
         if !s.take_getaddr() {
             return Ok(());
         }
