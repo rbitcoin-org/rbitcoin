@@ -680,12 +680,25 @@ impl Orphanage {
         parent: &Txid,
         pooled: impl Fn(&Txid) -> bool,
     ) -> Vec<OrphanSnapshot> {
+        self.claim_children_of_except(parent, pooled, &HashSet::new())
+    }
+
+    /// Like [`Self::claim_children_of`], leaving wtxids in `skip` parked.
+    pub fn claim_children_of_except(
+        &mut self,
+        parent: &Txid,
+        pooled: impl Fn(&Txid) -> bool,
+        skip: &HashSet<Wtxid>,
+    ) -> Vec<OrphanSnapshot> {
         let Some(children) = self.by_parent.get(parent) else {
             return Vec::new();
         };
         let candidates: Vec<Wtxid> = children.iter().copied().collect();
         let mut out = Vec::with_capacity(candidates.len());
         for cid in candidates {
+            if skip.contains(&cid) {
+                continue;
+            }
             let Some(e) = self.by_wtxid.get(&cid) else {
                 continue;
             };
