@@ -813,8 +813,8 @@ pages if `n ≥ 257`). One write per key. No half-empty 4 KiB.
   A later L0 stack of 8 **warns** (`wipe store/scripthash*` + rematerialize).
   Body offs are not copied. Do not fold ovf locators into `scripthash.body/NN`
   except via rematerialize.
-- Lookup: **ingest OA → L0 SHSR newest→oldest (fuse) → L1 MPHF (fuse) →
-  main MPHF+val (tags)**. A leftover live OA or schema-17 `SHSR` at
+- Lookup: **ingest OA → L0 SHSR newest→oldest (fuse) → main MPHF+val
+  (tags) → L1 MPHF (fuse)**. L1 has no shards, so main goes first. A leftover live OA or schema-17 `SHSR` at
   `scripthash.head` when no packed main shard is present, and a readable
   non-`SHSR` six-digit `ovf/NNNNNN`, are removed on open. A segment this
   open cannot read stays. The next seal takes the id after the highest
