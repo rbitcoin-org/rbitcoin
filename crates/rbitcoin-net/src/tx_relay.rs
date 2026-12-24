@@ -6932,6 +6932,13 @@ impl MempoolHub {
             .is_some_and(|s| *s < last_inv_seq)
     }
 
+    /// A peer may ask for this tx without an announcement: its INV sequence is
+    /// past the entry, and the tx is not in isolated broadcast. A later tx
+    /// moves the sequence past one that is.
+    pub(crate) fn serves_unannounced(&self, txid: &Txid, wtxid: &Wtxid, last_inv: u64) -> bool {
+        !self.skip_standing_inv(txid) && self.is_relay_servable(wtxid, last_inv)
+    }
+
     /// Entry sequence for a live wtxid, if we assigned one.
     pub fn relay_seq_of(&self, wtxid: &Wtxid) -> Option<u64> {
         self.relay_index

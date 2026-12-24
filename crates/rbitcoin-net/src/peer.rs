@@ -4038,7 +4038,7 @@ pub fn serve_mempool_getdata(
     let may_have = |txid, wtxid| {
         session.is_some_and(|s| s.has_announced(&s.tx_announcement(txid, wtxid))) || {
             let last_inv = session.map(|s| s.last_inv_sequence()).unwrap_or(1);
-            mp.is_relay_servable(&wtxid, last_inv)
+            mp.serves_unannounced(&txid, &wtxid, last_inv)
         }
     };
     let Some((txid, tx)) = mp.try_tx_for_getdata(item, may_have) else {

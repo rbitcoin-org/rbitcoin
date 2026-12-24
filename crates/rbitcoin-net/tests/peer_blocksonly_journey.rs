@@ -357,6 +357,37 @@ fn relay_on_purges_confirmed(hub: &rbitcoin_net::chain::ChainHub, confirmed: Vec
     assert_eq!(mp.live_count(), 0, "relay on purges what the chain confirmed");
 }
 
+/// The inv of a later tx moved this peer's sequence past the local tx. A peer
+/// that knows the hash still does not learn that this node holds it.
+async fn isolated_tx_is_notfound(
+    hub: &rbitcoin_net::chain::ChainHub,
+    peer: &rbitcoin_net::peers::LivePeer,
+    local: &bitcoin::Transaction,
+) {
+    let mp = hub.mempool().unwrap();
+    let local_seq = mp.relay_seq_of(&local.compute_wtxid()).unwrap();
+    assert!(local_seq < peer.last_inv_sequence());
+    let ask = vec![
+        Inventory::WTx(local.compute_wtxid()),
+        Inventory::Transaction(local.compute_txid()),
+        Inventory::WitnessTransaction(local.compute_txid()),
+    ];
+    let (ask_tx, mut ask_rx) = peer_out_channel();
+    rbitcoin_net::peer::serve_getdata(
+        hub,
+        &ask_tx,
+        &mut PeerFollowState::new(),
+        Some(peer),
+        ask.clone(),
+    )
+    .await
+    .unwrap();
+    match ask_rx.try_recv().unwrap().expect_msg() {
+        NetworkMessage::NotFound(items) => assert_eq!(items, ask),
+        other => panic!("isolated local tx must be notfound, got {other:?}"),
+    }
+}
+
 /// `force_announce_txid` INVs only to a full-relay peer that asked for txs,
 /// has a writer, has not seen the wtx, and whose feefilter the tx clears. Isolated
 /// broadcast keeps a local-origin tx off standing peers until it confirms.
@@ -508,6 +539,8 @@ async fn force_announce_picks_peers(
     );
     rbitcoin_net::force_announce_txid(hub, peers, from_p2p.compute_txid());
     assert_eq!(tx_invs(&mut ok_rx), vec![from_p2p.compute_txid()]);
+
+    isolated_tx_is_notfound(hub, &ok, &local).await;
 
     assert!(mp.is_local_origin(&local.compute_txid()));
     // A connected block, not `generate`: generate commits its own txids.
