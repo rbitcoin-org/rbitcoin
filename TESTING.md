@@ -349,7 +349,7 @@ CI's `pread-release` job runs each suite's switch test with the flag.
 
 The `macos` workspace suite runs the whole workspace with the flag, but only the nine suites above skip flushes.
 The rest, such as store and mempool, still flush.
-The workspace `cargo test` step in the required `test` job and standalone `ci-os-smoke.sh` on Windows or by hand do not pass the flag, so every suite they run flushes.
+The workspace `cargo test` step in the required `test` job and standalone `ci-os-smoke.sh` (without `--workspace`) on Windows or by hand do not pass the flag, so every suite they run flushes.
 In the `macos` job the smoke runs the suite's binaries, so only its store tests and `--smoke` node flush.
 
 ### Suite speed budgets (default tier)
