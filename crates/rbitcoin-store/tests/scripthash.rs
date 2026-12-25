@@ -4252,10 +4252,6 @@ fn dirty_mark_marker_sync_create_and_unlink_failures() {
     );
 }
 
-/// The pause before a staged commit is one gate per process.
-#[cfg(debug_assertions)]
-static STAGED_PAUSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// A flush that runs after the allocator moves and before the commit must
 /// wait. Storing those words with no mark makes the next open read a bump
 /// past the file and fail, and it does not rebuild. The index is unmarked
@@ -4263,7 +4259,6 @@ static STAGED_PAUSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(debug_assertions)]
 #[test]
 fn a_flush_during_stage_waits_for_the_commit() {
-    let _turn = STAGED_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tmp();
     let t = std::sync::Arc::new(ScriptHashTable::create_tiny(&dir).unwrap());
     let key = script_hash(&[0x92]);
@@ -4322,7 +4317,6 @@ fn a_flush_during_stage_waits_for_the_commit() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_batch_split_by_a_shard_publish_appends_to_the_packed_chain() {
-    let _turn = STAGED_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
     let (_dir, t) = sh_tiny();
     let key = [0xff; 32];
     put_create(&t, rec(key, 3, 0));
@@ -4338,23 +4332,10 @@ fn a_batch_split_by_a_shard_publish_appends_to_the_packed_chain() {
         })
         .collect();
     batch.push(rec(key, 70, 0));
-    std::thread::scope(|s| {
-        let append = s.spawn(|| {
-            rbitcoin_store::scripthash::arm_pause_before_staged_commit();
-            t.put_create_batch_append(&batch)
-        });
-        assert!(rbitcoin_store::scripthash::wait_staged_commit(
-            std::time::Duration::from_secs(5)
-        ));
-        let publish = s.spawn(|| t.publish_packed_shard(0, pack));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !t.publish_waits() && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        rbitcoin_store::scripthash::release_staged_commit();
-        append.join().unwrap().unwrap();
-        publish.join().unwrap().unwrap();
+    rbitcoin_store::scripthash::arm_after_staged_part(move |t| {
+        t.publish_packed_shard(0, pack).unwrap();
     });
+    t.put_create_batch_append(&batch).unwrap();
     assert_eq!(create_fks(&t, &key), [1, 2, 3, 70]);
 }
 

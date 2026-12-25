@@ -232,12 +232,6 @@ impl ShDirty {
         self.scope.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// With a writer queued, a second reader is refused.
-    #[cfg(debug_assertions)]
-    fn writer_waits(&self) -> bool {
-        self.scope.try_read().is_err()
-    }
-
     /// Bump `gen` and create the mark when it is absent. The caller holds
     /// `scope`: taking it again here deadlocks.
     fn mark_locked(&self, store_dir: &Path) -> Result<u64, StoreError> {
@@ -356,6 +350,19 @@ struct StagedCommitPauseState {
 #[cfg(debug_assertions)]
 thread_local! {
     static PAUSE_BEFORE_STAGED_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_STAGED_PART: std::cell::Cell<Option<AfterStagedPart>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+type AfterStagedPart = Box<dyn FnOnce(&ScriptHashTable)>;
+
+/// Run `then` once on this thread, after the next append commits a part of its
+/// batch and lets go of the dirty scope.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_after_staged_part(then: impl FnOnce(&ScriptHashTable) + 'static) {
+    AFTER_STAGED_PART.set(Some(Box::new(then)));
 }
 
 #[cfg(debug_assertions)]
@@ -450,7 +457,7 @@ pub fn release_staged_commit() {
     let Some(gate) = staged_commit_pause()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take()
+        .clone()
     else {
         return;
     };
@@ -2383,6 +2390,10 @@ impl ScriptHashTable {
                 retarget_ingest_after_seal(&mut heads);
             }
             written = written.saturating_add(n);
+            #[cfg(debug_assertions)]
+            if let Some(then) = AFTER_STAGED_PART.take() {
+                then(self);
+            }
         }
         Ok((written, timing))
     }
@@ -3831,13 +3842,6 @@ impl ScriptHashTable {
         }
         *alloc = state;
         Ok(())
-    }
-
-    /// A shard publish is queued behind an append.
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn publish_waits(&self) -> bool {
-        self.dirty.writer_waits()
     }
 
     /// A tip append while this shard is unsealed lands on ingest (main MPHF is
