@@ -151,7 +151,10 @@ def diff_hunks_by_file(
             "-c",
             "diff.mnemonicPrefix=false",
             "diff",
+            "--no-ext-diff",
             "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "-M",
             "--diff-filter=MR",
             "-U0",
@@ -161,24 +164,23 @@ def diff_hunks_by_file(
             "*.rs",
         ],
         capture_output=True,
-        text=True,
     )
     if out.returncode != 0:
-        raise SystemExit(f"git diff: {out.stderr.strip()}")
+        raise SystemExit(f"git diff: {out.stderr.decode('utf-8', 'replace').strip()}")
     by_pair: dict[tuple[str, str], list[tuple[int, int, int, int]]] = {p: [] for p in pairs}
     cur_old: str | None = None
     cur_new: str | None = None
     cur_list: list[tuple[int, int, int, int]] | None = None
     rem_old = rem_new = 0
-    for line in out.stdout.splitlines():
+    for line in out.stdout.decode("utf-8", "replace").split("\n"):
         if rem_old or rem_new:
             if line.startswith("-"):
-                rem_old -= 1
+                rem_old = max(rem_old - 1, 0)
             elif line.startswith("+"):
-                rem_new -= 1
+                rem_new = max(rem_new - 1, 0)
             elif line.startswith(" "):
-                rem_old -= 1
-                rem_new -= 1
+                rem_old = max(rem_old - 1, 0)
+                rem_new = max(rem_new - 1, 0)
             continue
         if line.startswith("diff --git "):
             cur_old = cur_new = None
@@ -288,6 +290,7 @@ def main() -> int:
         "-c",
         "core.quotePath=false",
         "diff",
+        "--no-ext-diff",
         "--name-status",
         "-M",
         "--diff-filter=MR",

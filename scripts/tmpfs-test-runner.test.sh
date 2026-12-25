@@ -118,6 +118,7 @@ RBTC_TEST_TIMES_DIR="$TIMES" CARGO_PKG_NAME=rbitcoin-x \
 assert_ok "timing mode returns when the binary exits" test $((SECONDS - start)) -lt 10
 if [[ -f "$HOLD_PID_FILE" ]]; then
   kill "$(cat "$HOLD_PID_FILE")" 2>/dev/null || true
+  rm -f "$HOLD_PID_FILE"
 fi
 
 rc=0

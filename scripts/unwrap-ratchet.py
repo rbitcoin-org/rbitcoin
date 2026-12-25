@@ -501,7 +501,7 @@ def visible_lines(
         visible = look
         body_open = False
         if not in_test and not (held_attr and not look.strip() and not saw_item):
-            if pending or saw_item or "#" in look:
+            if pending or saw_item or "#" in look or ITEM_RE.search(look):
                 visible, pending, saw_item, body_open, sig_paren, sig_bracket, sig_brace, sig_semi = (
                     _mask_test_items(
                         look, pending, saw_item, sig_paren, sig_bracket, sig_brace, sig_semi
@@ -534,10 +534,6 @@ def visible_lines(
         if stripped:
             prev = code.rstrip()
     return out
-
-
-def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None) -> int:
-    return sum(line_fn(code, prev) for code, prev in visible_lines(path, literal_mark))
 
 
 def scan(root: str, line_fn=bare_on_line) -> dict[str, int]:

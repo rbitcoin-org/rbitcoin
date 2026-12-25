@@ -62,6 +62,8 @@ assert_fail "rc and rb# raw strings do not hide a later unwrap" \
   python3 "$PY" --root "$FIX/raw-rc"
 assert_fail "a cooked string across lines does not hide a later unwrap" \
   python3 "$PY" --root "$FIX/multiline-string"
+assert_ok "cfg(test) on a parameter line does not hide the next function" \
+  python3 "$PY" --root "$FIX/cfg-param"
 
 if [[ "$FAIL" -ne 0 ]]; then
   echo "unwrap-ratchet.test.sh: $PASS passed, $FAIL failed"
