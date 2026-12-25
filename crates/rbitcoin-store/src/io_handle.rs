@@ -184,18 +184,21 @@ impl IoHandle {
     /// transferred or negated errno.
     #[cfg(unix)]
     fn retry_eintr(self, mut transfer: impl FnMut() -> isize) -> i32 {
-        loop {
+        let mut once = || {
             #[cfg(debug_assertions)]
             if take_fail(self, FaultOp::Eintr) {
-                continue;
+                return -libc::EINTR;
             }
             let n = transfer();
-            if n >= 0 {
-                return n as i32;
+            if n < 0 {
+                return -std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
             }
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
-            if errno != libc::EINTR {
-                return -errno;
+            n as i32
+        };
+        loop {
+            let n = once();
+            if n != -libc::EINTR {
+                return n;
             }
         }
     }

@@ -9,7 +9,6 @@
 use crate::durability::Durable as _;
 use crate::error::StoreError;
 use crate::fuse8_filter::{fuse_key_from_mixed, SealedFuse8};
-use crate::io_handle::IoHandle;
 use crate::scripthash_layout::{
     pack8_bytes, unpack8_bytes, ShHeadKey, ShHeadValue, SH_HEAD_KEY_LEN, SH_HEAD_SLOT_SIZE,
     SH_HEAD_VALUE_LEN,
@@ -259,16 +258,6 @@ impl SortedHead {
             }
         }
         Ok(None)
-    }
-}
-
-#[doc(hidden)]
-pub fn pread_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    let n = IoHandle::from_file(file).pread(offset, buf);
-    if n < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
     }
 }
 

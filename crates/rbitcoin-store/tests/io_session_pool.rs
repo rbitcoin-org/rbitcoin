@@ -34,6 +34,11 @@ fn wait_one_cqe_timeout_empty_inflight_is_idle() {
 fn wait_one_cqe_timeout_wakes_for_an_inflight_completion() {
     let eng = PoolEngine::open(1);
     eng.cq.inflight.store(1, Ordering::Release);
+    let early = eng.wait_one_cqe_timeout(Duration::from_millis(1));
+    assert!(
+        matches!(early, WaitOneWindow::TimedOut),
+        "a read in flight is not an idle engine: {early:?}"
+    );
     let cq = Arc::clone(&eng.cq);
     let poster = thread::spawn(move || {
         thread::sleep(Duration::from_millis(40));
@@ -43,11 +48,6 @@ fn wait_one_cqe_timeout_wakes_for_an_inflight_completion() {
             .push_back((7, 0));
         cq.cqe_cv.notify_one();
     });
-    let early = eng.wait_one_cqe_timeout(Duration::from_millis(1));
-    assert!(
-        matches!(early, WaitOneWindow::TimedOut),
-        "a read in flight is not an idle engine: {early:?}"
-    );
     let ready = eng.wait_one_cqe_timeout(Duration::from_millis(500));
     poster.join().unwrap();
     assert!(

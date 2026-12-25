@@ -290,8 +290,8 @@ impl IocpEngine {
             }
             // SAFETY: `ov` is the `Box<Overlapped>` from `issue`, queued until this CQE.
             let boxed = unsafe { Box::from_raw(ov) };
-            // SAFETY: reads the Win32 last-error for this thread.
             let err = if ok == 0 {
+                // SAFETY: reads the Win32 last-error for this thread.
                 unsafe { GetLastError() }
             } else {
                 0

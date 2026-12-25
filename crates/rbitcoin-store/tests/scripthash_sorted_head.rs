@@ -244,21 +244,6 @@ fn sorted_head_write_idx_lands_on_page_boundary() {
 }
 
 #[test]
-fn pread_file_empty_is_zero_not_error() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("shsort-empty").unwrap();
-    let path = dir.path().join("head");
-    std::fs::write(&path, b"").unwrap();
-    let f = std::fs::File::open(&path).unwrap();
-    let mut buf = [0u8; 4];
-    assert_eq!(pread_file(&f, 0, &mut buf).unwrap(), 0);
-    #[cfg(unix)]
-    {
-        let d = std::fs::File::open(dir.path()).unwrap();
-        assert!(pread_file(&d, 0, &mut buf).is_err());
-    }
-}
-
-#[test]
 fn read_idx_exact_header_with_zero_rows() {
     let dir = rbitcoin_store::testutil::TempDir::labeled("shsort-idx0").unwrap();
     let path = dir.path().join("head");
