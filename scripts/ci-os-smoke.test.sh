@@ -149,6 +149,88 @@ cp "$WORK/query-suite" "$WORK/bin/rbitcoin-query-suite"
 : >"$WORK/rbitcoin-query.list"
 assert_ok "a stale filter fails against a built workspace" fails_with "$json" "stale filter"
 
+# Standalone mode (no CI_OS_SMOKE_BUILD_JSON): builds platform targets via
+# --no-run / cargo build --message-format=json-render-diagnostics, then executes
+# each test binary directly instead of invoking cargo twice per crate.
+cat >"$WORK/bin/cargo" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$WORK/cargo-log"
+case "\$*" in
+  *--workspace*)
+    cat "$json"
+    ;;
+  *"--test listen"*)
+    printf '{"reason":"compiler-artifact","manifest_path":"%s/crates/rbitcoin-net/Cargo.toml","target":{"kind":["test"],"name":"listen"},"executable":"%s/bin/rbitcoin-net-listen"}\n' "$WORK" "$WORK"
+    ;;
+  *"--test suite"*)
+    grep -v '"rbitcoin-node"' "$json"
+    ;;
+  "build "*)
+    grep '"rbitcoin-node"' "$json"
+    ;;
+  *)
+    echo "unexpected cargo args: \$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+mkdir -p "$WORK/crates/rbitcoin-net"
+printf 'reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port: test\n' >"$WORK/rbitcoin-net.list"
+cat >"$WORK/bin/rbitcoin-net-listen" <<EOF
+#!/bin/sh
+if [ "\$1" = "--list" ]; then cat "$WORK/rbitcoin-net.list"; exit 0; fi
+echo "\$PWD \$*" >"$WORK/rbitcoin-net.ran"
+EOF
+chmod +x "$WORK/bin/cargo" "$WORK/bin/rbitcoin-net-listen"
+# Restore rbitcoin-query.list after the stale-filter test cleared it.
+sed -n 's/^query=//p' <<<"$dry" | tr ' ' '\n' | sed 's/$/x: test/' >"$WORK/rbitcoin-query.list"
+
+run_smoke() { # uname [args...]
+  local u="$1"
+  shift
+  PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME="$u" "$RUN" "$@" >"$WORK/out" 2>&1
+}
+
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "standalone Linux smoke builds suites once and node once" run_smoke Linux
+assert_ok "standalone Linux runs exactly 2 cargo commands" \
+  test "$(wc -l <"$WORK/cargo-log")" -eq 2
+assert_ok "standalone Linux builds store and query suites together" \
+  grep -qx "test --no-run --message-format=json-render-diagnostics -p rbitcoin-store -p rbitcoin-query --test suite" "$WORK/cargo-log"
+assert_ok "standalone Linux builds node and cli with json output" \
+  grep -qx "build -p rbitcoin-node -p rbitcoin-cli --message-format=json-render-diagnostics" "$WORK/cargo-log"
+
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "--workspace mode runs a single workspace --no-run build" run_smoke Linux --workspace
+assert_ok "--workspace mode invokes cargo exactly once" \
+  test "$(wc -l <"$WORK/cargo-log")" -eq 1
+assert_ok "--workspace mode reuses workspace feature unification" \
+  grep -qx "test --workspace --exclude rbitcoin-bench --no-run --message-format=json-render-diagnostics" "$WORK/cargo-log"
+assert_ok "--workspace mode runs rbitcoin-node --smoke" \
+  grep -q -- "^--smoke --network regtest" "$WORK/node-args"
+
+# Windows standalone builds suite crates together, rbitcoin-net --test listen
+# separately (never rbitcoin-net --test suite), and node+cli once.
+win_dry="$(CI_OS_SMOKE_DRY_RUN=1 CI_OS_SMOKE_UNAME=MINGW64_NT-10.0-20348 "$RUN")"
+sed -n 's/^filters=//p' <<<"$win_dry" | tr ' ' '\n' | sed 's/$/x: test/' >"$WORK/rbitcoin-store.list"
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "standalone Windows smoke builds suite, net listen, and node" \
+  run_smoke MINGW64_NT-10.0-20348
+assert_ok "standalone Windows runs exactly 3 cargo commands" \
+  test "$(wc -l <"$WORK/cargo-log")" -eq 3
+assert_ok "standalone Windows builds rbitcoin-net --test listen without suite" \
+  grep -qx "test --no-run --message-format=json-render-diagnostics -p rbitcoin-net --test listen" "$WORK/cargo-log"
+assert_ok "standalone Windows runs net listen filter" \
+  grep -q "reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port" "$WORK/rbitcoin-net.ran"
+
+assert_fail_quiet "--workspace conflicts with CI_OS_SMOKE_BUILD_JSON" \
+  env PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME=Linux CI_OS_SMOKE_BUILD_JSON="$json" "$RUN" --workspace
+assert_fail_quiet "unknown flag fails" \
+  env PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME=Linux "$RUN" --bogus
+
 if [[ "$FAIL" -ne 0 ]]; then
   echo "ci-os-smoke.test.sh: $PASS passed, $FAIL failed"
   exit 1

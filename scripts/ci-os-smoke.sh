@@ -6,8 +6,29 @@
 #
 # CI_OS_SMOKE_BUILD_JSON names the output of a workspace
 # `cargo test --no-run --message-format=json`. The smoke then runs those
-# binaries: `cargo test -p` picks other features and compiles them again.
+# binaries directly. Without it, the script builds the platform targets once
+# (or `--workspace` to reuse a warm `cargo test --workspace` build) into a
+# temporary JSON file and runs the same direct execution path.
 set -euo pipefail
+
+WORKSPACE_BUILD=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --workspace)
+      WORKSPACE_BUILD=1
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--workspace]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "$WORKSPACE_BUILD" -eq 1 && -n "${CI_OS_SMOKE_BUILD_JSON:-}" ]]; then
+  echo "ci-os-smoke: --workspace cannot be combined with CI_OS_SMOKE_BUILD_JSON" >&2
+  exit 2
+fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -81,28 +102,91 @@ if [[ "${CI_OS_SMOKE_DRY_RUN:-}" == "1" ]]; then
   exit 0
 fi
 
-# Print the path of one built executable, then its crate directory.
+pick_python() {
+  local cand
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -I -c 'import json' >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  echo "ci-os-smoke: python3 (or python) with json module is required" >&2
+  return 1
+}
+
+PYTHON_BIN="$(pick_python)"
+
+BUILD_JSON="${CI_OS_SMOKE_BUILD_JSON:-}"
+TMP_BUILD_JSON=""
+datadir=""
+cleanup() {
+  if [[ -n "$datadir" ]]; then
+    rm -rf "$datadir"
+  fi
+  if [[ -n "$TMP_BUILD_JSON" ]]; then
+    rm -f "$TMP_BUILD_JSON"
+  fi
+}
+trap cleanup EXIT
+
+if [[ -z "$BUILD_JSON" ]]; then
+  TMP_BUILD_JSON="$(mktemp "${TMPDIR:-/tmp}/rbitcoin-os-smoke-build.XXXXXX.json")"
+  BUILD_JSON="$TMP_BUILD_JSON"
+  if [[ "$WORKSPACE_BUILD" -eq 1 ]]; then
+    cargo test --workspace --exclude rbitcoin-bench --no-run \
+      --message-format=json-render-diagnostics >"$BUILD_JSON"
+  else
+    suite_pkgs=(rbitcoin-store rbitcoin-query)
+    if [[ "${#PRIMITIVES_PLATFORM_FILTERS[@]}" -gt 0 ]]; then
+      suite_pkgs+=(rbitcoin-primitives)
+    fi
+    if [[ "${#RPC_PLATFORM_FILTERS[@]}" -gt 0 ]]; then
+      suite_pkgs+=(rbitcoin-rpc)
+    fi
+    if [[ "${#ESPLORA_PLATFORM_FILTERS[@]}" -gt 0 ]]; then
+      suite_pkgs+=(rbitcoin-esplora)
+    fi
+    suite_args=()
+    for pkg in "${suite_pkgs[@]}"; do
+      suite_args+=(-p "$pkg")
+    done
+    cargo test --no-run --message-format=json-render-diagnostics \
+      "${suite_args[@]}" --test suite >"$BUILD_JSON"
+    if [[ "${#NET_PLATFORM_FILTERS[@]}" -gt 0 ]]; then
+      cargo test --no-run --message-format=json-render-diagnostics \
+        -p rbitcoin-net --test listen >>"$BUILD_JSON"
+    fi
+    cargo build -p rbitcoin-node -p rbitcoin-cli \
+      --message-format=json-render-diagnostics >>"$BUILD_JSON"
+  fi
+elif [[ ! -f "$BUILD_JSON" ]]; then
+  echo "ci-os-smoke: missing $BUILD_JSON" >&2
+  exit 1
+fi
+
+# Print the path of one built executable, then its crate directory (LF-only).
+# Reads BUILD_JSON via stdin so Git Bash MSYS paths work with native Windows Python.
 built_exe() {
-  python3 -I - "$CI_OS_SMOKE_BUILD_JSON" "$@" <<'PY'
-import json, os, sys
+  "$PYTHON_BIN" -I -c '
+import json, sys
 
 path, pkg, kind, name = sys.argv[1:]
 found = None
-with open(path, encoding="utf-8") as build:
-    for line in build:
-        if not line.startswith("{"):
-            continue
-        m = json.loads(line)
-        if m.get("reason") != "compiler-artifact" or not m.get("executable"):
-            continue
-        crate = os.path.dirname(m["manifest_path"])
-        target = m["target"]
-        if os.path.basename(crate) == pkg and target["name"] == name and kind in target["kind"]:
-            found = (m["executable"], crate)
+for line in sys.stdin:
+    if not line.startswith("{"):
+        continue
+    m = json.loads(line)
+    if m.get("reason") != "compiler-artifact" or not m.get("executable"):
+        continue
+    manifest = m["manifest_path"].replace("\\", "/")
+    crate = manifest.rsplit("/", 1)[0]
+    target = m["target"]
+    if crate.rsplit("/", 1)[-1] == pkg and target["name"] == name and kind in target["kind"]:
+        found = (m["executable"], crate)
 if found is None:
     sys.exit(f"ci-os-smoke: no {pkg} {kind} {name} in {path}")
-print("\n".join(found))
-PY
+sys.stdout.buffer.write(("\n".join(found) + "\n").encode("utf-8"))
+' "$BUILD_JSON" "$@" <"$BUILD_JSON"
 }
 
 # Run one test binary with libtest arguments, in its crate directory as
@@ -110,12 +194,9 @@ PY
 run_test_bin() {
   local pkg="$1" bin="$2"
   shift 2
-  if [[ -z "${CI_OS_SMOKE_BUILD_JSON:-}" ]]; then
-    cargo test -p "$pkg" --test "$bin" -- "$@"
-    return
-  fi
   local built
   built="$(built_exe "$pkg" test "$bin")" || return 1
+  built="${built//$'\r'/}"
   (cd "${built#*$'\n'}" && "${built%%$'\n'*}" "$@")
 }
 
@@ -167,24 +248,15 @@ run_filtered_bin rbitcoin-rpc suite ${RPC_PLATFORM_FILTERS[@]+"${RPC_PLATFORM_FI
 run_filtered_bin rbitcoin-esplora suite ${ESPLORA_PLATFORM_FILTERS[@]+"${ESPLORA_PLATFORM_FILTERS[@]}"}
 run_filtered_bin rbitcoin-net listen ${NET_PLATFORM_FILTERS[@]+"${NET_PLATFORM_FILTERS[@]}"}
 
-if [[ -n "${CI_OS_SMOKE_BUILD_JSON:-}" ]]; then
-  node="$(built_exe rbitcoin-node bin rbitcoin-node)"
-  node="${node%%$'\n'*}"
-else
-  cargo build -p rbitcoin-node -p rbitcoin-cli
-  node="${CARGO_TARGET_DIR:-target}/debug/rbitcoin-node"
-  if [[ -f "${node}.exe" ]]; then
-    node="${node}.exe"
-  fi
-fi
+node="$(built_exe rbitcoin-node bin rbitcoin-node)"
+node="${node//$'\r'/}"
+node="${node%%$'\n'*}"
 if [[ ! -f "$node" ]]; then
   echo "ci-os-smoke: missing $node" >&2
   exit 1
 fi
 
 datadir="$(mktemp -d "${TMPDIR:-/tmp}/rbitcoin-os-smoke.XXXXXX")"
-cleanup() { rm -rf "$datadir"; }
-trap cleanup EXIT
 
 "$node" --smoke --network regtest --datadir "$datadir" \
   --no-seeds --log-level error

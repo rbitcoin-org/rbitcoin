@@ -72,7 +72,7 @@ cargo deny check
 ./scripts/doc-attach.sh --base origin/master
 ./scripts/unused-pub.sh
 cargo test --workspace --quiet
-./scripts/ci-os-smoke.sh
+./scripts/ci-os-smoke.sh --workspace
 ```
 
 On a tight machine, drop the workspace-suite line. CI runs it.
