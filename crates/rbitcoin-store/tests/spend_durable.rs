@@ -526,6 +526,15 @@ fn spend_durable_load_reads_both_heights() {
         Err(rbitcoin_store::error::StoreError::Corrupt(m)) => assert!(m.contains("short"), "{m}"),
         other => panic!("short marker must be Corrupt, got {other:?}"),
     }
+    // A marker that cannot be read is not a missing one.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(SpendDurable::load(&dir).unwrap(), None);
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert!(SpendDurable::load(&dir).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
     let mut long = full.clone();
     long.push(0);
     std::fs::write(&path, &long).unwrap();

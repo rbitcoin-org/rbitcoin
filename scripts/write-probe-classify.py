@@ -33,7 +33,7 @@ RULES = [
     (r"MULTI_SECTOR|LEN_BEFORE_SYNC", r"tx\.head/", r"AddressHead::write_snapshot",
      "fresh shutdown snapshot: footer generation stays 0, which open does not trust, until the image is synced"),
     # A shard pack soft-clears the ingest keys its main now owns
-    # (publish_packed_shard -> drop_ingest_covered_by_packed_main ->
+    # (publish_packed_shard -> drop_ingest_covered ->
     # stage_rewrites). Those frames are inlined, so the stack shows seal_shard.
     (r"MULTI_SECTOR", r"scripthash\.ovf/ingest|shhead",
      r"ScriptHashHead|SlotPageCache|unlink_write_home|scripthash_head::|scripthash_materialize::seal_shard",
@@ -43,7 +43,7 @@ RULES = [
     # publish_packed_shard writes that mark only after it flushes the body
     # (data, length, alloc header). Only that class, on that stack.
     (r"LEN_BEFORE_SYNC", r"scripthash\.body/",
-     r"scripthash_materialize::pack_and_seal_unsorted_shard|ScriptHashBulkSession::finish_pack",
+     r"scripthash_materialize::pack_and_seal_unsorted_shard|ScriptHashTable::publish_packed_shard",
      "cold pack body: open trusts a shard only by its NN.packed mark, written after the body sync"),
     # A new head generation sets its length, zeroes its slot table (already
     # zero in a new sparse file), then syncs the file and its directory

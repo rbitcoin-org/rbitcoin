@@ -1255,10 +1255,13 @@ impl ArrayTable {
             // failed write left would restore its longer length over it.
             let _hold = page_guard::hold_marks();
             self.refuse_armed_class_c()?;
-            self.len.store(new_len, Ordering::Release);
             let logical = FILE_HEADER_LEN as u64 + new_len * ELEM;
-            self.file.set_logical_len(logical)?;
-            return Ok(());
+            let cut = self.file.set_logical_len(logical);
+            // A refused cut leaves the file's length, and one whose header
+            // write failed keeps the shorter end. Take the file's.
+            let kept = self.file.data_len() / ELEM;
+            self.len.store(kept.min(len), Ordering::Release);
+            return cut;
         }
         self.len.store(new_len, Ordering::Relaxed);
         // The mark is a bit index on a byte body and an element index

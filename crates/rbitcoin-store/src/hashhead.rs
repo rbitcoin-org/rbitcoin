@@ -906,6 +906,9 @@ impl HashHead {
         drop(fresh);
 
         install_grown_oa(&grow, &path)?;
+        // A page mark armed on the new geometry must not outlive the rename.
+        let dir = head_dir(&path)?;
+        crate::file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e))?;
         let _ = std::fs::remove_file(mlt_path(&grow));
 
         rbitcoin_log::warn!(

@@ -700,7 +700,15 @@ fn rewrite_to_slots_replaces_inode_cleans_grow_and_wraps_last_slot() {
     h.flush().unwrap();
     let grow = grow_part_path(&p2);
     std::fs::write(&grow, b"stale-grow").unwrap();
+    // The rename is on disk before a page mark can name the new geometry.
+    #[cfg(all(unix, debug_assertions))]
+    rbitcoin_store::file::arm_fsync_dir_trace();
     let h = h.rewrite_to_slots(64).unwrap();
+    #[cfg(all(unix, debug_assertions))]
+    assert_eq!(
+        rbitcoin_store::file::take_fsynced_dirs().last(),
+        p2.parent().map(std::path::Path::to_path_buf).as_ref()
+    );
     assert_eq!(
         (h.slots(), h.get(&k).unwrap(), grow.exists()),
         (64, Some(Fk(9)), false)

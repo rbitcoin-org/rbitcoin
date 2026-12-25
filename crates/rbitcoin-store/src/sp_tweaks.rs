@@ -599,7 +599,10 @@ impl SpTweaksTable {
         if items.is_empty() {
             return Ok(StagedBlocks::empty());
         }
-        let mut expect = self.next_height();
+        let mut inner = self.lock();
+        Self::refuse_after_failed_put(&inner)?;
+        let slots: u64 = inner.segs.iter().map(|s| s.n_slots).sum();
+        let mut expect = Height(self.origin.saturating_add(slots as u32));
         for (h, _) in items {
             if h.0 < self.origin {
                 return Err(StoreError::Corrupt("sp_tweaks put below origin"));
@@ -609,8 +612,6 @@ impl SpTweaksTable {
             }
             expect = Height(expect.0.saturating_add(1));
         }
-        let mut inner = self.lock();
-        Self::refuse_after_failed_put(&inner)?;
         // A dropped plan gives its slots back but leaves a rolled pair.
         // That pair's `first_slot` still counts the slots. Rebase it.
         if let Some(last) = inner.segs.len().checked_sub(1) {
@@ -827,10 +828,10 @@ impl SpTweaksTable {
             return Ok(());
         }
         if keep == 0 {
+            self.dirs.drop_after(&mut inner.segs, 1)?;
             let first = &mut inner.segs[0];
             first.cut_to(0, SLOT, FILE_HEADER_LEN as u64)?;
             first.first_slot = 0;
-            self.dirs.drop_after(&mut inner.segs, 1);
             return Ok(());
         }
         let last_keep = keep - 1;
@@ -840,17 +841,21 @@ impl SpTweaksTable {
             return Err(StoreError::Corrupt("sp_tweaks truncate locate"));
         };
         let local_keep = last_keep - inner.segs[si].first_slot + 1;
-        let seg = &mut inner.segs[si];
-        if local_keep < seg.n_slots {
+        let seg = &inner.segs[si];
+        let cut = if local_keep < seg.n_slots {
             let kept_start = u64::from(Self::read_off(seg, local_keep - 1)?);
             let floor = seg
                 .first_inside(FILE_HEADER_LEN as u64, &[kept_start])
                 .unwrap_or(FILE_HEADER_LEN as u64);
             let cut = u64::from(Self::read_off(seg, local_keep)?);
-            let new_body = seg.cut_inside_body(floor, &[cut], "sp_tweaks");
-            seg.cut_to(local_keep, SLOT, new_body)?;
+            Some(seg.cut_inside_body(floor, &[cut], "sp_tweaks"))
+        } else {
+            None
+        };
+        self.dirs.drop_after(&mut inner.segs, si + 1)?;
+        if let Some(body_end) = cut {
+            inner.segs[si].cut_to(local_keep, SLOT, body_end)?;
         }
-        self.dirs.drop_after(&mut inner.segs, si + 1);
         Ok(())
     }
 }

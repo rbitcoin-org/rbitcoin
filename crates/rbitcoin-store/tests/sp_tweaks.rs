@@ -285,6 +285,63 @@ fn rolled_segment_range_and_boundary_truncates() {
     assert_eq!(t.next_height(), Height(1));
     assert!(t.get_block(Height(1), 1).unwrap().is_none());
     assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![None]));
+    drop(t);
+
+    // A cut that fails in segment 0 has already dropped segment 1. Its rows
+    // would otherwise open as the heights below them.
+    #[cfg(debug_assertions)]
+    {
+        let dir = tmp_dir();
+        let t = reopen_with_next_start(&dir, u64::from(u32::MAX) + 1);
+        t.put_block(Height(1), &[None, None]).unwrap();
+        let first = t.lock().segs[0].idx.io_handle();
+        rbitcoin_store::io_handle::arm_fail_flush(first, 1);
+        assert!(t.truncate_through_tip(None).is_err());
+        drop(t);
+        let t = SpTweaksTable::open(&dir).unwrap();
+        assert_eq!(t.next_height(), Height(0));
+    }
+
+    // A pair that cannot be unlinked is an error, and holds no row.
+    let dir = tmp_dir();
+    let t = reopen_with_next_start(&dir, u64::from(u32::MAX) + 1);
+    t.put_block(Height(1), &[None]).unwrap();
+    let (name, aside) = (SpTweaksTable::seg_dirs(&dir).idx_path(1), dir.join("aside"));
+    fs::rename(&name, &aside).unwrap();
+    fs::create_dir(&name).unwrap();
+    assert!(t.truncate_above(Height(0)).is_err());
+    fs::remove_dir(&name).unwrap();
+    // Half a pair is on disk, so nothing is written or cut until a reopen.
+    for _ in 0..2 {
+        assert!(t.put_block(Height(1), &[None]).is_err());
+        assert!(t.truncate_above(Height(0)).is_err());
+    }
+    drop(t);
+    fs::rename(&aside, &name).unwrap();
+    let t = SpTweaksTable::open(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(1));
+    t.put_block(Height(1), &[None]).unwrap();
+    assert_eq!(t.get_block(Height(1), 1).unwrap(), Some(vec![None]));
+}
+
+/// Two writers offer the same height. One of them gets it.
+#[test]
+fn racing_puts_take_a_height_once() {
+    let dir = tmp_dir();
+    let t = SpTweaksTable::create(&dir, Height(0)).unwrap();
+    for h in 0..64u32 {
+        let start = std::sync::Barrier::new(2);
+        let put = || {
+            start.wait();
+            t.put_block(Height(h), &[None]).is_ok()
+        };
+        let won = std::thread::scope(|s| {
+            let other = s.spawn(put);
+            [put(), other.join().unwrap()]
+        });
+        assert!(won[0] != won[1], "height {h}: {won:?}");
+        assert_eq!(t.next_height(), Height(h + 1));
+    }
 }
 
 /// `get_eligible_range`, hole handling, reorg/truncate/reopen (zero and

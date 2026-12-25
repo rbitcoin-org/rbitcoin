@@ -281,7 +281,7 @@ fn publish_empty_packed_sh_shard(q: &Query) {
     let bump = q.store().scripthash.alloc_bump();
     let session = q.store().scripthash.pack_shard_session(0).unwrap();
     let pack = session.finish_pack().unwrap();
-    assert_eq!(pack.bump, bump);
+    assert_eq!(pack.alloc.bump, bump);
     q.store().scripthash.publish_packed_shard(0, pack).unwrap();
 }
 
