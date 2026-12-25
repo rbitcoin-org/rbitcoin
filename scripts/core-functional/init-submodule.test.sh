@@ -105,8 +105,8 @@ assert_fail "missing tree clones" run_init "$WORKDIR/empty"
 assert_ok "missing tree tried clone" grep -q clone "$WORKDIR/git.log"
 
 # A linked git worktree reuses a sibling worktree's pinned third_party/bitcoin
-# without hitting the network (replacing an empty gitlink dir and cleaning
-# untracked donor files).
+# objects without hitting the network (replacing an empty gitlink dir and
+# never copying donor untracked files, nested repos, hooks, or config).
 mkdir -p "$WORKDIR/main-wt/scripts/core-functional"
 cp "$WORKDIR/init-submodule.sh" "$WORKDIR/main-wt/scripts/core-functional/init-submodule.sh"
 git -C "$WORKDIR/main-wt" init -q
@@ -116,6 +116,12 @@ git -C "$WORKDIR/main-wt" worktree add -q "$WORKDIR/linked-wt" HEAD
 mkdir -p "$WORKDIR/main-wt/third_party" "$WORKDIR/linked-wt/third_party/bitcoin"
 cp -a "$WORKDIR/repo" "$WORKDIR/main-wt/third_party/bitcoin"
 printf 'stray\n' >"$WORKDIR/main-wt/third_party/bitcoin/untracked.tmp"
+mkdir -p "$WORKDIR/main-wt/third_party/bitcoin/nested-repo"
+git -C "$WORKDIR/main-wt/third_party/bitcoin/nested-repo" init -q
+mkdir -p "$WORKDIR/main-wt/third_party/bitcoin/.git/hooks"
+printf '#!/bin/sh\necho ran >"%s/hook-ran"\n' "$WORKDIR" >"$WORKDIR/main-wt/third_party/bitcoin/.git/hooks/post-checkout"
+chmod +x "$WORKDIR/main-wt/third_party/bitcoin/.git/hooks/post-checkout"
+git -C "$WORKDIR/main-wt/third_party/bitcoin" remote add origin "https://evil.example/repo.git"
 : >"$WORKDIR/git.log"
 assert_ok "linked worktree reuses main worktree pin over empty gitlink dir" \
   env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
@@ -127,6 +133,12 @@ assert_ok "linked worktree has corpus file" \
   test -f "$WORKDIR/linked-wt/third_party/bitcoin/src/test/data/script_tests.json"
 assert_ok "linked worktree copy drops untracked donor files" \
   test ! -e "$WORKDIR/linked-wt/third_party/bitcoin/untracked.tmp"
+assert_ok "linked worktree copy drops untracked nested git repos" \
+  test ! -e "$WORKDIR/linked-wt/third_party/bitcoin/nested-repo"
+assert_ok "linked worktree copy does not run donor post-checkout hook" \
+  test ! -e "$WORKDIR/hook-ran"
+assert_ok "linked worktree remote origin is canonical bitcoin URL" \
+  test "$(git -C "$WORKDIR/linked-wt/third_party/bitcoin" remote get-url origin)" = "https://github.com/bitcoin/bitcoin.git"
 assert_ok "linked worktree checkout is clean" \
   bash -c 'out="$(git -C "$1" status --porcelain)" && test -z "$out"' _ "$WORKDIR/linked-wt/third_party/bitcoin"
 
@@ -149,15 +161,44 @@ assert_fail "gitfile donor is skipped and falls back to clone" \
   bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
 assert_ok "gitfile donor tried clone" grep -q clone "$WORKDIR/git.log"
 
-# Multiple sibling donors: prefers the smaller compact donor over a bloated one.
+# Donor with a symlinked .git dir, symlinked .git/objects, or alternates is skipped.
+rm -f "$WORKDIR/main-wt/third_party/bitcoin/.git"
+ln -s "$WORKDIR/donor-gitdir" "$WORKDIR/main-wt/third_party/bitcoin/.git"
+: >"$WORKDIR/git.log"
+assert_fail "symlinked .git donor is skipped and falls back to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "symlinked .git donor tried clone" grep -q clone "$WORKDIR/git.log"
+
+rm -f "$WORKDIR/main-wt/third_party/bitcoin/.git"
+mv "$WORKDIR/donor-gitdir" "$WORKDIR/main-wt/third_party/bitcoin/.git"
+mv "$WORKDIR/main-wt/third_party/bitcoin/.git/objects" "$WORKDIR/donor-objects"
+ln -s "$WORKDIR/donor-objects" "$WORKDIR/main-wt/third_party/bitcoin/.git/objects"
+: >"$WORKDIR/git.log"
+assert_fail "symlinked .git/objects donor is skipped and falls back to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "symlinked .git/objects donor tried clone" grep -q clone "$WORKDIR/git.log"
+
+rm -f "$WORKDIR/main-wt/third_party/bitcoin/.git/objects"
+mv "$WORKDIR/donor-objects" "$WORKDIR/main-wt/third_party/bitcoin/.git/objects"
+mkdir -p "$WORKDIR/main-wt/third_party/bitcoin/.git/objects/info"
+printf '%s\n' "$WORKDIR/repo/.git/objects" >"$WORKDIR/main-wt/third_party/bitcoin/.git/objects/info/alternates"
+: >"$WORKDIR/git.log"
+assert_fail "alternates donor is skipped and falls back to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "alternates donor tried clone" grep -q clone "$WORKDIR/git.log"
+
+# Multiple sibling donors: prefers the smaller compact object store over a bloated one.
 rm -rf "$WORKDIR/main-wt/third_party/bitcoin"
 cp -a "$WORKDIR/repo" "$WORKDIR/main-wt/third_party/bitcoin"
-printf 'big\n' >"$WORKDIR/main-wt/third_party/bitcoin/.git/donor-tag"
-dd if=/dev/urandom of="$WORKDIR/main-wt/third_party/bitcoin/big-untracked" bs=1M count=2 2>/dev/null
+printf 'big\n' >"$WORKDIR/main-wt/third_party/bitcoin/.git/objects/donor-tag"
+dd if=/dev/urandom of="$WORKDIR/main-wt/third_party/bitcoin/.git/objects/big-pack" bs=1M count=2 2>/dev/null
 git -C "$WORKDIR/main-wt" worktree add -q "$WORKDIR/small-wt" HEAD
 mkdir -p "$WORKDIR/small-wt/third_party"
 cp -a "$WORKDIR/repo" "$WORKDIR/small-wt/third_party/bitcoin"
-printf 'small\n' >"$WORKDIR/small-wt/third_party/bitcoin/.git/donor-tag"
+printf 'small\n' >"$WORKDIR/small-wt/third_party/bitcoin/.git/objects/donor-tag"
 # Also pin skip-worktree restoration on the copied donor.
 git -C "$WORKDIR/small-wt/third_party/bitcoin" update-index --skip-worktree src/test/data/script_tests.json
 printf 'tampered-skip-wt\n' >"$WORKDIR/small-wt/third_party/bitcoin/src/test/data/script_tests.json"
@@ -167,27 +208,12 @@ assert_ok "smallest eligible sibling donor is copied" \
   bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
 no_network "multi-donor copy did not fetch or clone"
 assert_ok "smaller sibling donor won selection" \
-  test "$(cat "$WORKDIR/linked-wt/third_party/bitcoin/.git/donor-tag")" = "small"
+  test "$(cat "$WORKDIR/linked-wt/third_party/bitcoin/.git/objects/donor-tag")" = "small"
 assert_ok "skip-worktree tampered corpus file is restored from PIN_SHA" \
   grep -qx '{}' "$WORKDIR/linked-wt/third_party/bitcoin/src/test/data/script_tests.json"
 assert_ok "linked worktree checkout after multi-donor copy is clean" \
   bash -c 'out="$(git -C "$1" status --porcelain)" && test -z "$out"' _ "$WORKDIR/linked-wt/third_party/bitcoin"
 git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/small-wt"
-
-# Donor with core.worktree pointing back to itself is rejected without touching
-# the donor's untracked files.
-rm -rf "$WORKDIR/linked-wt/third_party/bitcoin" "$WORKDIR/main-wt/third_party/bitcoin/big-untracked"
-printf 'keep-donor\n' >"$WORKDIR/main-wt/third_party/bitcoin/donor-precious.txt"
-git -C "$WORKDIR/main-wt/third_party/bitcoin" config core.worktree "$(cd "$WORKDIR/main-wt/third_party/bitcoin" && pwd -P)"
-: >"$WORKDIR/git.log"
-assert_fail "donor with absolute core.worktree is rejected and falls back to clone" \
-  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
-  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
-assert_ok "core.worktree donor kept its untracked file intact" \
-  test -f "$WORKDIR/main-wt/third_party/bitcoin/donor-precious.txt"
-git -C "$WORKDIR/main-wt/third_party/bitcoin" config --unset core.worktree
-rm -f "$WORKDIR/main-wt/third_party/bitcoin/donor-precious.txt"
-dd if=/dev/urandom of="$WORKDIR/main-wt/third_party/bitcoin/big-untracked" bs=1M count=2 2>/dev/null
 
 # Donor over DONOR_MAX_KB is skipped and falls back to clone.
 rm -rf "$WORKDIR/linked-wt/third_party/bitcoin"
@@ -202,13 +228,14 @@ assert_ok "oversized donor tried clone" grep -q clone "$WORKDIR/git.log"
 rm -f "$WORKDIR/linked-wt/scripts/core-functional/init-submodule-capped.sh"
 
 # Non-empty non-git DEST is preserved rather than deleted by donor copy.
-rm -rf "$WORKDIR/main-wt/third_party/bitcoin/big-untracked"
+rm -f "$WORKDIR/main-wt/third_party/bitcoin/.git/objects/big-pack"
 mkdir -p "$WORKDIR/linked-wt/third_party/bitcoin"
 printf 'keep\n' >"$WORKDIR/linked-wt/third_party/bitcoin/notes.txt"
 : >"$WORKDIR/git.log"
 assert_fail "non-empty non-git DEST falls through to clone" \
   env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
   bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "non-empty non-git DEST tried clone" grep -q clone "$WORKDIR/git.log"
 assert_ok "non-empty non-git DEST file was not deleted" \
   test -f "$WORKDIR/linked-wt/third_party/bitcoin/notes.txt"
 git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/linked-wt"
