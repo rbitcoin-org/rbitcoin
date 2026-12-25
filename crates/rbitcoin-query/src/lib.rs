@@ -1051,9 +1051,8 @@ impl MilestonePath {
 }
 
 /// In-process hash→height map for the confirmed tip chain (~74 MiB at a
-/// ~962k tip). Block hashes are uniform, so the key hashes as its own first
-/// eight bytes. `tip == None` means empty (open / invalidate); any other tip
-/// is incremental.
+/// ~962k tip), keyed with process-wide SipHash-2-4 (`TxidMap`). `tip == None`
+/// means empty (open / invalidate); any other tip is incremental.
 #[derive(Default)]
 #[doc(hidden)]
 pub struct HeightByHashIndex {

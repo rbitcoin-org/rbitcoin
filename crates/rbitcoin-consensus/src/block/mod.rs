@@ -1451,7 +1451,7 @@ impl ScriptCheckJob {
     }
 }
 
-/// Identity-hashed `txid → V` (assemble index / pack creates).
+/// Process-keyed SipHash-2-4 `txid → V` (assemble index / pack creates).
 pub type TxidMap<V> = std::collections::HashMap<[u8; 32], V, BuildHasherDefault<TxidHasher>>;
 
 /// Pack-local create fk by parent txid (not per-vout — fk is per tx).
