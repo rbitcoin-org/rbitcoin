@@ -1021,7 +1021,28 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
         .route("/blocks", get(handlers::blocks_tip))
         .route("/block/{hash}/txs", get(handlers::block_txs_0))
         .route("/tx/{txid}", get(tx_full))
+        .route("/tx/{txid}/hex", get(tx_hex))
+        .route("/tx/{txid}/raw", get(handlers::tx_raw))
         .route("/tx/{txid}/merkle-proof", get(handlers::tx_merkle_proof))
+        .route(
+            "/tx/{txid}/merkleblock-proof",
+            get(handlers::tx_merkleblock_proof),
+        )
+        .route("/block/{hash}/status", get(handlers::block_status));
+    #[cfg(unix)]
+    let app = app
+        .route(
+            "/internal-txs/{txid}",
+            get(|st: State<AppState>, id: axum::extract::Path<String>| {
+                let ids = serde_json::to_vec(&json!([id.0])).unwrap();
+                rbitcoin_esplora::internal::post_internal_txs(st, Bytes::from(ids))
+            }),
+        )
+        .route(
+            "/internal-block/{hash}/txs",
+            get(rbitcoin_esplora::internal::get_internal_block_txs),
+        );
+    let app = app
         .route_layer(connect)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1041,6 +1062,14 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
         "/block/B/txs",
         "/tx/T",
         "/tx/T/merkle-proof",
+        "/tx/T/merkleblock-proof",
+        "/tx/T/hex",
+        "/tx/T/raw",
+        "/block/B/status",
+        #[cfg(unix)]
+        "/internal-txs/T",
+        #[cfg(unix)]
+        "/internal-block/B/txs",
     ] {
         let tip = q.pin_chain_view().unwrap().unwrap();
         let (header, cb) = coinbase(tip.height.0 + 1, tip.header_fk, Some(tip.hash));
@@ -1069,7 +1098,17 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
             "/blocks/tip/hash" => assert_eq!(body, stamp, "{path}"),
             "/block-height/H" => assert_eq!(st == 200, at > tip.height.0, "{path}: {body}"),
             "/blocks" => assert_eq!(json("/0/id"), stamp, "{path}"),
-            "/block/B/txs" => assert_eq!(json("/0/status/block_height"), at, "{path}"),
+            "/block/B/txs" | "/internal-txs/T" | "/internal-block/B/txs" => {
+                assert_eq!(json("/0/status/block_height"), at, "{path}");
+            }
+            // The body is the block's or the transaction's: no height in it.
+            "/tx/T/merkleblock-proof" | "/tx/T/hex" | "/tx/T/raw" => {
+                assert_eq!((st, at), (200, tip.height.0 + 1), "{path}");
+            }
+            "/block/B/status" => {
+                assert_eq!(json("/in_best_chain"), true, "{path}");
+                assert_eq!(json("/height"), at, "{path}");
+            }
             "/tx/T" => assert_eq!(json("/status/block_height"), at, "{path}"),
             _ => assert_eq!(json("/block_height"), at, "{path}"),
         }

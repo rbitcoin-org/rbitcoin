@@ -244,24 +244,27 @@ pub async fn block_status(State(st): State<AppState>, Path(hash_hex): Path<Strin
             Ok(None) => return block_not_found(),
             Err(e) => return block_store_err(e),
         };
-        match q.published_height_of_hash(&hash) {
+        // Pinned after the block was found connected, so it covers the block.
+        let view = match pin_or_reject(&q, ChainViewKind::Tip, None) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let tip = view.as_ref().map_or(Height(0), |v| v.height);
+        let on_chain = q.published_height_of_hash(&hash).filter(|h| *h <= tip);
+        let resp = match on_chain {
             None => match stored_header_height(&q, &rec) {
                 Ok(h) => json_reply_here(json!({
                     "in_best_chain": false,
                     "height": h.0,
                     "next_best": null,
                 })),
-                Err(e) => block_store_err(e),
+                Err(e) => return block_store_err(e),
             },
             Some(h) => {
-                let next_best = if let Some(tip) = st.query.tip_height() {
-                    if height_below_tip(h.0, tip.0) {
-                        match st.query.header_at_height(Height(h.0 + 1)) {
-                            Ok(Some((_fk, rec))) => json!(block_hash_hex(&rec.hash)),
-                            _ => Value::Null,
-                        }
-                    } else {
-                        Value::Null
+                let next_best = if height_below_tip(h.0, tip.0) {
+                    match q.header_at_height(Height(h.0 + 1)) {
+                        Ok(Some((_fk, rec))) => json!(block_hash_hex(&rec.hash)),
+                        _ => Value::Null,
                     }
                 } else {
                     Value::Null
@@ -272,7 +275,8 @@ pub async fn block_status(State(st): State<AppState>, Path(hash_hex): Path<Strin
                     "next_best": next_best,
                 }))
             }
-        }
+        };
+        maybe_attach_view(resp, view)
     })
     .await
 }
@@ -462,34 +466,11 @@ pub async fn tx_merkle_proof(State(st): State<AppState>, Path(txid_hex): Path<St
 
 #[doc(hidden)]
 pub fn tx_merkle_proof_sync(st: AppState, txid_hex: String) -> Response {
-    let txid = match hash_or_400(&txid_hex) {
-        Ok(h) => h,
-        Err(r) => return r,
-    };
-    let fk = match st.query.tx_fk_by_txid(&txid) {
-        Ok(Some(fk)) => fk,
-        Ok(None) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    };
-    let height = match st.query.store().tx_height_get(fk) {
-        Ok(Some(h)) => h,
-        Ok(None) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    };
-    let view = match pinned_tip(&st.query, None) {
+    let (txid, height, view) = match confirmed_tx_at_tip(&st, &txid_hex) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    match st
-        .query
-        .store()
-        .is_confirmed_strong_at(fk, Some(view.height.0))
-    {
-        Ok(true) => {}
-        Ok(false) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    }
-    match st.query.merkle_proof(Height(height), &txid) {
+    match st.query.merkle_proof(height, &txid) {
         Ok(proof) => {
             let merkle: Vec<String> = proof.merkle.iter().map(block_hash_hex).collect();
             let body = json_reply_here(json!({
@@ -510,21 +491,21 @@ pub async fn tx_raw(State(st): State<AppState>, Path(txid_hex): Path<String>) ->
             Ok(h) => h,
             Err(r) => return r,
         };
-        let raw = match tx_body_source(&st, &txid) {
-            Ok(Some(TxBody::Stored(fk))) => match st.query.tx_wire_bytes(fk) {
-                Ok(raw) => raw,
+        let (raw, view) = match tx_body_source(&st, &txid) {
+            Ok(Some(TxBody::Stored(fk, view))) => match st.query.tx_wire_bytes(fk) {
+                Ok(raw) => (raw, Some(view)),
                 Err(e) => return tx_store_err(e),
             },
-            Ok(Some(TxBody::Mempool(tx))) => bitcoin::consensus::serialize(&tx),
+            Ok(Some(TxBody::Mempool(tx))) => (bitcoin::consensus::serialize(&tx), None),
             Ok(None) => return tx_not_found(),
             Err(e) => return tx_store_err(e),
         };
-        (
+        let resp = (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/octet-stream")],
             raw,
-        )
-            .into_response()
+        );
+        maybe_attach_view(resp.into_response(), view)
     })
     .await
 }
@@ -557,26 +538,11 @@ pub async fn tx_merkleblock_proof(
 
 #[doc(hidden)]
 pub fn tx_merkleblock_proof_sync(st: AppState, txid_hex: String) -> Response {
-    let txid = match hash_or_400(&txid_hex) {
-        Ok(h) => h,
+    let (txid, height, view) = match confirmed_tx_at_tip(&st, &txid_hex) {
+        Ok(v) => v,
         Err(r) => return r,
     };
-    let fk = match st.query.tx_fk_by_txid(&txid) {
-        Ok(Some(fk)) => fk,
-        Ok(None) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    };
-    let height = match st.query.store().tx_height_get(fk) {
-        Ok(Some(h)) => h,
-        Ok(None) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    };
-    match st.query.store().is_confirmed_strong(fk) {
-        Ok(true) => {}
-        Ok(false) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    }
-    let (header_fk, rec) = match st.query.header_at_height(Height(height)) {
+    let (header_fk, rec) = match st.query.header_at_height(height) {
         Ok(Some(block)) => block,
         Ok(None) => return tx_unconfirmed_not_found(),
         Err(e) => return tx_unconfirmed_store_err(e),
@@ -606,7 +572,42 @@ pub fn tx_merkleblock_proof_sync(st: AppState, txid_hex: String) -> Response {
     if mb.consensus_encode(&mut raw).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "merkleblock encode").into_response();
     }
-    plain_ok(rbitcoin_primitives::hex_encode(&(raw)))
+    maybe_attach_view(
+        plain_ok(rbitcoin_primitives::hex_encode(&(raw))),
+        Some(view),
+    )
+}
+
+/// The txid, its height and the pinned tip for a proof of a confirmed
+/// transaction, else the reply. The pin comes after the height, so it covers
+/// the block of a transaction that has just been confirmed.
+#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
+fn confirmed_tx_at_tip(
+    st: &AppState,
+    txid_hex: &str,
+) -> Result<([u8; 32], Height, ChainView), Response> {
+    let txid = hash_or_400(txid_hex)?;
+    let row = st
+        .query
+        .tx_fk_by_txid(&txid)
+        .and_then(|fk| match fk {
+            Some(fk) => Ok(st.query.store().tx_height_get(fk)?.map(|h| (fk, h))),
+            None => Ok(None),
+        })
+        .map_err(tx_unconfirmed_store_err)?;
+    let Some((fk, height)) = row else {
+        return Err(tx_unconfirmed_not_found());
+    };
+    let view = pinned_tip(&st.query, None)?;
+    match st
+        .query
+        .store()
+        .is_confirmed_strong_at(fk, Some(view.height.0))
+    {
+        Ok(true) => Ok((txid, Height(height), view)),
+        Ok(false) => Err(tx_unconfirmed_not_found()),
+        Err(e) => Err(tx_unconfirmed_store_err(e)),
+    }
 }
 
 /// One confirmed output: script, value, boolean `spent`, creating-tx `status`.
@@ -810,6 +811,29 @@ pub async fn tx_out(
     .await
 }
 
+/// The view a read at a named block (`?asof=`) is pinned to, `None` for a
+/// live read.
+#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
+fn named_view(query: &Query, asof: Option<[u8; 32]>) -> Result<Option<ChainView>, Response> {
+    match asof {
+        Some(_) => pin_or_reject(query, ChainViewKind::Tip, asof),
+        None => Ok(None),
+    }
+}
+
+/// `named`, else the live tip. A live read pins after it found its
+/// transaction, so the view covers the block that has just confirmed it.
+#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
+fn live_view_unless(
+    query: &Query,
+    named: Option<ChainView>,
+) -> Result<Option<ChainView>, Response> {
+    match named {
+        Some(view) => Ok(Some(view)),
+        None => pin_or_reject(query, ChainViewKind::Tip, None),
+    }
+}
+
 pub async fn tx_outspend(
     State(st): State<AppState>,
     Path((txid_hex, vout)): Path<(String, u32)>,
@@ -821,16 +845,19 @@ pub async fn tx_outspend(
             Err(r) => return r,
         };
         let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
+        let named = match named_view(&st.query, asof) {
             Ok(v) => v,
             Err(r) => return r,
         };
-        let named = view.as_ref().filter(|_| asof.is_some());
-        match listed_output_count(&st, &txid, named, settle0) {
+        match listed_output_count(&st, &txid, named.as_ref(), settle0) {
             Ok(Some(_)) => {}
             Ok(None) => return tx_not_found(),
             Err(e) => return tx_store_err(e),
         }
+        let view = match live_view_unless(&st.query, named) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
         let mp = if asof.is_none() {
             st.mempool.as_deref()
         } else {
@@ -885,12 +912,11 @@ pub async fn tx_outspends(
             Err(r) => return r,
         };
         let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
+        let named = match named_view(&st.query, asof) {
             Ok(v) => v,
             Err(r) => return r,
         };
-        let named = view.as_ref().filter(|_| asof.is_some());
-        let nout = match listed_output_count(&st, &txid, named, settle0) {
+        let nout = match listed_output_count(&st, &txid, named.as_ref(), settle0) {
             Ok(Some(n)) => n,
             Ok(None) => return tx_not_found(),
             Err(e) => return tx_store_err(e),
@@ -902,6 +928,10 @@ pub async fn tx_outspends(
         let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
             Ok(t) => t,
             Err(e) => return tx_store_err(e),
+        };
+        let view = match live_view_unless(&st.query, named) {
+            Ok(v) => v,
+            Err(r) => return r,
         };
         let mp = if asof.is_none() {
             st.mempool.as_deref()

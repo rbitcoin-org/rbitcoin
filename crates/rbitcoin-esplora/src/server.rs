@@ -2018,14 +2018,9 @@ pub async fn tx_full(State(st): State<AppState>, Path(txid_hex): Path<String>) -
             Err(r) => return r,
         };
         match tx_body_source(&st, &txid) {
-            Ok(Some(TxBody::Stored(fk))) => {
-                // Pinned after the row was found confirmed, so it covers it.
-                let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-                match build_tx_json(&st.query, fk, st.network, view.as_ref()) {
-                    Ok(v) => maybe_attach_view(json_reply_here(v), view),
+            Ok(Some(TxBody::Stored(fk, view))) => {
+                match build_tx_json(&st.query, fk, st.network, Some(&view)) {
+                    Ok(v) => maybe_attach_view(json_reply_here(v), Some(view)),
                     Err(e) => tx_store_err(e),
                 }
             }
@@ -2051,8 +2046,11 @@ pub async fn tx_hex(State(st): State<AppState>, Path(txid_hex): Path<String>) ->
             Err(r) => return r,
         };
         match tx_body_source(&st, &txid) {
-            Ok(Some(TxBody::Stored(fk))) => match st.query.tx_wire_bytes(fk) {
-                Ok(raw) => plain_ok(rbitcoin_primitives::hex_encode(&(raw))),
+            Ok(Some(TxBody::Stored(fk, view))) => match st.query.tx_wire_bytes(fk) {
+                Ok(raw) => maybe_attach_view(
+                    plain_ok(rbitcoin_primitives::hex_encode(&(raw))),
+                    Some(view),
+                ),
                 Err(e) => tx_store_err(e),
             },
             Ok(Some(TxBody::Mempool(tx))) => plain_ok(rbitcoin_primitives::hex_encode(
@@ -2310,11 +2308,34 @@ fn mempool_wire_contains(st: &AppState, txid: &[u8; 32]) -> bool {
 
 /// The transaction a tx route serves.
 pub enum TxBody {
-    /// Confirmed: the stored row.
-    Stored(rbitcoin_primitives::Fk),
+    /// Confirmed: the stored row, and the tip it is confirmed at.
+    Stored(rbitcoin_primitives::Fk, ChainView),
     /// Not confirmed: the mempool's copy. A stored row of the same txid can
     /// carry another witness, so its body is not served.
     Mempool(bitcoin::Transaction),
+}
+
+/// The live tip, pinned after `confirmed` were found confirmed, so it covers
+/// their blocks. [`StoreError::Stale`] when a reorg took one of them off the
+/// chain in between: its stored row is then not an answer.
+#[doc(hidden)]
+pub fn view_over(
+    query: &Query,
+    confirmed: &[rbitcoin_primitives::Fk],
+) -> Result<ChainView, rbitcoin_query::QueryError> {
+    let moved = StoreError::Stale("chain view moved");
+    let Some(view) = query.pin_chain_view()? else {
+        return Err(moved);
+    };
+    for &fk in confirmed {
+        if !query
+            .store()
+            .is_confirmed_strong_at(fk, Some(view.height.0))?
+        {
+            return Err(moved);
+        }
+    }
+    Ok(view)
 }
 
 /// Pick the body of `txid`: the stored row while it is confirmed, else the
@@ -2328,7 +2349,9 @@ pub fn tx_body_source(
     let settle0 = pool_settle(st.mempool.as_deref());
     if let Some(fk) = st.query.tx_fk_by_txid(txid)? {
         match stored_tx_listing(st, fk, txid, settle0)? {
-            Listing::Confirmed => return Ok(Some(TxBody::Stored(fk))),
+            Listing::Confirmed => {
+                return view_over(&st.query, &[fk]).map(|view| Some(TxBody::Stored(fk, view)))
+            }
             Listing::Mempool => {}
             Listing::Gone => return Ok(None),
         }

@@ -253,7 +253,11 @@ pub fn history_items_to_tx_json(
     Ok(out)
 }
 
-fn status_for(query: &Query, tx_fk: Fk, view: Option<&ChainView>) -> Result<Value, QueryError> {
+pub(crate) fn status_for(
+    query: &Query,
+    tx_fk: Fk,
+    view: Option<&ChainView>,
+) -> Result<Value, QueryError> {
     match view {
         Some(view) => tx_status_json_in(query, tx_fk, view),
         None => tx_status_json(query, tx_fk),

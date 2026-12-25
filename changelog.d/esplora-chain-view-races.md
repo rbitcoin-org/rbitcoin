@@ -1,6 +1,6 @@
 Fixed
 
-- `/blocks/tip/height`, `/blocks/tip/hash`, `/block-height/:height`, `/blocks`, `/block/:hash/txs`, `/tx/:txid`, `/tx/:txid/merkle-proof` and `POST /internal/txs/outspends/by-outpoint` name the tip their body was read at in `X-Bitcoin-Chain-Tip`, also when a block connects during the request.
+- Block and transaction routes name the tip their body was read at in `X-Bitcoin-Chain-Tip`, also when a block connects during the request, and answer 503 when that tip is reorged out before the reply.
 - `/tx/:txid/outspend(s)?asof=` answers 404 for a transaction that is not confirmed at that block. It answered `spent: false`.
 - A transaction of a block that is connecting is no longer 404, or an empty outspends list, for a moment. The request waits, or gets a 503 to retry.
 - `/internal/{address,scripthash}/:x/history` ends the body with an error, not a complete-looking list, when the script index is rebuilt or changed while the list is read.

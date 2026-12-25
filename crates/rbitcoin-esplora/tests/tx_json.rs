@@ -30,6 +30,10 @@ fn last_push_data_direct_and_pushdata() {
         last_push_data(&[0x4e, 0x02, 0x00, 0x00, 0x00, 0x33, 0x44]),
         Some(&[0x33, 0x44][..])
     );
+    assert_eq!(
+        last_push_data(&[0x4e, 0x01, 0x00, 0x00, 0x00, 0x4b, 0x01, 0xdd]),
+        Some(&[0xdd][..])
+    );
     assert!(last_push_data(&[0x4e, 0x01, 0x00, 0x00]).is_none()); // short len field
     assert!(last_push_data(&[0x4e, 0x03, 0x00, 0x00, 0x00, 0x01]).is_none()); // short body
                                                                               // `last_push_data`: direct `n == len`, PUSHDATA1 of one byte, the cursor after that push, PUSHDATA2 of length 0.
