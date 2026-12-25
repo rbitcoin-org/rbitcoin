@@ -31,15 +31,17 @@ use std::time::Instant;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
+fn block_inventory_iter(inv: &[Inventory]) -> impl Iterator<Item = BlockHash> + '_ {
+    inv.iter().filter_map(|i| match i {
+        Inventory::Block(h) | Inventory::WitnessBlock(h) => Some(*h),
+        _ => None,
+    })
+}
+
 /// Block and witness-block entries from an `inv` or `notfound`.
 #[doc(hidden)]
 pub fn block_inventory_hashes(inv: &[Inventory]) -> Vec<BlockHash> {
-    inv.iter()
-        .filter_map(|i| match i {
-            Inventory::Block(h) | Inventory::WitnessBlock(h) => Some(*h),
-            _ => None,
-        })
-        .collect()
+    block_inventory_iter(inv).collect()
 }
 
 pub enum PeerCmd {
@@ -626,9 +628,20 @@ pub fn relay_addrv2(
     }
 }
 
+/// Cap on deduplicated block hashes relayed from one `inv` message.
+const MAX_BLOCKS_INV_PER_MSG: usize = 128;
+
+/// Concurrent heavy-frame decodes allowed per IBD peer.
+#[doc(hidden)]
+pub const HEAVY_DECODE_PERMITS: usize = 8;
+
 #[doc(hidden)]
 pub fn relay_blocks_inv(id: usize, sinks: &PeerEventSinks, inv: &[Inventory]) {
-    let hashes = block_inventory_hashes(inv);
+    let mut seen = std::collections::HashSet::new();
+    let hashes: Vec<BlockHash> = block_inventory_iter(inv)
+        .filter(|h| seen.insert(*h))
+        .take(MAX_BLOCKS_INV_PER_MSG)
+        .collect();
     if !hashes.is_empty() {
         sinks.send_ctrl(PeerEvent::BlocksInv { peer: id, hashes });
     }
@@ -727,7 +740,8 @@ pub fn note_block_rx(slots: &mut [PeerSlot], peer: usize, wire_bytes: usize) {
     }
 }
 
-/// Light-decode tasks die with the reader. A dropped `JoinHandle` would detach.
+/// Light-decode and capped heavy-decode tasks die with the reader. A dropped
+/// `JoinHandle` would detach. Exempt solicited `headers` decodes stay detached.
 #[doc(hidden)]
 pub struct LightDecodes {
     pub tasks: Vec<JoinHandle<()>>,
@@ -814,6 +828,7 @@ pub struct IbdReadCtx {
     pub solicited_bytes: Arc<AtomicU64>,
     pub solicited_ms: Arc<AtomicU64>,
     pub light_decode: Arc<Semaphore>,
+    pub heavy_decode: Arc<Semaphore>,
     pub light: LightDecodes,
     /// Decoys, unknown types, light frames, short or unsolicited bodies, and
     /// heavy frames. Requested block bodies and the reply to each `getheaders`
@@ -991,22 +1006,42 @@ impl IbdReadCtx {
 
     /// Never await a decode permit on the reader (stalls TCP). A heavy frame
     /// takes the session window before its decode is spawned; one `headers`
-    /// reply per outstanding ask is exempt.
+    /// reply per outstanding ask is exempt from both the window and the
+    /// per-peer heavy decode cap so unsolicited frames cannot starve IBD.
     #[doc(hidden)]
     pub fn on_heavy(&mut self, frame: FramedMessage) -> bool {
         let solicited_headers = frame.is_headers() && self.headers_asks.take_reply(ibd_mono_ms());
         if !solicited_headers && self.score_overflow(frame.payload.len()) {
             return true;
         }
+        let permit = if solicited_headers {
+            None
+        } else {
+            match try_light_decode_permit(&self.heavy_decode) {
+                Some(p) => Some(p),
+                None => return false,
+            }
+        };
         let id = self.id;
         let net = self.net;
         let sinks_ok = self.sinks.clone();
         let sinks_err = self.sinks.clone();
-        spawn_decode_then_with_err(
-            frame,
-            move |msg| on_heavy_decoded(id, net, &sinks_ok, solicited_headers, msg),
-            move |err| on_heavy_err(id, &sinks_err, err),
-        );
+        if let Some(permit) = permit {
+            let task = tokio::spawn(async move {
+                let _permit = permit;
+                match rbitcoin_net::msg_decode::decode_framed_offload(frame).await {
+                    Ok(msg) => on_heavy_decoded(id, net, &sinks_ok, solicited_headers, msg),
+                    Err(err) => on_heavy_err(id, &sinks_err, err),
+                }
+            });
+            self.light.push(task);
+        } else {
+            spawn_decode_then_with_err(
+                frame,
+                move |msg| on_heavy_decoded(id, net, &sinks_ok, solicited_headers, msg),
+                move |err| on_heavy_err(id, &sinks_err, err),
+            );
+        }
         false
     }
 
@@ -1090,6 +1125,7 @@ pub async fn read_ibd_peer(
         solicited_bytes,
         solicited_ms,
         light_decode,
+        heavy_decode: Arc::new(Semaphore::new(HEAVY_DECODE_PERMITS)),
         light: LightDecodes { tasks: Vec::new() },
         rate: PeerRateLimiter::default_limits(),
         logged_invalid_v2: false,

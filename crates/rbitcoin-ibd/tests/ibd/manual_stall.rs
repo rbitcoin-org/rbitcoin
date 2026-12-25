@@ -281,6 +281,7 @@ fn reader_of(st: &IbdWorkState, id: usize) -> (IbdReadCtx, mpsc::UnboundedReceiv
         solicited_bytes: std::sync::Arc::clone(&slot.solicited_bytes),
         solicited_ms: std::sync::Arc::clone(&slot.solicited_ms),
         light_decode: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        heavy_decode: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         light: LightDecodes { tasks: Vec::new() },
         rate: rbitcoin_net::peer_dos::PeerRateLimiter::default_limits(),
         logged_invalid_v2: false,
