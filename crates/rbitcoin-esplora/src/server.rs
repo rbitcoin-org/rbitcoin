@@ -644,7 +644,6 @@ pub type MempoolTxidsFlight = Singleflight<TxidsBuildResult>;
 pub enum GbtFlightOutcome {
     /// The reply, and the tip it builds on.
     Reply([u8; 32], SharedReply),
-    Retry,
     BudgetExceeded,
 }
 

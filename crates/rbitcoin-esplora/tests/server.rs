@@ -11,6 +11,7 @@ use axum::Router;
 use bitcoin::Network;
 use rbitcoin_consensus::testutil::{regtest_genesis, tx_in_rbf, tx_out, tx_v2};
 use rbitcoin_electrum::ServeLimits;
+use rbitcoin_esplora::blindbit::{blindbit_permit_mw, blindbit_routes, BlindbitLimit};
 use rbitcoin_esplora::handlers;
 use rbitcoin_esplora::server::*;
 use rbitcoin_esplora::tx_json::tx_status_json;
@@ -999,23 +1000,41 @@ async fn history_walk_poll_gate_and_stall_cutoff() {
 #[tokio::test]
 async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
     let (_dir, q) = temp_query("esplora-tip-headers");
+    q.set_sptweaks_enabled(true, Height(0)).unwrap();
     connect_genesis(&q);
+    q.put_sp_tweaks_block(
+        Height(0),
+        q.pin_chain_view().unwrap().unwrap().header_fk,
+        &[None],
+    )
+    .unwrap();
     let q = Arc::new(q);
     type Next = Arc<Mutex<Option<(HeaderRecord, TxApply)>>>;
     let next: Next = Next::default();
-    let (q_mw, next_mw) = (Arc::clone(&q), Arc::clone(&next));
+    // The block one `/block-template` build connects before it reads the tip.
+    let in_build: Next = Next::default();
+    let connect_from = |slot: &Next| {
+        let (q, slot) = (Arc::clone(&q), Arc::clone(slot));
+        move || {
+            if let Some((header, cb)) = slot.lock().unwrap().take() {
+                let at = Height(q.tip_height().unwrap().0 + 1);
+                let fk = q.connect_block(at, &header, &[cb]).unwrap();
+                q.put_sp_tweaks_block(at, fk, &[None]).unwrap();
+            }
+        }
+    };
+    let connect_next = connect_from(&next);
     let connect = middleware::from_fn(
         move |req: axum::extract::Request, run: axum::middleware::Next| {
-            if let Some((header, cb)) = next_mw.lock().unwrap().take() {
-                let at = Height(q_mw.tip_height().unwrap().0 + 1);
-                q_mw.connect_block(at, &header, &[cb]).unwrap();
-            }
+            connect_next();
             run.run(req)
         },
     );
     let q_gbt = Arc::clone(&q);
+    let connect_in_build = connect_from(&in_build);
     let state = AppState {
         block_template: Some(BlockTemplateFn(Arc::new(move || {
+            connect_in_build();
             let tip = q_gbt.pin_chain_view().unwrap().unwrap();
             Ok(json!({"previousblockhash": block_hash_hex(&tip.hash)}))
         }))),
@@ -1050,7 +1069,12 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
             "/internal-block/{hash}/txs",
             get(rbitcoin_esplora::internal::get_internal_block_txs),
         );
+    let blindbit = blindbit_routes().layer(middleware::from_fn_with_state(
+        BlindbitLimit::new(1),
+        blindbit_permit_mw,
+    ));
     let app = app
+        .merge(blindbit)
         .route_layer(connect)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1079,6 +1103,10 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
         "/internal-txs/T",
         #[cfg(unix)]
         "/internal-block/B/txs",
+        "/blindbit/v1/info",
+        "/blindbit/v1/block-height",
+        "/blindbit/v1/block-hash/H",
+        "/blindbit/v1/utxos/H",
     ] {
         let tip = q.pin_chain_view().unwrap().unwrap();
         let (header, cb) = coinbase(tip.height.0 + 1, tip.header_fk, Some(tip.hash));
@@ -1120,9 +1148,25 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
                 assert_eq!(json("/height"), at, "{path}");
             }
             "/tx/T" => assert_eq!(json("/status/block_height"), at, "{path}"),
+            "/blindbit/v1/info" => assert_eq!(json("/height"), at, "{path}"),
+            "/blindbit/v1/block-hash/H" => assert_eq!(json("/block_hash"), stamp, "{path}"),
+            "/blindbit/v1/utxos/H" => {
+                assert_eq!((st, at), (200, tip.height.0 + 1), "{path}: {body}");
+            }
             _ => assert_eq!(json("/block_height"), at, "{path}"),
         }
     }
+
+    // The template was built on a block that connected during the build.
+    let tip = q.pin_chain_view().unwrap().unwrap();
+    *in_build.lock().unwrap() = Some(coinbase(tip.height.0 + 1, tip.header_fk, Some(tip.hash)));
+    let (_, raw, body) = http_get_raw(addr, "/block-template").await;
+    let built: Value = serde_json::from_str(&body).unwrap();
+    let on = q.pin_chain_view().unwrap().unwrap().hash;
+    assert_ne!(on, tip.hash);
+    assert_eq!(built["previousblockhash"], block_hash_hex(&on));
+    let stamp = header_value(&raw, HDR_CHAIN_TIP);
+    assert_eq!(stamp, Some(block_hash_hex(&on)));
 }
 
 /// With the SH index off, TCP leaves `/internal` unmounted (404), public

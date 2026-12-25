@@ -1163,14 +1163,14 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
                     // The build can wait for reply budget past a block that
                     // this request came after.
                     if tip == asked_on.hash {
-                        return gbt_bytes_response(reply, Some(asked_on));
+                        return gbt_bytes_response(reply, asked_on);
                     }
                 }
                 Some(GbtFlightOutcome::BudgetExceeded) => {
                     return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
                         .into_response();
                 }
-                Some(GbtFlightOutcome::Retry) | None => {}
+                None => {}
             },
             FlightSlot::Lead(guard) => {
                 return block_template_step(&st, Some(guard))
@@ -1187,9 +1187,9 @@ enum GbtStep {
     Miss(ChainView),
     Built {
         built_at: Instant,
+        /// The block the template builds on.
         tip: ChainView,
         updates: u64,
-        same_tip: bool,
         value: Value,
     },
 }
@@ -1319,7 +1319,6 @@ async fn block_template_step(
         built_at,
         tip,
         updates,
-        same_tip,
         value,
     } = step
     else {
@@ -1351,16 +1350,11 @@ async fn block_template_step(
     };
     st.reply_bytes.shrink(&mut permit, bytes.len());
     let shared = st.reply_bytes.share(bytes, permit);
-    let outcome = if same_tip {
-        st.publish_gbt_cache(built_at, tip.hash, updates, shared.clone());
-        GbtFlightOutcome::Reply(tip.hash, shared.clone())
-    } else {
-        GbtFlightOutcome::Retry
-    };
+    st.publish_gbt_cache(built_at, tip.hash, updates, shared.clone());
     if let Some(guard) = build {
-        guard.finish(outcome);
+        guard.finish(GbtFlightOutcome::Reply(tip.hash, shared.clone()));
     }
-    Ok(gbt_bytes_response(shared, same_tip.then_some(tip)))
+    Ok(gbt_bytes_response(shared, tip))
 }
 
 // Exactly 15s is the same hit as the next instant for every tested session.
@@ -1404,7 +1398,7 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
             .filter(|c| gbt_cache_hit(c, &tip.hash, updates))
             .and_then(|c| c.body.get())
         {
-            return GbtStep::Done(gbt_bytes_response(hit, Some(tip)));
+            return GbtStep::Done(gbt_bytes_response(hit, tip));
         }
     }
     if !build {
@@ -1413,17 +1407,24 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
     match (fun.0)() {
         Ok(value) => {
             let built_at = Instant::now();
-            // The sample can be one connect behind the query tip. Do not
-            // pin that body on the new tip for the rest of the 15s TTL.
-            let same_tip = match value.get("previousblockhash").and_then(Value::as_str) {
-                Some(prev) => prev == block_hash_hex(&tip.hash),
-                None => true,
+            // A block can connect between the tip read above and the build's.
+            let tip = match value.get("previousblockhash").and_then(Value::as_str) {
+                Some(prev) if prev != block_hash_hex(&tip.hash) => {
+                    let prev = parse_hash32(prev).ok();
+                    match prev.map_or(Ok(None), |h| st.query.pin_chain_view_at(&h)) {
+                        Ok(Some(view)) => view,
+                        Ok(None) => {
+                            return GbtStep::Done(store_err(StoreError::Stale("chain view moved")))
+                        }
+                        Err(e) => return GbtStep::Done(store_err(e)),
+                    }
+                }
+                _ => tip,
             };
             GbtStep::Built {
                 built_at,
                 tip,
                 updates,
-                same_tip,
                 value,
             }
         }
@@ -1431,9 +1432,9 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
     }
 }
 
-/// `view` is the tip the template builds on, when that is known.
-fn gbt_bytes_response(body: SharedReply, view: Option<ChainView>) -> Response {
-    let mut resp = maybe_attach_view(shared_json_response(body), view);
+/// `view` is the tip the template builds on.
+fn gbt_bytes_response(body: SharedReply, view: ChainView) -> Response {
+    let mut resp = attach_chain_view(shared_json_response(body), view);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp

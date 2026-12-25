@@ -686,6 +686,17 @@ pub fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Res
         Ok(v) => v,
         Err(r) => return r,
     };
+    // A block that connected since can have confirmed a txid found nowhere,
+    // whose slots are not read below.
+    if ids
+        .iter()
+        .zip(&nouts)
+        .any(|(id, &n)| id.is_some() && n == 0)
+    {
+        if let Err(e) = crate::tx_json::require_settled(mp, settle0) {
+            return store_err(e);
+        }
+    }
     let mut body = vec![b'['];
     for (i, (id, nout)) in ids.iter().zip(nouts).enumerate() {
         if i > 0 {

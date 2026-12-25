@@ -11,7 +11,7 @@
 //! eligible tx.
 
 use crate::handlers::spawn_join;
-use crate::server::{block_hash_hex, json_reply_here, AppState};
+use crate::server::{block_hash_hex, json_reply_here, maybe_attach_view, AppState};
 use axum::extract::{Extension, Path, Query as UrlQuery, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bitcoin::hashes::{sha256, Hash};
 use rbitcoin_primitives::{Fk, Height};
-use rbitcoin_query::{Query, QueryError, ThinTweakRangeLimits, ThinTweakRow};
+use rbitcoin_query::{ChainView, Query, QueryError, ThinTweakRangeLimits, ThinTweakRow};
 use rbitcoin_store::StoreError;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -161,14 +161,22 @@ pub async fn blindbit_permit_mw(
     next.run(req).await
 }
 
-/// [`spawn_join`] that holds `permit` until `f` returns.
+/// [`spawn_join`] that holds `permit` until `f` returns. `f` gets the last
+/// height it may answer at one pinned tip. The reply carries that tip, and
+/// the listener refuses it if the tip has left the chain by then.
 async fn held(
     permit: BlindbitPermit,
-    mut f: impl FnMut() -> Response + Send + 'static,
+    st: AppState,
+    mut f: impl FnMut(&AppState, Option<u32>) -> Response + Send + 'static,
 ) -> Response {
     spawn_join(move || {
         let _permit = &permit;
-        f()
+        let view = match st.query.pin_chain_view() {
+            Ok(v) => v,
+            Err(e) => return store_error(e),
+        };
+        let top = view.and_then(|v| served_height(&st.query, &v));
+        maybe_attach_view(f(&st, top), view)
     })
     .await
 }
@@ -198,9 +206,9 @@ pub struct DustParam {
     dust_limit: Option<String>,
 }
 
-/// Last height every v1 route can answer: the confirmed tip, capped by the
+/// Last height every v1 route can answer at `view`: its tip, capped by the
 /// thin tweak index. `None` while the index is off or holds no height.
-pub fn served_height(query: &Query) -> Option<u32> {
+fn served_height(query: &Query, view: &ChainView) -> Option<u32> {
     if !query.sptweaks_enabled() {
         return None;
     }
@@ -209,7 +217,7 @@ pub fn served_height(query: &Query) -> Option<u32> {
     if next <= query.sptweaks_origin().0 {
         return None;
     }
-    Some(indexed.min(query.tip_height()?.0))
+    Some(indexed.min(view.height.0))
 }
 
 /// BlindBit `HighestValue >= dustLimit` over the P2TR outputs a row still has.
@@ -298,9 +306,9 @@ pub struct ServedBlock {
 }
 
 #[allow(clippy::result_large_err)] // axum Response, as in handlers
-fn served_block(query: &Query, raw: &str) -> Result<ServedBlock, Response> {
+fn served_block(query: &Query, top: Option<u32>, raw: &str) -> Result<ServedBlock, Response> {
     let h = parse_height(raw)?;
-    if served_height(query).is_none_or(|top| h > top) {
+    if top.is_none_or(|top| h > top) {
         return Err(not_indexed());
     }
     match query.header_at_height(Height(h)) {
@@ -359,9 +367,9 @@ pub fn thin_rows(
 }
 
 pub async fn info(State(st): State<AppState>, Extension(p): Extension<BlindbitPermit>) -> Response {
-    held(p, move || {
+    held(p, st, move |st, top| {
         // spdk reads `height` as a block height, so 0 would be genesis.
-        let Some(height) = served_height(&st.query) else {
+        let Some(height) = top else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "no height indexed");
         };
         json_reply_here(json!({
@@ -381,7 +389,7 @@ pub async fn block_height(
     State(st): State<AppState>,
     Extension(p): Extension<BlindbitPermit>,
 ) -> Response {
-    held(p, move || match served_height(&st.query) {
+    held(p, st, move |_, top| match top {
         Some(h) => json_reply_here(json!({ "block_height": h })),
         None => error(StatusCode::SERVICE_UNAVAILABLE, "no height indexed"),
     })
@@ -393,19 +401,27 @@ pub async fn block_hash(
     Extension(p): Extension<BlindbitPermit>,
     Path(raw): Path<String>,
 ) -> Response {
-    held(p, move || match served_block(&st.query, &raw) {
-        Ok(b) => json_reply_here(json!({ "block_hash": block_hash_hex(&b.hash) })),
-        Err(r) => r,
+    held(p, st, move |st, top| {
+        match served_block(&st.query, top, &raw) {
+            Ok(b) => json_reply_here(json!({ "block_hash": block_hash_hex(&b.hash) })),
+            Err(r) => r,
+        }
     })
     .await
 }
 
-fn tweak_list(st: &AppState, raw: &str, dust: &DustParam, cut_through: bool) -> Response {
+fn tweak_list(
+    st: &AppState,
+    top: Option<u32>,
+    raw: &str,
+    dust: &DustParam,
+    cut_through: bool,
+) -> Response {
     let dust_limit = match parse_dust(dust) {
         Ok(d) => d,
         Err(r) => return r,
     };
-    let block = match served_block(&st.query, raw) {
+    let block = match served_block(&st.query, top, raw) {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -428,7 +444,7 @@ pub async fn tweaks(
     Path(raw): Path<String>,
     UrlQuery(dust): UrlQuery<DustParam>,
 ) -> Response {
-    held(p, move || tweak_list(&st, &raw, &dust, true)).await
+    held(p, st, move |st, top| tweak_list(st, top, &raw, &dust, true)).await
 }
 
 pub async fn tweak_index(
@@ -437,13 +453,16 @@ pub async fn tweak_index(
     Path(raw): Path<String>,
     UrlQuery(dust): UrlQuery<DustParam>,
 ) -> Response {
-    held(p, move || tweak_list(&st, &raw, &dust, false)).await
+    held(p, st, move |st, top| {
+        tweak_list(st, top, &raw, &dust, false)
+    })
+    .await
 }
 
 /// Every P2TR output of every eligible tx, with `spent` from the
 /// cut-through view of the same height.
-fn utxos_json(st: &AppState, raw: &str) -> Response {
-    let block = match served_block(&st.query, raw) {
+fn utxos_json(st: &AppState, top: Option<u32>, raw: &str) -> Response {
+    let block = match served_block(&st.query, top, raw) {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -487,7 +506,7 @@ pub async fn utxos(
     Extension(p): Extension<BlindbitPermit>,
     Path(raw): Path<String>,
 ) -> Response {
-    held(p, move || utxos_json(&st, &raw)).await
+    held(p, st, move |st, top| utxos_json(st, top, &raw)).await
 }
 
 /// What the spdk scan reads from one block: the x-only key of every P2TR
@@ -541,17 +560,18 @@ pub fn sp_filter_bytes<'a>(
 #[allow(clippy::result_large_err)] // axum Response, as in handlers
 fn sp_elements_at(
     st: &AppState,
+    top: Option<u32>,
     raw: &str,
     keys: bool,
     spent: bool,
 ) -> Result<(u32, [u8; 32], BlockSpElements), Response> {
-    let block = served_block(&st.query, raw)?;
+    let block = served_block(&st.query, top, raw)?;
     let elements = block_sp_elements(&st.query, &block, keys, spent).map_err(store_error)?;
     Ok((block.height, block.hash, elements))
 }
 
-fn spent_index_json(st: &AppState, raw: &str) -> Response {
-    let (_, hash, elements) = match sp_elements_at(st, raw, false, true) {
+fn spent_index_json(st: &AppState, top: Option<u32>, raw: &str) -> Response {
+    let (_, hash, elements) = match sp_elements_at(st, top, raw, false, true) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -568,14 +588,14 @@ pub async fn spent_index(
     Extension(p): Extension<BlindbitPermit>,
     Path(raw): Path<String>,
 ) -> Response {
-    held(p, move || spent_index_json(&st, &raw)).await
+    held(p, st, move |st, top| spent_index_json(st, top, &raw)).await
 }
 
 /// BlindBit v1 `filter_type` for both filters.
 pub const SP_FILTER_TYPE: u8 = 4;
 
-fn filter_json(st: &AppState, raw: &str, spent: bool) -> Response {
-    let (h, hash, elements) = match sp_elements_at(st, raw, !spent, spent) {
+fn filter_json(st: &AppState, top: Option<u32>, raw: &str, spent: bool) -> Response {
+    let (h, hash, elements) = match sp_elements_at(st, top, raw, !spent, spent) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -600,7 +620,7 @@ pub async fn filter_new_utxos(
     Extension(p): Extension<BlindbitPermit>,
     Path(raw): Path<String>,
 ) -> Response {
-    held(p, move || filter_json(&st, &raw, false)).await
+    held(p, st, move |st, top| filter_json(st, top, &raw, false)).await
 }
 
 pub async fn filter_spent(
@@ -608,7 +628,7 @@ pub async fn filter_spent(
     Extension(p): Extension<BlindbitPermit>,
     Path(raw): Path<String>,
 ) -> Response {
-    held(p, move || filter_json(&st, &raw, true)).await
+    held(p, st, move |st, top| filter_json(st, top, &raw, true)).await
 }
 
 #[derive(Deserialize)]
