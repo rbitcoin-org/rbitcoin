@@ -319,21 +319,19 @@ impl TxidBody {
             let mut ops: Vec<ReadOp<'_>> = Vec::with_capacity(jobs.len());
             for (first, blob, _) in jobs.iter_mut() {
                 let off = Self::entry_offset(*first)?;
-                let ptr = blob.as_mut_ptr();
-                let len = blob.len();
-                // SAFETY: `ptr`/`len` are this job's `Vec`, live until `pread_batch_on_ctx` returns.
-                let slice = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
                 ops.push(ReadOp {
                     fd,
                     offset: off,
-                    buf: slice,
+                    buf: blob,
                     result: i32::MIN,
                 });
             }
             used_session = crate::bulk_io::pread_batch_on_ctx(ctx, &mut ops)?;
+            // `ops` borrows each blob. Only the results outlive it.
+            let results: Vec<i32> = ops.into_iter().map(|op| op.result).collect();
             if used_session {
-                for (op, (first, blob, _)) in ops.iter().zip(jobs.iter_mut()) {
-                    if op.result < 0 || (op.result as usize) != blob.len() {
+                for (result, (first, blob, _)) in results.into_iter().zip(jobs.iter_mut()) {
+                    if result < 0 || (result as usize) != blob.len() {
                         self.file.pread_at(Self::entry_offset(*first)?, blob)?;
                     }
                 }

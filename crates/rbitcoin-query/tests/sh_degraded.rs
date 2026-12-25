@@ -612,6 +612,21 @@ fn rebuild_wipe_waits_for_in_flight_readers() {
         "refused attempt leaked a count"
     );
 
+    // Nor does it move the count: the last reader out takes a lock and wakes
+    // the rebuild, which a busy client would make every refusal do.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for _ in 0..200_000 {
+                assert!(q.sh_read_enter().is_none());
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            assert_eq!(q.sh_readers_in_flight(), 1, "a refusal was counted");
+        }
+    });
+
     let q2 = q.clone();
     let t = std::thread::spawn(move || {
         let rebuild = q2.begin_sh_rebuild(None)?.expect("degraded rebuild");

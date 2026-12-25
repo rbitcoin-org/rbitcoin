@@ -243,7 +243,7 @@ impl VarTable {
     }
 
     /// Like [`Self::with_bytes_at`] into a caller buffer. Pread overwrites
-    /// `buf`; it is not zero-filled first.
+    /// `buf`; only the bytes it grows by are zero-filled first.
     pub fn with_bytes_at_into<R>(
         &self,
         offset: u64,
@@ -268,21 +268,8 @@ impl VarTable {
             return f(&[]);
         }
         let n = Self::checked_body_read(published, offset, len)?;
-        buf.clear();
-        buf.reserve(n);
-        let dst = {
-            let spare = buf.spare_capacity_mut();
-            if spare.len() < n {
-                return Err(StoreError::Corrupt("body span spare short"));
-            }
-            // SAFETY: `n` bytes of spare capacity; pread fills them before set_len.
-            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), n) }
-        };
-        self.read_body_bulk(published, offset, dst)?;
-        // SAFETY: `read_body_bulk` wrote `n` bytes into spare capacity.
-        unsafe {
-            buf.set_len(n);
-        }
+        buf.resize(n, 0);
+        self.read_body_bulk(published, offset, buf)?;
         f(buf)
     }
 
