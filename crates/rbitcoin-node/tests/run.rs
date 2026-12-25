@@ -686,17 +686,23 @@ async fn hostname_seednode_is_dialed_from_an_empty_book() {
     cfg.apply_kv("max_inbound", "0").unwrap();
     cfg.apply_kv("seed_node", &format!("localhost:{port}"))
         .unwrap();
-    cfg.max_run_secs = Some(2);
+    cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.max_run_secs = Some(45);
     cfg.validate().unwrap();
 
     let accepted = tokio::spawn(async move { listener.accept().await.unwrap().1 });
-    tokio::time::timeout(Duration::from_secs(45), run_p2p(cfg))
-        .await
-        .expect("seednode run must stop")
-        .unwrap();
-    let peer = tokio::time::timeout(Duration::from_secs(1), accepted)
+    let node = tokio::spawn(run_p2p(cfg));
+    let peer = tokio::time::timeout(Duration::from_secs(15), accepted)
         .await
         .expect("hostname seednode must dial")
+        .unwrap();
+    let rpc = wait_published_listener(dir.path(), "rpc", Duration::from_secs(15)).await;
+    let token = std::fs::read_to_string(dir.path().join("rpc.token")).unwrap();
+    let _ = rpc_post(rpc, token.trim(), r#"{"id":1,"method":"stop","params":[]}"#).await;
+    tokio::time::timeout(Duration::from_secs(15), node)
+        .await
+        .expect("seednode run must stop")
+        .unwrap()
         .unwrap();
     assert!(peer.ip().is_loopback(), "{peer}");
 }
@@ -715,17 +721,23 @@ async fn onion_seednode_reaches_socks_from_operator_config() {
     cfg.apply_kv("only_net", "onion").unwrap();
     cfg.apply_kv("onion", &proxy.to_string()).unwrap();
     cfg.apply_kv("seed_node", &format!("{onion}:8333")).unwrap();
-    cfg.max_run_secs = Some(2);
+    cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.max_run_secs = Some(45);
     cfg.validate().unwrap();
 
     let capture = tokio::spawn(accept_socks5_domain_connect(listener, true));
-    tokio::time::timeout(Duration::from_secs(45), run_p2p(cfg))
-        .await
-        .expect("seednode run must stop")
-        .unwrap();
-    let (host, port) = tokio::time::timeout(Duration::from_secs(1), capture)
+    let node = tokio::spawn(run_p2p(cfg));
+    let (host, port) = tokio::time::timeout(Duration::from_secs(15), capture)
         .await
         .expect("onion seednode must reach SOCKS CONNECT")
+        .unwrap();
+    let rpc = wait_published_listener(dir.path(), "rpc", Duration::from_secs(15)).await;
+    let token = std::fs::read_to_string(dir.path().join("rpc.token")).unwrap();
+    let _ = rpc_post(rpc, token.trim(), r#"{"id":1,"method":"stop","params":[]}"#).await;
+    tokio::time::timeout(Duration::from_secs(15), node)
+        .await
+        .expect("seednode run must stop")
+        .unwrap()
         .unwrap();
     assert_eq!(port, 8333, "empty book dials the operator seednode");
     assert_eq!(host, onion);

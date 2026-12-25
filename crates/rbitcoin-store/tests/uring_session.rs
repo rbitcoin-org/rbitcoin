@@ -75,7 +75,24 @@ fn arm_pending_pread(session: &mut UringSession) {
 }
 
 #[cfg(target_os = "linux")]
+fn disable_core_dumps() {
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `zero` is a valid `rlimit` value and `RLIMIT_CORE` is a valid
+    // Linux resource id; `PR_SET_DUMPABLE = 0` prevents the kernel from even
+    // spawning a pipe core handler (such as systemd-coredump) for intentional
+    // SIGABRT children, which ignores RLIMIT_CORE=0 until userspace runs.
+    unsafe {
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero);
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_abort_child_case(case: &str) -> ! {
+    disable_core_dumps();
     match case {
         "enter_failure" => {
             let _ =
@@ -151,7 +168,7 @@ fn run_abort_child_case(case: &str) -> ! {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_abort_case(case: &str, envs: &[(&str, &str)]) -> Option<std::process::Output> {
+fn start_abort_case(case: &str, envs: &[(&str, &str)]) -> std::process::Child {
     let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
     cmd.args([
         "--exact",
@@ -159,12 +176,13 @@ fn spawn_abort_case(case: &str, envs: &[(&str, &str)]) -> Option<std::process::O
         "--nocapture",
     ])
     .env("RBITCOIN_URING_ABORT_CASE", case)
-    .env("RBITCOIN_IO", "pool");
+    .env("RBITCOIN_IO", "pool")
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
     for (key, value) in envs {
         cmd.env(key, value);
     }
-    let out = cmd.output().expect("child test");
-    (out.status.code() != Some(77)).then_some(out)
+    cmd.spawn().expect("spawn child test")
 }
 
 /// Every boundary that would otherwise free buffers underneath pending SQEs
@@ -175,54 +193,92 @@ fn inflight_and_leftover_sqe_abort_contracts() {
     if let Ok(case) = std::env::var("RBITCOIN_URING_ABORT_CASE") {
         run_abort_child_case(&case);
     }
-    struct ReasonedAbort {
+    struct AbortCase {
         case: &'static str,
         envs: &'static [(&'static str, &'static str)],
-        reason: &'static str,
+        reason: Option<&'static str>,
         what: &'static str,
     }
-    let reasoned = [
-        ReasonedAbort {
+    let cases = [
+        AbortCase {
             case: "enter_failure",
             envs: &[],
-            reason: "drain hard cap pending=2",
+            reason: Some("drain hard cap pending=2"),
             what: "enter failure with pending SQEs",
         },
-        ReasonedAbort {
+        AbortCase {
             case: "guard_leftover",
             envs: &[],
-            reason: "drain hard cap pending=1",
+            reason: Some("drain hard cap pending=1"),
             what: "drain guard drop with a leftover id",
         },
         #[cfg(debug_assertions)]
-        ReasonedAbort {
+        AbortCase {
             case: "hard_cap",
             envs: &[("RBITCOIN_URING_DRAIN_HARD_SECS", "1")],
-            reason: "drain hard cap pending=1",
+            reason: Some("drain hard cap pending=1"),
             what: "drain_all past the hard cap",
         },
-        ReasonedAbort {
+        AbortCase {
             case: "abort_guard",
             envs: &[],
-            reason: "drain hard cap pending=1",
+            reason: Some("drain hard cap pending=1"),
             what: "abort_guard with a real pending pread",
         },
+        AbortCase {
+            case: "inflight_panic",
+            envs: &[],
+            reason: None,
+            what: "in-flight panic",
+        },
+        AbortCase {
+            case: "drain_error",
+            envs: &[],
+            reason: None,
+            what: "drain error with pending SQEs",
+        },
+        AbortCase {
+            case: "drop_error",
+            envs: &[],
+            reason: None,
+            what: "drop with pending SQEs after a drain error",
+        },
+        AbortCase {
+            case: "begin_leftover",
+            envs: &[],
+            reason: None,
+            what: "begin_batch with a prior frame's SQEs",
+        },
+        AbortCase {
+            case: "tls_leftover",
+            envs: &[],
+            reason: None,
+            what: "with_thread_local with a leftover SQE",
+        },
+        AbortCase {
+            case: "drop_leftover",
+            envs: &[],
+            reason: None,
+            what: "session drop with a leftover SQE",
+        },
     ];
-    for spec in &reasoned {
-        if let Some(out) = spawn_abort_case(spec.case, spec.envs) {
-            assert_child_aborted(&out, spec.reason, spec.what);
+    // Spawn all abort children concurrently and reap every child before
+    // asserting so a failure never leaves background children behind.
+    let children: Vec<_> = cases
+        .iter()
+        .map(|spec| (spec, start_abort_case(spec.case, spec.envs)))
+        .collect();
+    let outputs: Vec<_> = children
+        .into_iter()
+        .map(|(spec, child)| (spec, child.wait_with_output().expect("child test")))
+        .collect();
+    for (spec, out) in outputs {
+        if out.status.code() == Some(77) {
+            continue;
         }
-    }
-    for (case, what) in [
-        ("inflight_panic", "in-flight panic"),
-        ("drain_error", "drain error with pending SQEs"),
-        ("drop_error", "drop with pending SQEs after a drain error"),
-        ("begin_leftover", "begin_batch with a prior frame's SQEs"),
-        ("tls_leftover", "with_thread_local with a leftover SQE"),
-        ("drop_leftover", "session drop with a leftover SQE"),
-    ] {
-        if let Some(out) = spawn_abort_case(case, &[]) {
-            assert_sigabrt(&out, what);
+        match spec.reason {
+            Some(reason) => assert_child_aborted(&out, reason, spec.what),
+            None => assert_sigabrt(&out, spec.what),
         }
     }
 }
