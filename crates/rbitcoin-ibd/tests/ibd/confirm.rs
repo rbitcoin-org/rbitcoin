@@ -2900,15 +2900,54 @@ fn writer_drops_a_batch_whose_height_was_claimed_again() {
         let mut g = e.feed.inner.lock().unwrap();
         g.inflight.insert(1);
         g.claimed_epoch.insert(1, live);
+        // The stale batch's own lead claim goes once the writer is done with it.
+        g.lead_claims.insert(1, vec![stale, live]);
     }
     crate::send_incomplete_batch(&e.hub.query, BlockHash::from_byte_array([1; 32]), stale);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while e.feed.inner.lock().unwrap().lead_claims[&1].contains(&stale) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stale batch not dropped"
+        );
+        std::thread::yield_now();
+    }
+    assert!(e.feed.holds(1), "the newer claim stays");
     e.feed.finish_stale_plan([1], Some(live));
     e.feed.set_unproven_bounds(None, 0, None);
     e.feed.notify();
     let tip = tip_within(&e.hub, |t| t == Some(1), std::time::Duration::from_secs(8));
     stop_confirm_engine(&e.feed, e.engine);
     assert_eq!(tip, Some(1));
-    let _ = std::fs::remove_dir_all(e.dir.path());
+}
+
+/// Lookup selected a height and load claimed it, both in one epoch, before a
+/// re-arm made lookup drop its wave. The drop leaves load's claim alone.
+#[test]
+fn lookup_dropping_its_wave_keeps_the_claim_of_load() {
+    let e = engine_with_blocks("lookup-drop", 1, |_| (Some(0), 0, None));
+    let pause = std::time::Duration::from_millis(300);
+    {
+        // Lookup reads the claims, then waits here for the queue.
+        let _queue = e.hub.query.block_queue.lock().unwrap();
+        e.feed.set_unproven_bounds(None, 0, None);
+        e.feed.notify();
+        std::thread::sleep(pause);
+        {
+            let mut g = e.feed.inner.lock().unwrap();
+            g.inflight.insert(1);
+            g.claimed_epoch.insert(1, e.feed.epoch());
+        }
+        e.hub.query.set_lookup_taken_hi(Some(0));
+    }
+    std::thread::sleep(pause);
+    let held = e.feed.holds(1);
+    e.feed.finish_stale_plan([1], Some(e.feed.epoch()));
+    e.feed.notify();
+    let tip = tip_within(&e.hub, |t| t == Some(1), std::time::Duration::from_secs(8));
+    stop_confirm_engine(&e.feed, e.engine);
+    assert!(held);
+    assert_eq!(tip, Some(1));
 }
 
 /// RPC tip-read idleness across writer extraction failure, paused retry
@@ -3060,6 +3099,20 @@ fn load_claims_a_whole_wave_or_gives_it_back() {
     assert!(claim_load_wave(&hub, &feed, child, feed.epoch(), gen).is_none());
     assert!(!feed.holds(2) && queued(2));
     let _ = hub.query.block_queue_dequeue_above(0);
+
+    // The plan was dropped and nothing re-armed lookup since.
+    let (gen, old) = (take(), feed.epoch());
+    feed.drop_plan();
+    assert!(claim_load_wave(&hub, &feed, wave(), old, gen).is_none());
+    assert!(queued(1) && queued(2));
+    assert_eq!(hub.query.lookup_taken_hi(), Some(0), "lookup retakes them");
+    let _ = hub.query.block_queue_dequeue_above(0);
+
+    // The run loop saw a lower tip: heights already taken are free again.
+    let gen = take();
+    rbitcoin_ibd::ibd::confirm::clear_plan_to_tip(&hub, &feed);
+    assert_eq!(hub.query.lookup_taken_hi(), Some(0));
+    assert_ne!(hub.query.lookup_taken_gen(), gen);
 
     // Height 2 is still claimed by an earlier batch of the same epoch.
     let gen = take();

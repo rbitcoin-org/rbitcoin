@@ -692,8 +692,9 @@ impl ConfirmFeed {
     /// Drop ready + inflight so a rewind cannot commit a stale plan.
     ///
     /// Bumps [`Self::epoch`] so load/scripts/write still holding a pre-rewind
-    /// batch (not in `ready`/`inflight`) will drop it. `claimed_epoch` is kept
-    /// so those in-channel batches can see they are stale.
+    /// batch (not in `ready`/`inflight`) will drop it. `claimed_epoch` is kept:
+    /// it names the load claim whose lead share a finish without an epoch
+    /// returns.
     ///
     /// Reservations above `confirmed_tip` go back to the byte remainder. A
     /// height at or below that tip stays reserved: its Accepted event may
@@ -2543,6 +2544,16 @@ pub fn finish_pre_write_stale(
     feed.finish_stale_plan(unconnected, Some(claim_epoch));
 }
 
+/// The confirmed tip moved down: drop the plan above it, then let lookup take
+/// those heights again. In that order, since a wave lookup takes in between
+/// goes stale too.
+#[doc(hidden)]
+pub fn clear_plan_to_tip(hub: &ChainHub, feed: &ConfirmFeed) {
+    let tip = hub.tip_height().unwrap_or(0);
+    feed.clear(tip);
+    hub.query.lower_lookup_taken_hi(tip);
+}
+
 /// Claim a lookup wave for load, less the blocks already connected. `None`:
 /// the plan went stale, and its bodies are back on the body queue.
 ///
@@ -2550,7 +2561,8 @@ pub fn finish_pre_write_stale(
 /// re-arm: the re-arm put the mark back at the tip, so lookup may have taken
 /// this wave past a parent that was just rejected. Both are read under the
 /// claim lock. A height some earlier batch still holds also gives the whole
-/// wave back, and then lookup has to be re-armed here to take it again.
+/// wave back. Unless a re-arm already moved the generation on, lookup is
+/// re-armed here so it takes the wave again.
 #[doc(hidden)]
 pub fn claim_load_wave(
     hub: &ChainHub,
@@ -2592,7 +2604,7 @@ pub fn claim_load_wave(
     // takes it anew.
     let _handoff = feed.retry_handoff();
     feed.release_unclaimed(items.iter().map(|(h, _, _)| *h), claim_epoch);
-    if !stale {
+    if wave_gen == hub.query.lookup_taken_gen() {
         let gen = hub.query.set_lookup_taken_hi(hub.tip_height());
         hub.query.set_lookup_started_hi(gen, hub.tip_height());
     }
@@ -3672,7 +3684,7 @@ pub fn spawn_confirm_engine(
                 };
                 confirm_thr_stats::add_lookup_other(&stats, t_sel.elapsed());
                 if hub.query.lookup_taken_gen() != taken_gen {
-                    feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                    feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                     continue;
                 }
                 let mut did = false;
@@ -3693,7 +3705,7 @@ pub fn spawn_confirm_engine(
                     match wave {
                         Ok(wave) if wave.items.is_empty() && wave.undecodable.is_none() => {
                             lookup_faults.on_success();
-                            feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                            feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                         }
                         Ok(wave) => {
                             lookup_faults.on_success();
@@ -3716,10 +3728,10 @@ pub fn spawn_confirm_engine(
                                 )
                                 .is_err()
                                 {
-                                    feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                                    feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                                     break;
                                 }
-                                feed.finish_stale_plan([h], Some(claim_epoch));
+                                feed.release_unclaimed([h], claim_epoch);
                             }
                             let counts: Vec<u32> = wave
                                 .items
@@ -3738,9 +3750,9 @@ pub fn spawn_confirm_engine(
                                     warn!("ibd: load-batch has_body probe: {e}");
                                     confirm_thr_stats::add_lookup_other(&stats, t_kind.elapsed());
                                     let undecoded = wave.undecodable.map(|(h, _)| h);
-                                    feed.finish_stale_plan(
+                                    feed.release_unclaimed(
                                         wave_h.iter().copied().filter(|&h| Some(h) != undecoded),
-                                        Some(claim_epoch),
+                                        claim_epoch,
                                     );
                                     continue;
                                 }
@@ -3799,14 +3811,14 @@ pub fn spawn_confirm_engine(
                                     ),
                                     Ok(true)
                                 ) {
-                                    feed.finish_stale_plan(
+                                    feed.release_unclaimed(
                                         claim_heights,
-                                        Some(claim_epoch),
+                                        claim_epoch,
                                     );
                                     for rest in batches {
-                                        feed.finish_stale_plan(
+                                        feed.release_unclaimed(
                                             rest.items.iter().map(|(h, _, _)| *h),
-                                            Some(claim_epoch),
+                                            claim_epoch,
                                         );
                                     }
                                     break;
@@ -3815,14 +3827,14 @@ pub fn spawn_confirm_engine(
                                     .send_load(n, wire, || load_tx.send(batch).map_err(drop))
                                     .is_err()
                                 {
-                                    feed.finish_stale_plan(
+                                    feed.release_unclaimed(
                                         claim_heights,
-                                        Some(claim_epoch),
+                                        claim_epoch,
                                     );
                                     for rest in batches {
-                                        feed.finish_stale_plan(
+                                        feed.release_unclaimed(
                                             rest.items.iter().map(|(h, _, _)| *h),
-                                            Some(claim_epoch),
+                                            claim_epoch,
                                         );
                                     }
                                     break;
@@ -3840,7 +3852,7 @@ pub fn spawn_confirm_engine(
                                 match lookup_faults.on_err(&e) {
                                     LookupFaultAction::Stop => {
                                         info!("ibd: confirm lookup cancelled mid-wave");
-                                        feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                                        feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                                         break;
                                     }
                                     LookupFaultAction::Ignore => {
@@ -3877,7 +3889,7 @@ pub fn spawn_confirm_engine(
                                     }
                                 }
                             }
-                            feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                            feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                         }
                     }
                     confirm_thr_stats::add_lookup_stamp(&stats, t_wave.elapsed());
