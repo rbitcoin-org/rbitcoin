@@ -1155,15 +1155,15 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
     loop {
         let asked_on = match block_template_step(&st, None).await {
             Ok(r) => return r,
-            Err(tip) => tip,
+            Err(view) => view,
         };
         match st.gbt_build.enter() {
             FlightSlot::Wait(waiter) => match waiter.wait().await {
                 Some(GbtFlightOutcome::Reply(tip, reply)) => {
                     // The build can wait for reply budget past a block that
                     // this request came after.
-                    if tip == asked_on {
-                        return gbt_bytes_response(reply);
+                    if tip == asked_on.hash {
+                        return gbt_bytes_response(reply, Some(asked_on));
                     }
                 }
                 Some(GbtFlightOutcome::BudgetExceeded) => {
@@ -1184,10 +1184,10 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
 enum GbtStep {
     Done(Response),
     /// The tip the cache had no template for.
-    Miss([u8; 32]),
+    Miss(ChainView),
     Built {
         built_at: Instant,
-        tip: [u8; 32],
+        tip: ChainView,
         updates: u64,
         same_tip: bool,
         value: Value,
@@ -1293,7 +1293,7 @@ async fn encode_value_with_holds(
 async fn block_template_step(
     st: &AppState,
     build: Option<FlightGuard<GbtFlightOutcome>>,
-) -> Result<Response, [u8; 32]> {
+) -> Result<Response, ChainView> {
     let sample =
         rbitcoin_net::sample_template_prev_for_build(st.mempool.as_ref().map(Arc::clone)).await;
     let st_blocking = st.clone();
@@ -1352,15 +1352,15 @@ async fn block_template_step(
     st.reply_bytes.shrink(&mut permit, bytes.len());
     let shared = st.reply_bytes.share(bytes, permit);
     let outcome = if same_tip {
-        st.publish_gbt_cache(built_at, tip, updates, shared.clone());
-        GbtFlightOutcome::Reply(tip, shared.clone())
+        st.publish_gbt_cache(built_at, tip.hash, updates, shared.clone());
+        GbtFlightOutcome::Reply(tip.hash, shared.clone())
     } else {
         GbtFlightOutcome::Retry
     };
     if let Some(guard) = build {
         guard.finish(outcome);
     }
-    Ok(gbt_bytes_response(shared))
+    Ok(gbt_bytes_response(shared, same_tip.then_some(tip)))
 }
 
 // Exactly 15s is the same hit as the next instant for every tested session.
@@ -1384,11 +1384,8 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
         return GbtStep::Done(not_found());
     };
     // The tip and pool generation the cache is checked against.
-    let Some(h) = st.query.tip_height() else {
-        return GbtStep::Done((StatusCode::SERVICE_UNAVAILABLE, "no tip").into_response());
-    };
-    let tip = match st.query.header_at_height(h) {
-        Ok(Some((_, rec))) => rec.hash,
+    let tip = match st.query.pin_chain_view() {
+        Ok(Some(view)) => view,
         Ok(None) => {
             return GbtStep::Done((StatusCode::SERVICE_UNAVAILABLE, "no tip").into_response())
         }
@@ -1404,10 +1401,10 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
         let cache = st.gbt_cache.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(hit) = cache
             .as_ref()
-            .filter(|c| gbt_cache_hit(c, &tip, updates))
+            .filter(|c| gbt_cache_hit(c, &tip.hash, updates))
             .and_then(|c| c.body.get())
         {
-            return GbtStep::Done(gbt_bytes_response(hit));
+            return GbtStep::Done(gbt_bytes_response(hit, Some(tip)));
         }
     }
     if !build {
@@ -1419,7 +1416,7 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
             // The sample can be one connect behind the query tip. Do not
             // pin that body on the new tip for the rest of the 15s TTL.
             let same_tip = match value.get("previousblockhash").and_then(Value::as_str) {
-                Some(prev) => prev == block_hash_hex(&tip),
+                Some(prev) => prev == block_hash_hex(&tip.hash),
                 None => true,
             };
             GbtStep::Built {
@@ -1434,8 +1431,9 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
     }
 }
 
-fn gbt_bytes_response(body: SharedReply) -> Response {
-    let mut resp = shared_json_response(body);
+/// `view` is the tip the template builds on, when that is known.
+fn gbt_bytes_response(body: SharedReply, view: Option<ChainView>) -> Response {
+    let mut resp = maybe_attach_view(shared_json_response(body), view);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp

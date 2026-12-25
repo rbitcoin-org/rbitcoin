@@ -28,8 +28,11 @@ use bitcoin::hashes::Hash;
 use bitcoin::Txid;
 #[cfg(unix)]
 use rbitcoin_net::{MempoolHub, MempoolTxSnapEntry};
+#[cfg(unix)]
 use rbitcoin_primitives::Fk;
-use rbitcoin_query::{ChainView, ChainViewKind};
+#[cfg(unix)]
+use rbitcoin_query::ChainView;
+use rbitcoin_query::ChainViewKind;
 #[cfg(unix)]
 use rbitcoin_store::StoreError;
 use serde::Deserialize;
@@ -153,10 +156,10 @@ pub fn confirmed_or_mempool_txs(st: &AppState, ids: &[[u8; 32]]) -> TxRows {
         Stored(Fk),
         Mempool(Value),
     }
+    let settle0 = pool_settle(st.mempool.as_deref());
     let mut rows = Vec::new();
     let mut confirmed = Vec::new();
     for id in ids {
-        let settle0 = pool_settle(st.mempool.as_deref());
         if let Some(fk) = st.query.tx_fk_by_txid(id)? {
             match stored_tx_listing(st, fk, id, settle0)? {
                 Listing::Confirmed => {
@@ -176,7 +179,13 @@ pub fn confirmed_or_mempool_txs(st: &AppState, ids: &[[u8; 32]]) -> TxRows {
     let view = if confirmed.is_empty() {
         None
     } else {
-        Some(view_over(&st.query, &confirmed)?)
+        let view = view_over(&st.query, &confirmed)?;
+        // A block that connected during the batch can have confirmed an id
+        // that was found pending, or not at all, before the view.
+        if confirmed.len() < ids.len() {
+            require_settled(st.mempool.as_deref(), settle0)?;
+        }
+        Some(view)
     };
     let out = rows
         .into_iter()

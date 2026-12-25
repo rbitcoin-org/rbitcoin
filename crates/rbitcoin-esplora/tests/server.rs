@@ -1013,12 +1013,20 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
             run.run(req)
         },
     );
-    let state = test_app_state(Arc::clone(&q));
+    let q_gbt = Arc::clone(&q);
+    let state = AppState {
+        block_template: Some(BlockTemplateFn(Arc::new(move || {
+            let tip = q_gbt.pin_chain_view().unwrap().unwrap();
+            Ok(json!({"previousblockhash": block_hash_hex(&tip.hash)}))
+        }))),
+        ..test_app_state(Arc::clone(&q))
+    };
     let app = Router::new()
         .route("/blocks/tip/height", get(tip_height))
         .route("/blocks/tip/hash", get(tip_hash))
         .route("/block-height/{height}", get(block_height))
         .route("/blocks", get(handlers::blocks_tip))
+        .route("/block-template", get(handlers::block_template))
         .route("/block/{hash}/txs", get(handlers::block_txs_0))
         .route("/tx/{txid}", get(tx_full))
         .route("/tx/{txid}/hex", get(tx_hex))
@@ -1059,6 +1067,7 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
         "/blocks/tip/hash",
         "/block-height/H",
         "/blocks",
+        "/block-template",
         "/block/B/txs",
         "/tx/T",
         "/tx/T/merkle-proof",
@@ -1098,6 +1107,7 @@ async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
             "/blocks/tip/hash" => assert_eq!(body, stamp, "{path}"),
             "/block-height/H" => assert_eq!(st == 200, at > tip.height.0, "{path}: {body}"),
             "/blocks" => assert_eq!(json("/0/id"), stamp, "{path}"),
+            "/block-template" => assert_eq!(json("/previousblockhash"), stamp, "{path}"),
             "/block/B/txs" | "/internal-txs/T" | "/internal-block/B/txs" => {
                 assert_eq!(json("/0/status/block_height"), at, "{path}");
             }
