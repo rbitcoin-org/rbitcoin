@@ -151,7 +151,7 @@ elif [[ "$BIN" == "block_fork_differential" || "$BIN" == "script_differential" |
 elif [[ "$BIN" == "v2_session" || "$BIN" == "cmpct_differential" ]]; then
   sanitizer="address"
   timeout=90
-elif [[ "$BIN" == "store_reorg" ]]; then
+elif [[ "$BIN" == "store_reorg" || "$BIN" == "store_corrupt_open" ]]; then
   sanitizer="address"
   timeout=30
 elif [[ "$BIN" == "script_kernel_differential" ]]; then
@@ -193,7 +193,7 @@ if [[ "${FUZZ_DRY_RUN:-}" == "1" ]]; then
   if [[ "$BIN" == "block_differential" || "$BIN" == "block_spend_differential" || "$BIN" == "block_fork_differential" || "$BIN" == "script_differential" || "$BIN" == "cmpct_reorg_differential" || "$BIN" == "block_reorg_n_differential" || "$BIN" == "block_csv_differential" || "$BIN" == "mempool_differential" || "$BIN" == "script_verify_differential" || "$BIN" == "v2_session" || "$BIN" == "cmpct_differential" || "$BIN" == "p2p_sequence_differential" || "$BIN" == "chain_review_differential" ]]; then
     echo "RBITCOIN_CORE_BITCOIND=${RBITCOIN_CORE_BITCOIND:-}"
   fi
-  if [[ "$BIN" == "asmap" || "$BIN" == "store_reorg" ]]; then
+  if [[ "$BIN" == "asmap" || "$BIN" == "store_reorg" || "$BIN" == "store_corrupt_open" ]]; then
     echo "FUZZ_NO_CORE=1"
   fi
   if [[ "$BIN" == "script_kernel_differential" ]]; then
@@ -374,6 +374,25 @@ if [[ "$BIN" == "store_reorg" ]]; then
     exit "$st"
   fi
   fail_if_no_comparisons "$log" 0.01
+  exit 0
+fi
+
+if [[ "$BIN" == "store_corrupt_open" ]]; then
+  mkdir -p fuzz/corpus/store_corrupt_open
+  log="${TMPDIR:-/tmp}/rbtc-fuzz-store-corrupt.$$.log"
+  set +e
+  env -u CARGO_TARGET_DIR cargo fuzz run --target "$target" --sanitizer "$sanitizer" store_corrupt_open -- \
+    -max_total_time="$(fuzz_max_total_time)" \
+    -timeout="$timeout" \
+    -max_len=128 \
+    -seed="$SEED" \
+    2>&1 | tee "$log"
+  st=${PIPESTATUS[0]}
+  set -e
+  if [[ "$st" -ne 0 ]]; then
+    copy_crashers fuzz/artifacts "$CRASHERS"
+    exit "$st"
+  fi
   exit 0
 fi
 

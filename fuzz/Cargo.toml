@@ -162,6 +162,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "store_corrupt_open"
+path = "fuzz_targets/store_corrupt_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "script_kernel_differential"
 path = "fuzz_targets/script_kernel_differential.rs"
 test = false

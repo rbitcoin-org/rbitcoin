@@ -1,14 +1,24 @@
-# Nightly (~10 min) and weekly (~1h) libFuzzer. Not a required PR check.
+# Nightly (~10 min) and weekly (~1h) libFuzzer. PRs that touch the fuzz
+# targets, runner, or this file get a 60 s smoke on the no-Core targets.
 # Product rustc stays 1.99; this job uses nightly only to drive cargo-fuzz.
 #
 # Single cron: Sunday uses fuzz-run.sh default 3600s; other days 600s.
-# workflow_dispatch.inputs.duration overrides when set.
+# workflow_dispatch.inputs.duration overrides when set (script_verify_differential
+# is clamped to >= 600 s outside PRs so its comparison-rate guard is meaningful).
 
 name: fuzz
 
 on:
   schedule:
     - cron: "17 7 * * *"
+  pull_request:
+    paths:
+      - ".github/workflows/fuzz.yml"
+      - "fuzz/**"
+      - "scripts/fuzz-clang.sh"
+      - "scripts/fuzz-run.sh"
+      - "scripts/fuzz-run.test.sh"
+      - "scripts/fuzz-rustc-allow-warnings.sh"
   workflow_dispatch:
     inputs:
       duration:
@@ -40,7 +50,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { bin: block_wire, core: false }
+          - { bin: block_wire, core: false, smoke: true }
           - { bin: v2_contents, core: false }
           - { bin: addrv2_wire, core: false }
           - { bin: inv_getdata_wire, core: false }
@@ -48,7 +58,8 @@ jobs:
           - { bin: http_wire, core: false }
           - { bin: asmap, core: false }
           - { bin: store_reorg, core: false }
-          - { bin: script_kernel_differential, core: false }
+          - { bin: store_corrupt_open, core: false, smoke: true }
+          - { bin: script_kernel_differential, core: false, smoke: true }
           - { bin: v2_session, core: true }
           - { bin: cmpct_differential, core: true }
           - { bin: block_differential, core: true }
@@ -64,29 +75,34 @@ jobs:
           - { bin: chain_review_differential, core: true }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'pull_request' || matrix.smoke == true
         with:
           persist-credentials: false
           submodules: false
 
       - name: rustup nightly + rust-src
+        if: github.event_name != 'pull_request' || matrix.smoke == true
         run: rustup toolchain install nightly --component rust-src --profile minimal --no-self-update
 
       - name: clang (libFuzzer)
+        if: github.event_name != 'pull_request' || matrix.smoke == true
         run: |
           ./scripts/fuzz-clang.sh
           clang --version
 
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        if: github.event_name != 'pull_request' || matrix.smoke == true
         with:
           tool: cargo-fuzz@0.13.2
 
-      - if: matrix.core
+      - if: matrix.core && (github.event_name != 'pull_request' || matrix.smoke == true)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/rbitcoin/core-bitcoind
-          key: core-bitcoind-v31.1-${{ runner.os }}-${{ runner.arch }}
+          key: core-bitcoind-v32.1-${{ runner.os }}-${{ runner.arch }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name != 'pull_request' || matrix.smoke == true
         with:
           # Only master saves; other refs restore master's cache.
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -94,19 +110,60 @@ jobs:
           workspaces: "fuzz -> fuzz/target"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'pull_request' || matrix.smoke == true
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ matrix.bin }}-${{ github.run_id }}
           restore-keys: |
             fuzz-corpus-${{ matrix.bin }}-
 
-      - name: cargo fuzz run ${{ matrix.bin }}
+      - name: fuzz budget
+        if: github.event_name != 'pull_request' || matrix.smoke == true
+        id: budget
         env:
-          FUZZ_MAX_TOTAL_TIME: ${{ github.event.inputs.duration }}
+          EVENT: ${{ github.event_name }}
+          INPUT_DURATION: ${{ inputs.duration }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            pull_request) seconds=60 ;;
+            schedule)
+              if [ "$(date -u +%u)" = 7 ]; then seconds=3600; else seconds=600; fi ;;
+            workflow_dispatch)
+              if [ -z "$INPUT_DURATION" ]; then
+                if [ "$(date -u +%u)" = 7 ]; then seconds=3600; else seconds=600; fi
+              else
+                case "$INPUT_DURATION" in
+                  ''|*[!0-9]*) echo "duration must be a whole number of seconds" >&2; exit 1 ;;
+                esac
+                seconds="$INPUT_DURATION"
+              fi ;;
+            *) echo "unexpected event $EVENT" >&2; exit 1 ;;
+          esac
+          if [ "$BIN" = script_verify_differential ] && [ "$EVENT" != pull_request ] && [ "$seconds" -lt 600 ]; then
+            echo "script_verify_differential needs >=600s; using 600 (was $seconds)" >&2
+            seconds=600
+          fi
+          echo "seconds=$seconds" >> "$GITHUB_OUTPUT"
+
+      - name: cargo fuzz run ${{ matrix.bin }}
+        if: github.event_name != 'pull_request' || matrix.smoke == true
+        env:
+          FUZZ_MAX_TOTAL_TIME: ${{ steps.budget.outputs.seconds }}
         run: ./scripts/fuzz-run.sh ${{ matrix.bin }}
 
+      - name: upload corpus
+        if: (github.event_name != 'pull_request' || matrix.smoke == true) && always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.bin }}-${{ github.run_attempt }}
+          path: fuzz/corpus/${{ matrix.bin }}
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: upload crashers
-        if: failure()
+        if: (github.event_name != 'pull_request' || matrix.smoke == true) && failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashers-${{ matrix.bin }}
