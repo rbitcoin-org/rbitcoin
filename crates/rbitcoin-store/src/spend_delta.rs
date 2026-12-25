@@ -1390,7 +1390,6 @@ impl Idx {
             if generation <= prev || generation > commit.generation || end > commit.log_end {
                 return Err(StoreError::Corrupt("spent.delta log batch out of order"));
             }
-            entries.resize(dir_pages as usize, [0u8; DIR_ENTRY as usize]);
             buf.resize((count * LOG_ENTRY) as usize, 0);
             self.log.pread_all(at + BATCH_HEAD, &mut buf)?;
             let sum = rd_u32(&head, 12);
@@ -1398,6 +1397,7 @@ impl Idx {
             if crc32(&[&head, &buf]) != sum {
                 return Err(StoreError::Corrupt("spent.delta log batch checksum"));
             }
+            entries.resize(dir_pages as usize, [0u8; DIR_ENTRY as usize]);
             for e in buf.as_chunks::<{ LOG_ENTRY as usize }>().0 {
                 let page = rd_u32(e, 0) as usize;
                 if page >= entries.len() || rd_u32(e, 4) != generation {
@@ -3800,7 +3800,7 @@ impl Rounds {
         } else {
             self.image.fill(0);
         }
-        for (rel, meta) in c.record.entries() {
+        for (rel, meta) in c.record.ordered()? {
             let at = usize::from(rel) * SLOT;
             self.image[at..at + SLOT].copy_from_slice(&meta);
         }

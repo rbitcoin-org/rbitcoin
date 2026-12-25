@@ -1,6 +1,6 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::create_loc::*;
-use rbitcoin_store::delta_loc::IDX_STRIDE;
+use rbitcoin_store::delta_loc::{encode_create_ovf_row, IDX_STRIDE};
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::io_handle::FaultGuard;
@@ -429,6 +429,21 @@ fn create_loc_overflow_u16_u32_and_corrupt_ovf() {
     match loc_missing.range_batch(&[Fk(1)]) {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("overflow missing"), "{m}"),
         other => panic!("{other:?}"),
+    }
+
+    // An overflow row no transaction can have. Readers size buffers by it.
+    for (strides, n_out) in [(7, u32::MAX), (u32::MAX, 300), (7, 0), (0, 300)] {
+        let wild = TempDir::labeled("create-ovf-wild").unwrap();
+        let loc = CreateLoc::create(wild.path()).unwrap();
+        loc.append(&chain(&[300], &[56])).unwrap();
+        let row = encode_create_ovf_row(1, strides, n_out);
+        loc.ovf.write_at(FILE_HEADER_LEN as u64, &row).unwrap();
+        drop(loc);
+        match CreateLoc::open(wild.path()) {
+            Err(StoreError::Corrupt(m)) => assert!(m.contains("ovf row"), "{m}"),
+            Ok(_) => panic!("open accepted {strides} strides, {n_out} outputs"),
+            Err(other) => panic!("{other}"),
+        }
     }
 
     let ragged = TempDir::labeled("create-ovf-ragged").unwrap();

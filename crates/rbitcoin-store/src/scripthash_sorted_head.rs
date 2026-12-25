@@ -114,10 +114,15 @@ impl SortedHead {
             .write(true)
             .open(&path)
             .map_err(|e| StoreError::io(&path, e))?;
+        let len = file.metadata().map_err(|e| StoreError::io(&path, e))?.len();
         let mut header = [0u8; DATA_HEADER_LEN as usize];
-        let _ = pread_file(&file, 0, &mut header).map_err(|e| StoreError::io(&path, e))?;
+        let head = len.min(DATA_HEADER_LEN) as usize;
+        pread_file_exact(&file, 0, &mut header[..head]).map_err(|e| StoreError::io(&path, e))?;
         if header[0..4] != *DATA_MAGIC {
             return Err(StoreError::BadMagic);
+        }
+        if len < DATA_HEADER_LEN {
+            return Err(StoreError::Corrupt("scripthash sorted head: short file"));
         }
         let ver = le_u16!(header, 4);
         if ver != FORMAT_VER {
@@ -126,7 +131,20 @@ impl SortedHead {
             ));
         }
         let count = le_u64!(header, 6);
+        if count > (len - DATA_HEADER_LEN) / SH_HEAD_SLOT_SIZE as u64 {
+            return Err(StoreError::Corrupt("scripthash sorted head: short file"));
+        }
         let idx = read_idx(&idx_path(&path))?;
+        // One row per data page, in order: [`Self::locate_rec`] turns a row's
+        // offset into a slot.
+        let pages = count.div_ceil(SH_SORTED_RECS_PER_PAGE as u64);
+        let in_order = (0u64..).zip(&idx).all(|(page, row)| {
+            let slot = page * SH_SORTED_RECS_PER_PAGE as u64;
+            row.1 == DATA_HEADER_LEN + slot * SH_HEAD_SLOT_SIZE as u64
+        });
+        if idx.len() as u64 != pages || !in_order {
+            return Err(StoreError::Corrupt("scripthash sorted head: idx pages"));
+        }
         let fuse = Some(SealedFuse8::read_from(&fuse_path(&path))?);
         Ok(Self {
             path,
@@ -312,6 +330,11 @@ pub fn read_idx(path: &Path) -> Result<Vec<(ShHeadKey, u64)>, StoreError> {
     }
     let mut hdr = [0u8; IDX_HEADER_LEN];
     hdr.copy_from_slice(&buf[..IDX_HEADER_LEN]);
+    if le_u16!(hdr, 4) != FORMAT_VER {
+        return Err(StoreError::Corrupt(
+            "scripthash sorted head: unsupported idx version",
+        ));
+    }
     let n = le_u32!(hdr, 6) as usize;
     if buf.len() < IDX_HEADER_LEN + n * IDX_ENT_LEN {
         return Err(StoreError::Corrupt("scripthash sorted head: short idx"));

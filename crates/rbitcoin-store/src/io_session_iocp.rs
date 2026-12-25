@@ -111,6 +111,8 @@ pub struct Overlapped {
 
 #[doc(hidden)]
 pub const ERROR_IO_PENDING: u32 = 997;
+/// A read that starts at or past the end of the file: 0 bytes.
+const ERROR_HANDLE_EOF: u32 = 38;
 #[doc(hidden)]
 pub const INVALID: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 
@@ -239,6 +241,14 @@ impl IocpEngine {
         if ok == 0 {
             // SAFETY: reads the Win32 last-error for this thread.
             let err = unsafe { GetLastError() };
+            if err == ERROR_HANDLE_EOF && !write {
+                // SAFETY: the issue failed before the kernel took `ov`, so we own it again.
+                unsafe {
+                    drop(Box::from_raw(ov));
+                }
+                self.ready.push_back((user_data, 0));
+                return Ok(());
+            }
             if err != ERROR_IO_PENDING {
                 // SAFETY: the issue failed before the kernel took `ov`, so we own it again.
                 unsafe {
@@ -280,11 +290,17 @@ impl IocpEngine {
             }
             // SAFETY: `ov` is the `Box<Overlapped>` from `issue`, queued until this CQE.
             let boxed = unsafe { Box::from_raw(ov) };
-            let res = if ok == 0 {
-                // SAFETY: reads the Win32 last-error for this thread.
-                -(unsafe { GetLastError() } as i32)
+            // SAFETY: reads the Win32 last-error for this thread.
+            let err = if ok == 0 {
+                unsafe { GetLastError() }
             } else {
-                xfer as i32
+                0
+            };
+            let res = match err {
+                0 => xfer as i32,
+                // Only a read fails at the end of the file.
+                ERROR_HANDLE_EOF => 0,
+                err => -(err as i32),
             };
             self.ready.push_back((boxed.user_data, res));
             if timeout_ms == 0 {

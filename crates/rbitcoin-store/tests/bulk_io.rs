@@ -255,6 +255,22 @@ fn pread_one_short_then_eof_and_bad_fd() {
     );
     assert_eq!(&span1[..8], &[10, 11, 12, 13, 14, 15, 16, 17]);
 
+    // A signal interrupts neither transfer.
+    #[cfg(all(unix, debug_assertions))]
+    {
+        let mut rw = std::fs::OpenOptions::new();
+        rw.read(true).write(true).create_new(true);
+        let both = rw.open(dir.join("signal")).unwrap();
+        let h = IoHandle::from_file(&both);
+        let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(h);
+        rbitcoin_store::io_handle::arm_eintr(h, 2);
+        assert_eq!(h.pwrite(0, b"signal"), 6);
+        rbitcoin_store::io_handle::arm_eintr(h, 2);
+        let mut back = [0u8; 6];
+        assert_eq!(h.pread(0, &mut back), 6);
+        assert_eq!(&back, b"signal");
+    }
+
     #[cfg(unix)]
     {
         let bad = IoHandle::from_raw_fd(-1);

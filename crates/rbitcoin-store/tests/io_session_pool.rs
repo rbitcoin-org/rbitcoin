@@ -11,13 +11,17 @@ use std::thread;
 use std::time::Duration;
 
 use rbitcoin_store::io_session_pool::PoolEngine;
+use rbitcoin_store::uring_session::WaitOneWindow;
 
 /// Neighborhood of `wait_one_cqe_timeout` with nothing in flight.
 #[test]
-fn wait_one_cqe_timeout_empty_inflight_is_false() {
+fn wait_one_cqe_timeout_empty_inflight_is_idle() {
     let eng = PoolEngine::open(1);
     assert_eq!(eng.inflight(), 0);
-    assert!(!eng.wait_one_cqe_timeout(std::time::Duration::from_millis(1)));
+    assert!(matches!(
+        eng.wait_one_cqe_timeout(std::time::Duration::from_millis(1)),
+        WaitOneWindow::Idle
+    ));
 }
 
 /// A completion that arrives while one read is in flight is ready.
@@ -39,8 +43,16 @@ fn wait_one_cqe_timeout_wakes_for_an_inflight_completion() {
             .push_back((7, 0));
         cq.cqe_cv.notify_one();
     });
+    let early = eng.wait_one_cqe_timeout(Duration::from_millis(1));
+    assert!(
+        matches!(early, WaitOneWindow::TimedOut),
+        "a read in flight is not an idle engine: {early:?}"
+    );
     let ready = eng.wait_one_cqe_timeout(Duration::from_millis(500));
     poster.join().unwrap();
-    assert!(ready, "a completion before the deadline is ready");
+    assert!(
+        matches!(ready, WaitOneWindow::Ready),
+        "a completion before the deadline is ready: {ready:?}"
+    );
     assert_eq!(eng.harvest_ready(), vec![(7, 0)]);
 }
