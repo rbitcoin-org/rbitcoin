@@ -6859,3 +6859,14 @@ MISSED   crates/rbitcoin-consensus/src/block/mod.rs:285:18: replace > with >= in
 MISSED   crates/rbitcoin-consensus/src/block/mod.rs:296:17: replace > with == in validate_block_structure_with_pres in 1s build + 1s test
 MISSED   crates/rbitcoin-consensus/src/block/mod.rs:296:17: replace > with >= in validate_block_structure_with_pres in 0s build + 1s test
 MISSED   crates/rbitcoin-consensus/src/block/mod.rs:368:58: delete ! in reject_witness_malleation_wtxids in 0s build + 1s test
+# 51744368533 2 ecba27a5d1971a4d00132cd754d6b522fbd9edbb
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1573:22: replace > with >= in reject_one_create in 13s build + 232s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:1050:45: replace - with / in eval_script in 103s build + 231s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:1113:53: replace == with != in outspend_slot in 4s build + 27s test
+MISSED   crates/rbitcoin-esplora/src/tx_json.rs:362:43: replace != with == in build_tx_json_pruned in 71s build + 28s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1267:76: replace <= with > in ibd_outcome_cancellable in 4s build + 29s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1305:37: replace < with > in ibd_outcome_cancellable in 2s build + 34s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1418:40: replace > with == in ibd_outcome_cancellable in 2s build + 35s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1418:40: replace > with >= in ibd_outcome_cancellable in 2s build + 34s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1517:28: replace < with <= in ibd_outcome_cancellable in 2s build + 34s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1558:38: replace >= with < in ibd_outcome_cancellable in 2s build + 35s test
