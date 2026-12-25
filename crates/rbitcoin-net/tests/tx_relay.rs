@@ -1099,7 +1099,7 @@ async fn unreturned_isolated_tx_is_sent_again_until_the_cap() {
     let (first, behind) = hub.next_isolated().await;
     assert_eq!(first, txid);
     assert_eq!(behind, 0, "one local tx has nobody waiting behind it");
-    hub.isolated_sent(&txid);
+    isolated_sent(&hub, &txid);
     hub.note_mock_now(1_119);
     assert_eq!(hub.requeue_unreturned(), 0, "too soon to send again");
     let mut sends = 1;
@@ -1109,7 +1109,7 @@ async fn unreturned_isolated_tx_is_sent_again_until_the_cap() {
             break;
         }
         assert_eq!(hub.next_isolated().await.0, txid);
-        hub.isolated_sent(&txid);
+        isolated_sent(&hub, &txid);
         sends += 1;
     }
     assert_eq!(sends, ISOLATED_SEND_CAP);
@@ -1131,9 +1131,9 @@ async fn unreturned_isolated_tx_is_sent_again_until_the_cap() {
     let (got, behind) = hub.next_isolated().await;
     assert_eq!(got, id_a, "the first submit is taken first");
     assert_eq!(behind, 1, "the later submit still waits");
-    hub.isolated_sent(&id_a);
+    isolated_sent(&hub, &id_a);
     assert_eq!(hub.next_isolated().await.0, id_b);
-    hub.isolated_sent(&id_b);
+    isolated_sent(&hub, &id_b);
     let queued = hub.isolated_queued();
     let waiter = tokio::spawn({
         let hub = Arc::clone(&hub);
@@ -1174,7 +1174,7 @@ async fn unreturned_isolated_tx_is_sent_again_until_the_cap() {
         .await
         .expect("accept");
     assert_eq!(hub.next_isolated().await.0, txid);
-    hub.isolated_sent(&txid);
+    isolated_sent(&hub, &txid);
     hub.note_returned(&txid);
     hub.note_mock_now(hub.relay_now_secs() + 181);
     assert_eq!(
@@ -1209,7 +1209,7 @@ async fn returned_tx_waits_for_in_flight_isolated_sends() {
         Some(1_000),
         "the relay age stays put until the in-flight sends finish"
     );
-    hub.isolated_sent(&txid);
+    isolated_sent(&hub, &txid);
     assert!(!hub.is_local_origin(&txid));
     assert_eq!(
         hub.accept_time_txid(&txid),
@@ -1228,7 +1228,7 @@ async fn returned_tx_waits_for_in_flight_isolated_sends() {
         .await
         .expect("accept");
     assert_eq!(hub.next_isolated().await.0, txid);
-    hub.isolated_sent(&txid);
+    isolated_sent(&hub, &txid);
     assert!(hub.is_local_origin(&txid), "sent but not back yet");
     hub.note_mock_now(4_000);
     hub.note_returned(&txid);
@@ -1283,7 +1283,7 @@ async fn inv_floor_follows_the_oldest_live_accept() {
     assert_eq!(hub.next_isolated().await.0, local_id);
     hub.note_mock_now(5_000);
     hub.admit(&spend_true(cbs[5], 1_000, spk)).expect("accept");
-    hub.isolated_sent(&local_id);
+    isolated_sent(&hub, &local_id);
     hub.note_mock_now(5_040);
     hub.note_returned(&local_id);
     assert_eq!(hub.accept_time_txid(&local_id), Some(5_040));
@@ -1341,7 +1341,7 @@ async fn ending_the_broadcast_keeps_the_row_until_the_age_moves() {
     assert_eq!(hub.next_isolated().await.0, txid);
     hub.note_returned(&txid);
     hub.note_mock_now(2_000);
-    row_stays_until_age_stamp(&hub, txid, 2_000, |hub, txid| hub.isolated_sent(&txid));
+    row_stays_until_age_stamp(&hub, txid, 2_000, |hub, txid| isolated_sent(hub, &txid));
 
     hub.note_mock_now(3_000);
     let sent = spend_true(cbs[2], 1_000, spk);
@@ -1350,7 +1350,7 @@ async fn ending_the_broadcast_keeps_the_row_until_the_age_moves() {
         .await
         .expect("accept");
     assert_eq!(hub.next_isolated().await.0, txid);
-    hub.isolated_sent(&txid);
+    isolated_sent(&hub, &txid);
     hub.note_mock_now(4_000);
     row_stays_until_age_stamp(&hub, txid, 4_000, |hub, txid| hub.note_returned(&txid));
 }
@@ -1437,7 +1437,7 @@ async fn private_broadcast_resumes_after_a_restart() {
             .expect("local tx");
         let id = local.compute_txid();
         assert_eq!(hub.next_isolated().await.0, id);
-        hub.isolated_sent(&id);
+        isolated_sent(&hub, &id);
     }
     hub.accept_tx_from_async(peers.clone(), TxOrigin::Relay(Some(1)))
         .await
@@ -1466,7 +1466,7 @@ async fn private_broadcast_resumes_after_a_restart() {
             .await
             .expect("queued again");
         assert_eq!((next, behind), (waiting, 0), "{pass}");
-        hub.isolated_sent(&waiting);
+        isolated_sent(&hub, &waiting);
     }
 
     // The admit itself saves the list: a crash right after the pool reached
@@ -11375,6 +11375,11 @@ fn another_witness_leaves_no_relay_rows_of_the_first() {
     assert!(hub.accept_gen(&second).is_some());
 }
 
+/// The loop's current send of `txid` ended.
+fn isolated_sent(hub: &MempoolHub, txid: &Txid) {
+    hub.isolated_sent(txid, hub.isolated_turn(txid).expect("a turn is open"));
+}
+
 #[test]
 fn a_returning_tx_does_not_inherit_the_broadcast_of_the_first_admit() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
@@ -11390,20 +11395,26 @@ fn a_returning_tx_does_not_inherit_the_broadcast_of_the_first_admit() {
 
     hub.admit_from(&tx, TxOrigin::Local).expect("local");
     assert_eq!(block_on(hub.next_isolated()).0, txid);
-    assert!(hub.isolated_turn_is_open(&txid));
+    let first = hub.isolated_turn(&txid).expect("open");
 
     // A second local submit gets a turn of its own.
     leave();
     hub.admit_from(&tx, TxOrigin::Local).expect("local again");
-    assert!(!hub.isolated_turn_is_open(&txid), "the first turn goes on");
+    assert!(hub.isolated_turn(&txid).is_none(), "the first turn goes on");
     assert_eq!(hub.isolated_queued(), 2, "the second submit is not sent");
     assert_eq!(block_on(hub.next_isolated()).0, txid);
-    assert!(hub.isolated_turn_is_open(&txid));
+    let second = hub.isolated_turn(&txid).expect("open");
+    hub.isolated_sent(&txid, first);
+    assert_eq!(
+        hub.isolated_turn(&txid),
+        Some(second),
+        "a slow first send ended the second turn"
+    );
 
     // A peer's tx is not local.
     leave();
     peer_tx(&hub, &tx, 7).expect("a peer brings it back");
-    assert!(!hub.isolated_turn_is_open(&txid), "the turn goes on");
+    assert!(hub.isolated_turn(&txid).is_none(), "the turn goes on");
     assert!(!hub.is_local_origin(&txid), "a peer's tx counts as local");
 
     // An announcer-less relay commit (`import_tx`) is not local either.
@@ -11411,12 +11422,12 @@ fn a_returning_tx_does_not_inherit_the_broadcast_of_the_first_admit() {
     leave();
     hub.admit_from(&tx, TxOrigin::Local).expect("local third");
     assert_eq!(block_on(hub.next_isolated()).0, txid);
-    assert!(hub.isolated_turn_is_open(&txid));
+    assert!(hub.isolated_turn(&txid).is_some());
     leave();
     let now = hub.relay_now_secs();
     hub.import_tx(&tx, now).expect("imported tx");
     assert!(
-        !hub.isolated_turn_is_open(&txid),
+        hub.isolated_turn(&txid).is_none(),
         "import left old turn open"
     );
     assert!(!hub.is_local_origin(&txid), "import left tx local");
@@ -11454,7 +11465,7 @@ fn echo_after_requeue_ends_isolated_turn() {
     let txid = tx.compute_txid();
     hub.admit_from(&tx, TxOrigin::Local).expect("local");
     assert_eq!(block_on(hub.next_isolated()).0, txid);
-    hub.isolated_sent(&txid);
+    isolated_sent(&hub, &txid);
     hub.note_mock_now(1_181);
     assert_eq!(hub.requeue_unreturned(), 1);
     hub.note_returned(&txid);

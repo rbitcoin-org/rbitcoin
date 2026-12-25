@@ -6481,7 +6481,7 @@ fn setban_round_trip_core_errors_and_bantime_rules() {
     assert_eq!(rows[0]["banned_until"], json!(1_700_000_600));
     assert_eq!(rows[0]["ban_duration"], json!(600));
     assert_eq!(rows[0]["time_remaining"], json!(600));
-    assert_eq!(rows[0]["ban_reason"], json!("manually added"));
+    assert_eq!(rows[0].as_object().unwrap().len(), 5, "Core's five: {rows}");
     let dup = rpc_err(&ctx, "setban", vec![json!("10.3.0.0/16"), json!("add")]);
     assert_eq!(dup["code"], ERR_ALREADY_BANNED, "{dup}");
     dispatch(

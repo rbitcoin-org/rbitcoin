@@ -2192,6 +2192,63 @@ fn check_eviction_dial_stack_i2p_and_keyed_netgroup() {
     let before = hub.snapshot().len();
     assert!(hub.try_evict_inbound() && hub.snapshot().len() == before - 1);
 
+    // `--asmap` groups by network operator, as Core's `GetGroup` does.
+    let hub = PeerHub::new();
+    let map =
+        rbitcoin_net::asmap::AsMap::from_bytes(rbitcoin_net::asmap::TWO_PREFIX_ASMAP.to_vec())
+            .unwrap();
+    hub.set_asmap(Some(Arc::new(map)));
+    let group = |a: [u8; 4]| {
+        hub.register_connecting(
+            SocketAddr::from((a, 8333)),
+            bind,
+            true,
+            PeerConnType::Inbound,
+        )
+        .netgroup()
+    };
+    let map = hub.asmap();
+    for a in [[1, 2, 0, 1], [3, 4, 0, 1]] {
+        let net = NetAddr::from_socket(SocketAddr::from((a, 8333)));
+        let want = rbitcoin_net::netgroup::netgroup_net(net, map.as_deref());
+        assert_ne!(
+            want,
+            rbitcoin_net::netgroup::netgroup_net(net, None),
+            "mapped"
+        );
+        assert_eq!(group(a), want, "{a:?}");
+    }
+
+    // A dual-stack listener sees an IPv4 host as `::ffff:a.b.c.d`. It is the
+    // same host, so a refusal on one listener holds on the other.
+    let hub = PeerHub::new();
+    let mapped: SocketAddr = "[::ffff:9.8.7.6]:4000".parse().unwrap();
+    let plain: SocketAddr = "9.8.7.6:4000".parse().unwrap();
+    assert_eq!(NetAddr::from_socket(mapped), NetAddr::from_socket(plain));
+    for (seen, other) in [(mapped, plain), (plain, mapped)] {
+        hub.note_misbehavior_key(
+            rbitcoin_net::peers::DiscourageKey::from_net(NetAddr::Ip(seen)).unwrap(),
+        );
+        assert!(hub.inbound_discouraged(other, bind), "{seen} then {other}");
+        assert!(
+            hub.net_discouraged(NetAddr::Ip(other)),
+            "{seen} then {other}"
+        );
+    }
+
+    // A name that only looks like an overlay address is refused, not asked of
+    // the system resolver.
+    let hub = PeerHub::new();
+    for name in [
+        "short.onion:8333",
+        "BAD.ONION.:8333",
+        "x.i2p:0",
+        "x.b32.i2p:0",
+    ] {
+        let err = hub.host_dial_target(name).unwrap_err();
+        assert!(err.contains("not an onion or I2P address"), "{name}: {err}");
+    }
+
     // Native I2P eviction groups remote destinations, pauses only the victim.
     let hub = PeerHub::new();
     let local = NetAddr::I2p {

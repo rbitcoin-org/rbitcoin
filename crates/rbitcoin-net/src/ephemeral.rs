@@ -205,7 +205,7 @@ async fn next_message(reader: &mut V2Reader, magic: Magic) -> Result<NetworkMess
 
 /// Send `tx` one-shot to each target while `in_pool()` holds. A row that
 /// `peers` bans or discourages is no target. `in_pool` is asked
-/// before every dial: one send can take [`HANDSHAKE_TIMEOUT`] twice, and a tx that
+/// before every dial: one send can take minutes (see [`ISOLATED_TURN`]), and a tx that
 /// left the mempool meanwhile must not reach the next peer.
 pub async fn isolated_broadcast_known_tx(
     proxies: &NetProxies,
@@ -247,9 +247,17 @@ pub async fn isolated_broadcast_known_tx(
 
 pub const ISOLATED_RESEND_SWEEP: Duration = Duration::from_secs(30);
 
+/// How long one tx holds the queue. A dead I2P target alone can take
+/// [`SAM_REPLY_TIMEOUT`] twice, so a send that needs longer goes on beside the
+/// next ones.
+pub const ISOLATED_TURN: Duration = HANDSHAKE_TIMEOUT;
+
+/// Sends past their turn. At this many the queue waits for one to end.
+const ISOLATED_SLOW_SENDS: usize = 16;
+
 // Backlog warn and its lap counter. Sends wait on the dial, not this counter.
 fn note_isolated_backlog(mp: &MempoolHub, behind: usize, txid: Txid, warned: &mut bool) {
-    // Each send can spend minutes per peer, so a queue this deep
+    // Each send can hold the queue for a turn, so a queue this deep
     // waits minutes.
     const BACKLOG_WARN: usize = 32;
     if behind < BACKLOG_WARN {
@@ -263,6 +271,21 @@ fn note_isolated_backlog(mp: &MempoolHub, behind: usize, txid: Txid, warned: &mu
     }
 }
 
+/// The next send to end by `turn_ends`, or after it while too many run.
+async fn next_send_end(
+    sends: &mut tokio::task::JoinSet<u64>,
+    turn_ends: tokio::time::Instant,
+) -> Option<u64> {
+    let ended = if sends.len() >= ISOLATED_SLOW_SENDS {
+        sends.join_next().await
+    } else {
+        tokio::time::timeout_at(turn_ends, sends.join_next())
+            .await
+            .ok()?
+    };
+    ended.map(|id| id.expect("isolated broadcast send"))
+}
+
 pub fn spawn_isolated_broadcast_loop(
     mp: Arc<MempoolHub>,
     proxies: NetProxies,
@@ -270,12 +293,15 @@ pub fn spawn_isolated_broadcast_loop(
     addrman: Arc<Mutex<AddrMan>>,
     magic: Magic,
     resend_sweep: Duration,
+    turn: Duration,
 ) -> JoinHandle<()> {
     if !mp.isolated_broadcast() {
         return tokio::spawn(async {});
     }
     tokio::spawn(async move {
         let mut warned = false;
+        // Dropped with this task, which ends every send still running.
+        let mut sends = tokio::task::JoinSet::new();
         let mut sweep = tokio::time::interval(resend_sweep);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -315,16 +341,32 @@ pub fn spawn_isolated_broadcast_loop(
                     continue;
                 }
             };
-            // `unindex_txid` drops the local-origin entry on every removal, a
-            // later admit of the txid replaces it, and this check never waits
-            // on the mempool lock.
-            let in_pool = || mp.isolated_turn_is_open(&txid);
-            let outcome =
-                isolated_broadcast_known_tx(&proxies, &peers, &addrman, magic, txid, tx, in_pool)
-                    .await;
-            mp.isolated_sent(&txid);
-            if outcome == IsolatedBroadcast::NoTargets {
-                mp.note_isolated_lap(IsolatedLap::NoTargets);
+            // Gone or admitted again since the take: a new turn is queued.
+            let Some(id) = mp.isolated_turn(&txid) else {
+                continue;
+            };
+            let (mp, proxies) = (Arc::clone(&mp), proxies.clone());
+            let (peers, addrman) = (Arc::clone(&peers), Arc::clone(&addrman));
+            sends.spawn(async move {
+                // `unindex_txid` drops the local-origin entry on every removal,
+                // a later admit of the txid replaces it, and this check never
+                // waits on the mempool lock.
+                let in_pool = || mp.isolated_turn(&txid) == Some(id);
+                let outcome = isolated_broadcast_known_tx(
+                    &proxies, &peers, &addrman, magic, txid, tx, in_pool,
+                )
+                .await;
+                mp.isolated_sent(&txid, id);
+                if outcome == IsolatedBroadcast::NoTargets {
+                    mp.note_isolated_lap(IsolatedLap::NoTargets);
+                }
+                id
+            });
+            let turn_ends = tokio::time::Instant::now() + turn;
+            while let Some(ended) = next_send_end(&mut sends, turn_ends).await {
+                if ended == id {
+                    break;
+                }
             }
         }
     })

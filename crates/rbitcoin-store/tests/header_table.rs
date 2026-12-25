@@ -128,6 +128,8 @@ fn header_flush_holds_put_lock_until_its_flushes_finish() {
     t.ensure(&sample([2u8; 32])).unwrap();
 }
 
+const NO_PARENT: [u8; 32] = [0; 32];
+
 /// Real block-header fields with PoW-style hash committed to a real parent.
 fn linked_child(parent: &HeaderRecord, parent_fk: Fk, salt: u32) -> HeaderRecord {
     let version = 1;
@@ -159,7 +161,11 @@ fn ensure_and_batch_linked_dedup_and_false_parent_rules() {
     let a = linked_child(&g, Fk(1), 1);
     let b = linked_child(&a, Fk(2), 2);
     assert_eq!(
-        t.ensure_batch(&[g.clone(), a.clone(), b.clone()]).unwrap(),
+        t.ensure_chain(
+            &[g.clone(), a.clone(), b.clone()],
+            &[NO_PARENT, g.hash, a.hash]
+        )
+        .unwrap(),
         vec![Fk(1), Fk(2), Fk(3)]
     );
     assert_eq!(
@@ -181,11 +187,14 @@ fn ensure_and_batch_linked_dedup_and_false_parent_rules() {
     let d2 = tmp("header");
     let t = HeaderTable::create_tiny(&d2).unwrap();
     let g = sample([0x21; 32]);
-    let fks = t.ensure_batch(&[g.clone(), g.clone()]).unwrap();
+    let fks = t
+        .ensure_chain(&[g.clone(), g.clone()], &[NO_PARENT; 2])
+        .unwrap();
     assert_eq!((fks[0], t.count()), (fks[1], 1));
     assert_eq!(
         (
-            t.ensure_batch(std::slice::from_ref(&g)).unwrap()[0],
+            t.ensure_chain(std::slice::from_ref(&g), &[NO_PARENT])
+                .unwrap()[0],
             t.count()
         ),
         (fks[0], 1)
@@ -201,25 +210,39 @@ fn ensure_and_batch_linked_dedup_and_false_parent_rules() {
     assert_eq!((t.ensure(&h2).unwrap(), t.count()), (fk1, 1));
     let _ = std::fs::remove_dir_all(&d2b);
 
-    // False parent edge rejects the whole batch with zero rows appended.
+    // A false, unknown, or missing parent rejects the whole batch with zero
+    // rows appended.
     let d3 = tmp("header");
     let t = HeaderTable::create_tiny(&d3).unwrap();
     let g = sample([0x31; 32]);
     let a = linked_child(&g, Fk(1), 1);
-    let mut lying = linked_child(&a, Fk(2), 2);
-    lying.prev_fk = Fk(1);
+    let b = linked_child(&a, Fk(2), 2);
+    let parents = [NO_PARENT, g.hash, g.hash];
+    let recs = [g, a, b];
     assert!(matches!(
-        t.ensure_batch(&[g, a, lying]),
+        t.ensure_chain(&recs, &parents),
         Err(StoreError::Corrupt(_))
+    ));
+    assert!(matches!(
+        t.ensure_chain(&recs, &[NO_PARENT, recs[0].hash, [0x9e; 32]]),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        t.ensure_chain(&recs, &parents[..2]),
+        Err(StoreError::Rejected(_))
     ));
     assert_eq!(t.count(), 0);
 
-    // Parent inside the same batch assigns prev_fk.
+    // A parent inside the same batch assigns prev_fk, whatever the record says.
     let d4 = tmp("header");
     let t = HeaderTable::create_tiny(&d4).unwrap();
     let g = sample([0x41; 32]);
-    let a = linked_child(&g, Fk(1), 7);
-    assert_eq!(t.ensure_batch(&[g, a.clone()]).unwrap(), vec![Fk(1), Fk(2)]);
+    let a = linked_child(&g, Fk(999), 7);
+    let parents = [NO_PARENT, g.hash];
+    assert_eq!(
+        t.ensure_chain(&[g, a.clone()], &parents).unwrap(),
+        vec![Fk(1), Fk(2)]
+    );
     let got = t.get(Fk(2)).unwrap();
     assert_eq!((got.prev_fk, got.hash), (Fk(1), a.hash));
 }
@@ -234,7 +257,7 @@ fn a_failed_first_append_leaves_an_empty_flag_and_no_row() {
     // The header sync before the flag passes; the row data sync fails.
     rbitcoin_store::io_handle::arm_fail_sync_after(t.body.io_handle(), 1, 1);
     let g = sample([0x91; 32]);
-    let err = t.ensure_batch(std::slice::from_ref(&g)).unwrap_err();
+    let err = t.ensure(&g).unwrap_err();
     assert!(matches!(err, StoreError::Io { .. }), "{err}");
     let flag = dir.join(rbitcoin_store::page_guard::HEADER_BODY_MARK);
     assert_eq!(
@@ -353,7 +376,7 @@ fn a_failure_past_the_first_chunk_keeps_that_chunk_named() {
     // pass; the third chunk's data sync fails.
     rbitcoin_store::io_handle::arm_fail_sync_after(t.body.io_handle(), 3, 1);
     assert!(
-        t.ensure_batch(&recs).is_err(),
+        t.ensure_chain(&recs, &[NO_PARENT; 4_001]).is_err(),
         "the third chunk did not fail"
     );
     drop(t);
@@ -558,7 +581,8 @@ fn header_head_rolls_generation_for_single_and_batch_puts() {
     // Batch puts roll header.head.g1 and reopen cleanly.
     let dir2 = tmp("header");
     let t = HeaderTable::create_tiny(&dir2).unwrap();
-    assert_eq!((t.ensure_batch(&recs).unwrap().len(), t.count()), (80, 80));
+    let fks = t.ensure_chain(&recs, &[NO_PARENT; 80]).unwrap();
+    assert_eq!((fks.len(), t.count()), (80, 80));
     assert!(dir2.join("header.head.g1").is_file());
     assert_eq!(
         (

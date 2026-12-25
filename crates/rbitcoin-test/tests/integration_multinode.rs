@@ -1472,7 +1472,6 @@ async fn pin_feeler_handshake_timeout_after_silence() {
         Duration::from_millis(50),
         client,
         Magic::REGTEST,
-        addr,
         peer,
         0,
         "/rbitcoin:test/",

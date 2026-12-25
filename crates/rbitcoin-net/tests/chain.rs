@@ -856,7 +856,7 @@ async fn confirmed_private_broadcast_is_not_sent_again_before_the_pool_is_mainta
         .await
         .expect("local");
     assert_eq!(mp.next_isolated().await.0, txid);
-    mp.isolated_sent(&txid);
+    mp.isolated_sent(&txid, mp.isolated_turn(&txid).unwrap());
     mp.note_mock_now(mp.relay_now_secs() + 181);
     assert_eq!(mp.requeue_unreturned(), 1);
     // A connected block, not `generate`: RPC generate commits its own txids
@@ -2696,6 +2696,16 @@ fn ensure_headers_batch_chain_and_missing_parent() {
             .0,
         fks[1]
     );
+    // A header named twice takes one row, and its child still links to it.
+    let (_d2, twice) = tmp_genesis_hub();
+    let (h1, h2, h3) = (b1.header, b2.header, b3.header);
+    let fks = twice.ensure_headers_batch(&[h1, h1, h2, h1, h3]).unwrap();
+    assert_eq!(fks, [2, 2, 3, 2, 4].map(Fk));
+    assert_eq!(
+        twice.query.store().get_header(Fk(4)).unwrap().prev_fk,
+        Fk(3)
+    );
+
     let mut orphan = b1.header;
     orphan.prev_blockhash = BlockHash::from_byte_array([0x9e; 32]);
     rbitcoin_consensus::grind_regtest_pow(&mut orphan);
