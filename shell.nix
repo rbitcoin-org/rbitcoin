@@ -54,9 +54,14 @@ pkgs.mkShell {
     fi
     ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       if [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER+x}" ]; then
-        if [ -x "$PWD/scripts/tmpfs-test-runner.sh" ]; then
-          export CARGO_TARGET_${rustTargetEnv}_RUNNER="$PWD/scripts/tmpfs-test-runner.sh"
-        fi
+        case "$PWD" in
+          *[[:space:]]*) ;;
+          *)
+            if [ -x "$PWD/scripts/tmpfs-test-runner.sh" ]; then
+              export CARGO_TARGET_${rustTargetEnv}_RUNNER="$PWD/scripts/tmpfs-test-runner.sh"
+            fi
+            ;;
+        esac
       elif [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER}" ]; then
         unset CARGO_TARGET_${rustTargetEnv}_RUNNER
       fi

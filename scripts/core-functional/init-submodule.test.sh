@@ -153,11 +153,14 @@ assert_ok "gitfile donor tried clone" grep -q clone "$WORKDIR/git.log"
 rm -rf "$WORKDIR/main-wt/third_party/bitcoin"
 cp -a "$WORKDIR/repo" "$WORKDIR/main-wt/third_party/bitcoin"
 printf 'big\n' >"$WORKDIR/main-wt/third_party/bitcoin/.git/donor-tag"
-dd if=/dev/zero of="$WORKDIR/main-wt/third_party/bitcoin/big-untracked" bs=1M count=2 2>/dev/null
+dd if=/dev/urandom of="$WORKDIR/main-wt/third_party/bitcoin/big-untracked" bs=1M count=2 2>/dev/null
 git -C "$WORKDIR/main-wt" worktree add -q "$WORKDIR/small-wt" HEAD
 mkdir -p "$WORKDIR/small-wt/third_party"
 cp -a "$WORKDIR/repo" "$WORKDIR/small-wt/third_party/bitcoin"
 printf 'small\n' >"$WORKDIR/small-wt/third_party/bitcoin/.git/donor-tag"
+# Also pin skip-worktree restoration on the copied donor.
+git -C "$WORKDIR/small-wt/third_party/bitcoin" update-index --skip-worktree src/test/data/script_tests.json
+printf 'tampered-skip-wt\n' >"$WORKDIR/small-wt/third_party/bitcoin/src/test/data/script_tests.json"
 : >"$WORKDIR/git.log"
 assert_ok "smallest eligible sibling donor is copied" \
   env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
@@ -165,9 +168,26 @@ assert_ok "smallest eligible sibling donor is copied" \
 no_network "multi-donor copy did not fetch or clone"
 assert_ok "smaller sibling donor won selection" \
   test "$(cat "$WORKDIR/linked-wt/third_party/bitcoin/.git/donor-tag")" = "small"
+assert_ok "skip-worktree tampered corpus file is restored from PIN_SHA" \
+  grep -qx '{}' "$WORKDIR/linked-wt/third_party/bitcoin/src/test/data/script_tests.json"
 assert_ok "linked worktree checkout after multi-donor copy is clean" \
   bash -c 'out="$(git -C "$1" status --porcelain)" && test -z "$out"' _ "$WORKDIR/linked-wt/third_party/bitcoin"
 git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/small-wt"
+
+# Donor with core.worktree pointing back to itself is rejected without touching
+# the donor's untracked files.
+rm -rf "$WORKDIR/linked-wt/third_party/bitcoin" "$WORKDIR/main-wt/third_party/bitcoin/big-untracked"
+printf 'keep-donor\n' >"$WORKDIR/main-wt/third_party/bitcoin/donor-precious.txt"
+git -C "$WORKDIR/main-wt/third_party/bitcoin" config core.worktree "$(cd "$WORKDIR/main-wt/third_party/bitcoin" && pwd -P)"
+: >"$WORKDIR/git.log"
+assert_fail "donor with absolute core.worktree is rejected and falls back to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "core.worktree donor kept its untracked file intact" \
+  test -f "$WORKDIR/main-wt/third_party/bitcoin/donor-precious.txt"
+git -C "$WORKDIR/main-wt/third_party/bitcoin" config --unset core.worktree
+rm -f "$WORKDIR/main-wt/third_party/bitcoin/donor-precious.txt"
+dd if=/dev/urandom of="$WORKDIR/main-wt/third_party/bitcoin/big-untracked" bs=1M count=2 2>/dev/null
 
 # Donor over DONOR_MAX_KB is skipped and falls back to clone.
 rm -rf "$WORKDIR/linked-wt/third_party/bitcoin"

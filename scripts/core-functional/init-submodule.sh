@@ -83,6 +83,8 @@ try_copy_worktree_donor() {
   [[ -n "$best_donor" ]] || return 1
   STAGE="$(mktemp -d "$(dirname "$DEST")/.bitcoin-copy.XXXXXX")"
   if cp -a "${best_donor}/." "$STAGE" &&
+     [[ "$(git -C "$STAGE" rev-parse --show-toplevel 2>/dev/null || true)" == "$(cd "$STAGE" && pwd -P)" ]] &&
+     rm -f "$STAGE/.git/index" &&
      git -C "$STAGE" checkout -f -q "$PIN_SHA" 2>/dev/null &&
      git -C "$STAGE" clean -fdqx 2>/dev/null &&
      have_files "$STAGE" &&
