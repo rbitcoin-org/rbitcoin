@@ -151,6 +151,33 @@ rm -f "$WIN_SRC/rbitcoin-cli.exe"
 assert_fail "windows missing binary is refused" \
   "$STAGE" windows "$WIN_SRC" "$WIN_DEST"
 
+# A PE cut inside its headers is read as far as it goes, never past its end.
+assert_ok "check_pe_imports takes a cut PE" python3 - "$ROOT/scripts" <<'PY'
+import struct, sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+from check_pe_imports import pe_import_dlls
+
+
+def pe(opt_size, keep):
+    head = b"MZ" + bytes(0x3A) + struct.pack("<I", 0x40) + b"PE\0\0"
+    coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, opt_size, 0)
+    opt = struct.pack("<H", 0x20B) + b" a.dll" + bytes(240)
+    return (head + coff + opt)[: 0x40 + 24 + keep]
+
+
+# The import directory entry is 8 bytes at 120.
+for opt_size, keep in [(240, 120), (240, 123), (240, 127), (120, 120), (124, 242)]:
+    assert pe_import_dlls(pe(opt_size, keep)) == ["a.dll"], (opt_size, keep)
+for keep in (0, 1):
+    try:
+        pe_import_dlls(pe(240, keep))
+    except ValueError:
+        continue
+    raise SystemExit(f"accepted a PE with {keep} bytes of optional header")
+PY
+
 echo
 echo "passed=$PASS failed=$FAIL"
 test "$FAIL" -eq 0

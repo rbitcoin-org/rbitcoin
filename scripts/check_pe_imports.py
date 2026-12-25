@@ -51,7 +51,8 @@ def pe_import_dlls(data: bytes) -> list[str]:
     if len(data) < 64 or data[0:2] != b"MZ":
         raise ValueError("not a PE (missing MZ)")
     e_lfanew = _u32(data, 0x3C)
-    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\0\0":
+    # The signature, the COFF header, and the optional header's magic.
+    if e_lfanew + 26 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\0\0":
         raise ValueError("not a PE (missing PE signature)")
     coff = e_lfanew + 4
     nsections = _u16(data, coff + 2)
@@ -64,8 +65,8 @@ def pe_import_dlls(data: bytes) -> list[str]:
         dd = opt + 112
     else:
         raise ValueError(f"unknown optional magic {magic:#x}")
-    if dd + 8 > opt + opt_size:
-        # Fixture / tiny PE: fall back to scanning ASCII DLL names.
+    if dd + 16 > min(opt + opt_size, len(data)):
+        # No import directory entry (fixture or cut PE): fall back to scanning ASCII DLL names.
         return scan_ascii_dlls(data)
     import_rva = _u32(data, dd + 8)
     if import_rva == 0:

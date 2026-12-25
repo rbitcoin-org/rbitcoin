@@ -268,9 +268,13 @@ assert_ok "cut places one-shot thanks in Highlights" \
 assert_ok "cut does not add a Thanks heading" \
   bash -c "! grep -q '^### Thanks$' '$ONCE/CHANGELOG.md'"
 add_highlight "$ONCE" "- **Thing:** operator-facing ship note."
+GIT_AUTHOR_NAME='Rob One' GIT_AUTHOR_EMAIL='rob1@users.noreply.github.com' \
+  git_c -C "$ONCE" commit -q --allow-empty -m 'by the shorter login'
 out="$(bash "$NOTES" --root "$ONCE")"
 assert_ok "release-notes include the one-shot thanks" \
   bash -c "grep -q '@otaliptus' <<<'$out' && grep -q '@rob1ham' <<<'$out' && grep -q '@1440000bytes' <<<'$out'"
+assert_ok "a one-shot login does not hide a shorter one that starts it" \
+  grep -qE '@rob1[, ]' <<<"$out"
 assert_ok "one-shot @otaliptus appears once" \
   bash -c "[[ \$(grep -o '@otaliptus' <<<'$out' | wc -l) -eq 1 ]]"
 assert_ok "one-shot thanks stay inside Highlights" \

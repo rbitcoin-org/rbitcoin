@@ -224,9 +224,7 @@ def main():
         out = bytearray(mv[:need])
         struct.pack_into("<Q", out, 8, need)
         path.write_bytes(out)
-        # update meta count for last segment
-        segs[si]["count"] = new_seg_count
-        write_idx_meta(idx_dir, schema, segs)
+        write_seg_count(idx_dir, si, new_seg_count)
         print(
             f"wrote {path} size={need} HWM={need} meta last count={new_seg_count} "
             f"total_class_a={new_count}"
@@ -268,22 +266,12 @@ def main():
         )
 
 
-def write_idx_meta(idx_dir: Path, schema: int, segs: list) -> None:
-    # Rebuild meta matching write_meta_from_segs format
-    buf = bytearray()
-    buf += b"RBT1"
-    buf += struct.pack("<HH", schema, 9)  # kind ArrayLink-ish 9 from earlier read
-    buf += struct.pack("<III", 1, len(segs), 0)
-    for s in segs:
-        buf += struct.pack(
-            "<QQQII",
-            s["first_fk"],
-            s["count"],
-            s["body_base"],
-            s["file_id"],
-            0,
-        )
-    (idx_dir / "meta").write_bytes(buf)
+def write_seg_count(idx_dir: Path, si: int, count: int) -> None:
+    """Change one segment's count. Every other meta byte stays as it was."""
+    path = idx_dir / "meta"
+    meta = bytearray(path.read_bytes())
+    struct.pack_into("<Q", meta, 20 + si * 32 + 8, count)
+    path.write_bytes(meta)
 
 
 def compact_txid(path: Path, last_good: int, ghost_n: int, old_count: int, apply: bool) -> None:
@@ -348,7 +336,6 @@ def adjust_header_txs_first(
     n = min(n_first, n_count)
     adjusted = 0
     cleared = 0
-    ghost_lo = last_good + 1
     ghost_hi = last_good + ghost_n
     for i in range(n):
         off = FILE_HEADER_LEN + i * ELEM
@@ -357,16 +344,11 @@ def adjust_header_txs_first(
         if f == 0 or c == 0:
             continue
         last = f + c - 1
-        if f >= ghost_lo and last <= ghost_hi:
-            # body entirely in ghost window — clear
-            struct.pack_into("<Q", first, off, 0)
-            struct.pack_into("<Q", count, off, 0)
-            cleared += 1
-        elif f > ghost_hi:
+        if f > ghost_hi:
             struct.pack_into("<Q", first, off, f - ghost_n)
             adjusted += 1
-        elif f <= last_good and last > last_good:
-            # spans into ghost / beyond — clear for re-archive
+        elif last > last_good:
+            # any part in the ghost window: clear for re-archive
             struct.pack_into("<Q", first, off, 0)
             struct.pack_into("<Q", count, off, 0)
             cleared += 1

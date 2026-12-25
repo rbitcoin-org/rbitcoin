@@ -138,6 +138,8 @@ jobs:
         run: ./scripts/stage-musl-artifacts.test.sh
       - name: stage-native-artifacts self-test
         run: ./scripts/stage-native-artifacts.test.sh
+      - name: repair-idx-double-append self-test
+        run: ./scripts/repair-idx-double-append.test.sh
       - name: Dockerfile contract
         run: ./scripts/dockerfile.test.sh
       - name: docker-tags self-test

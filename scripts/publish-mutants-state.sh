@@ -40,7 +40,9 @@ elif [[ -z "${GITHUB_TOKEN:-}" ]]; then
   echo "publish-mutants-state: no GITHUB_TOKEN" >&2
   exit 1
 else
-  url="https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
+  source "$(dirname "${BASH_SOURCE[0]}")/github-git-auth.sh"
+  github_git_auth "$GITHUB_TOKEN"
+  url="https://github.com/${REPO}.git"
 fi
 
 work="$(mktemp -d)"

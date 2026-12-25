@@ -32,7 +32,9 @@ work="$(mktemp -d)"
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 
-url="https://x-access-token:${GITHUB_TOKEN}@github.com/${REPO}.git"
+source "$ROOT/scripts/github-git-auth.sh"
+github_git_auth "$GITHUB_TOKEN"
+url="https://github.com/${REPO}.git"
 if git clone --depth 1 --branch "$BRANCH" "$url" "$work" 2>/dev/null; then
   :
 elif git ls-remote --exit-code "$url" "refs/heads/${BRANCH}" >/dev/null 2>&1; then
@@ -78,7 +80,7 @@ if git -C "$work" diff --cached --quiet; then
   exit 0
 fi
 
-msg="$(python3 -c "import json; print(json.load(open('$SRC'))['message'])")"
+msg="$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['message'])" "$SRC")"
 sha="${GITHUB_SHA:-unknown}"
 git -C "$work" \
   -c user.name="github-actions[bot]" \

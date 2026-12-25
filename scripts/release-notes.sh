@@ -87,7 +87,7 @@ release_thanks_sentence() {
         return 0
         ;;
     esac
-    if [[ -n "$skip" ]] && printf '%s' "$skip" | grep -q "@${login}"; then
+    if [[ -n "$skip" ]] && printf '%s' "$skip" | grep -qE "@${login}([^A-Za-z0-9-]|\$)"; then
       return 0
     fi
     local seen=0 o
