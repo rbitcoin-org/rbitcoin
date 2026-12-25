@@ -420,7 +420,8 @@ impl P2PNode {
     /// any gap (e.g. blocks mined during SH materialize) is filled actively.
     /// Call `rbitcoin_ibd::sync` first when far behind (multi-thousand height IBD).
     pub async fn follow_from(&mut self, peer: SocketAddr) -> Result<(), NetError> {
-        self.follow_from_net(crate::NetAddr::Ip(peer)).await
+        self.follow_from_net(crate::NetAddr::from_socket(peer))
+            .await
     }
 
     pub async fn follow_from_net(&mut self, peer: crate::NetAddr) -> Result<(), NetError> {
@@ -640,25 +641,30 @@ impl InboundService {
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        let permit = match permit {
-            Some(permit) => permit,
-            None => match tokio::time::timeout(
-                Duration::from_millis(500),
-                self.inbound_sem.clone().acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => permit,
-                _ => {
-                    rbitcoin_log::warn!("p2p: reject inbound {peer} (evict slot wait)");
-                    return;
-                }
-            },
-        };
         let service = self.clone();
         let peer_hint = endpoint.addr;
         let task = tokio::spawn(async move {
-            let _slot = permit;
+            // The evicted peer's slot frees when its session ends. The wait is
+            // here so the accept loop takes the next connection meanwhile.
+            let _slot = match permit {
+                Some(permit) => permit,
+                None => match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    service.inbound_sem.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    _ => {
+                        rbitcoin_log::warn!("p2p: reject inbound {peer} (evict slot wait)");
+                        return;
+                    }
+                },
+            };
+            // The slot may have come free because this node is stopping.
+            if service.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
             let height = service.hub.tip_height().map(|h| h as i32).unwrap_or(0);
             let tip_at_handshake = service.hub.tip_hash();
             let tip_rx = service.hub.subscribe_tips();
@@ -956,15 +962,11 @@ pub async fn prepare_outbound_session(
         provisional.open_socket(),
     )
     .await?;
-    // A ban added while this dial was connecting or handshaking must
-    // not leave a live session behind: publication checks the ban
-    // list under the ban lock and refuses a banned endpoint. The
+    // A ban or a disconnect while this dial was connecting or handshaking
+    // must not leave a live session behind: publication refuses both. The
     // registration guard unregisters the provisional row on the way
     // out.
-    let Some(sess) = peers.register_handshaken_net(&provisional, endpoint, &ver, typ, counters)
-    else {
-        return Err(NetError::Protocol("banned"));
-    };
+    let sess = peers.register_handshaken_net(&provisional, endpoint, &ver, typ, counters)?;
     sess.attach_tcp_shutdown(tcp_shutdown);
     if let Some(mp) = hub.mempool() {
         sess.set_inv_gen_floor(mp.next_accept_gen());
@@ -1018,14 +1020,19 @@ async fn feeler_dial(
     user_agent: &str,
     dialer: &crate::socks::Dialer,
 ) -> Result<(), NetError> {
-    let peer_net = crate::NetAddr::Ip(peer_addr);
+    let peer_net = crate::NetAddr::from_socket(peer_addr);
     if peers.net_discouraged(peer_net) {
         return Err(NetError::Protocol("discouraged"));
     }
     if peers.net_banned(peer_net) {
         return Err(NetError::Protocol("banned"));
     }
-    let connection = dialer.connect_net(peer_net).await?;
+    let connection = tokio::time::timeout(
+        dialer.connect_timeout(peer_net, OUTBOUND_CONNECT_TIMEOUT),
+        dialer.connect_net(peer_net),
+    )
+    .await
+    .map_err(|_| NetError::Timeout)??;
     let _sam_session = connection.session;
     let stream = connection.stream;
     // A ban can land while the connect is pending: re-check before

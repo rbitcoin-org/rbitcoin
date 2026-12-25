@@ -353,7 +353,7 @@ fn ban_disconnects_live_sessions_and_refuses_publication() {
     };
     assert!(h_pub
         .register_handshaken_net(&prov, ep, &ver(), PeerConnType::OutboundFullRelay, counters)
-        .is_none());
+        .is_err());
     h_pub.unregister(prov.id);
     assert!(h_pub.snapshot().is_empty());
     drop((prov, read, write));
@@ -378,7 +378,7 @@ fn ban_disconnects_live_sessions_and_refuses_publication() {
             PeerConnType::OutboundFullRelay,
             Arc::default()
         )
-        .is_none());
+        .is_err());
     h_pub.unregister(prov_name.id);
 }
 
@@ -412,10 +412,49 @@ fn inbound_endpoint_banned_reads_the_net_identity_not_the_placeholder() {
     }));
 }
 
-/// The interleaving the ban lock closes: `ban_add` and publication race, and
-/// afterwards the banned session is either unpublished or disconnect-requested.
+/// `ban_add` or `disconnect_id` races publication, and afterwards the session
+/// is either unpublished or disconnect-requested.
 #[test]
-fn ban_and_publication_race_never_leaves_a_banned_session() {
+fn a_ban_or_a_stop_racing_publication_never_leaves_a_session() {
+    let addr = SocketAddr::new(ip(203, 0, 113, 10), 8333);
+    let net = NetAddr::Ip(addr);
+    let publish = |hub: &Arc<PeerHub>, from: &rbitcoin_net::peers::LivePeer| {
+        let endpoint = PeerEndpoint {
+            addr,
+            net,
+            addrbind: NetAddr::from_socket(addr),
+        };
+        let typ = PeerConnType::OutboundFullRelay;
+        hub.register_handshaken_net(from, endpoint, &ver(), typ, Arc::default())
+    };
+    // The stop is first: it dropped the connecting row, so nothing is left to replace.
+    let hub = PeerHub::new();
+    let connecting =
+        hub.register_connecting_net(addr, net, addr, false, PeerConnType::OutboundFullRelay);
+    assert!(hub.disconnect_id(connecting.id));
+    assert!(matches!(
+        publish(&hub, &connecting),
+        Err(rbitcoin_net::NetError::Disconnected)
+    ));
+    assert!(hub.snapshot().is_empty());
+    for _ in 0..200 {
+        let hub = PeerHub::new();
+        let connecting =
+            hub.register_connecting_net(addr, net, addr, false, PeerConnType::OutboundFullRelay);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (hub2, b2, id) = (Arc::clone(&hub), Arc::clone(&barrier), connecting.id);
+        let stopper = std::thread::spawn(move || {
+            b2.wait();
+            hub2.disconnect_id(id)
+        });
+        barrier.wait();
+        let published = publish(&hub, &connecting);
+        assert!(stopper.join().unwrap(), "the id is in the table throughout");
+        match published {
+            Err(_) => assert!(hub.snapshot().is_empty()),
+            Ok(sess) => assert!(sess.disconnect_requested()),
+        }
+    }
     for _ in 0..200 {
         let hub = PeerHub::new();
         let addr = SocketAddr::new(ip(203, 0, 113, 10), 8333);
@@ -444,11 +483,11 @@ fn ban_and_publication_race_never_leaves_a_banned_session() {
         );
         banner.join().unwrap();
         match published {
-            None => {
+            Err(_) => {
                 hub.unregister(provisional.id);
                 assert!(hub.snapshot().iter().all(|r| r.net != net));
             }
-            Some(sess) => assert!(sess.disconnect_requested()),
+            Ok(sess) => assert!(sess.disconnect_requested()),
         }
     }
 }
@@ -739,9 +778,9 @@ fn ban_operations_read_clock_under_ban_lock() {
     h2.set_mock_now(1_000);
     let addr = SocketAddr::new(ip(203, 0, 113, 11), 8333);
     let net = NetAddr::Ip(addr);
+    h2.ban_add(tgt("203.0.113.11"), 1_010, false).unwrap();
     let prov = h2.register_connecting_net(addr, net, addr, false, PeerConnType::OutboundFullRelay);
-    h2.ban_add(tgt("203.0.113.11"), 1_100, false).unwrap();
-    let published = run_under_ban_lock(&h2, 1_200, move |w| {
+    let published = run_under_ban_lock(&h2, 1_020, move |w| {
         w.register_handshaken_net(
             &prov,
             PeerEndpoint {
@@ -754,7 +793,7 @@ fn ban_operations_read_clock_under_ban_lock() {
             Arc::default(),
         )
     });
-    assert!(published.is_some());
+    assert!(published.is_ok(), "{:?}", published.err());
 
     // 3. ban_add_relative measures start time after acquiring ban lock.
     let h3 = PeerHub::new();

@@ -1374,6 +1374,15 @@ async fn tip_announce_merkle_second_cmpct_disconnects() {
         session.has_failed_cmpct(&hash),
         "unique-fill merkle fail must count as a failed compact"
     );
+    let fake = |n: u32| {
+        let mut b = [7u8; 32];
+        b[..4].copy_from_slice(&n.to_le_bytes());
+        <bitcoin::BlockHash as bitcoin::hashes::Hash>::from_byte_array(b)
+    };
+    let last = rbitcoin_net::peers::FAILED_CMPCT_CAP as u32 - 1;
+    for n in 0..last {
+        session.note_failed_cmpct(fake(n));
+    }
     assert!(
         !hub.is_block_invalid(&hash),
         "merkle-mutated compact must not BLOCK_FAILED the header"
@@ -1385,6 +1394,8 @@ async fn tip_announce_merkle_second_cmpct_disconnects() {
         follow.ban_score >= BAN_SCORE_THRESHOLD,
         "second merkle-mutated unique fill must disconnect"
     );
+    session.note_failed_cmpct(fake(last));
+    assert!(!session.has_failed_cmpct(&hash), "the oldest mark goes first");
     assert!(
         !hub.is_block_invalid(&hash),
         "still not BLOCK_FAILED after disconnect"

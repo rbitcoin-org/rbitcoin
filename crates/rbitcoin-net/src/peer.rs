@@ -1581,18 +1581,19 @@ pub async fn inbound_connect_and_handshake(
             return Err(NetError::Timeout);
         }
     };
-    // Publication refuses an endpoint a manual ban names, including a
-    // ban added while this handshake ran.
-    let Some(sess) = peers.register_handshaken_net(
-        &sess,
-        endpoint,
-        &their_version,
-        crate::peers::PeerConnType::Inbound,
-        counters,
-    ) else {
-        let _ = peers.disconnect_id(sess.id);
-        return Err(NetError::Protocol("banned"));
-    };
+    // Publication refuses an endpoint a manual ban names, and a peer that
+    // was disconnected, while this handshake ran.
+    let sess = peers
+        .register_handshaken_net(
+            &sess,
+            endpoint,
+            &their_version,
+            crate::peers::PeerConnType::Inbound,
+            counters,
+        )
+        .inspect_err(|_| {
+            let _ = peers.disconnect_id(sess.id);
+        })?;
     Ok((their_version, reader, writer, tcp_shutdown, sess))
 }
 

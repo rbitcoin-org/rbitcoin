@@ -184,7 +184,7 @@ async fn dial_once_as(
     dialer: rbitcoin_net::socks::Dialer,
 ) -> Result<(), NetError> {
     tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(20),
         run_outbound_session(
             rbitcoin_net::peers::DialTarget::Socket(addr),
             None,
@@ -278,12 +278,29 @@ async fn only_a_manual_dial_reaches_a_discouraged_address() {
         (gone, PeerConnType::Feeler),
         (cjdns, PeerConnType::Feeler),
     ] {
+        if addr == cjdns {
+            // Dialed direct. A host with no route for it waits out the bound.
+            tokio::time::pause();
+        }
         dial(addr, typ).await.unwrap_err();
         assert!(
             flags(addr).failed_last_connect(),
             "the failed {typ:?} dial of {addr} is recorded"
         );
     }
+    // A proxy that accepts and never answers holds a feeler for the connect
+    // bound only, and a CJDNS feeler does not go through it.
+    let (silent, silent_addr) = rbitcoin_net::testutil::bind_loopback().await;
+    let stalled = rbitcoin_net::socks::Dialer::socks(silent_addr, false)
+        .with_connect_floor(Duration::from_millis(300));
+    let feel = |addr| dial_once_as(&hub, &peers, addr, PeerConnType::Feeler, stalled.clone());
+    feel(cjdns).await.unwrap_err();
+    tokio::time::resume();
+    let err = feel(gone).await.unwrap_err();
+    assert!(matches!(err, NetError::Timeout), "{err:?}");
+    let (_, from) = silent.accept().await.unwrap();
+    let more = tokio::time::timeout(Duration::from_millis(50), silent.accept()).await;
+    assert!(more.is_err(), "one dial reached the proxy, from {from}");
     let direct = rbitcoin_net::socks::Dialer::Direct;
     dial_once_as(&hub, &peers, node.local_addr, PeerConnType::Feeler, direct)
         .await
@@ -1330,6 +1347,63 @@ async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
     stop.send(true).unwrap();
     accept.await.unwrap();
     drop(dir);
+}
+
+/// With every slot taken, an inbound evicts a peer and waits for its slot. The
+/// accept loop admits the next connection meanwhile, and the first gets the
+/// slot once it is free.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn an_inbound_waiting_for_an_evicted_slot_does_not_hold_the_next() {
+    use rbitcoin_net::chain::{tiny_regtest_hub_labeled, ChainHub};
+    use rbitcoin_net::peer::V2PlainSession;
+    use rbitcoin_net::peers::PeerHub;
+    use std::net::SocketAddr;
+    use std::sync::{atomic::AtomicBool, Mutex};
+    use tokio::net::TcpStream;
+
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
+    let (_dir, hub) = tiny_regtest_hub_labeled("evicted-slot-wait");
+    let peers = PeerHub::new();
+    for port in 40_000..40_040 {
+        let from = SocketAddr::from(([203, 0, 113, 1], port));
+        peers.register_connecting(from, addr, true, PeerConnType::Inbound);
+    }
+    let slots = Arc::new(tokio::sync::Semaphore::new(0));
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let accept = spawn_inbound_accept(
+        listener,
+        addr,
+        ChainHub::into_arc(hub),
+        Arc::clone(&peers),
+        "/rbitcoin:test/".into(),
+        Magic::REGTEST,
+        40,
+        Arc::clone(&slots),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(Vec::new())),
+        stop_rx,
+    );
+    let first = TcpStream::connect(addr).await.unwrap();
+    let _second = TcpStream::connect(addr).await.unwrap();
+    let both = async {
+        while peers.inbound_policy_entries() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the second connection is admitted");
+    slots.add_permits(1);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        V2PlainSession::outbound_bip324(first),
+    )
+    .await
+    .expect("the listener answers")
+    .expect("the first connection has the freed slot");
+    stop.send(true).unwrap();
+    accept.await.unwrap();
 }
 
 #[test]
