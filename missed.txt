@@ -6808,3 +6808,54 @@ MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:81:9: replace <impl Packed
 MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:444:20: replace > with == in xor_script_regions_in_input in 3s build + 9s test
 MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:444:20: replace > with >= in xor_script_regions_in_input in 3s build + 9s test
 MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:444:16: replace + with * in xor_script_regions_in_input in 3s build + 9s test
+# 51744368533 1 ecba27a5d1971a4d00132cd754d6b522fbd9edbb
+MISSED   crates/rbitcoin-store/src/block_filter.rs:274:24: replace += with *= in BlockFilterTable::open in 12s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_filter.rs:629:54: replace - with + in BlockFilterTable::put_with in 14s build + 231s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:119:9: replace HeightWindow::span -> usize with 1 in 107s build + 234s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:169:19: replace < with <= in HeightWindow::insert in 13s build + 229s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:179:14: replace < with <= in HeightWindow::insert in 12s build + 231s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:221:26: replace < with <= in HeightWindow::trim in 12s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:224:32: replace > with >= in HeightWindow::trim in 12s build + 231s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:228:37: replace - with + in HeightWindow::trim in 13s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:229:23: replace > with == in HeightWindow::trim in 13s build + 228s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:229:41: replace >= with < in HeightWindow::trim in 11s build + 228s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:245:58: replace < with <= in HeightWindow::ids_in_span in 11s build + 228s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:250:64: replace - with + in HeightWindow::ids_in_span in 10s build + 231s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:250:64: replace - with / in HeightWindow::ids_in_span in 13s build + 231s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:256:22: replace < with == in HeightWindow::ids_in_span in 13s build + 229s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:256:22: replace < with <= in HeightWindow::ids_in_span in 13s build + 231s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:259:37: replace < with <= in HeightWindow::ids_in_span in 13s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:323:21: delete match arm 0 in QueuedHeights::without in 10s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:427:15: replace < with == in IdWindow::insert in 10s build + 226s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:427:15: replace < with <= in IdWindow::insert in 12s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:428:49: replace - with + in IdWindow::insert in 12s build + 234s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:428:49: replace - with / in IdWindow::insert in 13s build + 231s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:433:23: replace += with -= in IdWindow::insert in 12s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:433:23: replace += with *= in IdWindow::insert in 13s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:489:26: replace < with <= in IdWindow::trim in 12s build + 231s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:492:32: replace > with == in IdWindow::trim in 11s build + 230s test
+MISSED   crates/rbitcoin-store/src/block_queue.rs:492:32: replace > with >= in IdWindow::trim in 11s build + 230s test
+MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:516:12: replace > with == in xor_script_region_in_output in 99s build + 234s test
+MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:516:12: replace > with >= in xor_script_region_in_output in 11s build + 231s test
+MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:931:32: replace < with <= in txout_first_page_covers_need in 10s build + 228s test
+MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:1048:42: replace - with + in visit_packed_scripts in 92s build + 230s test
+MISSED   crates/rbitcoin-store/src/tx_table/packed.rs:1048:42: replace - with / in visit_packed_scripts in 12s build + 226s test
+MISSED   crates/rbitcoin-sv2/src/session.rs:358:48: replace > with == in Session::on_frame in 3s build + 27s test
+MISSED   crates/rbitcoin-sv2/src/session.rs:358:48: replace > with >= in Session::on_frame in 3s build + 28s test
+MISSED   crates/rbitcoin-sv2/src/session.rs:491:16: delete ! in Session::build in 3s build + 27s test
+MISSED   crates/rbitcoin-sv2/src/session.rs:518:39: replace + with - in Session::send in 3s build + 28s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:61:35: replace * with + in 1s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:61:35: replace * with / in 0s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:63:57: replace / with % in 1s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:63:57: replace / with * in 0s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:93:18: replace > with == in check_tx_shape in 1s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:93:18: replace > with >= in check_tx_shape in 1s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:144:49: replace == with != in block_mutated_without_coinbase in 1s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:188:44: replace == with != in reject_bad_block_tx_layout in 1s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:212:26: replace != with == in validate_block_structure_with_pres in 1s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:274:13: replace > with == in validate_block_structure_with_pres in 0s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:274:13: replace > with >= in validate_block_structure_with_pres in 0s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:285:18: replace > with >= in validate_block_structure_with_pres in 0s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:296:17: replace > with == in validate_block_structure_with_pres in 1s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:296:17: replace > with >= in validate_block_structure_with_pres in 0s build + 1s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:368:58: delete ! in reject_witness_malleation_wtxids in 0s build + 1s test
