@@ -57,6 +57,10 @@ skip = [
     { name = "hex-conservative", version = "=0.3.2" },
     # rand 0.8 (via noise_sv2) still needs getrandom 0.2. Direct deps are 0.4.
     { name = "getrandom", version = "=0.2.17" },
+    # chacha20poly1305 0.10 (via noise_sv2) pins cpufeatures 0.2. sha2 0.11 (via stratum-local) uses 0.3.
+    { name = "cpufeatures", version = "=0.2.17" },
+    # chacha20poly1305 0.10 (via noise_sv2) pins crypto-common 0.1. digest 0.11 (via stratum-local) uses 0.2.
+    { name = "crypto-common", version = "=0.1.7" },
     # shuttle's corosensei still uses windows-sys 0.59. The rest of the tree is 0.61.
     { name = "windows-sys", version = "=0.59.0" },
     # zerocopy-derive still uses syn 2. serde_derive and tokio-macros are on syn 3.

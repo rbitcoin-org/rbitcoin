@@ -1268,7 +1268,7 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
          above are not gated. Process-local: a restart starts from --log-level \
          (debug or trace: all on; otherwise all off).\n\
          Categories: \"api\" (per-call api: lines, TRACE), \"electrum\", \"i2p\", \
-         \"ibd\", \"mempool\", \"node\", \"p2p\", \"query\", \"store\", \"sv2\", \
+         \"ibd\", \"mempool\", \"node\", \"p2p\", \"query\", \"sl\", \"store\", \"sv2\", \
          \"tip\", \"tor\", \"txrelay\".",
     ),
     (

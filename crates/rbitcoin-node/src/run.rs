@@ -22,6 +22,7 @@ use rbitcoin_primitives::Network;
 use rbitcoin_query::connect::ShWritebehind;
 use rbitcoin_query::{spawn_sh_writebehind, Query, SpendSync};
 use rbitcoin_rpc::{gbt_template_from_hub, run_rpc, HubRegtest, RpcConfig, RpcHandle, RpcRegtest};
+use rbitcoin_sl::{run_sl, SlConfig, SlHandle};
 use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::StoreError;
 use rbitcoin_sv2::{run_sv2_tp, Sv2TpConfig, Sv2TpHandle};
@@ -1543,6 +1544,11 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if let Some(s) = &sv2_stats {
         status.attach_sv2(Arc::clone(s));
     }
+    let sl_server = if shutdown.requested() {
+        None
+    } else {
+        shutdown.or_fail(start_sl(&config, &node.hub).await)
+    };
     let mut i2p_wallet = Vec::new();
     if !shutdown.requested() {
         if let Some(addr) = config.listen.i2p_sam {
@@ -1983,6 +1989,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
     for e in esplora_handles {
         e.shutdown().await;
+    }
+    if let Some(h) = sl_server {
+        h.shutdown().await;
     }
     if let Some(h) = sv2_tp {
         h.shutdown().await;
@@ -3517,6 +3526,102 @@ pub async fn start_sv2_tp(
         h.local_addr,
         h.authority_key()
     );
+    Ok(Some(h))
+}
+
+fn sl_enabled(config: &NodeConfig) -> bool {
+    #[cfg(unix)]
+    {
+        config.sl_listen.is_some() || config.sl_ipc.is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        config.sl_listen.is_some()
+    }
+}
+
+fn parse_sl_payout_script(
+    raw: Option<&str>,
+    network: bitcoin::Network,
+) -> Result<Option<bitcoin::ScriptBuf>, NodeError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let parsed: bitcoin::Address<bitcoin::address::NetworkUnchecked> = raw
+        .parse()
+        .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+    let checked = parsed
+        .require_network(network)
+        .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+    Ok(Some(checked.script_pubkey()))
+}
+
+fn build_sl_config(
+    config: &NodeConfig,
+    hub: &Arc<ChainHub>,
+    payout_script: Option<bitcoin::ScriptBuf>,
+) -> SlConfig {
+    let min_diff = f64::from_bits(config.sl_min_difficulty_bits);
+    let mut cfg = SlConfig::with_defaults(Arc::clone(hub));
+    cfg.listen = config.sl_listen;
+    #[cfg(unix)]
+    {
+        cfg.ipc = config.sl_ipc.clone();
+    }
+    cfg.payout_script = payout_script;
+    cfg.template_graffiti = config.sl_graffiti.as_bytes().to_vec();
+    cfg.graffiti_budget = config.sl_graffiti_budget;
+    cfg.min_difficulty = min_diff;
+    cfg.start_difficulty = min_diff;
+    cfg.max_coinbase_weight = config.sl_max_coinbase_weight;
+    cfg.fee_delta = config.sl_fee_delta;
+    cfg.template_interval = config.sl_template_interval;
+    cfg
+}
+
+fn log_sl_listeners(h: &SlHandle) {
+    if let Some(addr) = h.local_addr {
+        info!("sl server listening on stratum-local://{addr}");
+    }
+    #[cfg(unix)]
+    if let Some(path) = &h.ipc_path {
+        info!(
+            "sl server listening on stratum-local+unix://{}",
+            path.display()
+        );
+    }
+}
+
+fn validate_sl_signet(hub: &ChainHub) -> Result<(), NodeError> {
+    if hub
+        .params
+        .signet_challenge
+        .as_ref()
+        .is_some_and(|c| c.as_bytes() != [rbitcoin_primitives::OP_TRUE])
+    {
+        return Err(NodeError::Config(
+            "sl: signet challenge needs a block signature that SL cannot supply".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub async fn start_sl(
+    config: &NodeConfig,
+    hub: &Arc<ChainHub>,
+) -> Result<Option<SlHandle>, NodeError> {
+    if !sl_enabled(config) {
+        return Ok(None);
+    }
+    validate_sl_signet(hub)?;
+    let payout_script =
+        parse_sl_payout_script(config.sl_payout_address.as_deref(), hub.params.network)?;
+    let cfg = build_sl_config(config, hub, payout_script);
+    let h = run_sl(cfg)
+        .await
+        .map_err(|e| NodeError::Config(format!("sl start: {e}")))?;
+    log_sl_listeners(&h);
     Ok(Some(h))
 }
 

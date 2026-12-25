@@ -19,8 +19,8 @@ fn category_names_are_sorted_unique_and_parse_back() {
     assert_eq!(
         names,
         [
-            "api", "electrum", "i2p", "ibd", "mempool", "node", "p2p", "query", "store", "sv2",
-            "tip", "tor", "txrelay",
+            "api", "electrum", "i2p", "ibd", "mempool", "node", "p2p", "query", "sl", "store",
+            "sv2", "tip", "tor", "txrelay",
         ]
     );
     for c in Category::ALL {

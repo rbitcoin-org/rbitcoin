@@ -4056,3 +4056,86 @@ fn trim_prealloc_at_tip_releases_slab_headroom() {
     // Second call with nothing to trim is a no-op.
     trim_prealloc_at_tip(&hub, true);
 }
+
+#[tokio::test]
+async fn start_sl_binds_and_validates_node_wiring() {
+    use rbitcoin_consensus::milestone::Milestone;
+    use rbitcoin_consensus::ChainParams;
+    use rbitcoin_net::ChainHub;
+    use rbitcoin_node::run::start_sl;
+    use rbitcoin_query::Query;
+    use rbitcoin_store::testutil::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let query = Query::open_or_create_tiny(dir.path()).unwrap();
+    let hub = std::sync::Arc::new(ChainHub::new(
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+    ));
+
+    // 1. Disabled SL returns Ok(None).
+    let mut cfg = NodeConfig::default().with_datadir(dir.path().to_path_buf());
+    cfg.network = rbitcoin_primitives::Network::Regtest;
+    assert!(start_sl(&cfg, &hub).await.unwrap().is_none());
+
+    // 2. Invalid payout address returns Config error.
+    cfg.sl_listen = Some("127.0.0.1:0".parse().unwrap());
+    cfg.sl_payout_address = Some("not-an-address".into());
+    let err = start_sl(&cfg, &hub)
+        .await
+        .err()
+        .expect("bad payout")
+        .to_string();
+    assert!(err.contains("sl_payout_address"), "{err}");
+
+    // 3. Valid TCP (+ Unix IPC) with regtest payout address binds and shuts down cleanly.
+    let regtest_addr = bitcoin::Address::p2wpkh(
+        &bitcoin::CompressedPublicKey::from_slice(&[
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ])
+        .unwrap(),
+        bitcoin::Network::Regtest,
+    )
+    .to_string();
+    cfg.sl_payout_address = Some(regtest_addr);
+    #[cfg(unix)]
+    let sock_dir = TempDir::for_socket().unwrap();
+    #[cfg(unix)]
+    let sock_path = sock_dir.path().join("node-sl.sock");
+    #[cfg(unix)]
+    {
+        cfg.sl_ipc = Some(sock_path.clone());
+    }
+
+    let handle = start_sl(&cfg, &hub)
+        .await
+        .expect("start_sl should bind")
+        .expect("SL enabled");
+    assert!(handle.local_addr.is_some());
+    #[cfg(unix)]
+    assert_eq!(handle.ipc_path.as_deref(), Some(sock_path.as_path()));
+    handle.shutdown().await;
+    #[cfg(unix)]
+    assert!(!sock_path.exists());
+
+    // 4. Signature-requiring Signet challenge is rejected by start_sl.
+    let sdir = TempDir::new().unwrap();
+    let squery = Query::open_or_create_tiny(sdir.path()).unwrap();
+    let shub = std::sync::Arc::new(ChainHub::new(
+        squery,
+        ChainParams::signet(),
+        Milestone::NONE,
+    ));
+    let mut scfg = NodeConfig::default().with_datadir(sdir.path().to_path_buf());
+    scfg.network = rbitcoin_primitives::Network::Signet;
+    scfg.sl_listen = Some("127.0.0.1:0".parse().unwrap());
+    let err = start_sl(&scfg, &shub)
+        .await
+        .err()
+        .expect("default signet must fail")
+        .to_string();
+    assert!(err.contains("signet challenge"), "{err}");
+}

@@ -575,6 +575,28 @@ pub struct NodeConfig {
     /// [`rbitcoin_sv2::CONSTRAINTS_COOLDOWN`]. Not a conf key; tests that wait
     /// on the next budget set [`rbitcoin_sv2::CONSTRAINTS_COOLDOWN_TEST`].
     pub sv2_tp_constraints_cooldown: Duration,
+    /// Direct Framed TCP bind (`--sl-listen`). Default off. The address must be
+    /// loopback or a private/link-local LAN address; wildcard and public binds
+    /// are rejected.
+    pub sl_listen: Option<SocketAddr>,
+    /// Stratum Local Unix domain socket path (`--sl-ipc`). Default off.
+    #[cfg(unix)]
+    pub sl_ipc: Option<PathBuf>,
+    /// Optional payout address for Stratum Local Server-Managed Mode (`--sl-payout-address`).
+    /// When omitted, runs in Open Mode (`unallocatedSats = totalSats`).
+    pub sl_payout_address: Option<String>,
+    /// Server graffiti inserted into `MiningJob.templateGraffiti` (`--sl-graffiti`).
+    pub sl_graffiti: String,
+    /// Miner graffiti byte budget (`--sl-graffiti-budget`; `None` uses remaining scriptSig headroom).
+    pub sl_graffiti_budget: Option<u8>,
+    /// Minimum session difficulty floor (`--sl-min-difficulty`, stored as `f64::to_bits`).
+    pub sl_min_difficulty_bits: u64,
+    /// Maximum dynamic coinbase weight reservation in WU (`--sl-max-coinbase-weight`).
+    pub sl_max_coinbase_weight: u32,
+    /// Fee gain (sats) before broadcasting a same-tip SL job (`--sl-fee-delta`).
+    pub sl_fee_delta: u64,
+    /// Poll interval for same-tip SL mempool updates (`--sl-template-interval`).
+    pub sl_template_interval: Duration,
     /// Skip script/prevout checks for blocks at or below this height (0 = off).
     pub milestone_height: u32,
     /// Set when conf or CLI applied `milestone` (including 0).
@@ -742,6 +764,16 @@ impl Default for NodeConfig {
             sv2_tp_template_interval: rbitcoin_sv2::TEMPLATE_INTERVAL,
             sv2_tp_netgroup_sessions: rbitcoin_sv2::MAX_SESSIONS_PER_NETGROUP,
             sv2_tp_constraints_cooldown: rbitcoin_sv2::CONSTRAINTS_COOLDOWN,
+            sl_listen: None,
+            #[cfg(unix)]
+            sl_ipc: None,
+            sl_payout_address: None,
+            sl_graffiti: "/rbitcoin/".to_owned(),
+            sl_graffiti_budget: None,
+            sl_min_difficulty_bits: 1.0f64.to_bits(),
+            sl_max_coinbase_weight: rbitcoin_sl::DEFAULT_MAX_COINBASE_WEIGHT,
+            sl_fee_delta: rbitcoin_sl::DEFAULT_FEE_DELTA,
+            sl_template_interval: rbitcoin_sl::DEFAULT_TEMPLATE_INTERVAL,
             milestone_height: 0,
             milestone_explicit: false,
             inhibit_suspend: false,
@@ -1045,7 +1077,86 @@ impl NodeConfig {
         self.validate_v1_bind()?;
         self.validate_fixed_tor_bind()?;
         self.validate_wallet_overlays()?;
+        self.validate_sl()?;
         self.validate_rpc_cookie()
+    }
+
+    fn validate_sl(&self) -> Result<(), NodeError> {
+        #[cfg(unix)]
+        let enabled = self.sl_listen.is_some() || self.sl_ipc.is_some();
+        #[cfg(not(unix))]
+        let enabled = self.sl_listen.is_some();
+        if !enabled {
+            return Ok(());
+        }
+        if let Some(addr) = self.sl_listen {
+            rbitcoin_sl::validate_sl_listen_addr(addr)
+                .map_err(|e| NodeError::Config(e.to_string()))?;
+        }
+        if self.sl_fee_delta == 0 {
+            return Err(NodeError::Config("sl: fee_delta must be > 0".into()));
+        }
+        rbitcoin_sl::validate_sl_limits(
+            self.sl_max_coinbase_weight,
+            self.sl_graffiti.len(),
+            self.sl_graffiti_budget,
+            self.sl_template_interval,
+        )
+        .map_err(|e| NodeError::Config(e.to_string()))?;
+        self.validate_sl_payout_address()?;
+        self.validate_sl_signet()?;
+        self.validate_sl_ipc_collisions()
+    }
+
+    fn validate_sl_ipc_collisions(&self) -> Result<(), NodeError> {
+        #[cfg(unix)]
+        if let Some(sl_ipc) = &self.sl_ipc {
+            if let Some(rbitcoin_esplora::EsploraListen::Unix(esplora_path)) = &self.listen.esplora
+            {
+                if same_socket_path(sl_ipc, esplora_path) {
+                    return Err(NodeError::Config(format!(
+                        "sl_ipc conflicts with Unix --esplora-listen path {}",
+                        sl_ipc.display()
+                    )));
+                }
+            }
+            if self.rpc.socket && same_socket_path(sl_ipc, &self.rpc_socket_path()) {
+                return Err(NodeError::Config(format!(
+                    "sl_ipc conflicts with --rpc-socket path {}",
+                    sl_ipc.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_sl_payout_address(&self) -> Result<(), NodeError> {
+        let Some(raw) = &self.sl_payout_address else {
+            return Ok(());
+        };
+        let parsed: bitcoin::Address<bitcoin::address::NetworkUnchecked> = raw
+            .parse()
+            .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+        let _ = parsed
+            .require_network(self.chain_params()?.network)
+            .map_err(|e| NodeError::Config(format!("sl_payout_address: {e}")))?;
+        Ok(())
+    }
+
+    fn validate_sl_signet(&self) -> Result<(), NodeError> {
+        if self.network != Network::Signet {
+            return Ok(());
+        }
+        let op_true = self
+            .signet_challenge
+            .as_ref()
+            .is_some_and(|c| c.as_bytes() == [rbitcoin_primitives::OP_TRUE]);
+        if !op_true {
+            return Err(NodeError::Config(
+                "sl: signet challenge needs a block signature that SL cannot supply".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Keep the wallet's v1 listener separate from node and API listeners
@@ -1307,6 +1418,7 @@ impl NodeConfig {
             ("--electrum-listen", self.listen.electrum),
             ("--esplora-listen", self.listen.esplora_tcp_bind()),
             ("--health-listen", self.listen.health),
+            ("--sl-listen", self.sl_listen),
             ("--sv2-tp-listen", self.sv2_tp_listen),
         ];
         for (flag, addr) in listeners {
@@ -1984,6 +2096,64 @@ impl NodeConfig {
                     })?
                     .into();
             }
+            "sl_listen" => {
+                self.sl_listen = Some(
+                    val.parse()
+                        .map_err(|e| NodeError::Config(format!("conf sl_listen: {e}")))?,
+                );
+            }
+            #[cfg(unix)]
+            "sl_ipc" => {
+                if val.is_empty() {
+                    return Err(NodeError::Config("conf sl_ipc: empty path".into()));
+                }
+                self.sl_ipc = Some(PathBuf::from(val));
+            }
+            "sl_payout_address" => {
+                self.sl_payout_address = (!val.is_empty()).then(|| val.to_owned());
+            }
+            "sl_graffiti" => {
+                self.sl_graffiti = val.to_owned();
+            }
+            "sl_graffiti_budget" => {
+                self.sl_graffiti_budget = Some(val.parse().map_err(|_| {
+                    NodeError::Config("conf sl_graffiti_budget: want bytes in 0..=255".into())
+                })?);
+            }
+            "sl_min_difficulty" => {
+                let d: f64 = val.parse().map_err(|_| {
+                    NodeError::Config("conf sl_min_difficulty: want positive number".into())
+                })?;
+                if !d.is_finite() || d <= 0.0 {
+                    return Err(NodeError::Config(
+                        "conf sl_min_difficulty: want positive number".into(),
+                    ));
+                }
+                self.sl_min_difficulty_bits = d.to_bits();
+            }
+            "sl_max_coinbase_weight" => {
+                let wu: u32 = val.parse().map_err(|_| {
+                    NodeError::Config("conf sl_max_coinbase_weight: want weight units".into())
+                })?;
+                self.sl_max_coinbase_weight = wu;
+            }
+            "sl_fee_delta" => {
+                self.sl_fee_delta = val
+                    .parse()
+                    .map_err(|_| NodeError::Config("conf sl_fee_delta: want sats".into()))?;
+            }
+            "sl_template_interval" => {
+                let secs: u64 = val
+                    .parse()
+                    .ok()
+                    .filter(|&s: &u64| (1..=86_400).contains(&s))
+                    .ok_or_else(|| {
+                        NodeError::Config(
+                            "conf sl_template_interval: want seconds in 1..=86400".into(),
+                        )
+                    })?;
+                self.sl_template_interval = Duration::from_secs(secs);
+            }
             "rpc" => self.rpc.socket = conf_bool("rpc", val)?,
             "rpc_listen" => {
                 self.rpc.socket = true;
@@ -2480,4 +2650,50 @@ impl NodeConfig {
             Some(min) => tip_work_be >= min,
         }
     }
+}
+
+#[cfg(unix)]
+fn canonical_socket_key(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    // Resolve the parent directory with symlink-aware traversal, then append
+    // the final filename unchanged: on Unix, unlink/bind operates on the leaf
+    // directory entry itself, not a symlink's target.
+    let (dir, leaf) = match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => (parent, Some(name)),
+        _ => (abs.as_path(), None),
+    };
+    let mut resolved = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                let _ = resolved.pop();
+            }
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    if let Some(name) = leaf {
+        resolved.push(name);
+    }
+    resolved
+}
+
+#[cfg(unix)]
+fn same_socket_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    canonical_socket_key(a) == canonical_socket_key(b)
 }
