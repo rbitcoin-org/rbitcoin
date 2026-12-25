@@ -741,9 +741,10 @@ fn newest_page_ignores_cap_and_sibling_spends() {
         "the next page is the spend of the older coin"
     );
 
-    let full = q.scripthash_history(&sh).unwrap();
-    let mut newest: Vec<[u8; 32]> = full.iter().map(|i| i.txid).collect();
-    newest.reverse();
+    // Pages order the rows of one block by txid, the history by position.
+    let mut full = q.scripthash_history(&sh).unwrap();
+    full.sort_by_key(|i| std::cmp::Reverse((i.height, i.txid)));
+    let newest: Vec<[u8; 32]> = full.iter().map(|i| i.txid).collect();
     assert!(
         !newest.contains(&sib_txid),
         "sibling spend is not this script"
