@@ -152,18 +152,45 @@ assert_ok "gitfile donor tried clone" grep -q clone "$WORKDIR/git.log"
 # Multiple sibling donors: prefers the smaller compact donor over a bloated one.
 rm -rf "$WORKDIR/main-wt/third_party/bitcoin"
 cp -a "$WORKDIR/repo" "$WORKDIR/main-wt/third_party/bitcoin"
+printf 'big\n' >"$WORKDIR/main-wt/third_party/bitcoin/.git/donor-tag"
 dd if=/dev/zero of="$WORKDIR/main-wt/third_party/bitcoin/big-untracked" bs=1M count=2 2>/dev/null
 git -C "$WORKDIR/main-wt" worktree add -q "$WORKDIR/small-wt" HEAD
 mkdir -p "$WORKDIR/small-wt/third_party"
 cp -a "$WORKDIR/repo" "$WORKDIR/small-wt/third_party/bitcoin"
+printf 'small\n' >"$WORKDIR/small-wt/third_party/bitcoin/.git/donor-tag"
 : >"$WORKDIR/git.log"
 assert_ok "smallest eligible sibling donor is copied" \
   env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
   bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
 no_network "multi-donor copy did not fetch or clone"
+assert_ok "smaller sibling donor won selection" \
+  test "$(cat "$WORKDIR/linked-wt/third_party/bitcoin/.git/donor-tag")" = "small"
 assert_ok "linked worktree checkout after multi-donor copy is clean" \
   bash -c 'out="$(git -C "$1" status --porcelain)" && test -z "$out"' _ "$WORKDIR/linked-wt/third_party/bitcoin"
 git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/small-wt"
+
+# Donor over DONOR_MAX_KB is skipped and falls back to clone.
+rm -rf "$WORKDIR/linked-wt/third_party/bitcoin"
+sed 's/^DONOR_MAX_KB=.*/DONOR_MAX_KB=1024/' "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh" \
+  >"$WORKDIR/linked-wt/scripts/core-functional/init-submodule-capped.sh"
+chmod +x "$WORKDIR/linked-wt/scripts/core-functional/init-submodule-capped.sh"
+: >"$WORKDIR/git.log"
+assert_fail "oversized donor is skipped and falls back to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule-capped.sh"
+assert_ok "oversized donor tried clone" grep -q clone "$WORKDIR/git.log"
+rm -f "$WORKDIR/linked-wt/scripts/core-functional/init-submodule-capped.sh"
+
+# Non-empty non-git DEST is preserved rather than deleted by donor copy.
+rm -rf "$WORKDIR/main-wt/third_party/bitcoin/big-untracked"
+mkdir -p "$WORKDIR/linked-wt/third_party/bitcoin"
+printf 'keep\n' >"$WORKDIR/linked-wt/third_party/bitcoin/notes.txt"
+: >"$WORKDIR/git.log"
+assert_fail "non-empty non-git DEST falls through to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "non-empty non-git DEST file was not deleted" \
+  test -f "$WORKDIR/linked-wt/third_party/bitcoin/notes.txt"
 git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/linked-wt"
 
 assert_fail "two args" bash "$SCRIPT" /tmp/a /tmp/b
