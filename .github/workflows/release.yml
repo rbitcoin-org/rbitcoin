@@ -123,19 +123,7 @@ jobs:
           extra_nix_config: |
             max-jobs = auto
 
-      - name: Cache Nix store
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          # Only master saves; other refs restore master's cache.
-          save: ${{ github.ref == 'refs/heads/master' }}
-          primary-key: musl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'Cargo.lock') }}
-          restore-prefixes-first-match: musl-${{ runner.os }}-${{ runner.arch }}-
-          gc-max-store-size-linux: 8G
-          purge: true
-          purge-prefixes: musl-${{ runner.os }}-${{ runner.arch }}-
-          purge-last-accessed: P7D
-          purge-primary-key: never
-
+      # No Nix store cache: cached objects must not feed shipped binaries.
       # .#rbitcoin-musl is this runner's system: x86_64 or aarch64 static.
       - name: Build musl (flake)
         run: ./scripts/repro-build.sh musl ./result
@@ -324,7 +312,8 @@ jobs:
             system-features = nixos-test benchmark big-parallel kvm
 
       - name: Cache Nix store
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        # This job publishes nothing, so a poisoned cache cannot reach a binary.
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7 # zizmor: ignore[cache-poisoning]
         with:
           # Only master saves; other refs restore master's cache.
           save: ${{ github.ref == 'refs/heads/master' }}
