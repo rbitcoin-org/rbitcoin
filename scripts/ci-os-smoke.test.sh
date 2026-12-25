@@ -235,8 +235,8 @@ assert_ok "standalone Windows builds rbitcoin-net --test listen without suite" \
 assert_ok "standalone Windows runs net listen filter" \
   grep -q "reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port" "$WORK/rbitcoin-net.ran"
 
-# Backslash paths and non-ASCII UTF-8 bytes in compiler messages (cp1252-invalid
-# U+201D \xe2\x80\x9d) are normalized and decoded as UTF-8 on Windows.
+# Backslash paths are normalized to POSIX slashes, and non-ASCII UTF-8 bytes
+# (U+201D) in compiler messages parse cleanly through built_exe.
 win_json="$WORK/win-paths.json"
 python3 - "$json" "$win_json" <<'PY'
 import json, sys
