@@ -327,10 +327,12 @@ let
     first != null && lib.hasPrefix "fc" first;
   isCjdnsConnect = addr:
     let
-      m = builtins.match "[[]([0-9A-Fa-f:.]+)[]]:([0-9]+)" (lib.trim addr);
-      port = if m == null then null else lib.toInt (builtins.elemAt m 1);
+      bare = lib.trim addr;
+      m = builtins.match "[[]([0-9A-Fa-f:.]+)[]](:0*([0-9]{1,5}))?" bare;
+      port = if m == null then null else builtins.elemAt m 2;
     in
-    m != null && port != null && port <= 65535 && isCjdnsV6 (builtins.head m);
+    (port == null || lib.toInt port <= 65535)
+    && isCjdnsV6 (if m == null then bare else builtins.head m);
 
   command = [
     "${cfg.package}/bin/rbitcoin-node"
@@ -1308,7 +1310,8 @@ in
       };
 
       workQueue = mkOption {
-        type = types.nullOr types.ints.unsigned;
+        # The node's own ceiling: a tokio semaphore holds usize::MAX >> 3.
+        type = types.nullOr (types.ints.between 0 2305843009213693951);
         default = null;
         example = 32;
         description = ''

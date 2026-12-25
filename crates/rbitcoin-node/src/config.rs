@@ -1193,6 +1193,7 @@ impl NodeConfig {
                 "trust-peer cannot be combined with --listen".into(),
             ));
         }
+        self.trust_peer_has_no_whitebind()?;
         if self.listen.max_inbound_explicit && self.listen.max_inbound > 0 {
             return Err(NodeError::Config(
                 "trust-peer cannot be combined with --max-inbound greater than 0".into(),
@@ -1204,6 +1205,15 @@ impl NodeConfig {
             ));
         }
         self.connect_matches_trust_peer()
+    }
+
+    fn trust_peer_has_no_whitebind(&self) -> Result<(), NodeError> {
+        if !self.net_perms.whitebind.is_empty() {
+            return Err(NodeError::Config(
+                "trust-peer cannot be combined with --net-permission-bind".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn connect_matches_trust_peer(&self) -> Result<(), NodeError> {
@@ -1237,6 +1247,7 @@ impl NodeConfig {
         if !self.trust_peer_set() {
             return Ok(());
         }
+        self.trust_peer_has_no_whitebind()?;
         reject_trust_peer_listen(&self.listen)?;
         self.connect_matches_trust_peer()?;
         if self.listen.connect.is_empty() && self.listen.connect_dns.is_empty() {
@@ -1286,13 +1297,13 @@ impl NodeConfig {
                 "only-net=cjdns requires --cjdns-reachable".into(),
             ));
         }
-        if self
+        let to_cjdns = self
             .listen
             .connect
             .iter()
             .any(|a| matches!(a, rbitcoin_net::NetAddr::Cjdns { .. }))
-            && !self.listen.cjdns_reachable
-        {
+            || self.listen.connect_dns.iter().any(|h| is_cjdns_literal(h));
+        if to_cjdns && !self.listen.cjdns_reachable {
             return Err(NodeError::Config(
                 "connect to a CJDNS address requires --cjdns-reachable".into(),
             ));
@@ -2271,6 +2282,12 @@ impl NodeConfig {
                 let n: usize = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf rpc_work_queue: {e}")))?;
+                let max = tokio::sync::Semaphore::MAX_PERMITS;
+                if n > max {
+                    return Err(NodeError::Config(format!(
+                        "conf rpc_work_queue: must be at most {max}"
+                    )));
+                }
                 self.rpc.work_queue = Some(if n == 0 {
                     rbitcoin_rpc::DEFAULT_RPC_WORK_QUEUE
                 } else {
@@ -2463,6 +2480,19 @@ pub fn parse_minimum_chain_work(spec: &str) -> Result<[u8; 32], String> {
 pub enum ParsedConnect {
     Addr(rbitcoin_net::NetAddr),
     Dns(String),
+}
+
+/// A CJDNS address given without a port, which [`parse_connect_target`] keeps
+/// with the names until the network's default port is known.
+fn is_cjdns_literal(host: &str) -> bool {
+    let ip = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    ip.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| {
+        let addr = rbitcoin_net::NetAddr::from_socket(SocketAddr::from((ip, 0)));
+        matches!(addr, rbitcoin_net::NetAddr::Cjdns { .. })
+    })
 }
 
 /// `--connect` / `--trust-peer` address grammar.

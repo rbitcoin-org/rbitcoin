@@ -522,10 +522,13 @@ fn no_reply(addr: SocketAddr, timeout: Duration) -> NodeError {
     NodeError::Init(format!("--tor-control {addr}: no reply within {timeout:?}"))
 }
 
+/// One whole reply. `Err` inside is the first line of a `4xx` or `5xx` one,
+/// read to its end like any other: the session goes on after a refusal.
 async fn read_reply_or_refusal(
     reader: &mut BufReader<OwnedReadHalf>,
 ) -> Result<Result<String, String>, NodeError> {
     let mut body = String::new();
+    let mut refusal: Option<String> = None;
     let mut read = 0usize;
     loop {
         let mut line = String::new();
@@ -566,8 +569,8 @@ async fn read_reply_or_refusal(
         let mut tail = tail.chars();
         let sep = tail.next();
         let rest = tail.as_str();
-        if code.starts_with('5') {
-            return Ok(Err(line.to_string()));
+        if code.starts_with(['4', '5']) {
+            refusal.get_or_insert_with(|| line.to_string());
         }
         match sep {
             Some('-') => {
@@ -581,7 +584,7 @@ async fn read_reply_or_refusal(
                     }
                     body.push_str(rest);
                 }
-                return Ok(Ok(body));
+                return Ok(refusal.map_or(Ok(body), Err));
             }
             _ => return Err(unexpected()),
         }

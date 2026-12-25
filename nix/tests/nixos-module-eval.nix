@@ -1402,6 +1402,13 @@ assert builtins.elem connectCjdnsMsg (failedAssertions (badSystem {
 assert builtins.elem connectCjdnsMsg (failedAssertions (badSystem {
   p2p.connect = [ "192.0.2.1:8333" "[fc00::1]:8333" ];
 }));
+# The port may be left out, and may have leading zeros.
+assert nixpkgs.lib.all (addr: builtins.elem connectCjdnsMsg (failedAssertions (badSystem {
+  p2p.connect = [ addr ];
+}))) [ "fc00::1" "[fc00::1]" "[fc00::1]:08333" ];
+assert nixpkgs.lib.all (addr: !builtins.elem connectCjdnsMsg (failedAssertions (badSystem {
+  p2p.connect = [ addr ];
+}))) [ "fd00::1" "fc.example" "fc.example:8333" "[fc00::1]:99999999999999999999" ];
 assert !builtins.elem connectCjdnsMsg (failedAssertions (badSystem {
   cjdns.reachable = true;
   p2p.connect = [ "[fc00::1]:8333" ];
