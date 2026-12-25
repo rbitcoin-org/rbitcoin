@@ -3999,7 +3999,6 @@ fn batch_context_ok_now(
     };
     let mut times = times_ending_at(st, hub, parent.block_hash());
     let mut parent_hash = parent.block_hash();
-    let stored_to = challenger_fork_under(st, parent_hash).unwrap_or(height);
     // The min-difficulty walk-back can land on a header earlier in this
     // reply, so the snapshot advances with the batch. Every header from
     // `easy_from` through the parent is at the limit, so the walk reads each
@@ -4050,7 +4049,7 @@ fn batch_context_ok_now(
                 if h >= easy_from {
                     return Some(limit);
                 }
-                let bits = lookahead_bits_at(&diff, st, hub, h, stored_to)?;
+                let bits = lookahead_bits_at(&diff, st, hub, h)?;
                 if bits == limit {
                     easy_from = h;
                 }
@@ -4131,25 +4130,17 @@ pub fn period_first(
         .map(|h| rbitcoin_consensus::PeriodFirst::of(&h))
 }
 
-/// The height a competing chain left the stored one at, when `hash` is one of
-/// its own headers.
-fn challenger_fork_under(st: &IbdWorkState, hash: BlockHash) -> Option<u32> {
-    let ch = st.header_walk.challenger.as_ref()?;
-    let on_it = ch.tip.hash == Some(hash) || ch.checkpoints.iter().any(|c| c.hash == hash);
-    on_it.then_some(ch.fork_height)
-}
-
 /// `nBits` at `height` on the batch's chain, for the min-difficulty walk-back.
-/// `stored_to` is the last height that chain shares with the stored one. The
-/// snapshot noted every header above it, so with no full-difficulty header
-/// noted they are all at the limit.
+/// Every header of a period that is not at the limit has the same bits, so the
+/// stored chain answers for a batch that left it inside the period. A snapshot
+/// that noted its own period opening answers itself: the stored chain may have
+/// opened that period at other bits.
 #[doc(hidden)]
 pub fn lookahead_bits_at(
     diff: &DiffSnap,
     st: &IbdWorkState,
     hub: &ChainHub,
     height: u32,
-    stored_to: u32,
 ) -> Option<CompactTarget> {
     let limit = hub.params.pow_limit.to_compact_lossy();
     if let Some(bits) = diff.full_diff_bits {
@@ -4166,7 +4157,8 @@ pub fn lookahead_bits_at(
             return Some(limit);
         }
     }
-    if height > stored_to && diff.full_diff_bits.is_none() {
+    let own_opening = diff.period_header.is_some() && height >= diff.period_height;
+    if own_opening && diff.full_diff_bits.is_none() {
         return Some(limit);
     }
     if let Some(hdr) = header_on_store(st, hub, height) {

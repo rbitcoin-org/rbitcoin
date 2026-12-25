@@ -8264,6 +8264,13 @@ fn a_min_difficulty_fork_keeps_its_own_period_bits() {
     let diff = st.header_walk.challenger.as_ref().unwrap().tip.diff;
     assert!(batch_context_ok(&st, &hub, &fork[10..], &diff));
     assert!(!batch_context_ok(&st, &hub, &[wrong], &diff));
+
+    // The walk moved onto the fork while the other chain is still stored.
+    let ch = st.header_walk.challenger.take().unwrap();
+    st.header_walk.checkpoints = ch.checkpoints;
+    st.header_walk.tip = ch.tip;
+    assert!(batch_context_ok(&st, &hub, &fork[10..], &diff));
+    assert!(!batch_context_ok(&st, &hub, &[wrong], &diff));
 }
 
 /// Header time can sit on the node clock while the wall clock is behind it.
@@ -8524,7 +8531,7 @@ fn assert_hw_context_bounds() {
             full_diff_height: h,
             ..DiffSnap::default()
         };
-        assert_eq!(lookahead_bits_at(&snap, &st, &hub, 4, 4), None);
+        assert_eq!(lookahead_bits_at(&snap, &st, &hub, 4), None);
     }
 
     let side = mine_at(gen_hash, 3, gen.time.saturating_add(1));

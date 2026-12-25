@@ -45,7 +45,15 @@ fn past_1024_rewind_caps_for_proved_unproved_and_floor_boundary() {
     let mut at_floor = work_state(&hub);
     at_floor.header_walk.origin = true;
     at_floor.header_walk.tip.work = work;
+    at_floor
+        .header_walk
+        .off_path
+        .insert(3, [BlockHash::all_zeros()].into());
     rbitcoin_ibd::ibd::header_walk::publish_work(&mut at_floor, &hub);
+    assert!(
+        at_floor.header_walk.off_path.is_empty(),
+        "past the floor nothing counts it any more"
+    );
     assert!(at_floor.header_walk.proven);
     assert_eq!(REWIND_MAX_DEPTH, 1_024);
     assert!(!rewind_under_own_cap(&mut at_floor, &hub, &path).unwrap());
