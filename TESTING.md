@@ -297,8 +297,8 @@ The same wrapper sets the child's address space to `RBTC_TEST_AS_MB` (6144, 6 Gi
 
 `windows` and the required `macos` smoke step stay on real disk.
 The Linux Nix dev shell (`nix develop` / `nix-shell`) exports `CARGO_TARGET_<TRIPLE>_RUNNER`
-to `scripts/tmpfs-test-runner.sh` when unset and entered from the repo root, which applies
-to `cargo test`, `cargo run`, and `cargo bench`. To opt out when entering the shell, pass `CARGO_TARGET_<TRIPLE>_RUNNER=""`
+to `scripts/tmpfs-test-runner.sh` when unset and entered from a repo root with no
+whitespace in its path, which applies to `cargo test`, `cargo run`, and `cargo bench`. To opt out when entering the shell, pass `CARGO_TARGET_<TRIPLE>_RUNNER=""`
 (the shell hook unsets it for Cargo); inside an active shell, use `unset CARGO_TARGET_<TRIPLE>_RUNNER`,
 `env -u CARGO_TARGET_<TRIPLE>_RUNNER ...`, or `RBTC_TEST_AS_MB=0` for high-address-space runs.
 Non-Nix setups can export the same variable with an absolute path.
