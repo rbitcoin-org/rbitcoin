@@ -507,9 +507,9 @@ impl Query {
             && check_filter_hash(body, &slot).is_ok())
     }
 
-    /// Header of `prev_hash`. Zeros are the genesis prev-header. A sealed
-    /// best-chain block is that row. A stale block is rebuilt back to the
-    /// best-chain fork point, and only when that fork point is sealed.
+    /// The filter header a child of `prev_hash` builds on: zeros below
+    /// genesis, the sealed row of a best-chain block, or for a stale block a
+    /// rebuild from the best-chain fork point, when that point is sealed.
     /// Rebuilds at most `max_stale` stale blocks. One more is
     /// [`FILTER_STALE_TOO_DEEP`], found from headers alone before any body is
     /// read.
