@@ -1338,10 +1338,10 @@ pub fn retire_hash_owner(st: &mut IbdWorkState, hash: BlockHash, pid: usize) {
 }
 
 /// Re-send `hash` to the longest-held retired owner once it has held for at
-/// least [`TIP_HOLE_RX_STALE`] and may still be asked. Getdata cannot be cancelled, so the peer just
-/// gets a second request; the original may still answer. This keeps an
-/// all-retired hole moving instead of freezing once every live peer has been
-/// asked once.
+/// least [`TIP_HOLE_RX_STALE`] and may still be asked. Getdata cannot be
+/// cancelled, so the peer just gets a second request; the original may still
+/// answer. This keeps an all-retired hole moving instead of freezing once
+/// every live peer has been asked once.
 fn reask_aged_retired_owner(st: &mut IbdWorkState, hash: BlockHash) -> bool {
     let now = Instant::now();
     let Some(pid) = st.inflight.get(&hash).and_then(|req| {
