@@ -2587,7 +2587,7 @@ pub fn claim_load_wave(
     }
     drop(g);
     debug!(Ibd,
-        "confirm load drop stale plan epoch={claim_epoch} live={} gen={wave_gen} live={} held={held}",
+        "confirm load drop stale plan epoch={claim_epoch} live_epoch={} gen={wave_gen} live_gen={} held={held}",
         feed.epoch(),
         hub.query.lookup_taken_gen()
     );
