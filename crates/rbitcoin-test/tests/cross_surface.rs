@@ -656,7 +656,7 @@ async fn pin_esplora_block_json_raw_status(
 }
 
 #[allow(clippy::cognitive_complexity)] // One invalidate/reconsider HTTP session across block routes.
-async fn pin_esplora_stale_block(rpc: SocketAddr, http: SocketAddr) -> String {
+async fn pin_esplora_stale_block(rpc: SocketAddr, http: SocketAddr) -> (String, Value) {
     let mined = jsonrpc(rpc, "generate", json!([2])).await;
     let hashes = mined["result"].as_array().expect("mined hashes");
     let first = hashes[0].as_str().unwrap();
@@ -742,7 +742,7 @@ async fn pin_esplora_stale_block(rpc: SocketAddr, http: SocketAddr) -> String {
     }
     let invalidated = jsonrpc(rpc, "invalidateblock", json!([first])).await;
     assert!(invalidated["error"].is_null(), "{invalidated}");
-    tip.to_owned()
+    (tip.to_owned(), height)
 }
 
 async fn pin_esplora_txid_raw_hex_merkleblock(
@@ -2973,7 +2973,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     )
     .await;
 
-    let stale_hash = pin_esplora_stale_block(rpc_addr, esplora_addr).await;
+    let (stale_hash, stale_height) = pin_esplora_stale_block(rpc_addr, esplora_addr).await;
 
     // `cap_cb` is the height-10 coinbase: a mempool spend needs tip 109.
     // The refill pays a P2WSH(OP_TRUE) address, not `generate`'s bare
@@ -3078,7 +3078,6 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
         .expect("reopen Esplora");
     for suffix in [
         "",
-        "/status",
         "/header",
         "/raw",
         "/txids",
@@ -3094,6 +3093,14 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
             "stale membership is forgotten on restart: {suffix}"
         );
     }
+    // LDK asks this for every block it saw a transaction in, and an error
+    // stops its sync.
+    let (code, body) = http_get(listener.local_addr, &format!("/block/{stale_hash}/status")).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"in_best_chain": false, "height": stale_height, "next_best": null})
+    );
     let (code, body) = http_get(listener.local_addr, &format!("/block/{active_hash}")).await;
     assert_eq!(code, 200, "active block after restart: {body}");
     listener.shutdown().await;
