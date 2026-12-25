@@ -226,6 +226,17 @@ fn logged_params_redacts_keys_that_an_earlier_redaction_pulls_in() {
         let logged = logged_params("rpc", &many);
         assert_eq!(logged, ["<redacted>"; 12].join(","), "{tag}");
     }
+    // The logged text ends at 384 bytes of redacted text, wherever a wide
+    // character sits in the raw text.
+    let key = format!("xprv{}", "7".repeat(107));
+    let scan = "ab".repeat(32);
+    let wide = format!(
+        "{key}{}\u{1f600}{}\"{scan}\"",
+        "!".repeat(270),
+        "!".repeat(97)
+    );
+    let logged = logged_params("blockchain.silentpayments.unsubscribe", &wide);
+    assert!(!logged.contains("\"ab"), "{logged}");
     // The scan ends where the logged text does, not with the last key.
     let flood = "xprv1,".repeat(100_000);
     let cover = secret_cover_end("rpc", &flood, PARAMS_MAX).unwrap();

@@ -8,7 +8,7 @@ Changed
   of, whatever the link names (#2900).
 - **`importmempool` refuses a pipe or a device,** and stops after the version
   of a file in another format instead of reading all of it (#2900).
-- **A wrong RPC credential on `/rest/` gets 401 when `--rest` is off.** It got
+- **A missing or wrong RPC credential on `/rest/` gets 401 when `--rest` is off.** It got
   404 and kept its connection open (#2900).
 - **An RPC call keeps its `--rpc-work-queue` slot until it ends,** also when
   its client disconnects first (#2900).

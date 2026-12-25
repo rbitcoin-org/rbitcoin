@@ -108,8 +108,7 @@ pub fn api_call(
 
 #[doc(hidden)]
 pub fn logged_params(method: &str, params: &str) -> String {
-    let cap = char_floor(params, PARAMS_MAX);
-    let Some(end) = secret_cover_end(method, params, cap) else {
+    let Some(end) = secret_cover_end(method, params, PARAMS_MAX) else {
         return compact_params(params);
     };
     // Each secret ends on an ASCII byte, so the floor still covers it.

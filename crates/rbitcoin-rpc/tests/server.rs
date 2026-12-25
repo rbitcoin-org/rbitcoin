@@ -325,7 +325,7 @@ async fn rpc_smoke_tcp_auth_and_rest_gates() {
         handle.shutdown().await;
     }
 
-    // 2. --rest off: unauthenticated gettxoutsetinfo gets 401 before dispatch, REST gets 404.
+    // 2. --rest off: unauthenticated gettxoutsetinfo gets 401 before dispatch, and so does REST. With credentials REST is 404.
     {
         let dir =
             rbitcoin_store::testutil::TempDir::labeled("rpc-auth-rest-off").expect("temp dir");
@@ -346,15 +346,17 @@ async fn rpc_smoke_tcp_auth_and_rest_gates() {
             auth_text.contains("401") || auth_text.contains("Unauthorized"),
             "{auth_text}"
         );
-        let rest_text = send_raw(
-            addr,
-            b"GET /rest/chaininfo.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_vec(),
-        )
-        .await;
-        assert!(
-            rest_text.contains("404"),
-            "REST is off unless --rest: {rest_text}"
-        );
+        let creds = format!("Authorization: {}\r\n", auth_header(&handle.auth));
+        for (creds, status) in [("", "401 Unauthorized"), (&creds, "404 Not Found")] {
+            let get = format!(
+                "GET /rest/chaininfo.json HTTP/1.1\r\nHost: x\r\n{creds}Connection: close\r\n\r\n"
+            );
+            let rest_text = send_raw(addr, get.into_bytes()).await;
+            assert!(
+                rest_text.starts_with(&format!("HTTP/1.1 {status}")),
+                "REST is off unless --rest: {rest_text}"
+            );
+        }
         handle.shutdown().await;
     }
 }
@@ -3125,7 +3127,21 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
     // alone or after a wait in the same batch.
     let info = serde_json::json!({"jsonrpc":"1.0","id":4,"method":"getmempoolinfo"});
     let wait = serde_json::json!({"jsonrpc":"1.0","id":5,"method":"waitfornewblock","params":[1]});
-    for body in [info.clone(), serde_json::json!([wait, info])] {
+    let tx = rbitcoin_consensus::testutil::tx_v2(
+        vec![rbitcoin_consensus::testutil::tx_in_rbf(
+            bitcoin::hashes::Hash::from_byte_array([7; 32]),
+            0,
+        )],
+        vec![rbitcoin_consensus::testutil::op_true_out(1_000)],
+    );
+    let hex = bitcoin::consensus::encode::serialize_hex(&tx);
+    let test =
+        serde_json::json!({"jsonrpc":"1.0","id":6,"method":"testmempoolaccept","params":[[hex]]});
+    for (method, body) in [
+        ("getmempoolinfo", info.clone()),
+        ("getmempoolinfo", serde_json::json!([wait, info])),
+        ("testmempoolaccept", test),
+    ] {
         let app = {
             let mut state = gbt_app(Arc::clone(&ctx));
             state.work_queue = Arc::clone(&work_queue);
@@ -3144,7 +3160,7 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
             let body = body.clone();
             async move { post_rpc_json_body(&app, &body).await }
         });
-        wait_for_active_call(&ctx.active, "getmempoolinfo", true).await;
+        wait_for_active_call(&ctx.active, method, true).await;
         gone.abort();
         assert!(gone.await.unwrap_err().is_cancelled());
         assert_eq!(work_queue.available_permits(), 0, "still runs: {body}");
@@ -3152,7 +3168,7 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
         holder.join().unwrap();
         let slot = timeout(Duration::from_secs(5), work_queue.acquire()).await;
         drop(slot.expect("the read ended").unwrap());
-        wait_for_active_call(&ctx.active, "getmempoolinfo", false).await;
+        wait_for_active_call(&ctx.active, method, false).await;
     }
 }
 

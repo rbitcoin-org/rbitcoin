@@ -1626,7 +1626,22 @@ async fn exec_one_async(
         .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
         .unwrap_or_else(|| "[]".into());
     let t0 = Instant::now();
-    let dispatched = crate::methods::dispatch_tip_connect(&state.ctx, method, params).await;
+    // A task of its own, as Core runs a call to its end: the work goes on when
+    // the client is gone, so its work slot does too.
+    let call = {
+        let (ctx, method, work) = (Arc::clone(&state.ctx), method.to_string(), hold.take());
+        rbitcoin_net::spawn_with_store_budget(async move {
+            let out = crate::methods::dispatch_tip_connect(&ctx, &method, params).await;
+            (out, work)
+        })
+    };
+    let dispatched = match call.await {
+        Ok((out, work)) => {
+            *hold = work;
+            out
+        }
+        Err(e) => Err(serde_json::json!({ "code": -1, "message": format!("rpc join: {e}") })),
+    };
     let wall_ms = t0.elapsed().as_millis() as u64;
     let err_s = match &dispatched {
         Err(e) => e
