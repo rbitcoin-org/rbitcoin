@@ -10,12 +10,11 @@
 //! rust-bitcoin's `legacy_signature_hash`); `crypto::tap_signature_hash`;
 //! `p2tr::verify_control_commitment`; and BIP340 through `crypto::SECP`.
 //!
-//! Proof of work is what header checks call: `Target::from_compact`,
-//! `header::pow_hash_meets_target`, `header::next_work_bits` and
-//! `rbitcoin_net::chain::header_work_bits`. `pow_compact`'s `negative` and
-//! `overflow` are Core's `SetCompact` conditions, computed here from `bits`:
-//! rbitcoin's decode has no such flags, and what it makes of those `bits`
-//! shows in `target`, `work` and `pow_check`. `signet_check` is
+//! `pow_check` is `header::pow_hash_meets_target`, which header checks call
+//! and which refuses `bits` that encode no target. `pow_compact` is the bare
+//! `Target::from_compact` with `rbitcoin_net::chain::header_work_bits`. Its
+//! `negative` and `overflow` are Core's `SetCompact` conditions, computed here
+//! from `bits`. The next target is `header::next_work_bits`. `signet_check` is
 //! `validate_signet_block_solution`, the same check block confirm runs with
 //! the txids it already has.
 //! `network_params` reads `ChainParams::for_network`, `magic_for_params` and

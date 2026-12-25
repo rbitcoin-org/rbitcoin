@@ -1924,8 +1924,12 @@ impl ChainHub {
 
     /// Claimed nBits meet `pow_limit` and the hash meets that target.
     pub fn header_claimed_pow_ok(&self, header: &Header) -> bool {
-        let target = Target::from_compact(header.bits);
-        target <= self.params.pow_limit && header.validate_pow(target).is_ok()
+        rbitcoin_consensus::header::pow_hash_meets_target(
+            header.block_hash().to_byte_array(),
+            header.bits,
+            self.params.pow_limit,
+        )
+        .is_ok()
     }
 
     /// Work of `header` hanging off a known parent (tip-extend, header-only

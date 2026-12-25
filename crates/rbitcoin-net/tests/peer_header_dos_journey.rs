@@ -3322,6 +3322,13 @@ async fn bad_pow_cmpct_scores_and_asks_for_nothing() {
     let bad = bad_pow_cmpct_on_tip(&hub);
     assert_eq!(bad.short_ids.len(), 1);
     assert!(!hub.header_claimed_pow_ok(&bad.header));
+    let mut wrapped = bad.header;
+    wrapped.bits = bitcoin::CompactTarget::from_consensus(0x407f_ffff);
+    rbitcoin_consensus::grind_regtest_pow(&mut wrapped);
+    assert!(
+        !hub.header_claimed_pow_ok(&wrapped),
+        "bits wider than 256 bits claim no work"
+    );
     let plain = live_peer(&peers, 18510, 30, true);
     let mut follow = PeerFollowState::new();
     follow.cmpct_version = 2;

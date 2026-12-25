@@ -1376,7 +1376,6 @@ enum SubmitPrep {
 /// connect so HTTP can relay the block first and await connect off the
 /// blocking pool.
 fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitPrep {
-    use bitcoin::Target;
     let hash = block.block_hash();
     if hub.is_block_invalid(&hash) {
         return SubmitPrep::Done(SubmitBlockOutcome::Rejected("duplicate-invalid".into()));
@@ -1384,8 +1383,7 @@ fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitPrep 
     // Read before accept parks a first-time side block. A block we already
     // hold, and that still does not beat the tip, is Core's `duplicate`.
     let already_held = hub.held_body(&hash).is_some();
-    let target = Target::from_compact(block.header.bits);
-    if block.header.validate_pow(target).is_err() {
+    if rbitcoin_consensus::header::claimed_pow_hash(&block.header).is_none() {
         return SubmitPrep::Done(SubmitBlockOutcome::Rejected("high-hash".into()));
     }
     let prev = block.header.prev_blockhash.to_byte_array();

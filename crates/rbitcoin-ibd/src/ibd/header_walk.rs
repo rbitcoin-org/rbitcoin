@@ -4176,7 +4176,7 @@ pub fn header_on_store(st: &IbdWorkState, hub: &ChainHub, height: u32) -> Option
 pub fn pow_linked(headers: &[Header]) -> bool {
     let mut prev_hash = None;
     for hdr in headers {
-        let Ok(hash) = hdr.validate_pow(hdr.target()) else {
+        let Some(hash) = rbitcoin_consensus::header::claimed_pow_hash(hdr) else {
             return false;
         };
         if prev_hash.is_some_and(|prev| hdr.prev_blockhash != prev) {
@@ -4967,7 +4967,7 @@ pub fn answer_witness_ask(
     }
     if headers
         .iter()
-        .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
+        .any(|hdr| rbitcoin_consensus::header::claimed_pow_hash(hdr).is_none())
     {
         return false;
     }

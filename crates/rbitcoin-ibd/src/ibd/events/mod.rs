@@ -722,7 +722,7 @@ pub fn plan_header_batch(
     // not connect still have a target, and those are stored.
     let bad_pow = headers
         .iter()
-        .any(|hdr| hdr.validate_pow(hdr.target()).is_err());
+        .any(|hdr| rbitcoin_consensus::header::claimed_pow_hash(hdr).is_none());
     let plan = plan_header_reply(st, hub, peer, headers);
     if matches!(plan, HeaderPlan::Done) && !clock_refused && !bad_pow {
         finish_mark(st, hub, peer, &mark);
@@ -810,7 +810,7 @@ pub fn plan_header_reply(
     // the next live peer can walk. Leaving the ask in flight blocks that peer.
     if headers
         .iter()
-        .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
+        .any(|hdr| rbitcoin_consensus::header::claimed_pow_hash(hdr).is_none())
     {
         let _ = super::header_walk::take_lane_ask(st, peer);
         super::header_walk::forget_walk_peer(st, peer);
@@ -1194,7 +1194,7 @@ fn answer_probe(
     // drops that peer.
     if headers
         .iter()
-        .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
+        .any(|hdr| rbitcoin_consensus::header::claimed_pow_hash(hdr).is_none())
     {
         return false;
     }

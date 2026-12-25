@@ -525,23 +525,8 @@ impl ChainParams {
             return Err("regtest_pow_bits is regtest only");
         }
         let bits = CompactTarget::from_consensus(bits);
-        let raw = bits.to_consensus();
-        // Core `SetCompact`: 8-bit exponent, then a sign bit and a 23-bit mantissa.
-        let exp = raw >> 24;
-        let sign = 1u32 << 23;
-        let mantissa = raw & (sign - 1);
-        let negative = mantissa != 0 && (raw & sign) != 0;
-        let overflows = mantissa != 0
-            && (exp > 34
-                || (mantissa > u32::from(u8::MAX) && exp > 33)
-                || (mantissa > u32::from(u16::MAX) && exp > 32));
-        if negative || overflows {
-            return Err("regtest_pow_bits is negative or overflows");
-        }
-        let target = Target::from_compact(bits);
-        if target == Target::ZERO {
-            return Err("regtest_pow_bits target is zero");
-        }
+        let target = crate::header::target_from_compact(bits)
+            .ok_or("regtest_pow_bits is zero, negative or overflows")?;
         if target >= self.pow_limit {
             return Err("regtest_pow_bits is not harder than the regtest pow limit");
         }

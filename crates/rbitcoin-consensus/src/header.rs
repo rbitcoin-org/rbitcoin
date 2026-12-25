@@ -190,13 +190,37 @@ pub fn check_period_times(
     Ok(())
 }
 
+/// The target `bits` encodes, or `None` when it is zero, negative or wider
+/// than 256 bits (Core `SetCompact` as `DeriveTarget` reads it).
+/// [`Target::from_compact`] alone wraps an overflowing shift.
+pub fn target_from_compact(bits: CompactTarget) -> Option<Target> {
+    // An 8-bit exponent, then a sign bit and a 23-bit mantissa.
+    let raw = bits.to_consensus();
+    let (exp, sign, mantissa) = (raw >> 24, raw & 0x0080_0000, raw & 0x007f_ffff);
+    let overflows = exp > 34
+        || (mantissa > u32::from(u8::MAX) && exp > 33)
+        || (mantissa > u32::from(u16::MAX) && exp > 32);
+    if sign != 0 || overflows {
+        return None;
+    }
+    Some(Target::from_compact(bits)).filter(|target| *target != Target::ZERO)
+}
+
+/// The hash of `header` when it meets the target its own `nBits` claim. The
+/// caller still has to compare that target with the expected one.
+pub fn claimed_pow_hash(header: &Header) -> Option<bitcoin::BlockHash> {
+    let target = target_from_compact(header.bits)?;
+    let hash = header.block_hash();
+    target.is_met_by(hash).then_some(hash)
+}
+
 /// POW vs a **caller-computed** header hash (no second SHA256d).
 pub fn pow_hash_meets_target(
     hash: [u8; 32],
     bits: CompactTarget,
     pow_limit: Target,
 ) -> Result<(), ConsensusError> {
-    let target = Target::from_compact(bits);
+    let target = target_from_compact(bits).ok_or(ConsensusError::InvalidPow)?;
     if target > pow_limit {
         return Err(ConsensusError::BadHeader("target above pow limit"));
     }

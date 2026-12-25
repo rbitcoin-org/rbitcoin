@@ -47,16 +47,11 @@ pub fn checked_add_work(a: Work, b: Work) -> Result<Work, WorkOverflow> {
     }
 }
 
-/// `Header::work` panics in debug when `bits` is a zero target.
+/// Fails when `bits` encode no target.
 pub fn header_work_checked(header: &bitcoin::block::Header) -> Result<Work, WorkOverflow> {
-    if header.bits.to_consensus() == 0 {
-        return Err(WorkOverflow);
-    }
-    let target = bitcoin::Target::from_compact(header.bits);
-    if target.to_be_bytes() == [0u8; 32] {
-        return Err(WorkOverflow);
-    }
-    Ok(header.work())
+    rbitcoin_consensus::header::target_from_compact(header.bits)
+        .map(|target| target.to_work())
+        .ok_or(WorkOverflow)
 }
 
 /// Strictly more work (Bitcoin most-work rule).
