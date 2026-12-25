@@ -300,16 +300,16 @@ pub async fn generateblock_async(ctx: &RpcContext, params: &RpcParams) -> Result
     // replace the last assembly.
     chain.note_block_assembled(0, 0);
     if !submit {
-        let block = rbitcoin_net::off_pool_budgeted(move || {
-            chain
+        return rbitcoin_net::off_pool_budgeted(move || {
+            let block = chain
                 .assemble_block_to_script(script, extra)
-                .map_err(|e| generateblock_validity_error(&submit_reject_reason(&e)))
+                .map_err(|e| generateblock_validity_error(&submit_reject_reason(&e)))?;
+            Ok(json!({
+                "hash": block.block_hash().to_string(),
+                "hex": serialize_hex(&block),
+            }))
         })
-        .await?;
-        return Ok(json!({
-            "hash": block.block_hash().to_string(),
-            "hex": serialize_hex(&block),
-        }));
+        .await;
     }
     let extra_for_err = extra.clone();
     let hashes = chain

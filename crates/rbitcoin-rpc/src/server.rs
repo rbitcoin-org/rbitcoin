@@ -668,10 +668,7 @@ async fn satisfy_gbt_longpoll(
                 _ => return HttpWaitPrep::Skip,
             };
             rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
-            let params_s = parsed
-                .get("params")
-                .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
-                .unwrap_or_else(|| "[]".into());
+            let params_s = params_for_log(parsed);
             rbitcoin_log::api_call(
                 "rpc",
                 "-",
@@ -932,9 +929,11 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
     let joined = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         // A disconnected client drops this handler, but the blocking work
-        // keeps running. Keep its permit with the blocking work.
-        let _store = store_permit;
-        match exec_http_rpc(&ctx, parsed, &[]) {
+        // keeps running. Keep its permit with the blocking work, up to the
+        // encode, which reads no store.
+        let out = exec_http_rpc(&ctx, parsed, &[]);
+        drop(store_permit);
+        match out {
             HttpRpcOut::Json(status, body) => json_rpc_response(status, &body),
             HttpRpcOut::Empty(status) => status.into_response(),
         }
@@ -1614,6 +1613,35 @@ fn dispatch_reply(env: &Envelope, result: Result<serde_json::Value, serde_json::
     })
 }
 
+/// The start of a call's params as JSON, for the API log. The log keeps a few
+/// hundred bytes, so the encode stops at [`rbitcoin_net::JSON_CPU_MIN`]
+/// whatever the call carries: this runs on a Tokio worker.
+#[doc(hidden)]
+pub fn params_for_log(req: &serde_json::Value) -> String {
+    struct Head(Vec<u8>);
+    impl std::io::Write for Head {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let room = rbitcoin_net::JSON_CPU_MIN - self.0.len();
+            let n = room.min(bytes.len());
+            self.0.extend_from_slice(&bytes[..n]);
+            // 0 bytes taken ends the encode with `WriteZero`.
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let Some(params) = req.get("params") else {
+        return "[]".into();
+    };
+    let mut head = Head(Vec::new());
+    // The only error is the full head.
+    let _ = serde_json::to_writer(&mut head, params);
+    let text = String::from_utf8_lossy(&head.0);
+    text.trim_end_matches(char::REPLACEMENT_CHARACTER)
+        .to_string()
+}
+
 async fn exec_one_async(
     ctx: &Arc<RpcContext>,
     req: &serde_json::Value,
@@ -1633,10 +1661,7 @@ async fn exec_one_async(
         Ok(p) => p,
         Err(err) => return invalid_request_reply(&env, err),
     };
-    let params_s = req
-        .get("params")
-        .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|| "[]".into());
+    let params_s = params_for_log(req);
     let t0 = Instant::now();
     let dispatched = crate::methods::dispatch_tip_connect(ctx, method, params).await;
     let wall_ms = t0.elapsed().as_millis() as u64;
@@ -1757,10 +1782,7 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
     if method == "getblocktemplate" && !crate::methods::http_wait_satisfied() {
         rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
     }
-    let params_s = req
-        .get("params")
-        .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|| "[]".into());
+    let params_s = params_for_log(req);
     let t0 = Instant::now();
     let dispatched = handle_request_dispatch(ctx, method, params);
     let wall_ms = t0.elapsed().as_millis() as u64;

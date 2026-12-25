@@ -84,7 +84,7 @@ Every JSON-RPC method, including `gettxoutsetinfo`, is behind this check. The Un
 
 TCP `/rest/` skips Bearer, matching Core. Routes: `chaininfo.json`, `blockhashbyheight/<height>.<bin|hex|json>`, `headers/<count>/<hash>.*`, `block/<hash>.*`, `block/notxdetails/<hash>.*`, `tx/<txid>.*` (chain and mempool), `mempool/info.json`, `mempool/contents.json`, `getutxos.json` (confirmed spentness, plus the mempool overlay `gettxout` uses when the path includes `checkmempool`), `deploymentinfo.json`, and `blockfilter/basic/<hash>.*` when `--block-filter-index` is on and that height is sealed. A later height is “still in the process of being indexed”, not an empty filter.
 
-`POST` answers as `GET` does, and its body is not read. Core also takes `getutxos.json` outpoints from the path only. Core’s binary `getutxos.bin` and `.hex` requests are not served.
+`POST` answers as `GET` does, and its body has no effect. Core also takes `getutxos.json` outpoints from the path only. Core’s binary `getutxos.bin` and `.hex` requests are not served.
 
 No wallet routes. Broadcast and fees stay `POST /`.
 

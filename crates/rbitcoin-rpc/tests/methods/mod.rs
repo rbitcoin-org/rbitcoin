@@ -8211,6 +8211,15 @@ fn http_request_task_methods_mine_and_accept_a_package() {
     let sent_hex = serialize_hex(&sent);
     let package = [&package_parent, &child_of(&package_parent, 20_000)].map(serialize_hex);
     assert!(sent_hex.len() > 4_096 && package[0].len() > 4_096);
+    // The API log encodes the params on that worker too, and keeps their start.
+    let logged = rbitcoin_rpc::server::params_for_log(&json!({"params": [sent_hex]}));
+    assert_eq!(logged, json!([sent_hex]).to_string()[..4_096]);
+    let split = rbitcoin_rpc::server::params_for_log(
+        &json!({"params": [format!("x{}", "é".repeat(4_096))]}),
+    );
+    assert_eq!(split, format!("[\"x{}", "é".repeat(2_046)));
+    let short = rbitcoin_rpc::server::params_for_log(&json!({"params": {"a": [1, null]}}));
+    assert_eq!(short, r#"{"a":[1,null]}"#);
     let ctx = Arc::new(ctx);
     let state = || rbitcoin_rpc::server::AppState {
         ctx: Arc::clone(&ctx),

@@ -306,9 +306,9 @@ impl Session {
                 {
                     self.check_fees().await?;
                 }
-                // Same interval, only while no template has been sent. The
-                // counter the fee check watches is not armed until then, and
-                // relay can turn on without another tip.
+                // Same interval, while the last build gave no template. A fee
+                // check waits for this one, and relay can turn on without
+                // another tip.
                 _ = tokio::time::sleep_until(self.hold_check_at.unwrap_or_else(Instant::now)),
                     if self.hold_check_at.is_some() =>
                 {
