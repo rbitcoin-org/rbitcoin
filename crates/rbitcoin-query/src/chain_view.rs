@@ -607,6 +607,9 @@ impl Query {
         tip: Height,
         prev: Option<u32>,
     ) -> Result<Option<Height>, QueryError> {
+        let gen = self
+            .disconnect_gen
+            .load(std::sync::atomic::Ordering::Acquire);
         let start = prev.map(|height| height.saturating_add(1)).unwrap_or(0);
         let full = prev.is_none();
         let total = u64::from(tip.0.saturating_sub(start)) + 1;
@@ -626,7 +629,7 @@ impl Query {
                 logged_at = std::time::Instant::now();
             }
         }
-        if self.extend_height_index(&rows, tip.0, prev, full) {
+        if self.extend_height_index(&rows, tip.0, prev, full, gen) {
             if full {
                 rbitcoin_log::info!(
                     "query: height index done headers={} ms={}",
@@ -685,19 +688,31 @@ impl Query {
         f(&index)
     }
 
+    /// Index `rows` through `new_tip`. `gen` is `disconnect_gen` from before
+    /// the rows were read.
     pub fn extend_height_index(
         &self,
         rows: &[([u8; 32], u32)],
         new_tip: u32,
         expected: Option<u32>,
         clear: bool,
+        gen: u64,
     ) -> bool {
         self.with_height_index(|index| {
             // A disconnect can finish while this extend was reading headers.
             // The index tip does not move on that disconnect, so the expected
             // check alone would commit a height the store has already left.
+            // The tip can also be back at that height with another block, and
+            // only `gen` shows that.
             let live_tip = self.tip_height().map(|h| h.0);
             if live_tip.is_none_or(|tip| tip < new_tip) {
+                return false;
+            }
+            if self
+                .disconnect_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                != gen
+            {
                 return false;
             }
             if index.tip == Some(new_tip) {

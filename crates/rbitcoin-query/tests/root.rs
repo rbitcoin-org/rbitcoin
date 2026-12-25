@@ -159,8 +159,9 @@ fn published_tip_height_index_and_seed_neighborhood() {
         "a published tip with no stored header is served from the height index"
     );
     let stale = [0x22; 32];
+    let gen = || q1.disconnect_gen.load(std::sync::atomic::Ordering::Acquire);
     assert!(
-        !q1.extend_height_index(&[(stale, 1)], 1, Some(0), false),
+        !q1.extend_height_index(&[(stale, 1)], 1, Some(0), false, gen()),
         "a reader must not index a height the store has already left"
     );
     assert_eq!(q1.height_of_hash(&stale).unwrap(), None);
@@ -169,7 +170,13 @@ fn published_tip_height_index_and_seed_neighborhood() {
         .arr
         .set(&rbitcoin_store::ClassCWrite::new(), 1, 2)
         .unwrap();
-    assert!(q1.extend_height_index(&[(stale, 1)], 1, Some(0), false));
+    // The block at height 1 is replaced after a reader read its header. The
+    // tip is at that height again, so the height alone does not show it.
+    let read_at = gen();
+    q1.note_disconnect_height(1);
+    assert!(!q1.extend_height_index(&[(stale, 1)], 1, Some(0), false, read_at));
+    assert_eq!(q1.height_of_hash(&stale).unwrap(), None);
+    assert!(q1.extend_height_index(&[(stale, 1)], 1, Some(0), false, gen()));
     assert_eq!(q1.height_of_hash(&stale).unwrap(), Some(Height(1)));
 
     // `seed_published_tip` refuses a confirmed tip whose header row is missing.
@@ -730,6 +737,22 @@ fn check_sh_wb_ram_head_apply_and_halt() {
     assert_eq!((fa.len(), fb.len()), (1, 1));
     assert_eq!(fa, fb);
     assert!(q.pending_sh_create_fks(&[0u8; 32]).is_empty());
+    // The worker takes the job of a block that has just left the chain. It
+    // appends nothing, and the disconnect then finds no job to drop.
+    q.release_index_writebehind(Height(0));
+    let mut gone = q.take_sh_job_for_apply().unwrap();
+    let again = ConfirmPrepared {
+        height: Height(0),
+        header_fk: gone.header_fk,
+        tx_fks: fa.clone(),
+        hash: h0.hash,
+    };
+    gone.header_fk = Fk(99);
+    q.apply_sh_job(gone).unwrap();
+    q.finish_sh_job(Height(0));
+    assert!(q.pending_sh_create_fks(&sha).is_empty(), "RAM rows leaked");
+    q.enqueue_sh_pending(&[again], None).unwrap();
+    assert_eq!(q.pending_sh_create_fks(&sha), fa);
     q.apply_sh_pending().unwrap();
     assert!(q.pending_sh_create_fks(&sha).is_empty());
     assert_eq!(q.scripthash_history(&sha).unwrap().len(), 1);

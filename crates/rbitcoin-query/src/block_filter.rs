@@ -8,7 +8,6 @@
 use bitcoin::bip158::{BitStreamWriter, BlockFilter, FilterHash, FilterHeader};
 use bitcoin::consensus::encode::{Encodable, VarInt};
 use bitcoin::hashes::{siphash24, Hash};
-use bitcoin::{Block, OutPoint};
 use rbitcoin_primitives::{le_u64, Fk, Height};
 use rbitcoin_store::{
     read_index_window, BlockFilterRecord, BlockFilterSlot, BlockFilterTable, IndexHeight,
@@ -481,11 +480,7 @@ impl Query {
         };
         let parent_header =
             self.parent_basic_filter_header_within(&self.prev_header_hash(hash)?, ancestors)?;
-        let block = self
-            .block_body_for_filter(hash)?
-            .ok_or(StoreError::Corrupt("invariant: blockfilter body missing"))?;
-        let spent = self.spent_scripts(&block)?;
-        let filter = self.basic_filter_content(&block, &spent)?;
+        let filter = self.rebuilt_basic_filter(header_fk)?;
         Ok(Some((
             filter.content.clone(),
             filter.filter_header(&parent_header),
@@ -512,50 +507,12 @@ impl Query {
             && check_filter_hash(body, &slot).is_ok())
     }
 
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn basic_filter_from_wire_block(
-        &self,
-        block: &Block,
-    ) -> Result<(Vec<u8>, FilterHeader), QueryError> {
-        let spent = self.spent_scripts(block)?;
-        let filter = self.basic_filter_content(block, &spent)?;
-        let prev = self.parent_basic_filter_header(&block.header.prev_blockhash.to_byte_array())?;
-        let header = filter.filter_header(&prev);
-        Ok((filter.content.clone(), header))
-    }
-
-    #[doc(hidden)]
-    pub fn basic_filter_content(
-        &self,
-        block: &Block,
-        spent: &[Vec<u8>],
-    ) -> Result<BlockFilter, QueryError> {
-        let hash = block.block_hash().to_byte_array();
-        let outputs: Vec<&[u8]> = block
-            .txdata
-            .iter()
-            .flat_map(|tx| tx.output.iter().map(|o| o.script_pubkey.as_bytes()))
-            .collect();
-        let spent_refs: Vec<&[u8]> = spent.iter().map(|s| s.as_slice()).collect();
-        basic_filter_from_scripts(&hash, outputs, spent_refs)
-    }
-
     /// Header of `prev_hash`. Zeros are the genesis prev-header. A sealed
     /// best-chain block is that row. A stale block is rebuilt back to the
-    /// best-chain fork point, and only when that fork point is sealed and at
-    /// most [`MAX_STALE_FILTER_WALK`] stale blocks away.
-    #[doc(hidden)]
-    pub fn parent_basic_filter_header(
-        &self,
-        prev_hash: &[u8; 32],
-    ) -> Result<FilterHeader, QueryError> {
-        self.parent_basic_filter_header_within(prev_hash, MAX_STALE_FILTER_WALK)
-    }
-
-    /// [`Self::parent_basic_filter_header`] with at most `max_stale` stale
-    /// blocks rebuilt. One more is [`FILTER_STALE_TOO_DEEP`], found from
-    /// headers alone before any body is read.
+    /// best-chain fork point, and only when that fork point is sealed.
+    /// Rebuilds at most `max_stale` stale blocks. One more is
+    /// [`FILTER_STALE_TOO_DEEP`], found from headers alone before any body is
+    /// read.
     #[doc(hidden)]
     pub fn parent_basic_filter_header_within(
         &self,
@@ -590,13 +547,10 @@ impl Query {
         };
         let mut header = anchor;
         for hash in pending.iter().rev() {
-            let Some(block) = self.block_body_for_filter(hash)? else {
-                return Err(StoreError::Corrupt(
-                    "invariant: blockfilter parent body missing",
-                ));
-            };
-            let spent = self.spent_scripts(&block)?;
-            let filter = self.basic_filter_content(&block, &spent)?;
+            let (header_fk, _) = self.get_header_by_hash(hash)?.ok_or(StoreError::Corrupt(
+                "invariant: blockfilter parent header missing",
+            ))?;
+            let filter = self.rebuilt_basic_filter(header_fk)?;
             header = filter.filter_header(&header);
         }
         Ok(header)
@@ -620,33 +574,25 @@ impl Query {
         ))
     }
 
-    #[doc(hidden)]
-    pub fn block_body_for_filter(&self, hash: &[u8; 32]) -> Result<Option<Block>, QueryError> {
-        if let Some(block) = self.reconstruct_block_by_hash(hash)? {
-            return Ok(Some(block));
-        }
-        self.reconstruct_archived_block(hash)
-    }
-
-    #[doc(hidden)]
-    pub fn spent_scripts(&self, block: &Block) -> Result<Vec<Vec<u8>>, QueryError> {
-        let mut spent = Vec::new();
-        for tx in &block.txdata {
-            for inp in &tx.input {
-                if inp.previous_output == OutPoint::null() {
-                    continue;
-                }
-                let txid = inp.previous_output.txid.to_byte_array();
-                let Some((_, rec)) = self.get_tx_by_txid(&txid)? else {
-                    return Err(StoreError::Corrupt(
-                        "invariant: blockfilter prevout missing",
-                    ));
-                };
-                let out = self.tx_output(&rec, inp.previous_output.vout)?;
-                spent.push(out.script);
-            }
-        }
-        Ok(spent)
+    /// Basic filter of the stored block `header_fk`, on the best chain or
+    /// not. Reads what the index builder reads: no witnesses, no txid lookup.
+    fn rebuilt_basic_filter(&self, header_fk: Fk) -> Result<BlockFilter, QueryError> {
+        let (first, n) = self
+            .store
+            .header_txs
+            .get_range(header_fk)?
+            .ok_or(StoreError::Corrupt("invariant: blockfilter body missing"))?;
+        let window = read_index_window(
+            &self.store.txs,
+            &[IndexHeight {
+                height: Height(0),
+                header_fk,
+                first,
+                n,
+                tweaks: false,
+            }],
+        )?;
+        self.basic_filter_from_window(&window, 0)
     }
 
     fn repaired_filter_body(
@@ -665,9 +611,9 @@ impl Query {
                     "invariant: blockfilter body does not match its index hash",
                 ));
             };
-            let block = self.reconstruct_block_at_height(Height(height))?;
-            let spent = self.spent_scripts(&block)?;
-            let filter = self.basic_filter_content(&block, &spent)?;
+            // The block the slot names, which a reorg can have replaced at
+            // this height since the slot was read.
+            let filter = self.rebuilt_basic_filter(slot.header_fk)?;
             if FilterHash::hash(&filter.content).to_byte_array() != slot.filter_hash {
                 return Err(StoreError::Corrupt(
                     "invariant: blockfilter body does not match its index hash",

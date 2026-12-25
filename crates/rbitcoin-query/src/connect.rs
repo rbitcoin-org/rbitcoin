@@ -340,11 +340,12 @@ impl Query {
         self.assert_tip_move_reads_held("tip publish");
         self.published_tip
             .store(Some(std::sync::Arc::new(PublishedTip { height, hash })));
+        let gen = self.disconnect_gen.load(Ordering::Acquire);
         let expected = self.read_height_index(|index| index.tip);
         let start = match expected {
             None => {
                 if rows.len() == 1 && height == 0 {
-                    let _ = self.extend_height_index(rows, 0, None, false);
+                    let _ = self.extend_height_index(rows, 0, None, false, gen);
                 }
                 return;
             }
@@ -360,7 +361,7 @@ impl Query {
             };
             seq.push(*row);
         }
-        if self.extend_height_index(&seq, height, expected, false) {
+        if self.extend_height_index(&seq, height, expected, false, gen) {
             // Same counter the catch-up walk records, so a span publish is
             // still an incremental extend and not a silent index update.
             crate::note_confirm(&self.confirm_stats().height_index_delta_n, seq.len() as u64);
@@ -1387,7 +1388,8 @@ impl Query {
 
     pub fn apply_sh_job(&self, job: ShPendingJob) -> Result<(), QueryError> {
         match self.apply_sh_job_inner(&job) {
-            Ok(_) => {}
+            Ok(true) => {}
+            Ok(false) => self.drop_unapplied_sh_job(job.height),
             // The single appender read a torn slab: it is on disk, not a
             // reader racing an append. The next start rebuilds the index.
             Err(e @ StoreError::Corrupt(_)) => {
@@ -1401,6 +1403,15 @@ impl Query {
             Err(e) => return Err(e),
         }
         Ok(())
+    }
+
+    /// Forget the RAM rows of a job that appended nothing. A disconnect that
+    /// took the job out of `applying` first has already forgotten them.
+    fn drop_unapplied_sh_job(&self, height: Height) {
+        let mut applying = self.sh.applying.lock().unwrap();
+        if let Some(job) = applying.take_if(|j| j.height == height) {
+            unindex_sh_ram_head(&mut self.sh.ram_head.lock().unwrap(), &job);
+        }
     }
 
     /// A scripthash `Corrupt` or I/O error from the append does not stop the

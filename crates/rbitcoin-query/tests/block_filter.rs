@@ -1,37 +1,5 @@
-use bitcoin::block::{Header, Version as BlockVersion};
 use bitcoin::hashes::Hash;
-use bitcoin::Block;
 use rbitcoin_query::testutil::FixtureChain;
-
-use bitcoin::Txid;
-
-#[test]
-fn wire_filter_missing_prevout_is_corrupt() {
-    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("filter-missing-prevout");
-    let spend = rbitcoin_consensus::testutil::tx_v1(
-        vec![rbitcoin_consensus::testutil::tx_in_max(
-            Txid::from_byte_array([0x7a; 32]),
-            1,
-        )],
-        vec![rbitcoin_consensus::testutil::op_true_out(1)],
-    );
-    let block = Block {
-        header: Header {
-            version: BlockVersion::ONE,
-            prev_blockhash: bitcoin::BlockHash::from_byte_array([0; 32]),
-            merkle_root: bitcoin::TxMerkleNode::from_byte_array([0; 32]),
-            time: 2,
-            bits: bitcoin::CompactTarget::from_consensus(0x207fffff),
-            nonce: 0,
-        },
-        txdata: vec![spend],
-    };
-    let err = q.basic_filter_from_wire_block(&block).unwrap_err();
-    assert!(
-        err.to_string().contains("blockfilter prevout missing"),
-        "{err}"
-    );
-}
 
 /// GCS keys are the block hash. Membership uses rust-bitcoin's own key schedule.
 #[test]
