@@ -19,6 +19,8 @@ use bitcoin::consensus::encode;
 use bitcoin::hashes::Hash;
 use bitcoin::{Transaction, Txid};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::Path;
 
 /// Core `MEMPOOL_DUMP_VERSION_NO_XOR_KEY`.
 pub const VERSION_NO_XOR_KEY: u64 = 1;
@@ -81,10 +83,33 @@ impl CoreMempoolDat {
         out
     }
 
+    /// [`Self::decode`] of the regular file at `path`. A device or a pipe is
+    /// refused unread, and a file of another format after its version.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let open = |e: std::io::Error| format!("Failed to open mempool file: {e}");
+        // Before the open, which waits for a writer on a pipe.
+        if !std::fs::metadata(path).map_err(open)?.is_file() {
+            return Err("not a regular file".into());
+        }
+        let mut file = std::fs::File::open(path).map_err(open)?;
+        let mut version = [0u8; 8];
+        file.read_exact(&mut version).map_err(open)?;
+        let version_number = u64::from_le_bytes(version);
+        if !matches!(version_number, VERSION_NO_XOR_KEY | VERSION_XOR_KEY) {
+            return Err(unknown_version(version_number));
+        }
+        let mut bytes = version.to_vec();
+        file.read_to_end(&mut bytes).map_err(open)?;
+        Self::decode(bytes)
+    }
+
     /// Parse a version 1 or 2 file. Bytes after the unbroadcast set are
     /// ignored, as in Core.
-    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let mut head = Reader { buf: bytes, pos: 0 };
+    pub fn decode(mut bytes: Vec<u8>) -> Result<Self, String> {
+        let mut head = Reader {
+            buf: &bytes,
+            pos: 0,
+        };
         let key = match head.u64()? {
             VERSION_NO_XOR_KEY => None,
             VERSION_XOR_KEY => {
@@ -95,16 +120,13 @@ impl CoreMempoolDat {
                 }
                 Some(head.array::<KEY_SIZE>()?)
             }
-            other => return Err(format!("unknown mempool.dat version {other}")),
+            other => return Err(unknown_version(other)),
         };
-        let mut plain = bytes.to_vec();
+        let pos = head.pos;
         if let Some(k) = key {
-            xor_from(&mut plain, head.pos, &k);
+            xor_from(&mut bytes, pos, &k);
         }
-        let mut r = Reader {
-            buf: &plain,
-            pos: head.pos,
-        };
+        let mut r = Reader { buf: &bytes, pos };
         let count = r.u64()?;
         let mut txs = Vec::new();
         for _ in 0..count {
@@ -142,6 +164,10 @@ fn xor_from(buf: &mut [u8], start: usize, key: &[u8; KEY_SIZE]) {
 
 fn push_compact_size(out: &mut Vec<u8>, n: u64) {
     out.extend(encode::serialize(&encode::VarInt(n)));
+}
+
+fn unknown_version(version: u64) -> String {
+    format!("unknown mempool.dat version {version}")
 }
 
 struct Reader<'a> {

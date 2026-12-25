@@ -1266,6 +1266,24 @@ assert !builtins.elem apiLogSysMsg (failedAssertions (badSystem { apiLog = "/hom
 assert builtins.elem coldSysMsg (failedAssertions (badSystem { coldDataDir = "/var"; }));
 assert !builtins.elem coldSysMsg (failedAssertions (badSystem { coldDataDir = "/srv/rbitcoin-cold"; }));
 assert cfg.systemd.tmpfiles.settings."10-rbitcoin"."/srv/rbitcoin".d.mode == "0700";
+# A socket, token, or log inside a data directory does not widen it, however
+# the directory is spelled.
+assert
+  builtins.mapAttrs (_: rule: rule.d.mode)
+    (moduleOnly {
+      dataDir = "/srv/rbitcoin/";
+      coldDataDir = "/srv/rbitcoin-cold";
+      apiLog = "/srv/rbitcoin/api.jsonl";
+      rpc.unixSocket = true;
+      rpc.socketPath = "/srv/rbitcoin/rpc.sock";
+      rpc.tokenFile = "/srv/rbitcoin-cold/rpc.token";
+      esplora.enable = true;
+      esplora.socketPath = "/run/rbitcoin/esplora.sock";
+    }).config.systemd.tmpfiles.settings."10-rbitcoin" == {
+      "/run/rbitcoin" = "0750";
+      "/srv/rbitcoin" = "0700";
+      "/srv/rbitcoin-cold" = "0700";
+    };
 assert builtins.match ".*--check-blocks 4294967296.*" (execOf { checkBlocks = 4294967296; }) != null;
 assert builtins.elem 18444 bindFwSystem.config.networking.firewall.allowedTCPPorts;
 assert builtins.elem 8334 bindFwSystem.config.networking.firewall.allowedTCPPorts;

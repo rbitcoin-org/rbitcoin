@@ -482,7 +482,7 @@ pub async fn reject_unauthorized(
     next: Next,
 ) -> Response {
     // Core REST is unauthenticated on TCP. POST / requires configured RPC auth.
-    if req.uri().path().starts_with("/rest/") {
+    if state.rest && req.uri().path().starts_with("/rest/") {
         return next.run(req).await;
     }
     if state.require_auth && !authorized(&state.auth, state.cookie.as_ref(), req.headers()) {
@@ -904,7 +904,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
             Ok(HttpRpcOut::Empty(status)) => status.into_response(),
         };
     }
-    let _permit = match state.work_queue.try_acquire() {
+    let permit = match Arc::clone(&state.work_queue).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             return (
@@ -925,8 +925,8 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
     let joined = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         // A disconnected client drops this handler, but the blocking work
-        // keeps running. Keep its permit with the blocking work.
-        let _store = store_permit;
+        // keeps running. Keep its permits with the blocking work.
+        let _permits = (store_permit, permit);
         exec_http_rpc(&ctx, parsed, &[])
     })
     .await;

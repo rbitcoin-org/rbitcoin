@@ -980,6 +980,9 @@ dependencies = [
 [[package]]
 name = "rbitcoin-log"
 version = "0.10.99"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "rbitcoin-mempool"

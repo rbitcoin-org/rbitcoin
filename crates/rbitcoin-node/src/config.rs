@@ -1946,8 +1946,8 @@ impl NodeConfig {
             }
             // Keeps the secret out of argv and the unit file.
             "sv2_tp_authority_sec_file" => {
-                let hex = std::fs::read_to_string(val).map_err(|e| {
-                    // The path may be the key pasted into the wrong knob: never echo it.
+                // The path may be the key pasted into the wrong knob: never echo it.
+                let hex = read_secret_file(Path::new(val)).map_err(|e| {
                     NodeError::Config(format!("conf sv2_tp_authority_sec_file: {e}"))
                 })?;
                 self.sv2_tp_authority_sec = Some(parse_authority_sec(&key_l, hex.trim())?);
@@ -2395,6 +2395,33 @@ pub fn is_listen_off(val: &str) -> bool {
         val.to_ascii_lowercase().as_str(),
         "0" | "false" | "off" | "no"
     )
+}
+
+/// A short secret from a file that no other user can read. Group read is
+/// allowed: systemd shows its credentials as mode 0440.
+fn read_secret_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o037 != 0 {
+            return Err(format!(
+                "mode {mode:o} is wider than 0640. Use chmod 0600, and a new key if others could read this one"
+            ));
+        }
+    }
+    let mut secret = String::new();
+    file.take(4096)
+        .read_to_string(&mut secret)
+        .map_err(|e| e.to_string())?;
+    Ok(secret)
 }
 
 /// 64 hex, or SRI `key-utils` `Secp256k1SecretKey` base58check (the raw 32 bytes).

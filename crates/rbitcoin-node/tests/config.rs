@@ -303,8 +303,19 @@ fn sv2_tp_authority_secret_file_base58check_and_redaction() {
     std::fs::create_dir_all(&dir).unwrap();
     let hex = "07".repeat(32);
     let mut c = NodeConfig::default().with_datadir(dir.clone());
+    let private = |path: &std::path::Path, mode: u32| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = (path, mode);
+    };
     let key = dir.join("sv2-authority.key");
     std::fs::write(&key, format!("{hex}\n")).unwrap();
+    // systemd shows a credential as 0440.
+    private(&key, 0o440);
     assert_eq!(
         c.apply_kv("sv2_tp_authority_sec_file", key.to_str().unwrap())
             .unwrap(),
@@ -330,8 +341,19 @@ fn sv2_tp_authority_secret_file_base58check_and_redaction() {
         "never echo the key: {e}"
     );
 
+    #[cfg(unix)]
+    for mode in [0o444, 0o620, 0o601] {
+        private(&key, mode);
+        let e = c
+            .apply_kv("sv2_tp_authority_sec_file", key.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&format!("mode {mode:o}")), "{e}");
+        assert!(!e.contains(&hex), "never echo the key: {e}");
+    }
     let bad = dir.join("sv2-bad.key");
     std::fs::write(&bad, "00".repeat(32)).unwrap();
+    private(&bad, 0o600);
     let missing = dir.join("sv2-missing.key");
     for p in [&bad, &missing] {
         let e = format!(
@@ -349,6 +371,7 @@ fn sv2_tp_authority_secret_file_base58check_and_redaction() {
     let secret = "zmBEmPhqo3A92FkiLVvyCz6htc3e53ph3ZbD4ASqGaLjwnFLi";
     let b58_file = dir.join("sv2-authority-b58.key");
     std::fs::write(&b58_file, format!("{secret}\n")).unwrap();
+    private(&b58_file, 0o600);
     for (k, v) in [
         ("sv2_tp_authority_sec", secret),
         ("sv2_tp_authority_sec_file", b58_file.to_str().unwrap()),

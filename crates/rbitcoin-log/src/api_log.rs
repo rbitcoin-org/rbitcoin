@@ -17,7 +17,8 @@ pub const PARAMS_MAX: usize = 384;
 #[doc(hidden)]
 pub static API_LOG: Mutex<Option<File>> = Mutex::new(None);
 
-/// Open (append) `path` as the process API call log.
+/// Open (append) `path` as the process API call log. A symlink is refused:
+/// the open would create, or change the mode of, whatever it names.
 pub fn init_api_log(path: impl AsRef<Path>) -> std::io::Result<()> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
@@ -30,13 +31,13 @@ pub fn init_api_log(path: impl AsRef<Path>) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let f = opts.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     let mut g = API_LOG.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(f);
@@ -126,28 +127,27 @@ pub fn char_floor(s: &str, max: usize) -> usize {
 }
 
 /// Exclusive end of the slice to redact, covering each secret that starts
-/// inside the logged prefix plus `PARAMS_MAX` bytes after it. `None` when
-/// that prefix has no secret, so the caller truncates without a full copy.
+/// inside the logged prefix plus `PARAMS_MAX` bytes after it. Redaction
+/// shortens the prefix, so a secret in those bytes can be logged too and is
+/// covered in turn. `None` when the prefix has no secret, so the caller
+/// truncates without a full copy.
 #[doc(hidden)]
 pub fn secret_cover_end(method: &str, params: &str, cap: usize) -> Option<usize> {
     let b = params.as_bytes();
     let scan_hex = method.contains("silentpayment");
     let mut cover = None;
     let mut i = 0;
-    while i < cap && i < b.len() {
-        if i + 4 <= b.len() {
-            let tag = &b[i..i + 4];
-            if matches!(tag, b"xprv" | b"tprv" | b"yprv" | b"zprv") {
-                let mut j = i + 4;
-                while j < b.len() && is_base58(b[j]) {
-                    j += 1;
-                }
-                if j > i + 4 {
-                    let need = j.saturating_add(PARAMS_MAX).min(b.len());
-                    cover = Some(cover.unwrap_or(0).max(need));
-                    i = j;
-                    continue;
-                }
+    while i < cap.max(cover.unwrap_or(0)) && i < b.len() {
+        if b[i..].get(..4).is_some_and(is_ext_privkey_tag) {
+            let mut j = i + 4;
+            while j < b.len() && is_base58(b[j]) {
+                j += 1;
+            }
+            if j > i + 4 {
+                let need = j.saturating_add(PARAMS_MAX).min(b.len());
+                cover = Some(cover.unwrap_or(0).max(need));
+                i = j;
+                continue;
             }
         }
         if scan_hex
@@ -179,25 +179,39 @@ pub fn is_hex(b: u8) -> bool {
     b.is_ascii_hexdigit()
 }
 
-/// `xprv` / `tprv` / `yprv` / `zprv` plus the following base58 key material.
+/// The start of a BIP32 or SLIP-0132 extended private key.
+fn is_ext_privkey_tag(tag: &[u8]) -> bool {
+    matches!(
+        tag,
+        b"xprv"
+            | b"yprv"
+            | b"zprv"
+            | b"Yprv"
+            | b"Zprv"
+            | b"tprv"
+            | b"uprv"
+            | b"vprv"
+            | b"Uprv"
+            | b"Vprv"
+    )
+}
+
+/// Redact each extended private key: its tag and the base58 text after it.
 #[doc(hidden)]
 pub fn redact_ext_privkeys(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < b.len() {
-        if i + 4 <= b.len() {
-            let tag = &b[i..i + 4];
-            if matches!(tag, b"xprv" | b"tprv" | b"yprv" | b"zprv") {
-                let mut j = i + 4;
-                while j < b.len() && is_base58(b[j]) {
-                    j += 1;
-                }
-                if j > i + 4 {
-                    out.push_str("<redacted>");
-                    i = j;
-                    continue;
-                }
+        if b[i..].get(..4).is_some_and(is_ext_privkey_tag) {
+            let mut j = i + 4;
+            while j < b.len() && is_base58(b[j]) {
+                j += 1;
+            }
+            if j > i + 4 {
+                out.push_str("<redacted>");
+                i = j;
+                continue;
             }
         }
         let ch = s[i..].chars().next().unwrap();

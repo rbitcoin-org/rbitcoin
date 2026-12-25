@@ -19,11 +19,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
-/// Slowest drain rate a response write may average, in bytes per second.
-/// A response write may stall for its write timeout, and its total stall time
-/// may not exceed that plus `written / DEFAULT_MIN_DRAIN_RATE`. 16 KiB/s is a
-/// 128 kbit/s link.
-pub const DEFAULT_MIN_DRAIN_RATE: u64 = 16 * 1024;
+pub use rbitcoin_net::write_deadline::DEFAULT_MIN_DRAIN_RATE;
 
 /// Built bulk reply bytes still held by caches or waiting to be written, across
 /// a listener. A reply holds its share until the cache, every response body,

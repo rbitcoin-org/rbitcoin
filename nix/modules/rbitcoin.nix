@@ -1872,67 +1872,29 @@ in
       home = cfg.dataDir;
     };
 
-    systemd.tmpfiles.settings."10-rbitcoin" = {
-      "${cfg.dataDir}".d = {
-        mode = "0700";
-        user = cfg.user;
-        group = cfg.group;
-      };
-    }
-    // lib.optionalAttrs (cfg.coldDataDir != null) {
-      "${cfg.coldDataDir}".d = {
-        mode = "0700";
-        user = cfg.user;
-        group = cfg.group;
-      };
-    }
-    // lib.optionalAttrs (cfg.rpc.socketPath != null) {
-      "${dirOf cfg.rpc.socketPath}".d = {
-        mode = "0750";
-        user = cfg.user;
-        group = cfg.group;
-      };
-    }
-    // lib.optionalAttrs (
-      rpcListening
-      && cfg.rpc.tokenFile != null
-      && dirOf cfg.rpc.tokenFile != cfg.dataDir
-      && (cfg.coldDataDir == null || dirOf cfg.rpc.tokenFile != cfg.coldDataDir)
-      && (cfg.rpc.socketPath == null || dirOf cfg.rpc.tokenFile != dirOf cfg.rpc.socketPath)
-    ) {
-      "${dirOf cfg.rpc.tokenFile}".d = {
-        mode = "0750";
-        user = cfg.user;
-        group = cfg.group;
-      };
-    }
-    // lib.optionalAttrs (
-      cfg.esplora.enable
-      && cfg.esplora.socketPath != null
-      && dirOf cfg.esplora.socketPath != cfg.dataDir
-      && (cfg.coldDataDir == null || dirOf cfg.esplora.socketPath != cfg.coldDataDir)
-      && (cfg.rpc.socketPath == null || dirOf cfg.esplora.socketPath != dirOf cfg.rpc.socketPath)
-    ) {
-      "${dirOf cfg.esplora.socketPath}".d = {
-        mode = "0750";
-        user = cfg.user;
-        group = cfg.group;
-      };
-    }
-    // lib.optionalAttrs (
-      cfg.apiLog != null
-      && dirOf cfg.apiLog != cfg.dataDir
-      && (cfg.coldDataDir == null || dirOf cfg.apiLog != cfg.coldDataDir)
-      && (cfg.rpc.socketPath == null || dirOf cfg.apiLog != dirOf cfg.rpc.socketPath)
-      && (cfg.rpc.tokenFile == null || dirOf cfg.apiLog != dirOf cfg.rpc.tokenFile)
-      && (cfg.esplora.socketPath == null || dirOf cfg.apiLog != dirOf cfg.esplora.socketPath)
-    ) {
-      "${dirOf cfg.apiLog}".d = {
-        mode = "0750";
-        user = cfg.user;
-        group = cfg.group;
-      };
-    };
+    systemd.tmpfiles.settings."10-rbitcoin" =
+      let
+        # One spelling per directory, so two options that name it share a rule.
+        normalize = path: "/" + lib.concatStringsSep "/" (lib.filter (s: s != "") (lib.splitString "/" (toString path)));
+        rule = mode: path: {
+          name = normalize path;
+          value.d = {
+            inherit mode;
+            inherit (cfg) user group;
+          };
+        };
+      in
+      lib.listToAttrs (
+        # listToAttrs keeps the first rule for a name: a socket, token, or log
+        # in a data directory leaves it 0700.
+        map (rule "0700") ([ cfg.dataDir ] ++ optional (cfg.coldDataDir != null) cfg.coldDataDir)
+        ++ map (path: rule "0750" (dirOf path)) (
+          optional (cfg.rpc.socketPath != null) cfg.rpc.socketPath
+          ++ optional (rpcListening && cfg.rpc.tokenFile != null) cfg.rpc.tokenFile
+          ++ optional (cfg.esplora.enable && cfg.esplora.socketPath != null) cfg.esplora.socketPath
+          ++ optional (cfg.apiLog != null) cfg.apiLog
+        )
+      );
 
     security.polkit = mkIf cfg.inhibitSuspend {
       enable = true;

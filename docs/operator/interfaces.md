@@ -54,7 +54,7 @@ TLS is **not** built into the node. Terminate TLS at nginx, Caddy, HAProxy, etc.
 
 `tail -f` that file. The same line is also emitted at **TRACE** as `api: …` (so `--log-level trace` shows methods in `mainnet.log`; DEBUG stays usable during a wallet/bench query storm).
 
-Params are truncated (~384 bytes) so broadcast hex does not fill the disk.
+Params are truncated (~384 bytes) so broadcast hex does not fill the disk. The node creates the file mode 0600 and refuses to open a path that is a symlink.
 
 Use this to see whether a client is hitting tweaks vs only scripthash history, and which calls take seconds.
 
@@ -308,7 +308,7 @@ Default is **off**; there is no plaintext mode.
 | Flag (conf key) | Default | Meaning |
 |---|---|---|
 | `--sv2-tp-listen ADDR` (`sv2_tp_listen`) | off | TCP bind for TDP clients |
-| `--sv2-tp-authority-sec-file PATH` (`sv2_tp_authority_sec_file`) | — | File holding the secp256k1 authority secret: 64 hex, or the SRI `key-utils` base58check form |
+| `--sv2-tp-authority-sec-file PATH` (`sv2_tp_authority_sec_file`) | — | File holding the secp256k1 authority secret: 64 hex, or the SRI `key-utils` base58check form. The node does not start when other users can read it or its group can write it: use mode 0600 |
 | `--sv2-tp-authority-sec KEY` (`sv2_tp_authority_sec`) | — | The same secret inline. Argv shows in `ps`; prefer the file or the conf file |
 | `--sv2-tp-cert-validity SECS` (`sv2_tp_cert_validity`) | 3600 | Lifetime of each per-connection Noise certificate; 1 to 4294967295 (`u32::MAX`, the Noise cert field) |
 | `--sv2-tp-stale-grace SECS` (`sv2_tp_stale_grace`) | 10 | How long templates on a replaced tip still answer; 0 to 86400 (one day), `0` retires them at once |
@@ -333,7 +333,7 @@ Over either cap the new connection is closed before the handshake, logged at mos
 
 Accepted sessions use TCP keepalive (first probe after 30 s idle, then every 10 s, 3 probes) and, on Linux, a 60 s TCP user timeout for unacknowledged data, so a client that vanishes without closing its connection frees its slot and share about a minute after its last packet.
 
-A connection that has not finished the Noise handshake and `SetupConnection` and sent its first `CoinbaseOutputConstraints` within 10 s is closed; after that a client may stay silent indefinitely unless `--sv2-tp-idle-timeout` is set. A client that stops reading is closed once a write to it makes no progress for 30 s.
+A connection that has not finished the Noise handshake and `SetupConnection` and sent its first `CoinbaseOutputConstraints` within 10 s is closed; after that a client may stay silent indefinitely unless `--sv2-tp-idle-timeout` is set. A client that stops reading is closed once a write to it makes no progress for 30 s, and one that reads a reply slower than 16 KiB/s once the reply has stalled for more than 30 s over that rate.
 
 A changed `CoinbaseOutputConstraints` within 1 s of the last template waits out the rest of that second; a client that keeps replacing a queued budget (more than 8 times before it is built) is closed.
 
@@ -350,7 +350,7 @@ There is no client authentication. Noise NX proves the TP's authority key to the
 Bind to loopback (the NixOS module default) or firewall the port to the JDC host.
 
 ```bash
-openssl rand -hex 32 > ./datadir-regtest/sv2-authority.key
+(umask 077; openssl rand -hex 32 > ./datadir-regtest/sv2-authority.key)
 ./target/release/rbitcoin-node \
   --datadir ./datadir-regtest --network regtest \
   --sv2-tp-listen 127.0.0.1:18447 \

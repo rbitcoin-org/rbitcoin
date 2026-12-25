@@ -3625,7 +3625,7 @@ fn mempool_dat_save(ctx: &RpcContext, cbs: &mut TrueCoinbases) -> (std::path::Pa
     let key = &raw[9..17];
     let count: Vec<u8> = (17..25).map(|i| raw[i] ^ key[i % 8]).collect();
     assert_eq!(count, 2u64.to_le_bytes(), "count is XORed at its file offset");
-    let dat = rbitcoin_net::CoreMempoolDat::decode(&raw).unwrap();
+    let dat = rbitcoin_net::CoreMempoolDat::decode(raw.clone()).unwrap();
     assert_eq!(
         dat.txs,
         vec![
@@ -3702,6 +3702,21 @@ fn mempool_dat_import_every_option(
         "apply_fee_delta_priority": true,
         "apply_unbroadcast_set": true,
     });
+    // A pipe or a device may never end. It is refused unread, whatever it holds.
+    #[cfg(unix)]
+    {
+        let pipe = path.with_file_name("import.pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let writer = {
+            let (pipe, bytes) = (pipe.clone(), std::fs::read(&file).unwrap());
+            std::thread::spawn(move || std::fs::write(pipe, bytes).unwrap())
+        };
+        let err = import_err(ctx, vec![json!(pipe.display().to_string()), opts.clone()]);
+        assert_eq!(err["code"], ERR_MISC, "{err}");
+        assert_eq!(std::fs::read(&pipe).unwrap(), std::fs::read(&file).unwrap());
+        writer.join().unwrap();
+    }
     let r = dispatch(
         ctx,
         "importmempool",
@@ -3724,7 +3739,7 @@ fn mempool_dat_import_every_option(
     assert_eq!(pri[unknown.to_string()]["fee_delta"], 999);
     assert_eq!(pri[unknown.to_string()]["in_mempool"], false);
     rpc_ok0(ctx, "savemempool");
-    let round = rbitcoin_net::CoreMempoolDat::decode(&std::fs::read(path).unwrap()).unwrap();
+    let round = rbitcoin_net::CoreMempoolDat::read(path).unwrap();
     assert_eq!(round.txs, vec![dat_tx(&f, f_time, 500)]);
     assert_eq!(round.deltas, [(unknown, 999)].into_iter().collect());
     assert_eq!(round.unbroadcast, [f.compute_txid()].into_iter().collect());

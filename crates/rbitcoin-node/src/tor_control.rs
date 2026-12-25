@@ -717,24 +717,22 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     hmac::Hmac::<sha256::Hash>::from_engine(engine).to_byte_array()
 }
 
-#[doc(hidden)]
-pub fn write_key_file(path: &Path, key: &str) -> Result<(), NodeError> {
+/// Write an onion service's private key, mode 0600, through a rename. A crash
+/// leaves the old key or the new one, and a link at `path` is replaced.
+fn write_key_file(path: &Path, key: &str) -> Result<(), NodeError> {
+    let failed = |e: String| NodeError::Init(format!("tor control key {}: {e}", path.display()));
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            NodeError::Init(format!("tor control key dir {}: {e}", parent.display()))
-        })?;
+        let mut dir = std::fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(parent).map_err(|e| failed(e.to_string()))?;
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| NodeError::Init(format!("tor control key {}: {e}", path.display())))?;
-    writeln!(f, "{key}")
-        .map_err(|e| NodeError::Init(format!("tor control key {}: {e}", path.display())))?;
-    Ok(())
+    rbitcoin_store::file::write_private_synced_tmp_file(path, |f| {
+        writeln!(f, "{key}").map_err(|e| rbitcoin_store::StoreError::io(path, e))
+    })
+    .map_err(|e| failed(e.to_string()))
 }

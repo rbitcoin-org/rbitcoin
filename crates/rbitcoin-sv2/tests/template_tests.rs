@@ -83,7 +83,7 @@ async fn check_template(
     let next_h = tc.chain.query.tip_height().expect("tip").0 + 1;
     let fees: u64 = txs
         .iter()
-        .map(|tx| 50_0000_0000 - tx.output[0].value.to_sat())
+        .map(|tx| 50_0000_0000 - tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>())
         .sum();
 
     assert_eq!(t.future_template, future);
@@ -641,6 +641,52 @@ async fn repeated_transaction_data_requests_get_an_error_and_keep_the_session() 
     assert_eq!(f.msg_type, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR);
     let e: RequestTransactionDataError = binary_sv2::from_bytes(&mut f.payload).expect("decode");
     assert_eq!(e.error_code.as_utf8_or_hex(), "template-id-not-found");
+    tp.shutdown().await;
+}
+
+/// A client that takes one large reply at 10 KiB/s, never quite stopping, is
+/// closed before it has it all. Until then it holds its session slot, and the
+/// idle deadline cannot run while the reply is written.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_taken_below_the_minimum_rate_closes_the_session() {
+    use tokio::io::AsyncReadExt;
+    let tc = shared_regtest(1);
+    mock_live_tip(&tc);
+    let mut large = spend(tc.coinbases[0], 1_000_000, ScriptBuf::new());
+    large.output[0].value = bitcoin::Amount::from_sat(1_000_000);
+    large.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x51; 9_900]);
+    large.output = vec![large.output[0].clone(); 8];
+    let len = large.total_size();
+    tc.mempool.admit(&large).expect("mempool accept");
+    let tp = run_sv2_tp({
+        let mut cfg = test_tp_config(Arc::clone(&tc.chain), [7; 32]);
+        cfg.write_timeout = Duration::from_secs(1);
+        cfg
+    })
+    .await
+    .expect("listen");
+    let _send_buf = rbitcoin_sv2::test_send_buffer::pin(tp.local_addr, 8 * 1024);
+    let mut c = TpClient::connect_recv_buffer(tp.local_addr, tp.authority_pubkey, Some(2048))
+        .await
+        .expect("handshake");
+    c.setup_connection(2, 2, 2, 0).await.unwrap();
+    c.recv().await.expect("setup reply");
+    c.coinbase_output_constraints(0, 0).await.unwrap();
+    let id = expect_template(&mut c, &tc, &[&large], true).await;
+
+    c.request_transaction_data(id).await.unwrap();
+    let mut got = 0;
+    let mut piece = [0u8; 512];
+    while got < len {
+        match c.conn.reader.stream.read(&mut piece).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got > 8 * 1024, "closed at once, after {got} bytes");
+    assert!(got < len, "the whole {len}-byte reply was written");
     tp.shutdown().await;
 }
 

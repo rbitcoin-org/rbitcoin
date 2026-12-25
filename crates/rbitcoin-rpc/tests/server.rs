@@ -749,6 +749,13 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
     // read up to UNREAD_BODY_MAX, whatever the path.
     for (verb, path, auth, status) in [
         ("POST", "/", "Bearer wrong", "401 Unauthorized"),
+        // `--rest` is off here, so `/rest/` is not a public path.
+        (
+            "POST",
+            "/rest/chaininfo.json",
+            "Bearer wrong",
+            "401 Unauthorized",
+        ),
         ("POST", "/not-rpc", good.as_str(), "404 Not Found"),
         ("GET", "/", good.as_str(), "405 Method Not Allowed"),
         (
@@ -3113,6 +3120,32 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
     for call in arr {
         assert!(call["error"].is_null() && !call["result"].is_null(), "{v}");
     }
+
+    // A client that goes away does not free the slot of a read it started.
+    let app = {
+        let mut state = gbt_app(Arc::clone(&ctx));
+        state.work_queue = Arc::clone(&work_queue);
+        state
+    };
+    let (locked, lock) = std::sync::mpsc::channel();
+    let (unlock, unlocked) = std::sync::mpsc::channel::<()>();
+    let mempool = Arc::clone(&ctx.mempool);
+    let holder = std::thread::spawn(move || {
+        let _pool = mempool.lock_write();
+        locked.send(()).unwrap();
+        let _ = unlocked.recv();
+    });
+    lock.recv().unwrap();
+    let info = serde_json::json!({"jsonrpc":"1.0","id":4,"method":"getmempoolinfo"});
+    let gone = tokio::spawn(async move { post_rpc_json_body(&app, &info).await });
+    wait_for_active_call(&ctx.active, "getmempoolinfo", true).await;
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
+    assert_eq!(work_queue.available_permits(), 0, "the read still runs");
+    drop(unlock);
+    holder.join().unwrap();
+    let slot = timeout(Duration::from_secs(5), work_queue.acquire()).await;
+    drop(slot.expect("the read ended").unwrap());
 }
 
 /// Both REST and JSON-RPC store reads respect their per-surface ceiling of the

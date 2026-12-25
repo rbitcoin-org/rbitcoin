@@ -470,7 +470,7 @@ Entries are the live pool in mining order with accept time and `prioritisetransa
 
 An entry older than `-mempoolexpiry` is skipped. `apply_fee_delta_priority` adds the file's deltas. `apply_unbroadcast_set` marks the listed txids that are now in the pool.
 
-The options may also be top-level named parameters. A file that does not open or parse is `-1` `Unable to import mempool file, see debug.log for details.`. A catch-up pool is `-10`.
+The options may also be top-level named parameters. A path that is not a regular file, or a file that does not open or parse, is `-1` `Unable to import mempool file, see debug.log for details.`. A catch-up pool is `-10`.
 
 A large file can take minutes to admit: `rbitcoin-cli --rpcclienttimeout=0 importmempool PATH` waits for it over TCP. Differences from Core: the node keeps its own pool in `{datadir}/mempool/` and neither loads nor writes `mempool.dat` at startup or shutdown. There is no `-persistmempoolv1`.
 
