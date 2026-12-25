@@ -113,8 +113,8 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 # `*` is dependencies only (workspace crates keep the profile above).
-# Optimized crypto and codec crates make block hashing in tests cheap and keep
-# dev and test builds on one shared dependency graph.
+# Optimized crypto and codec crates make block hashing in tests cheap and let
+# dev and test builds reuse compatible dependency artifacts.
 # rust-cache holds the dep build across CI runs.
 opt-level = 2
 debug = false

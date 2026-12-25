@@ -248,9 +248,9 @@ Cargo incremental stays on in `target/dev`. Stale objects: `cargo clean -p
 
 Dev and test builds keep line tables on workspace crates and compile
 dependencies at `opt-level = 2` with no debug info (root `Cargo.toml`
-`[profile.dev]` / `[profile.test]`), so `cargo test` and `cargo build` share
-one dependency graph. Panic backtraces still name the file and line. Release
-profiles are unchanged.
+`[profile.dev]` / `[profile.test]`), so `cargo test` and `cargo build` reuse
+compatible dependency artifacts (workspace tests still add dev-dependencies).
+Panic backtraces still name the file and line. Release profiles are unchanged.
 
 Humans, CI, and `rearden-grok[bot]` keep `$PWD/target/dev` (this table,
 CONTRIBUTING, `shell.nix` / `flake.nix`). The nix hook sets that path when

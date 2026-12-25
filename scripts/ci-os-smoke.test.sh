@@ -109,7 +109,7 @@ stub_suite() { # crate dry-run-key
   cat >"$WORK/bin/$1-suite" <<EOF
 #!/bin/sh
 if [ "\$1" = "--list" ]; then cat "$WORK/$1.list"; exit 0; fi
-echo "\$PWD \$*" >"$WORK/$1.ran"
+printf '%s %s\n' "\$PWD" "\$*" >"$WORK/$1.ran"
 EOF
   artifact "$1" lib suite null
   artifact "$1" test suite "\"$WORK/bin/$1-suite\""
@@ -235,12 +235,12 @@ assert_ok "standalone Windows builds rbitcoin-net --test listen without suite" \
 assert_ok "standalone Windows runs net listen filter" \
   grep -q "reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port" "$WORK/rbitcoin-net.ran"
 
-# Backslash paths are normalized to POSIX slashes, and non-ASCII UTF-8 bytes
-# (U+201D) in compiler messages parse cleanly through built_exe.
+# On Windows, backslash paths are normalized to POSIX slashes, and non-ASCII
+# UTF-8 bytes (U+201D) in compiler messages parse cleanly through built_exe.
 win_json="$WORK/win-paths.json"
-python3 - "$json" "$win_json" <<'PY'
+python3 - "$json" "$win_json" "$WORK" <<'PY'
 import json, sys
-src, dst = sys.argv[1:]
+src, dst, work = sys.argv[1:]
 with open(src, encoding="utf-8") as f, open(dst, "wb") as out:
     out.write('{"reason":"compiler-message","message":{"rendered":"warning: \u201d"}}\n'.encode("utf-8"))
     for line in f:
@@ -251,14 +251,54 @@ with open(src, encoding="utf-8") as f, open(dst, "wb") as out:
             m["manifest_path"] = m["manifest_path"].replace("/", "\\")
             m["executable"] = m["executable"].replace("/", "\\")
         out.write((json.dumps(m) + "\n").encode("utf-8"))
+    net_art = {
+        "reason": "compiler-artifact",
+        "manifest_path": f"{work}/crates/rbitcoin-net/Cargo.toml".replace("/", "\\"),
+        "target": {"kind": ["test"], "name": "listen"},
+        "executable": f"{work}/bin/rbitcoin-net-listen".replace("/", "\\"),
+    }
+    out.write((json.dumps(net_art) + "\n").encode("utf-8"))
 PY
-smoke_built_c_locale() {
-  PATH="$WORK/bin:$PATH" LC_ALL=C CI_OS_SMOKE_UNAME=Linux CI_OS_SMOKE_BUILD_JSON="$1" "$RUN" >"$WORK/out" 2>&1
+smoke_built_win_c_locale() {
+  PATH="$WORK/bin:$PATH" LC_ALL=C CI_OS_SMOKE_UNAME=MINGW64_NT-10.0-20348 CI_OS_SMOKE_BUILD_JSON="$1" "$RUN" >"$WORK/out" 2>&1
 }
 rm -f "$WORK"/*.ran "$WORK/node-args"
-assert_ok "backslash paths and UTF-8 JSON bytes run cleanly" smoke_built_c_locale "$win_json"
-assert_ok "backslash manifest_path resolves to POSIX crate dir" \
+assert_ok "Windows backslash paths and UTF-8 JSON bytes run cleanly" smoke_built_win_c_locale "$win_json"
+assert_ok "Windows backslash manifest_path resolves to POSIX crate dir" \
   grep -q "^$WORK/crates/rbitcoin-store " "$WORK/rbitcoin-store.ran"
+
+# On POSIX (Linux/macOS), literal backslashes in directory names are preserved.
+BS_DIR="$WORK/dir\\with\\bs"
+mkdir -p "$BS_DIR/crates/rbitcoin-store" "$BS_DIR/crates/rbitcoin-query" "$BS_DIR/bin"
+cp "$WORK/bin/rbitcoin-store-suite" "$BS_DIR/bin/rbitcoin-store-suite"
+cp "$WORK/bin/rbitcoin-query-suite" "$BS_DIR/bin/rbitcoin-query-suite"
+cp "$WORK/bin/rbitcoin-node" "$BS_DIR/bin/rbitcoin-node"
+bs_json="$WORK/posix-bs.json"
+python3 - "$bs_json" "$BS_DIR" <<'PY'
+import json, sys
+dst, base = sys.argv[1:]
+rows = [
+    ("rbitcoin-store", "test", "suite", f"{base}/bin/rbitcoin-store-suite"),
+    ("rbitcoin-query", "test", "suite", f"{base}/bin/rbitcoin-query-suite"),
+    ("rbitcoin-node", "bin", "rbitcoin-node", f"{base}/bin/rbitcoin-node"),
+]
+with open(dst, "w", encoding="utf-8") as out:
+    for pkg, kind, name, exe in rows:
+        out.write(json.dumps({
+            "reason": "compiler-artifact",
+            "manifest_path": f"{base}/crates/{pkg}/Cargo.toml",
+            "target": {"kind": [kind], "name": name},
+            "executable": exe,
+        }) + "\n")
+PY
+smoke_built_linux() {
+  PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME=Linux CI_OS_SMOKE_BUILD_JSON="$1" "$RUN" >"$WORK/out" 2>&1
+}
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "POSIX literal backslashes in checkout and executable paths are preserved" \
+  smoke_built_linux "$bs_json"
+assert_ok "POSIX literal-backslash crate dir matches exactly" \
+  grep -qF "$BS_DIR/crates/rbitcoin-store " "$WORK/rbitcoin-store.ran"
 
 assert_fail_quiet "extra args after -- require --workspace" \
   env PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME=Linux "$RUN" -- --features skip-flushes

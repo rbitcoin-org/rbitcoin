@@ -81,8 +81,10 @@ NET_PLATFORM_FILTERS=()
 # roll, and query confirm still run. CI_OS_SMOKE_UNAME overrides uname
 # for the self-test.
 STORE_PLATFORM_SKIPS=()
+IS_WINDOWS=0
 case "${CI_OS_SMOKE_UNAME:-$(uname -s)}" in
   MINGW* | MSYS* | CYGWIN* | Windows_NT*)
+    IS_WINDOWS=1
     STORE_PLATFORM_SKIPS+=(concurrent_readers_during_append_and_grow)
     # `mod io_session_iocp` is #[cfg(windows)] — the tests do not exist elsewhere.
     STORE_PLATFORM_FILTERS+=(io_session_iocp)
@@ -179,11 +181,12 @@ fi
 # Print the path of one built executable, then its crate directory (LF-only).
 # Reads BUILD_JSON via stdin in UTF-8 bytes so Git Bash MSYS paths and non-ASCII
 # diagnostics work with native Windows Python under `python -I`.
+# Only normalize backslashes on Windows so literal backslashes in POSIX paths survive.
 built_exe() {
   "$PYTHON_BIN" -I -c '
-import json, sys
+import json, os, sys
 
-path, pkg, kind, name = sys.argv[1:]
+path, is_win, pkg, kind, name = sys.argv[1:]
 found = None
 for raw in sys.stdin.buffer:
     if not raw.startswith(b"{"):
@@ -191,15 +194,23 @@ for raw in sys.stdin.buffer:
     m = json.loads(raw)
     if m.get("reason") != "compiler-artifact" or not m.get("executable"):
         continue
-    manifest = m["manifest_path"].replace("\\", "/")
-    crate = manifest.rsplit("/", 1)[0]
+    manifest = m["manifest_path"]
+    exe = m["executable"]
+    if is_win == "1":
+        manifest = manifest.replace("\\", "/")
+        exe = exe.replace("\\", "/")
+        crate = manifest.rsplit("/", 1)[0]
+        crate_name = crate.rsplit("/", 1)[-1]
+    else:
+        crate = os.path.dirname(manifest)
+        crate_name = os.path.basename(crate)
     target = m["target"]
-    if crate.rsplit("/", 1)[-1] == pkg and target["name"] == name and kind in target["kind"]:
-        found = (m["executable"].replace("\\", "/"), crate)
+    if crate_name == pkg and target["name"] == name and kind in target["kind"]:
+        found = (exe, crate)
 if found is None:
     sys.exit(f"ci-os-smoke: no {pkg} {kind} {name} in {path}")
 sys.stdout.buffer.write(("\n".join(found) + "\n").encode("utf-8"))
-' "$BUILD_JSON" "$@" <"$BUILD_JSON"
+' "$BUILD_JSON" "$IS_WINDOWS" "$@" <"$BUILD_JSON"
 }
 
 # Run one test binary with libtest arguments, in its crate directory as
