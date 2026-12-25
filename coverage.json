@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "label": "coverage",
-  "message": "93.66%",
+  "message": "93.72%",
   "color": "brightgreen",
-  "pct": 93.66,
-  "lh": 148289,
-  "lf": 158330,
+  "pct": 93.72,
+  "lh": 148850,
+  "lf": 158826,
   "gate": 92,
   "scope": "production",
-  "sha": "472ee71e0be5",
+  "sha": "b5b3ee6ff683",
   "date": "2026-12-25",
   "crates": [
     {
@@ -19,27 +19,27 @@
     },
     {
       "name": "rbitcoin-consensus",
-      "lh": 7661,
-      "lf": 7809,
-      "pct": 98.1
+      "lh": 7678,
+      "lf": 7826,
+      "pct": 98.11
     },
     {
       "name": "rbitcoin-electrum",
-      "lh": 4126,
-      "lf": 4416,
-      "pct": 93.43
+      "lh": 4136,
+      "lf": 4423,
+      "pct": 93.51
     },
     {
       "name": "rbitcoin-esplora",
-      "lh": 5553,
+      "lh": 5555,
       "lf": 5912,
-      "pct": 93.93
+      "pct": 93.96
     },
     {
       "name": "rbitcoin-ibd",
-      "lh": 15974,
-      "lf": 16996,
-      "pct": 93.99
+      "lh": 16099,
+      "lf": 17114,
+      "pct": 94.07
     },
     {
       "name": "rbitcoin-log",
@@ -49,21 +49,21 @@
     },
     {
       "name": "rbitcoin-mempool",
-      "lh": 7087,
-      "lf": 7351,
-      "pct": 96.41
+      "lh": 7046,
+      "lf": 7299,
+      "pct": 96.53
     },
     {
       "name": "rbitcoin-net",
-      "lh": 33918,
-      "lf": 35763,
-      "pct": 94.84
+      "lh": 34148,
+      "lf": 35983,
+      "pct": 94.9
     },
     {
       "name": "rbitcoin-node",
-      "lh": 5969,
-      "lf": 6724,
-      "pct": 88.77
+      "lh": 5989,
+      "lf": 6725,
+      "pct": 89.06
     },
     {
       "name": "rbitcoin-p521",
@@ -79,8 +79,8 @@
     },
     {
       "name": "rbitcoin-query",
-      "lh": 21006,
-      "lf": 22488,
+      "lh": 21082,
+      "lf": 22569,
       "pct": 93.41
     },
     {
@@ -91,9 +91,9 @@
     },
     {
       "name": "rbitcoin-store",
-      "lh": 34606,
-      "lf": 37770,
-      "pct": 91.62
+      "lh": 34728,
+      "lf": 37874,
+      "pct": 91.69
     },
     {
       "name": "rbitcoin-sv2",
