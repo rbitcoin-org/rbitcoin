@@ -71,13 +71,16 @@ cargo deny check
 ./scripts/src-test-modules.sh
 ./scripts/doc-attach.sh --base origin/master
 ./scripts/unused-pub.sh
+cargo check -p rbitcoin-node -p rbitcoin-cli
 cargo test --workspace --quiet
 ./scripts/ci-os-smoke.sh --workspace
 ```
 
-On a tight machine, drop the workspace-suite line. CI runs it.
+On a tight machine, drop `cargo test --workspace --quiet` and run standalone
+`./scripts/ci-os-smoke.sh` (without `--workspace`). CI runs the workspace suite.
 
-On macOS add `--features skip-flushes` to the workspace test, or flush
+On macOS add `--features skip-flushes` to the workspace test (and
+`./scripts/ci-os-smoke.sh --workspace -- --features skip-flushes`), or flush
 contention times suites out ([`TESTING.md`](../../../TESTING.md)).
 
 If the slice changed `flake.nix`, `nix/`, or the NixOS module, also

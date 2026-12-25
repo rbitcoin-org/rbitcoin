@@ -12,18 +12,29 @@
 set -euo pipefail
 
 WORKSPACE_BUILD=0
+WORKSPACE_EXTRA=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --workspace)
       WORKSPACE_BUILD=1
       shift
       ;;
+    --)
+      shift
+      WORKSPACE_EXTRA=("$@")
+      break
+      ;;
     *)
-      echo "usage: $0 [--workspace]" >&2
+      echo "usage: $0 [--workspace [-- <cargo-test-args>...]]" >&2
       exit 2
       ;;
   esac
 done
+
+if [[ "${#WORKSPACE_EXTRA[@]}" -gt 0 && "$WORKSPACE_BUILD" -ne 1 ]]; then
+  echo "ci-os-smoke: extra cargo args after -- require --workspace" >&2
+  exit 2
+fi
 
 if [[ "$WORKSPACE_BUILD" -eq 1 && -n "${CI_OS_SMOKE_BUILD_JSON:-}" ]]; then
   echo "ci-os-smoke: --workspace cannot be combined with CI_OS_SMOKE_BUILD_JSON" >&2
@@ -130,10 +141,11 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -z "$BUILD_JSON" ]]; then
-  TMP_BUILD_JSON="$(mktemp "${TMPDIR:-/tmp}/rbitcoin-os-smoke-build.XXXXXX.json")"
+  TMP_BUILD_JSON="$(mktemp "${TMPDIR:-/tmp}/rbitcoin-os-smoke-build.XXXXXX")"
   BUILD_JSON="$TMP_BUILD_JSON"
   if [[ "$WORKSPACE_BUILD" -eq 1 ]]; then
-    cargo test --workspace --exclude rbitcoin-bench --no-run \
+    cargo test --workspace --exclude rbitcoin-bench \
+      ${WORKSPACE_EXTRA[@]+"${WORKSPACE_EXTRA[@]}"} --no-run \
       --message-format=json-render-diagnostics >"$BUILD_JSON"
   else
     suite_pkgs=(rbitcoin-store rbitcoin-query)
@@ -165,24 +177,25 @@ elif [[ ! -f "$BUILD_JSON" ]]; then
 fi
 
 # Print the path of one built executable, then its crate directory (LF-only).
-# Reads BUILD_JSON via stdin so Git Bash MSYS paths work with native Windows Python.
+# Reads BUILD_JSON via stdin in UTF-8 bytes so Git Bash MSYS paths and non-ASCII
+# diagnostics work with native Windows Python under `python -I`.
 built_exe() {
   "$PYTHON_BIN" -I -c '
 import json, sys
 
 path, pkg, kind, name = sys.argv[1:]
 found = None
-for line in sys.stdin:
-    if not line.startswith("{"):
+for raw in sys.stdin.buffer:
+    if not raw.startswith(b"{"):
         continue
-    m = json.loads(line)
+    m = json.loads(raw)
     if m.get("reason") != "compiler-artifact" or not m.get("executable"):
         continue
     manifest = m["manifest_path"].replace("\\", "/")
     crate = manifest.rsplit("/", 1)[0]
     target = m["target"]
     if crate.rsplit("/", 1)[-1] == pkg and target["name"] == name and kind in target["kind"]:
-        found = (m["executable"], crate)
+        found = (m["executable"].replace("\\", "/"), crate)
 if found is None:
     sys.exit(f"ci-os-smoke: no {pkg} {kind} {name} in {path}")
 sys.stdout.buffer.write(("\n".join(found) + "\n").encode("utf-8"))
@@ -196,7 +209,6 @@ run_test_bin() {
   shift 2
   local built
   built="$(built_exe "$pkg" test "$bin")" || return 1
-  built="${built//$'\r'/}"
   (cd "${built#*$'\n'}" && "${built%%$'\n'*}" "$@")
 }
 
@@ -249,7 +261,6 @@ run_filtered_bin rbitcoin-esplora suite ${ESPLORA_PLATFORM_FILTERS[@]+"${ESPLORA
 run_filtered_bin rbitcoin-net listen ${NET_PLATFORM_FILTERS[@]+"${NET_PLATFORM_FILTERS[@]}"}
 
 node="$(built_exe rbitcoin-node bin rbitcoin-node)"
-node="${node//$'\r'/}"
 node="${node%%$'\n'*}"
 if [[ ! -f "$node" ]]; then
   echo "ci-os-smoke: missing $node" >&2
