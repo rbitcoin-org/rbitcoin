@@ -241,25 +241,27 @@ impl IocpEngine {
         if ok == 0 {
             // SAFETY: reads the Win32 last-error for this thread.
             let err = unsafe { GetLastError() };
-            if err == ERROR_HANDLE_EOF && !write {
-                // SAFETY: the issue failed before the kernel took `ov`, so we own it again.
-                unsafe {
-                    drop(Box::from_raw(ov));
-                }
-                self.ready.push_back((user_data, 0));
-                return Ok(());
-            }
             if err != ERROR_IO_PENDING {
                 // SAFETY: the issue failed before the kernel took `ov`, so we own it again.
                 unsafe {
                     drop(Box::from_raw(ov));
                 }
-                return Err(StoreError::io(
-                    Path::new("iocp"),
-                    std::io::Error::from_raw_os_error(err as i32),
-                ));
+                return self.refused(user_data, err);
             }
         }
+        Ok(())
+    }
+
+    /// An op the kernel did not take. Only a read fails at the end of the
+    /// file, and that read is done.
+    fn refused(&mut self, user_data: u64, err: u32) -> Result<(), StoreError> {
+        if err != ERROR_HANDLE_EOF {
+            return Err(StoreError::io(
+                Path::new("iocp"),
+                std::io::Error::from_raw_os_error(err as i32),
+            ));
+        }
+        self.ready.push_back((user_data, 0));
         Ok(())
     }
 
@@ -290,17 +292,11 @@ impl IocpEngine {
             }
             // SAFETY: `ov` is the `Box<Overlapped>` from `issue`, queued until this CQE.
             let boxed = unsafe { Box::from_raw(ov) };
-            let err = if ok == 0 {
+            let res = if ok == 0 {
                 // SAFETY: reads the Win32 last-error for this thread.
-                unsafe { GetLastError() }
+                failed_result(unsafe { GetLastError() })
             } else {
-                0
-            };
-            let res = match err {
-                0 => xfer as i32,
-                // Only a read fails at the end of the file.
-                ERROR_HANDLE_EOF => 0,
-                err => -(err as i32),
+                xfer as i32
             };
             self.ready.push_back((boxed.user_data, res));
             if timeout_ms == 0 {
@@ -309,6 +305,16 @@ impl IocpEngine {
             }
             return;
         }
+    }
+}
+
+/// The result of an op that completed with `err`. Only a read fails at the end
+/// of the file, with 0 bytes.
+fn failed_result(err: u32) -> i32 {
+    if err == ERROR_HANDLE_EOF {
+        0
+    } else {
+        -(err as i32)
     }
 }
 
