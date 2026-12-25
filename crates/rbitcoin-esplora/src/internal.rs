@@ -1,19 +1,24 @@
 //! mempool/electrs `/internal/*` bulk REST and `/mempool/txids/page`.
 
-use crate::handlers::{confirmed_output_count, spawn_join, write_outspends};
 #[cfg(unix)]
 use crate::handlers::{outspend_json, resolve_address_sh, sh_info_reply};
+use crate::handlers::{spawn_join, write_outspends};
 use crate::server::{
-    block_hash_hex, json_bytes_reply, json_reply_here, maybe_attach_view, parse_path_hash32,
-    pin_or_reject, store_err, stored_tx_listing, AppState,
+    block_hash_hex, json_bytes_reply, json_reply_here, listed_output_count, maybe_attach_view,
+    parse_path_hash32, pin_or_reject, store_err, AppState,
 };
 #[cfg(unix)]
-use crate::server::{not_found, parse_hash32, parse_path_scripthash, AsOf};
+use crate::server::{
+    not_found, parse_hash32, parse_path_scripthash, stored_tx_listing, view_over, AsOf,
+};
+use crate::tx_json::pool_settle;
+#[cfg(unix)]
+use crate::tx_json::Listing;
 #[cfg(unix)]
 use crate::tx_json::{
-    build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, tx_status_json,
+    build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, require_settled,
+    status_for,
 };
-use crate::tx_json::{pool_settle, Listing};
 #[cfg(unix)]
 use axum::body::Bytes;
 use axum::extract::{Path, Query as AxumQuery, State};
@@ -23,6 +28,10 @@ use bitcoin::hashes::Hash;
 use bitcoin::Txid;
 #[cfg(unix)]
 use rbitcoin_net::{MempoolHub, MempoolTxSnapEntry};
+#[cfg(unix)]
+use rbitcoin_primitives::Fk;
+#[cfg(unix)]
+use rbitcoin_query::ChainView;
 use rbitcoin_query::ChainViewKind;
 #[cfg(unix)]
 use rbitcoin_store::StoreError;
@@ -131,26 +140,63 @@ pub fn entry_json(st: &AppState, mp: &MempoolHub, e: &MempoolTxSnapEntry) -> Opt
     serde_json::from_str(raw).ok()
 }
 
-/// The row for `id`: the stored tx while it is confirmed, else the mempool's
-/// copy, else none. A gone row is only none once the pool has settled, else
-/// the batch is a 503 (see [`crate::tx_json::require_settled`]).
+/// The rows of a bulk tx reply, and the view that covers its confirmed ones.
+#[cfg(unix)]
+type TxRows = Result<(Vec<Value>, Option<ChainView>), rbitcoin_query::QueryError>;
+
+/// One row per listed id: the stored tx while it is confirmed, else the
+/// mempool's copy. An id that is neither is left out, but only once the pool
+/// has settled, else the batch is a 503 (see
+/// [`crate::tx_json::require_settled`]). The view covers every confirmed
+/// row, `None` when there is none.
 #[cfg(unix)]
 #[doc(hidden)]
-pub fn confirmed_or_mempool_tx(
-    st: &AppState,
-    id: &[u8; 32],
-) -> Result<Option<Value>, rbitcoin_query::QueryError> {
+pub fn confirmed_or_mempool_txs(st: &AppState, ids: &[[u8; 32]]) -> TxRows {
+    enum Row {
+        Stored(Fk),
+        Mempool(Value),
+    }
     let settle0 = pool_settle(st.mempool.as_deref());
-    if let Some(fk) = st.query.tx_fk_by_txid(id)? {
-        match stored_tx_listing(st, fk, id, settle0)? {
-            // A confirmed row that cannot be built is a store error, not a
-            // tx the batch leaves out.
-            Listing::Confirmed => return build_tx_json(&st.query, fk, st.network, None).map(Some),
-            Listing::Mempool => {}
-            Listing::Gone => return Ok(None),
+    let mut rows = Vec::new();
+    let mut confirmed = Vec::new();
+    for id in ids {
+        if let Some(fk) = st.query.tx_fk_by_txid(id)? {
+            match stored_tx_listing(st, fk, id, settle0)? {
+                Listing::Confirmed => {
+                    confirmed.push(fk);
+                    rows.push(Row::Stored(fk));
+                    continue;
+                }
+                Listing::Mempool => {}
+                Listing::Gone => continue,
+            }
+        }
+        match mempool_tx_json(st, id) {
+            Some(tx) => rows.push(Row::Mempool(tx)),
+            None => require_settled(st.mempool.as_deref(), settle0)?,
         }
     }
-    Ok(mempool_tx_json(st, id))
+    let view = if confirmed.is_empty() {
+        None
+    } else {
+        let view = view_over(&st.query, &confirmed)?;
+        // A block that connected during the batch can have confirmed an id
+        // that was found pending, or not at all, before the view.
+        if confirmed.len() < ids.len() {
+            require_settled(st.mempool.as_deref(), settle0)?;
+        }
+        Some(view)
+    };
+    let out = rows
+        .into_iter()
+        .map(|row| match row {
+            // A confirmed row that cannot be built is a store error, not a
+            // tx the batch leaves out.
+            Row::Stored(fk) => build_tx_json(&st.query, fk, st.network, view.as_ref()),
+            Row::Mempool(tx) => Ok(tx),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((out, view))
 }
 
 #[cfg(unix)]
@@ -170,7 +216,7 @@ pub fn mempool_tx_json(st: &AppState, id: &[u8; 32]) -> Option<Value> {
 async fn post_tx_batch(
     st: AppState,
     body: Bytes,
-    lookup: fn(&AppState, &[u8; 32]) -> Result<Option<Value>, rbitcoin_query::QueryError>,
+    rows: fn(&AppState, &[[u8; 32]]) -> TxRows,
 ) -> Response {
     if body.len() > st.max_body {
         return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response();
@@ -180,27 +226,26 @@ async fn post_tx_batch(
             Ok(v) => v,
             Err(r) => return r,
         };
-        let mut out = Vec::new();
-        for id in ids {
-            match lookup(&st, &id) {
-                Ok(Some(v)) => out.push(v),
-                Ok(None) => {}
-                Err(e) => return store_err(e),
-            }
+        match rows(&st, &ids) {
+            Ok((out, view)) => maybe_attach_view(json_reply_here(out), view),
+            Err(e) => store_err(e),
         }
-        json_reply_here(out)
     })
     .await
 }
 
 #[cfg(unix)]
 pub async fn post_internal_txs(State(st): State<AppState>, body: Bytes) -> Response {
-    post_tx_batch(st, body, confirmed_or_mempool_tx).await
+    post_tx_batch(st, body, confirmed_or_mempool_txs).await
 }
 
 #[cfg(unix)]
 pub async fn post_internal_mempool_txs(State(st): State<AppState>, body: Bytes) -> Response {
-    post_tx_batch(st, body, |st, id| Ok(mempool_tx_json(st, id))).await
+    post_tx_batch(st, body, |st, ids| {
+        let rows = ids.iter().filter_map(|id| mempool_tx_json(st, id));
+        Ok((rows.collect(), None))
+    })
+    .await
 }
 
 #[cfg(unix)]
@@ -317,9 +362,14 @@ pub async fn get_internal_block_txs(
                 "invariant: reconstruct tx count != header_txs",
             ));
         }
+        // Pinned after the block was found connected, so it covers the block.
+        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
         let mut out = Vec::with_capacity(fks.len());
         for (fk, tx) in fks.into_iter().zip(block.txdata.iter()) {
-            let status = match tx_status_json(&st.query, fk) {
+            let status = match status_for(&st.query, fk, view.as_ref()) {
                 Ok(s) => s,
                 Err(e) => return store_err(e),
             };
@@ -328,7 +378,7 @@ pub async fn get_internal_block_txs(
                 Err(e) => return store_err(e),
             }
         }
-        json_reply_here(out)
+        maybe_attach_view(json_reply_here(out), view)
     })
     .await
 }
@@ -479,7 +529,19 @@ pub async fn write_history(
                 Some((walk, _)) => walk,
                 None => first.take().expect("first run takes the walk"),
             };
-            let rows = walk.next_rows(&q);
+            // The request's own guard went with the response headers. One per
+            // step, so a slow reader does not hold up a rebuild.
+            let rows = match q.sh_read_enter() {
+                None => Err(StoreError::Unavailable),
+                Some(guard) => {
+                    let rows = walk.next_rows(&q);
+                    if guard.still_valid() {
+                        rows
+                    } else {
+                        Err(StoreError::Unavailable)
+                    }
+                }
+            };
             (walk, rows)
         })
         .await;
@@ -601,24 +663,10 @@ pub fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Res
     let mut nouts = Vec::with_capacity(ids.len());
     let mut total = 0u64;
     for id in &ids {
-        let from_mempool = |id: &[u8; 32]| {
-            mp.and_then(|mp| mp.get_tx(&Txid::from_byte_array(*id)))
-                .map_or(0, |tx| tx.output.len() as u32)
-        };
         let nout = match id {
             None => 0,
-            // A stored row that is neither confirmed nor in the mempool is
-            // gone, like an unknown txid, once the pool has settled.
-            Some(id) => match st.query.tx_fk_by_txid(id) {
-                Ok(Some(fk)) => match stored_tx_listing(st, fk, id, settle0) {
-                    Ok(Listing::Gone) => 0,
-                    Ok(_) => match confirmed_output_count(&st.query, fk) {
-                        Ok(n) => n,
-                        Err(e) => return store_err(e),
-                    },
-                    Err(e) => return store_err(e),
-                },
-                Ok(None) => from_mempool(id),
+            Some(id) => match listed_output_count(st, id, None, settle0) {
+                Ok(n) => n.unwrap_or(0),
                 // A failed lookup is not an unknown txid: `[]` would say
                 // nothing spends its outputs.
                 Err(e) => return store_err(e),
@@ -638,6 +686,17 @@ pub fn outspends_for_txid_opts(st: &AppState, ids: Vec<Option<[u8; 32]>>) -> Res
         Ok(v) => v,
         Err(r) => return r,
     };
+    // A block that connected since can have confirmed a txid found nowhere,
+    // whose slots are not read below.
+    if ids
+        .iter()
+        .zip(&nouts)
+        .any(|(id, &n)| id.is_some() && n == 0)
+    {
+        if let Err(e) = crate::tx_json::require_settled(mp, settle0) {
+            return store_err(e);
+        }
+    }
     let mut body = vec![b'['];
     for (i, (id, nout)) in ids.iter().zip(nouts).enumerate() {
         if i > 0 {
@@ -723,7 +782,7 @@ pub async fn post_outspends_by_outpoint(State(st): State<AppState>, body: Bytes)
                 Err(e) => return store_err(e),
             }
         }
-        json_reply_here(out)
+        maybe_attach_view(json_reply_here(out), view)
     })
     .await
 }

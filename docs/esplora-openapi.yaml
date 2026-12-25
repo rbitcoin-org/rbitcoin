@@ -462,7 +462,8 @@ paths:
       summary: Spend status of one output
       description: |
         Live: includes mempool spends of confirmed outputs.
-        With `?asof=`: only spends confirmed at or below the as-of block; the mempool is ignored.
+        With `?asof=`: only spends confirmed at or below the as-of block; the mempool is ignored,
+        and a transaction not confirmed there is **404** `Transaction not found`.
       parameters:
         - { $ref: "#/components/parameters/Txid" }
         - { name: vout, in: path, required: true, schema: { type: integer, minimum: 0 } }

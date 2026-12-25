@@ -25,7 +25,18 @@ fn last_push_data_direct_and_pushdata() {
                                                                   // Non-push after push clears last.
     assert!(last_push_data(&[0x01, 0xaa, 0x51]).is_none());
     assert_eq!(last_push_data(&[0x00, 0x01, 0xee]), Some(&[0xee][..]));
-    // `last_push_data`: direct `n == len`, PUSHDATA1 of one byte, the cursor after that push, PUSHDATA2 of length 0.
+    // OP_PUSHDATA4
+    assert_eq!(
+        last_push_data(&[0x4e, 0x02, 0x00, 0x00, 0x00, 0x33, 0x44]),
+        Some(&[0x33, 0x44][..])
+    );
+    assert_eq!(
+        last_push_data(&[0x4e, 0x01, 0x00, 0x00, 0x00, 0x4b, 0x01, 0xdd]),
+        Some(&[0xdd][..])
+    );
+    assert!(last_push_data(&[0x4e, 0x01, 0x00, 0x00]).is_none()); // short len field
+    assert!(last_push_data(&[0x4e, 0x03, 0x00, 0x00, 0x00, 0x01]).is_none()); // short body
+                                                                              // `last_push_data`: direct `n == len`, PUSHDATA1 of one byte, the cursor after that push, PUSHDATA2 of length 0.
     assert!(last_push_data(&[0x02, 0xaa]).is_none());
     assert_eq!(last_push_data(&[0x4c, 0x01]), None);
     assert_eq!(last_push_data(&[0x4c, 0x01, 0x11]), Some(&[0x11][..]));

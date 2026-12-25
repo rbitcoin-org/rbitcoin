@@ -765,6 +765,7 @@ Mempool-only txs (not in Class A) use the wire body from the mempool hub (`vin`/
 Live `/outspend(s)` overlay mempool spends of confirmed coins.
 `?asof=` omits mempool.
 `?asof=<hash>` on `/status` and `/outspend(s)` gives confirmed/spent as of that ancestor.
+`/outspend(s)?asof=` is **404** `Transaction not found` for a transaction that is not confirmed at that ancestor.
 It is 404 if not on chain.
 `GET /tx/:txid/outspends` answers every output, as Esplora does.
 An outspends reply over 10,000 entries (this route, `GET /txs/outspends`, or `/internal/txs/outspends/by-txid`) is built under the node's single heavy turn, the one heavy unpaged SH joins take.
@@ -785,6 +786,7 @@ When it does, the body (`/tx/:txid`, `/hex`, `/raw`, `/internal/txs`) is the mem
 A txid that is neither stored nor in the mempool answers the same on `/status`, as electrs, blockstream.info and mempool.space do for both, so a client can ask before it broadcasts.
 The other routes answer 404 for it, and so does `/status?asof=` for a txid the store never saw.
 While a connect, disconnect or reorg holds the pool, or one finished since the request began, a stored row that is neither confirmed nor in the mempool yet answers **503** `chain view moved` (a bulk route answers 503 for the whole batch) instead of 404, or of `confirmed: false` on `/status`.
+A txid the store never saw answers the same 503 on every one of those routes except `/status`, since the block that is connecting can hold it.
 The disconnected blocks' transactions are not back in the mempool until the reorg ends.
 A request that arrives during the hold first waits for it to end, up to 5 s, so the 503 is for a longer hold or a tip move during the request.
 A block connect holds the pool only from its tip move to the end of its pool strip, as for Electrum above.
