@@ -1,4 +1,4 @@
-//! Response-write deadline for the HTTP listeners (Esplora and RPC/REST).
+//! Response-write deadline for the Esplora, RPC/REST, and SV2 listeners.
 
 use std::future::Future;
 use std::io;
@@ -11,7 +11,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Per-connection response counter. The response-start middleware bumps it
 /// when a response's headers are ready; the socket wrapper starts that
-/// response's byte and stall totals on the next write. Shared by the Esplora and RPC listeners.
+/// response's byte and stall totals on the next write.
+/// Shared by the Esplora, RPC, and SV2 listeners.
 #[derive(Default)]
 pub struct ResponseBudget {
     generation: AtomicU64,
@@ -23,12 +24,19 @@ impl ResponseBudget {
     }
 }
 
+/// Slowest drain rate a response write may average, in bytes per second.
+/// A response write may stall for its write timeout, and its total stall time
+/// may not exceed that plus `written / DEFAULT_MIN_DRAIN_RATE`. 16 KiB/s is a
+/// 128 kbit/s link.
+pub const DEFAULT_MIN_DRAIN_RATE: u64 = 16 * 1024;
+
 /// A pending response write is cancelled after `timeout` without progress,
 /// and a response whose writes spend more than `timeout + written / min_rate`
 /// stalled time is cancelled too. Reads keep their header/idle deadline; this
 /// bounds only the write side, so a reader that accepts a few bytes before
 /// each no-progress deadline can no longer hold the connection and its accept
-/// slot. Server compute between writes is not stalled time. Shared by the Esplora and RPC listeners.
+/// slot. Server compute between writes is not stalled time.
+/// Shared by the Esplora, RPC, and SV2 listeners.
 pub struct WriteDeadline<S> {
     inner: S,
     timeout: Duration,
@@ -82,7 +90,7 @@ impl<S> WriteDeadline<S> {
         (self.stalled_for > allowance).then(|| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                "http: response drained below the minimum rate",
+                "reply drained below the minimum rate",
             )
         })
     }
@@ -145,7 +153,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
                 if this.blocked(cx) {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "http: response write stalled",
+                        "reply write stalled",
                     )))
                 } else {
                     Poll::Pending
@@ -172,7 +180,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
                 if this.blocked(cx) {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "http: response flush stalled",
+                        "reply flush stalled",
                     )))
                 } else {
                     Poll::Pending
@@ -195,7 +203,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
                 if this.blocked(cx) {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "http: response shutdown stalled",
+                        "reply shutdown stalled",
                     )))
                 } else {
                     Poll::Pending

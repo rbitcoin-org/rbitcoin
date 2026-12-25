@@ -6,7 +6,9 @@ use codec_sv2::{
     TransportEncryptState, ENCRYPTED_SV2_FRAME_HEADER_SIZE, SV2_FRAME_PLAINTEXT_CHUNK_SIZE,
 };
 use noise_sv2::{Initiator, Responder, AEAD_MAC_LEN};
+use rbitcoin_net::write_deadline::{ResponseBudget, WriteDeadline, DEFAULT_MIN_DRAIN_RATE};
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -52,11 +54,13 @@ pub struct NoiseReader {
 }
 
 pub struct NoiseWriter {
-    pub stream: OwnedWriteHalf,
+    /// Closes a frame that makes no progress for the write timeout, or that
+    /// drains below [`DEFAULT_MIN_DRAIN_RATE`].
+    stream: WriteDeadline<OwnedWriteHalf>,
+    /// Started once per frame.
+    budget: Arc<ResponseBudget>,
     pub encoder: NoiseEncoder,
     pub tx: TransportEncryptState,
-    /// Longest one socket write may make no progress.
-    pub write_timeout: Duration,
 }
 
 #[doc(hidden)]
@@ -164,6 +168,7 @@ impl NoiseConn {
         max_frame: usize,
     ) -> Self {
         let (read, write) = stream.into_split();
+        let budget = Arc::new(ResponseBudget::default());
         Self {
             reader: NoiseReader {
                 stream: read,
@@ -173,10 +178,15 @@ impl NoiseConn {
                 frame_read: 0,
             },
             writer: NoiseWriter {
-                stream: write,
+                stream: WriteDeadline::new(
+                    write,
+                    write_timeout,
+                    DEFAULT_MIN_DRAIN_RATE,
+                    Arc::clone(&budget),
+                ),
+                budget,
                 encoder,
                 tx,
-                write_timeout,
             },
         }
     }
@@ -203,20 +213,11 @@ impl NoiseWriter {
             .encoder
             .encode_transport(frame, &mut self.tx)
             .map_err(codec_err)?;
-        // Deadline per write call, not per frame: a slow reader still gets
-        // a multi-MB RequestTransactionData.Success, one that stops does not
-        // hold the session.
-        let mut buf: &[u8] = bytes.as_ref();
-        while !buf.is_empty() {
-            let n = tokio::time::timeout(self.write_timeout, self.stream.write(buf))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sv2: write stalled"))??;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            buf = &buf[n..];
-        }
-        Ok(())
+        // The allowance grows with the bytes written: a slow reader still gets
+        // a multi-MB RequestTransactionData.Success. One that stops, or takes a
+        // few bytes before each deadline, does not hold the session.
+        self.budget.start();
+        self.stream.write_all(bytes.as_ref()).await
     }
 }
 

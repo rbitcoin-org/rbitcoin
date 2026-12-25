@@ -272,12 +272,12 @@ fn take_arr_keeps_four_and_rejects_short() {
 #[test]
 fn core_dat_empty_roundtrip_and_rejects_short() {
     let raw = rbitcoin_mempool::CoreMempoolDat::default().encode(None);
-    let got = rbitcoin_mempool::CoreMempoolDat::decode(&raw).unwrap();
+    let got = rbitcoin_mempool::CoreMempoolDat::decode(raw.clone()).unwrap();
     assert!(got.txs.is_empty());
     let keyed = rbitcoin_mempool::CoreMempoolDat::default().encode(Some([9u8; 8]));
-    let got = rbitcoin_mempool::CoreMempoolDat::decode(&keyed).unwrap();
+    let got = rbitcoin_mempool::CoreMempoolDat::decode(keyed.clone()).unwrap();
     assert!(got.txs.is_empty());
-    match rbitcoin_mempool::CoreMempoolDat::decode(&[1, 0, 0]) {
+    match rbitcoin_mempool::CoreMempoolDat::decode(vec![1, 0, 0]) {
         Err(err) => assert!(err.contains("end of data"), "{err}"),
         Ok(_) => panic!("a short file decoded"),
     }

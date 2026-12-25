@@ -1385,16 +1385,13 @@ pub fn importmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
             "Can only import the mempool after the block download and sync is done.",
         ));
     }
-    let dat = std::fs::read(path)
-        .map_err(|e| format!("Failed to open mempool file: {e}"))
-        .and_then(|bytes| rbitcoin_net::CoreMempoolDat::decode(&bytes))
-        .map_err(|e| {
-            rbitcoin_log::info!("Failed to import mempool file {path}: {e}. Continuing anyway.");
-            rpc_error(
-                ERR_MISC,
-                "Unable to import mempool file, see debug.log for details.",
-            )
-        })?;
+    let dat = rbitcoin_net::CoreMempoolDat::read(std::path::Path::new(path)).map_err(|e| {
+        rbitcoin_log::info!("Failed to import mempool file {path}: {e}. Continuing anyway.");
+        rpc_error(
+            ERR_MISC,
+            "Unable to import mempool file, see debug.log for details.",
+        )
+    })?;
     mp.load_core_mempool_dat(dat, opts);
     Ok(json!({}))
 }

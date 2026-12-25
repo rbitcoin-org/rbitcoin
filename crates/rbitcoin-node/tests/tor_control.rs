@@ -226,6 +226,17 @@ fn lists(peers: &rbitcoin_net::PeerHub, id: &str) -> bool {
 #[tokio::test]
 async fn tor_restart_brings_every_onion_back_with_the_same_key() {
     let dir = temp_dir("restart");
+    // A key path that is a link to a file others can read.
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir.join("onion")).unwrap();
+        let shared = dir.join("shared");
+        std::fs::write(&shared, "").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&shared, dir.join("onion/p2p.priv")).unwrap();
+        shared
+    };
     let tor = FakeTor::start(&dir, Script::default()).await;
     let peers = rbitcoin_net::PeerHub::new();
     let keeper = tor.keeper(&peers).await;
@@ -243,6 +254,14 @@ async fn tor_restart_brings_every_onion_back_with_the_same_key() {
     assert!(lists(&peers, WALLET_ID));
     let p2p_key = std::fs::read_to_string(dir.join("onion/p2p.priv")).unwrap();
     let wallet_key = std::fs::read_to_string(dir.join("onion/electrum.priv")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key = std::fs::symlink_metadata(dir.join("onion/p2p.priv")).unwrap();
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "");
+        assert!(key.is_file(), "the key replaces the link");
+        assert_eq!(key.permissions().mode() & 0o777, 0o600);
+    }
 
     tor.up.store(false, Ordering::SeqCst);
     tor.restart_with_new_cookie(2);

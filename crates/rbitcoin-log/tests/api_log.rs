@@ -92,6 +92,20 @@ fn init_api_log_creates_a_missing_parent() {
     init_api_log(&path).unwrap();
     close_api_log();
     assert!(path.is_file(), "operator path must exist");
+    // Another user of a shared directory could aim the link at any file the
+    // node can write, and the node would also change that file's mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let target = root.join("target");
+        std::fs::write(&target, "kept").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = root.join("link.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        init_api_log(&link).expect_err("a symlink is refused");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -198,6 +212,35 @@ fn logged_prefix_redacts_a_straddling_secret_and_drops_one_past_the_cap() {
         "a secret past the cap is not part of the logged prefix: {far_line}"
     );
     assert!(!far_line.contains("xprv"), "{far_line}");
+}
+
+/// Redacting one long key pulls later text into the logged prefix, so a key
+/// in that text is redacted too. Every SLIP-0132 private prefix is a key.
+#[test]
+fn logged_params_redacts_keys_that_an_earlier_redaction_pulls_in() {
+    for tag in [
+        "xprv", "tprv", "yprv", "zprv", "Yprv", "Zprv", "uprv", "vprv", "Uprv", "Vprv",
+    ] {
+        let key = format!("{tag}{}", "7".repeat(107));
+        let many = [key.as_str(); 12].join(",");
+        let logged = logged_params("rpc", &many);
+        assert_eq!(logged, ["<redacted>"; 12].join(","), "{tag}");
+    }
+    // The logged text ends at 384 bytes of redacted text, wherever a wide
+    // character sits in the raw text.
+    let key = format!("xprv{}", "7".repeat(107));
+    let scan = "ab".repeat(32);
+    let wide = format!(
+        "{key}{}\u{1f600}{}\"{scan}\"",
+        "!".repeat(270),
+        "!".repeat(97)
+    );
+    let logged = logged_params("blockchain.silentpayments.unsubscribe", &wide);
+    assert!(!logged.contains("\"ab"), "{logged}");
+    // The scan ends where the logged text does, not with the last key.
+    let flood = "xprv1,".repeat(100_000);
+    let cover = secret_cover_end("rpc", &flood, PARAMS_MAX).unwrap();
+    assert!(cover < 1_000, "{cover}");
 }
 
 #[test]

@@ -482,7 +482,7 @@ pub async fn reject_unauthorized(
     next: Next,
 ) -> Response {
     // Core REST is unauthenticated on TCP. POST / requires configured RPC auth.
-    if req.uri().path().starts_with("/rest/") {
+    if state.rest && req.uri().path().starts_with("/rest/") {
         return next.run(req).await;
     }
     if state.require_auth && !authorized(&state.auth, state.cookie.as_ref(), req.headers()) {
@@ -904,7 +904,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
             Ok(HttpRpcOut::Empty(status)) => status.into_response(),
         };
     }
-    let _permit = match state.work_queue.try_acquire() {
+    let permit = match Arc::clone(&state.work_queue).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             return (
@@ -925,8 +925,8 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
     let joined = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         // A disconnected client drops this handler, but the blocking work
-        // keeps running. Keep its permit with the blocking work.
-        let _store = store_permit;
+        // keeps running. Keep its permits with the blocking work.
+        let _permits = (store_permit, permit);
         exec_http_rpc(&ctx, parsed, &[])
     })
     .await;
@@ -1389,7 +1389,7 @@ async fn exec_http_batch_async(
         } else {
             None
         };
-        match exec_one_async(&state.ctx, req, prep, &state.scan_gate, one_cancel).await {
+        match exec_one_async(state, req, prep, &mut hold, one_cancel).await {
             OneOut::Reply(body) => out.push(body),
             OneOut::Notification => {}
             OneOut::BadVersion { error } => {
@@ -1420,7 +1420,7 @@ async fn exec_http_object_async(
         .await
         .map_err(|_| ())?;
     Ok(
-        match exec_one_async(&state.ctx, &parsed, prep, &state.scan_gate, scan_cancel).await {
+        match exec_one_async(state, &parsed, prep, &mut hold, scan_cancel).await {
             OneOut::Reply(body) => {
                 let ver = parse_jsonrpc_ver(&parsed).unwrap_or(JsonRpcVer::V1);
                 let status = if ver == JsonRpcVer::V2 {
@@ -1442,22 +1442,22 @@ async fn exec_http_object_async(
 }
 
 async fn exec_blocking_method(
-    ctx: &Arc<RpcContext>,
+    state: &AppState,
     req: &serde_json::Value,
     method: &str,
     prep: HttpWaitPrep,
-    scan_gate: &Arc<tokio::sync::Semaphore>,
+    hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> OneOut {
     let id = req.get("id").cloned();
     let req = req.clone();
-    let ctx = Arc::clone(ctx);
+    let ctx = Arc::clone(&state.ctx);
     // Admit one scan before waiting for the store budget. A second scan gets
     // the busy reply even while this one is parked on the disk budget. The
     // permit moves into the blocking closure so a dropped request cannot
     // release it while the scan still runs.
     let scan_permit = if method == "gettxoutsetinfo" {
-        match admit_scan(&req, scan_gate) {
+        match admit_scan(&req, &state.scan_gate) {
             Ok(permit) => Some(permit),
             Err(out) => return out,
         }
@@ -1488,10 +1488,12 @@ async fn exec_blocking_method(
             (snap, store, prev)
         }
     };
+    let work = hold.take();
     match tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         // The ordered batch path drops this request future independently of
-        // the blocking work; keep the scan gate with the work.
+        // the blocking work; keep the scan gate and the work slot with the
+        // work. The slot comes back for the next call of a batch.
         let _scan = scan_permit;
         let _store = rbitcoin_net::hold_store_permit(store_permit);
         let _prev = template_prev.map(rbitcoin_net::arm_template_prev_sample);
@@ -1504,11 +1506,14 @@ async fn exec_blocking_method(
         crate::methods::set_scan_cancel(None);
         crate::methods::set_http_wait_satisfied(false);
         crate::methods::set_http_wait_snap(None);
-        out
+        (out, work)
     })
     .await
     {
-        Ok(out) => out,
+        Ok((out, work)) => {
+            *hold = work;
+            out
+        }
         Err(e) => OneOut::Reply(reply_v1(
             id,
             None,
@@ -1598,15 +1603,15 @@ fn dispatch_reply(env: &Envelope, result: Result<serde_json::Value, serde_json::
 }
 
 async fn exec_one_async(
-    ctx: &Arc<RpcContext>,
+    state: &AppState,
     req: &serde_json::Value,
     prep: HttpWaitPrep,
-    scan_gate: &Arc<tokio::sync::Semaphore>,
+    hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     scan_cancel: Option<Arc<AtomicBool>>,
 ) -> OneOut {
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     if !crate::methods::request_task_method(method) {
-        return exec_blocking_method(ctx, req, method, prep, scan_gate, scan_cancel).await;
+        return exec_blocking_method(state, req, method, prep, hold, scan_cancel).await;
     }
     let env = match parse_envelope(req) {
         Ok(env) => env,
@@ -1621,7 +1626,22 @@ async fn exec_one_async(
         .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
         .unwrap_or_else(|| "[]".into());
     let t0 = Instant::now();
-    let dispatched = crate::methods::dispatch_tip_connect(ctx, method, params).await;
+    // A task of its own, as Core runs a call to its end: the work goes on when
+    // the client is gone, so its work slot does too.
+    let call = {
+        let (ctx, method, work) = (Arc::clone(&state.ctx), method.to_string(), hold.take());
+        rbitcoin_net::spawn_with_store_budget(async move {
+            let out = crate::methods::dispatch_tip_connect(&ctx, &method, params).await;
+            (out, work)
+        })
+    };
+    let dispatched = match call.await {
+        Ok((out, work)) => {
+            *hold = work;
+            out
+        }
+        Err(e) => Err(serde_json::json!({ "code": -1, "message": format!("rpc join: {e}") })),
+    };
     let wall_ms = t0.elapsed().as_millis() as u64;
     let err_s = match &dispatched {
         Err(e) => e
