@@ -127,17 +127,18 @@ pub fn char_floor(s: &str, max: usize) -> usize {
 }
 
 /// Exclusive end of the slice to redact, covering each secret that starts
-/// inside the logged prefix plus `PARAMS_MAX` bytes after it. Redaction
-/// shortens the prefix, so a secret in those bytes can be logged too and is
-/// covered in turn. `None` when the prefix has no secret, so the caller
-/// truncates without a full copy.
+/// in the first `cap` bytes the redacted text shows, plus `PARAMS_MAX` bytes
+/// after it. Redaction shortens a long key, so those bytes can hold text from
+/// far past `cap`. `None` when they show no secret, so the caller truncates
+/// without a full copy.
 #[doc(hidden)]
 pub fn secret_cover_end(method: &str, params: &str, cap: usize) -> Option<usize> {
     let b = params.as_bytes();
     let scan_hex = method.contains("silentpayment");
     let mut cover = None;
     let mut i = 0;
-    while i < cap.max(cover.unwrap_or(0)) && i < b.len() {
+    let mut shown = 0;
+    while shown < cap && i < b.len() {
         if b[i..].get(..4).is_some_and(is_ext_privkey_tag) {
             let mut j = i + 4;
             while j < b.len() && is_base58(b[j]) {
@@ -146,6 +147,7 @@ pub fn secret_cover_end(method: &str, params: &str, cap: usize) -> Option<usize>
             if j > i + 4 {
                 let need = j.saturating_add(PARAMS_MAX).min(b.len());
                 cover = Some(cover.unwrap_or(0).max(need));
+                shown += "<redacted>".len();
                 i = j;
                 continue;
             }
@@ -158,9 +160,11 @@ pub fn secret_cover_end(method: &str, params: &str, cap: usize) -> Option<usize>
         {
             let need = (i + 66).saturating_add(PARAMS_MAX).min(b.len());
             cover = Some(cover.unwrap_or(0).max(need));
+            shown += "\"<redacted>\"".len();
             i += 66;
             continue;
         }
+        shown += 1;
         i += 1;
     }
     cover

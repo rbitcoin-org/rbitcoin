@@ -203,7 +203,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
                 if this.blocked(cx) {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "http: response shutdown stalled",
+                        "reply shutdown stalled",
                     )))
                 } else {
                     Poll::Pending

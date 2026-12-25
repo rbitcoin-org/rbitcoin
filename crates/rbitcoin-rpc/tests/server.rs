@@ -3121,31 +3121,39 @@ async fn batch_waits_to_retake_the_queue_after_a_long_poll() {
         assert!(call["error"].is_null() && !call["result"].is_null(), "{v}");
     }
 
-    // A client that goes away does not free the slot of a read it started.
-    let app = {
-        let mut state = gbt_app(Arc::clone(&ctx));
-        state.work_queue = Arc::clone(&work_queue);
-        state
-    };
-    let (locked, lock) = std::sync::mpsc::channel();
-    let (unlock, unlocked) = std::sync::mpsc::channel::<()>();
-    let mempool = Arc::clone(&ctx.mempool);
-    let holder = std::thread::spawn(move || {
-        let _pool = mempool.lock_write();
-        locked.send(()).unwrap();
-        let _ = unlocked.recv();
-    });
-    lock.recv().unwrap();
+    // A client that goes away does not free the slot of a read it started,
+    // alone or after a wait in the same batch.
     let info = serde_json::json!({"jsonrpc":"1.0","id":4,"method":"getmempoolinfo"});
-    let gone = tokio::spawn(async move { post_rpc_json_body(&app, &info).await });
-    wait_for_active_call(&ctx.active, "getmempoolinfo", true).await;
-    gone.abort();
-    assert!(gone.await.unwrap_err().is_cancelled());
-    assert_eq!(work_queue.available_permits(), 0, "the read still runs");
-    drop(unlock);
-    holder.join().unwrap();
-    let slot = timeout(Duration::from_secs(5), work_queue.acquire()).await;
-    drop(slot.expect("the read ended").unwrap());
+    let wait = serde_json::json!({"jsonrpc":"1.0","id":5,"method":"waitfornewblock","params":[1]});
+    for body in [info.clone(), serde_json::json!([wait, info])] {
+        let app = {
+            let mut state = gbt_app(Arc::clone(&ctx));
+            state.work_queue = Arc::clone(&work_queue);
+            state
+        };
+        let (locked, lock) = std::sync::mpsc::channel();
+        let (unlock, unlocked) = std::sync::mpsc::channel::<()>();
+        let mempool = Arc::clone(&ctx.mempool);
+        let holder = std::thread::spawn(move || {
+            let _pool = mempool.lock_write();
+            locked.send(()).unwrap();
+            let _ = unlocked.recv();
+        });
+        lock.recv().unwrap();
+        let gone = tokio::spawn({
+            let body = body.clone();
+            async move { post_rpc_json_body(&app, &body).await }
+        });
+        wait_for_active_call(&ctx.active, "getmempoolinfo", true).await;
+        gone.abort();
+        assert!(gone.await.unwrap_err().is_cancelled());
+        assert_eq!(work_queue.available_permits(), 0, "still runs: {body}");
+        drop(unlock);
+        holder.join().unwrap();
+        let slot = timeout(Duration::from_secs(5), work_queue.acquire()).await;
+        drop(slot.expect("the read ended").unwrap());
+        wait_for_active_call(&ctx.active, "getmempoolinfo", false).await;
+    }
 }
 
 /// Both REST and JSON-RPC store reads respect their per-surface ceiling of the

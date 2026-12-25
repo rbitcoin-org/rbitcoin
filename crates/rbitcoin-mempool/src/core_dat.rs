@@ -87,11 +87,17 @@ impl CoreMempoolDat {
     /// refused unread, and a file of another format after its version.
     pub fn read(path: &Path) -> Result<Self, String> {
         let open = |e: std::io::Error| format!("Failed to open mempool file: {e}");
-        // Before the open, which waits for a writer on a pipe.
-        if !std::fs::metadata(path).map_err(open)?.is_file() {
-            return Err("not a regular file".into());
-        }
+        let regular = |meta: std::io::Result<std::fs::Metadata>| {
+            let is_file = meta.map_err(open)?.is_file();
+            is_file
+                .then_some(())
+                .ok_or("not a regular file".to_string())
+        };
+        // Before the open, which waits for a writer on a pipe, and again on
+        // the file that was opened.
+        regular(std::fs::metadata(path))?;
         let mut file = std::fs::File::open(path).map_err(open)?;
+        regular(file.metadata())?;
         let mut version = [0u8; 8];
         file.read_exact(&mut version).map_err(open)?;
         let version_number = u64::from_le_bytes(version);

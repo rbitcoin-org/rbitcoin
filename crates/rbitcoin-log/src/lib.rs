@@ -1,6 +1,6 @@
 //! Minimal process logger: leveled lines with UTC timestamps to stderr.
 //!
-//! No external crates. Configure with [`init`], [`init_from_env`], or
+//! No external crate but libc. Configure with [`init`], [`init_from_env`], or
 //! `RBITCOIN_LOG` / `--log-level` (wired by the node CLI).
 //!
 //! Format: `2026-07-15T19:21:03.456Z  INFO message…`

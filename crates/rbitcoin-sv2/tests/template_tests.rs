@@ -644,9 +644,10 @@ async fn repeated_transaction_data_requests_get_an_error_and_keep_the_session() 
     tp.shutdown().await;
 }
 
-/// A client that takes one large reply at 10 KiB/s, never quite stopping, is
+/// A client that takes one large reply at 7 KiB/s, never quite stopping, is
 /// closed before it has it all. Until then it holds its session slot, and the
-/// idle deadline cannot run while the reply is written.
+/// idle deadline cannot run while the reply is written. It takes 5 s: the
+/// socket buffers alone earn more than one second at the minimum rate.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_taken_below_the_minimum_rate_closes_the_session() {
@@ -683,7 +684,7 @@ async fn a_reply_taken_below_the_minimum_rate_closes_the_session() {
             Ok(0) | Err(_) => break,
             Ok(n) => got += n,
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(70)).await;
     }
     assert!(got > 8 * 1024, "closed at once, after {got} bytes");
     assert!(got < len, "the whole {len}-byte reply was written");

@@ -226,6 +226,10 @@ fn logged_params_redacts_keys_that_an_earlier_redaction_pulls_in() {
         let logged = logged_params("rpc", &many);
         assert_eq!(logged, ["<redacted>"; 12].join(","), "{tag}");
     }
+    // The scan ends where the logged text does, not with the last key.
+    let flood = "xprv1,".repeat(100_000);
+    let cover = secret_cover_end("rpc", &flood, PARAMS_MAX).unwrap();
+    assert!(cover < 1_000, "{cover}");
 }
 
 #[test]
