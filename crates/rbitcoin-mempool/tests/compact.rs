@@ -377,7 +377,9 @@ fn a_compact_whose_rows_are_not_the_graph_rebuilds_it() {
 
     // One more live row than graph entries.
     let extra = disk_only(&mut mp, 3);
+    let room = rbitcoin_consensus::policy::MAX_STANDARD_TX_WEIGHT;
     connect(&mut mp, &[&g[1][0]], &[]);
+    mp.max_weight = mp.graph.total_weight() + room;
     rbitcoin_log::capture_logs(true);
     let before = mp.compact_stats();
     mp.compact().unwrap();
@@ -391,6 +393,7 @@ fn a_compact_whose_rows_are_not_the_graph_rebuilds_it() {
         "{warned:?}"
     );
     assert!(mp.graph.contains(&extra), "the rebuild loads the row");
+    assert!(mp.near_full_since_ms.is_some(), "and it fills the pool");
     assert_in_step(&mp);
 
     // As many live rows as entries, but not the same txids.

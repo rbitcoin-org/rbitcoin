@@ -319,6 +319,31 @@ fn select_block_txids_empty_parent_before_child_and_weight_cap() {
         1_000
     );
 
+    // A chunk whose modified fees add up past `u64` ranks at its feerate, here
+    // twice that of one tx.
+    let mut top = TxGraph::new();
+    let first = spend_op([6u8; 32], 50_000, 40_000);
+    let second = spend_all(&[(first.compute_txid(), 0)], 1, 7);
+    let third = spend_all(&[(second.compute_txid(), 0)], 1, 8);
+    let fourth = spend_all(&[(third.compute_txid(), 0)], 1, 10);
+    let single = spend_op([9u8; 32], 50_000, 40_000);
+    for (slot, tx) in [&first, &second, &third, &fourth, &single]
+        .into_iter()
+        .enumerate()
+    {
+        let entry = TxEntry {
+            weight: 8_000,
+            ..entry_for(tx, 0, slot as u32)
+        };
+        top.insert(entry, tx);
+    }
+    let chain = [&first, &second, &third, &fourth].map(|tx| tx.compute_txid());
+    let most = |id: Txid| match chain.iter().position(|t| *t == id) {
+        Some(i) => i64::MAX - 30 + 10 * i as i64,
+        None => i64::MAX / 2 + 1_000,
+    };
+    assert_eq!(select_ids(&top, budget(32_000), most), chain);
+
     // Zero-modified child stays selectable with parent; negative-modified child drops out.
     let mut g = TxGraph::new();
     let parent = spend_op([4u8; 32], 50_000, 40_000);

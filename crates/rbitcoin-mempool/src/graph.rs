@@ -1373,19 +1373,22 @@ impl TxGraph {
             return Vec::new();
         }
         let delta = &delta;
-        let mut scored: Vec<(u64, u64, Chunk)> = Vec::new();
+        let mut scored: Vec<(u128, u128, Chunk)> = Vec::new();
         for ch in self.mining_chunks_for_delta(delta) {
             let mut mf = 0i128;
             for t in &ch.txids {
                 let base = self.entries.get(t).map(|e| e.fee_sat as i128).unwrap_or(0);
                 mf = mf.saturating_add(base.saturating_add(i128::from(delta(*t))));
             }
-            if mf < 0 || !meets_block_min_feerate(mf, ch.weight, min_sat_kvb) {
+            // Prioritised fees can add up past `u64`.
+            let Ok(fee) = u128::try_from(mf) else {
+                continue;
+            };
+            if !meets_block_min_feerate(mf, ch.weight, min_sat_kvb) {
                 continue;
             }
-            let fee = mf as u64;
-            let rate = rbitcoin_consensus::policy::fee_rate_sat_per_kvb(fee, ch.weight);
-            scored.push((rate, fee, ch));
+            let vsize = rbitcoin_consensus::policy::vbytes_ceil(ch.weight).max(1);
+            scored.push((fee * 1_000 / u128::from(vsize), fee, ch));
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
         let mut selected = HashSet::new();
