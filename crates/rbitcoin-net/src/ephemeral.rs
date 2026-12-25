@@ -248,7 +248,7 @@ pub async fn isolated_broadcast_known_tx(
 pub const ISOLATED_RESEND_SWEEP: Duration = Duration::from_secs(30);
 
 /// How long one tx holds the queue. A dead I2P target alone can take
-/// [`SAM_REPLY_TIMEOUT`] twice, so a send that needs longer goes on beside the
+/// three minutes twice, so a send that needs longer goes on beside the
 /// next ones.
 pub const ISOLATED_TURN: Duration = HANDSHAKE_TIMEOUT;
 
