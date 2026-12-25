@@ -1864,6 +1864,25 @@ impl TxTable {
         crate::store::rename_legacy_input_files(dir)?;
         crate::store::rename_legacy_inwit_files(seqsigwit_dir)?;
         crate::store::rename_legacy_input_files(seqsigwit_dir)?;
+        // Before the first cut below.
+        if seqsigwit_dir != dir {
+            for name in [
+                "txstat.body",
+                "txstat.ovf",
+                "txstat.blk",
+                "input.loc",
+                "input.off",
+                "input.body",
+            ] {
+                if dir.join(name).exists() && !seqsigwit_dir.join(name).exists() {
+                    return Err(StoreError::Layout(format!(
+                        "{name} is still in {}; move it next to seqsigwit under {}",
+                        dir.display(),
+                        seqsigwit_dir.display()
+                    )));
+                }
+            }
+        }
         // Sidecar lives on the hot store, including when the stem is cold.
         let prune_seqsigwit_mode = dir.join("seqsigwit.prune").is_file();
         let (seal_bits, workers) = Self::resolve_open_opts(opts);
@@ -1922,24 +1941,6 @@ impl TxTable {
         } else {
             crate::txid_body::TxidBody::create(dir)?
         };
-        if seqsigwit_dir != dir {
-            for name in [
-                "txstat.body",
-                "txstat.ovf",
-                "txstat.blk",
-                "input.loc",
-                "input.off",
-                "input.body",
-            ] {
-                if dir.join(name).exists() && !seqsigwit_dir.join(name).exists() {
-                    return Err(StoreError::Layout(format!(
-                        "{name} is still in {}; move it next to seqsigwit under {}",
-                        dir.display(),
-                        seqsigwit_dir.display()
-                    )));
-                }
-            }
-        }
         let txstat = crate::txstat::TxStat::open(seqsigwit_dir)?;
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {

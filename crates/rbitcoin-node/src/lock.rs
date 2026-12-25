@@ -1,4 +1,4 @@
-//! Exclusive datadir flock (Core `LockDirectory`).
+//! Exclusive datadir flock (Core `LockDirectories`).
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
@@ -33,11 +33,15 @@ pub fn lock_busy_msg(dir: &Path) -> String {
     )
 }
 
-/// Exclusive-lock the process datadir.
+/// Exclusive-lock the datadir and, when set, `--datadir-cold`.
 pub fn lock_node_dirs(config: &NodeConfig) -> Result<DirLocks, NodeError> {
-    Ok(DirLocks {
+    let mut locks = DirLocks {
         _files: vec![lock_dir(config.datadir.path())?],
-    })
+    };
+    if let Some(cold) = &config.datadir.cold {
+        locks._files.push(lock_dir(cold)?);
+    }
+    Ok(locks)
 }
 
 #[doc(hidden)]

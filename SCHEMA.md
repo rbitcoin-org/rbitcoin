@@ -281,6 +281,7 @@ itself changed.
 
 <datadir-cold>/                  # only when --datadir-cold is set
   store/
+    cold.owner                            # 32 B: hash of the hot store's store.secret. Open refuses another datadir's record before it repairs or cuts a file. Missing (written before this record): adopted when txstat.body here and txid.body in the hot store hold the same create count. No SCHEMA_VERSION bump
     seqsigwit.body / seqsigwit.loc / seqsigwit.off / seqsigwit.loc.ovf
     txstat.body / txstat.ovf / txstat.blk
     input.loc / input.off / input.body
