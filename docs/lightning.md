@@ -55,27 +55,33 @@ index is on ([`COMPAT.md`](../COMPAT.md)).
 ## CLN (`bcli` → `bitcoin-cli`)
 
 CLN does not use a Core wallet. The default bitcoin plugin shells out to
-`bitcoin-cli` for five JSON-RPC commands. Target operator line:
+`bitcoin-cli` for five JSON-RPC commands. It exits with `The Bitcoin backend
+died` when `getnetworkinfo.version` is below its floor (230000 in 26.12), so
+raise the reported version. Target operator lines:
 
 ```text
+rbitcoin-node --network regtest --datadir /path/to/rbitcoin/datadir \
+  --rpc --rpc-client-version 310000
+
 lightningd --network=regtest \
   --bitcoin-cli=/path/to/scripts/lightning/bitcoin-cli \
   --bitcoin-datadir=/path/to/rbitcoin/datadir
 ```
 
-Wrapper [`scripts/lightning/bitcoin-cli`](../scripts/lightning/bitcoin-cli) talks to `{datadir}/rpc.sock` only. No `.cookie`.
+Wrapper [`scripts/lightning/bitcoin-cli`](../scripts/lightning/bitcoin-cli) talks to `{datadir}/rpc.sock` only. No `.cookie`. It drops the network
+switch `bcli` passes (`-regtest`), because the socket is one node's.
 
 | Plugin | Node RPC | Spike |
 |--------|----------|--------|
-| `getchaininfo` | `getblockchaininfo` | `chain` is bip70 (`regtest` / `signet` / `main` / `test`). `blocks`, `headers`, `initialblockdownload` present. |
+| `getchaininfo` | `getblockchaininfo` | `chain` is bip70 (`regtest` / `signet` / `main` / `test` / `testnet4`). `blocks`, `headers`, `initialblockdownload` present. |
 | `estimatefees` | `estimatesmartfee` 2 / 6 / 12 / 100 | Core JSON `{feerate: BTC/kvB, blocks}`, or `{errors: ["Insufficient data or no feerate found"], blocks}` with no `feerate`. Conf target 1–1008. Product is **10-minute inclusion**, not Core historical. `bcli` converts BTC/kvB → sat/kvB. |
 | `getrawblockbyheight` | `getblockhash` + `getblock` verbosity **0** | Hex string; `false` is verbosity 0. Witness included on reconstruct. |
 | `getutxout` | `gettxout` | Live coin: `value` BTC, `scriptPubKey.hex`. Spent / unknown / disconnected archive: JSON **`null`** (not RPC error). A closed channel's announcement cannot be re-checked for script and value on this path. CLN has no hook for the position route, which still returns those fields when `spent` is true. |
 | `sendrawtransaction` | `sendrawtransaction` | `maxfeerate` is Core **BTC/kvB** (default 0.10). CLN `allowhighfees` must pass **`0`**. |
 
-`rbitcoin-cli` argv is `--datadir` / `--rpc-url host:port`, not Core
-`-datadir=` / `-rpcport`. The value is an address, not a URL. That is why
-the wrapper exists.
+`rbitcoin-cli` takes `-datadir=`, but not `-rpcport`, `-rpcconnect` or a
+network switch. Its TCP option is `--rpc-url host:port`, an address and not a
+URL. That is why the wrapper exists.
 
 ## LDK / ldk-node
 
