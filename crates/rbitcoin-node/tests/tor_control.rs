@@ -437,6 +437,34 @@ async fn an_onion_tor_refuses_is_an_error_and_not_kept() {
         assert_eq!(tor.sessions(), 1, "{sub}: on the same session");
     }
 
+    // After a line that is no reply line, the rest of the stream has no known
+    // start: the session is dropped, and the next one adds both onions.
+    let odd_dir = dir.join("odd");
+    let odd = FakeTor::start(
+        &odd_dir,
+        Script {
+            refuse_on: Some((0, WALLET_ADD)),
+            refusal: Some("551-Unable to add onion\r\n551?bad\r\n551 Sorry\r\n"),
+            ..Script::default()
+        },
+    )
+    .await;
+    let odd_peers = rbitcoin_net::PeerHub::new();
+    let keeper = odd.keeper(&odd_peers).await;
+    let (wallet, p2p) = tokio::join!(
+        keeper.add_named_onion(&odd_dir, "electrum", wallet_bind(), Box::new(|_| {})),
+        keeper.add_p2p_onion(&odd_dir, p2p_bind(), 18444),
+    );
+    wallet.expect("kept for the next session");
+    p2p.expect("kept for the next session");
+    wait_for("a new session adds both onions", || {
+        odd.sessions() == 2
+            && [WALLET_ADD, "Port=18444,"]
+                .iter()
+                .all(|add| odd.session(1).iter().any(|l| l.contains(add)))
+    })
+    .await;
+
     tor.restart_with_new_cookie(2);
     wait_for("the next session restores the kept onions", || {
         tor.sessions() == 2 && tor.session(1).iter().any(|l| l.contains("Port=18444,"))

@@ -586,8 +586,9 @@ async fn read_reply_or_refusal(
                 }
                 return Ok(refusal.map_or(Ok(body), Err));
             }
-            // The code still names a refusal, and nothing says a line follows.
-            _ => return refusal.map(Err).ok_or_else(unexpected),
+            // Where the next reply starts is unknown, so the session is lost.
+            // The error still names a refusal.
+            _ => return Err(refusal.map_or_else(unexpected, refused)),
         }
     }
 }
