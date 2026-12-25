@@ -2393,7 +2393,7 @@ async fn balance_read_across_connect_retries_only_settle_refusal() {
     async fn run(inject_err: bool) -> Value {
         let mut pad = pool_pad().await;
         let mp = Arc::clone(&pad.mp);
-        set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+        set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::SettledRead, move |q| {
             let hold = mp.template_hold();
             pad_block(q, 1, 0, &[pad_coinbase(1, 0)]);
             drop(hold);
@@ -2409,6 +2409,35 @@ async fn balance_read_across_connect_retries_only_settle_refusal() {
             .await;
         bal
     }
+
+    // A subscribe and a `transaction.get` retry as well. The transaction is
+    // in the block that connected after the first pin.
+    let mut pad = pool_pad().await;
+    let connect = |pad: &PoolPad, height: u32| {
+        let mp = Arc::clone(&pad.mp);
+        set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::SettledRead, move |q| {
+            let hold = mp.template_hold();
+            pad_block(q, height, 0, &[pad_coinbase(height, 0)]);
+            drop(hold);
+            Ok(())
+        });
+    };
+    let new = rbitcoin_primitives::display_hash_hex(pad_coinbase(1, 0).tx.txid);
+    connect(&pad, 1);
+    let get = "blockchain.transaction.get";
+    let r = pad.call(1, get, json!([new, true])).await;
+    assert_eq!(r["result"]["confirmations"], 1, "{r}");
+    assert_eq!(r["chain_tip_height"], 1, "{r}");
+    connect(&pad, 2);
+    let sub = "blockchain.scripthash.subscribe";
+    let sh = pad.sh.clone();
+    let r = pad.call(2, sub, json!([sh])).await;
+    let hist = pad
+        .q
+        .scripthash_history(&rbitcoin_store::script_hash(&[0x51]))
+        .unwrap();
+    assert_eq!(hist.len(), 3);
+    assert_eq!(r["result"], scripthash_status(&hist), "{r}");
 
     let ok = run(false).await;
     assert_eq!(ok["result"]["confirmed"], 2, "{ok}");
@@ -2429,7 +2458,7 @@ async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
     pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0)]);
     let (_, original) = pad.q.header_at_height(Height(1)).unwrap().unwrap();
     let mp = Arc::clone(&pad.mp);
-    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |q| {
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::SettledRead, move |q| {
         let hold = mp.template_hold();
         let replaced = replace_block_1(q);
         drop(hold);
@@ -2438,7 +2467,7 @@ async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
     let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
     for _ in 0..2 {
         let reads = Arc::clone(&reads);
-        set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::BalanceConfirmed, move |_| {
+        set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::SettledRead, move |_| {
             reads.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });

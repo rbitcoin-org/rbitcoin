@@ -1528,10 +1528,6 @@ fn dispatch_off_worker(
     params: &Value,
     mut work: ElectrumConn,
 ) -> (Result<Value, String>, ElectrumConn, Option<ChainView>) {
-    if !method_stamps_chain_tip(method) {
-        let r = dispatch_pinned(method, params, q, cfg, p, mp, &mut work, None, false, None);
-        return (r, work, None);
-    }
     // Each read samples before it pins, so one that waits out a connect pins
     // the tip that connect left. A settle refusal ends the pin's retries: a
     // re-pin on that sample is refused again. A read at a named block never
@@ -1541,13 +1537,20 @@ fn dispatch_off_worker(
     let read = |work: &mut ElectrumConn| {
         let refused = std::cell::Cell::new(false);
         let settle = reads_settled.then(|| ReadSettle::sample(mp, Some(&refused)));
-        let (r, view) = electrum_at_chain_view(q, method, params, |q, params, view, is_asof| {
-            let r = dispatch_pinned(method, params, q, cfg, p, mp, work, view, is_asof, settle);
-            if refused.get() {
-                return Err(StoreError::Stale("chain view moved"));
-            }
-            Ok(r)
-        });
+        let mut run = |params: &Value, view: Option<&ChainView>, is_asof| {
+            dispatch_pinned(method, params, q, cfg, p, mp, work, view, is_asof, settle)
+        };
+        let (r, view) = if method_stamps_chain_tip(method) {
+            electrum_at_chain_view(q, method, params, |_, params, view, is_asof| {
+                let r = run(params, view, is_asof);
+                if refused.get() {
+                    return Err(StoreError::Stale("chain view moved"));
+                }
+                Ok(r)
+            })
+        } else {
+            (run(params, None, false), None)
+        };
         (
             r,
             view,
@@ -2416,9 +2419,11 @@ pub enum OutpointReadStep {
     StatusStart,
     /// [`outpoint_status`] after the confirmed spender read.
     StatusSpender,
-    /// `blockchain.scripthash.get_balance` after the confirmed balance read,
-    /// before the settle check.
-    BalanceConfirmed,
+    /// Between the settle sample and the settle check: after the confirmed
+    /// read of `blockchain.scripthash.get_balance`, after the status read of
+    /// `blockchain.scripthash.subscribe`, and before the lookup of
+    /// `blockchain.transaction.get`.
+    SettledRead,
 }
 
 #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -4201,7 +4206,7 @@ fn dispatch_method(
                         .map_err(|e| e.to_string())
                 },
             )?;
-            outpoint_read_step(query, OutpointReadStep::BalanceConfirmed)?;
+            outpoint_read_step(query, OutpointReadStep::SettledRead)?;
             if !is_asof && asof.is_none() {
                 if let Some(mp) = mempool {
                     b.unconfirmed = mp
@@ -4278,6 +4283,7 @@ fn dispatch_method(
             }
             let settle = settle(false);
             let (status, pool) = scripthash_status_full(query, mempool, &sh, sh_join)?;
+            outpoint_read_step(query, OutpointReadStep::SettledRead)?;
             settle.require(mempool).map_err(|e| e.to_string())?;
             sh_subs.insert(sh, pool);
             Ok(status_json(status))
@@ -4321,17 +4327,13 @@ fn dispatch_method(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let settle = settle(false);
-            if let Some(fk) = query.tx_fk_by_txid(&txid).map_err(|e| e.to_string())? {
-                let tip = if is_asof {
-                    pinned.map(|v| v.height)
-                } else {
-                    query.tip_height()
-                };
-                // A stored row of a disconnected block is not an answer, and
-                // the mempool's copy can have another witness.
-                if query
-                    .store()
-                    .is_confirmed_strong_at(fk, tip.map(|h| h.0))
+            outpoint_read_step(query, OutpointReadStep::SettledRead)?;
+            // The row that is confirmed at the pin, so a reorg of its block
+            // also ends the pin. A stored row of a disconnected block is not
+            // an answer, and the mempool's copy can have another witness.
+            if let Some(tip) = pinned.map(|v| v.height).or_else(|| query.tip_height()) {
+                if let Some((fk, _)) = query
+                    .tx_fk_height_by_txid_at(&txid, tip.0)
                     .map_err(|e| e.to_string())?
                 {
                     let map_missing = |e: StoreError| {
@@ -4347,7 +4349,7 @@ fn dispatch_method(
                             query,
                             &tx,
                             &txid,
-                            Some((fk, pinned.map(|v| v.height).or(tip))),
+                            Some((fk, tip)),
                             chain.network,
                         ));
                     }
@@ -4881,7 +4883,7 @@ pub fn verbose_tx_from_tx(
     query: &Query,
     tx: &bitcoin::Transaction,
     txid: &[u8; 32],
-    confirmed: Option<(Fk, Option<Height>)>,
+    confirmed: Option<(Fk, Height)>,
     network: bitcoin::Network,
 ) -> Value {
     let raw = bitcoin::consensus::serialize(tx);
@@ -4903,8 +4905,7 @@ pub fn verbose_tx_from_tx(
                     obj["time"] = json!(ts);
                     obj["blocktime"] = json!(ts);
                     obj["blockhash"] = json!(hash_hex_rev(&hdr.block_hash().to_byte_array()));
-                    let tip = tip.map_or(h, |t| t.0);
-                    obj["confirmations"] = json!(tip.saturating_sub(h).saturating_add(1));
+                    obj["confirmations"] = json!(tip.0.saturating_sub(h).saturating_add(1));
                 }
             }
         }
