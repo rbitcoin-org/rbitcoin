@@ -1437,7 +1437,7 @@ fn emit_confirm_reject_isolation_and_release_window() {
 }
 
 #[test]
-fn lookup_fault_policy_ready_hash_and_plan_epoch_neighborhood() {
+fn lookup_fault_policy_and_ready_hash_neighborhood() {
     use rbitcoin_ibd::ibd::confirm::{
         lookup_ready_hash, LookupFaultAction, LookupFaultPolicy, LOOKUP_FAULT_HALT_AFTER,
     };
@@ -1465,23 +1465,15 @@ fn lookup_fault_policy_ready_hash_and_plan_epoch_neighborhood() {
     }
     assert_eq!(cancel_pol.consecutive, 0);
 
-    // Ready hash lookup and plan epoch staleness across clear.
+    // Ready hash lookup.
     let feed = ConfirmFeed::new();
     assert!(lookup_ready_hash(&feed, 10).is_none());
     let h = bitcoin::BlockHash::from_byte_array([2u8; 32]);
     {
         let mut g = feed.inner.lock().unwrap();
         g.ready.insert(10, h);
-        g.claimed_epoch.insert(1, feed.epoch());
     }
     assert_eq!(lookup_ready_hash(&feed, 10), Some(h));
-    assert!(!feed.plan_epoch_stale(1), "claimed at live epoch");
-    feed.clear(0);
-    assert!(
-        feed.plan_epoch_stale(1),
-        "in-channel plan claimed before rewind is stale"
-    );
-    assert!(!feed.plan_epoch_stale(99), "unknown height is not stale");
 }
 
 /// First `ConfirmEvent::Reject` within 15 s; other events are skipped.
@@ -2896,6 +2888,29 @@ fn engine_with_blocks(
     }
 }
 
+/// A batch from before a rewind reaches the writer after load claimed its
+/// height again. The writer drops it, and the block that replaced it connects.
+#[test]
+fn writer_drops_a_batch_whose_height_was_claimed_again() {
+    let e = engine_with_blocks("stale-reclaimed", 1, |_| (Some(0), 0, None));
+    let stale = e.feed.epoch();
+    e.feed.drop_plan();
+    let live = e.feed.epoch();
+    {
+        let mut g = e.feed.inner.lock().unwrap();
+        g.inflight.insert(1);
+        g.claimed_epoch.insert(1, live);
+    }
+    crate::send_incomplete_batch(&e.hub.query, BlockHash::from_byte_array([1; 32]), stale);
+    e.feed.finish_stale_plan([1], Some(live));
+    e.feed.set_unproven_bounds(None, 0, None);
+    e.feed.notify();
+    let tip = tip_within(&e.hub, |t| t == Some(1), std::time::Duration::from_secs(8));
+    stop_confirm_engine(&e.feed, e.engine);
+    assert_eq!(tip, Some(1));
+    let _ = std::fs::remove_dir_all(e.dir.path());
+}
+
 /// RPC tip-read idleness across writer extraction failure, paused retry
 /// between rewind and reoffer after pending expiry, and scan/reoffer straddle.
 #[test]
@@ -2998,6 +3013,104 @@ fn rpc_tip_read_idle_across_writer_fault_and_reoffer() {
     assert!(hub2.query.block_queue_has_height(1));
     assert!(!straddled);
     assert!(feed2.tip_read_idle(|| true));
+}
+
+/// Load claims a wave whole or gives every body back for lookup to retake.
+/// A wave taken before a re-arm goes back even when the epoch still matches,
+/// one that overlaps a claim still in the pipeline goes back without
+/// disturbing that claim, and a rewind never leaves a claim from before it.
+#[test]
+fn load_claims_a_whole_wave_or_gives_it_back() {
+    use rbitcoin_consensus::mine_empty_regtest;
+    use rbitcoin_ibd::ibd::confirm::claim_load_wave;
+
+    let (_dir, hub) = super::tiny_genesis_hub("load-claim");
+    let feed = ConfirmFeed::new();
+    let first = mine_empty_regtest(hub.tip_hash().unwrap(), 1_600_000_000, 1);
+    let second = mine_empty_regtest(first.block_hash(), 1_600_000_600, 2);
+    let wire = |h: u32, b: &bitcoin::Block| {
+        let block = Arc::new(b.clone());
+        let pres: Arc<[_]> = b
+            .txdata
+            .iter()
+            .map(rbitcoin_query::TxPrecompute::from_tx)
+            .collect();
+        (
+            h,
+            b.block_hash().to_byte_array(),
+            rbitcoin_query::ResolvedWire::new(block, pres),
+        )
+    };
+    for b in [&first, &second] {
+        hub.ensure_header(&b.header).unwrap();
+    }
+    let wave = || vec![wire(1, &first), wire(2, &second)];
+    let queued = |h: u32| hub.query.block_queue_has_height(h);
+    // Lookup's mark after it took both blocks.
+    let take = || {
+        let gen = hub.query.lookup_taken_gen();
+        assert!(hub.query.advance_lookup_taken_hi(gen, 2));
+        gen
+    };
+
+    // The parent was rejected and lookup re-armed after this child was taken.
+    let gen = take();
+    hub.query.set_lookup_taken_hi(Some(0));
+    let child = vec![wire(2, &second)];
+    assert!(claim_load_wave(&hub, &feed, child, feed.epoch(), gen).is_none());
+    assert!(!feed.holds(2) && queued(2));
+    let _ = hub.query.block_queue_dequeue_above(0);
+
+    // Height 2 is still claimed by an earlier batch of the same epoch.
+    let gen = take();
+    {
+        let mut g = feed.inner.lock().unwrap();
+        g.inflight.insert(2);
+        g.claimed_epoch.insert(2, feed.epoch());
+    }
+    assert!(claim_load_wave(&hub, &feed, wave(), feed.epoch(), gen).is_none());
+    assert!(feed.holds(2) && !feed.holds(1));
+    assert!(queued(1) && queued(2));
+    assert_eq!(hub.query.lookup_taken_hi(), Some(0), "lookup retakes them");
+    feed.finish([2]);
+    let _ = hub.query.block_queue_dequeue_above(0);
+
+    let gen = take();
+    let run = claim_load_wave(&hub, &feed, wave(), feed.epoch(), gen).unwrap();
+    assert_eq!(run.len(), 2);
+    assert!(feed.holds(1) && feed.holds(2));
+
+    // One rewind against one claim per round, looked at once both are done.
+    const ROUNDS: u32 = 20_000;
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..ROUNDS {
+                gate.wait();
+                feed.drop_plan();
+                gate.wait();
+            }
+        });
+        let mut outlived = 0;
+        for round in 0..ROUNDS {
+            let gen = hub.query.lookup_taken_gen();
+            let (epoch, items) = (feed.epoch(), wave());
+            feed.finish([1, 2]);
+            gate.wait();
+            for _ in 0..round % 64 {
+                std::hint::spin_loop();
+            }
+            let _ = claim_load_wave(&hub, &feed, items, epoch, gen);
+            gate.wait();
+            let g = feed.inner.lock().unwrap();
+            outlived += u32::from(
+                g.inflight
+                    .iter()
+                    .any(|h| g.claimed_epoch[h] != feed.epoch()),
+            );
+        }
+        assert_eq!(outlived, 0, "a claim from before the rewind outlived it");
+    });
 }
 
 fn stop_confirm_engine(feed: &ConfirmFeed, engine: std::thread::JoinHandle<()>) {
@@ -3273,15 +3386,11 @@ fn confirm_stage_predicates_hold_lead_and_stale_plan_neighborhood() {
 
     // Write batch is stale when behind tip+1 or claimed before clear.
     let (_dir, hub) = super::tiny_genesis_hub("stale-plan");
-    assert!(write_batch_is_stale_plan(&hub, &feed, 0));
-    assert!(!write_batch_is_stale_plan(&hub, &feed, 1));
-    feed.inner
-        .lock()
-        .unwrap()
-        .claimed_epoch
-        .insert(1, feed.epoch());
+    let epoch = feed.epoch();
+    assert!(write_batch_is_stale_plan(&hub, &feed, 0, epoch));
+    assert!(!write_batch_is_stale_plan(&hub, &feed, 1, epoch));
     feed.clear(0);
-    assert!(write_batch_is_stale_plan(&hub, &feed, 1));
+    assert!(write_batch_is_stale_plan(&hub, &feed, 1, epoch));
 }
 
 /// The confirm write hands a finished batch to [`DropThread`] and moves on.
