@@ -449,8 +449,7 @@ pub fn wait_staged_commit(timeout: std::time::Duration) -> bool {
     true
 }
 
-/// Let the paused append commit. The gate is one per process and is empty
-/// again after this, so tests that arm it take turns.
+/// Let the paused append commit.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn release_staged_commit() {
