@@ -2166,7 +2166,8 @@ fn btc_amounts_print_eight_decimals() {
             p10_sat_kvb: Some(1_050),
             txstat_bytes: 8,
         };
-        mp.insert_preloaded_fee_blocks([(height, block, None)]);
+        let mut history = mp.block_p10_history.lock().unwrap();
+        history.insert_if_absent(height, block, None);
     }
     mp.mark_fee_dirty();
     let smart = rpc_ok(&ctx, "estimatesmartfee", vec![json!(2)]);
