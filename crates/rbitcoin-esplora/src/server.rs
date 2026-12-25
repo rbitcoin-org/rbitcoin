@@ -5,7 +5,7 @@ use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, pool_settle, require_settled, tx_listing,
     tx_status_json_in, Listing,
 };
-use axum::extract::{FromRequestParts, Path, Query as AxumQuery, Request, State};
+use axum::extract::{Extension, FromRequestParts, Path, Query as AxumQuery, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -296,18 +296,8 @@ pub fn pin_or_reject(
 #[doc(hidden)]
 #[allow(clippy::result_unit_err)] // a bad asof is (); the caller treats it as no view
 pub fn asof_hash_from_uri(uri: &axum::http::Uri) -> Result<Option<[u8; 32]>, ()> {
-    let Some(query) = uri.query() else {
-        return Ok(None);
-    };
-    for pair in query.split('&') {
-        if let Some(v) = pair.strip_prefix("asof=") {
-            if v.is_empty() {
-                return Err(());
-            }
-            return parse_hash32(v).map(Some);
-        }
-    }
-    Ok(None)
+    let AxumQuery(q) = AxumQuery::<AsOfQuery>::try_from_uri(uri).map_err(|_| ())?;
+    parse_asof_param(&q)
 }
 
 #[doc(hidden)]
@@ -369,6 +359,7 @@ pub fn path_never_pins(path: &str) -> bool {
             | ["txs", "package"]
             | ["address", _, "txs", "mempool"]
             | ["scripthash", _, "txs", "mempool"]
+            | ["blindbit", "v1", "forward-tx"]
     )
 }
 
@@ -418,7 +409,11 @@ pub(crate) fn sh_read_hold() -> Option<Arc<rbitcoin_query::ShReadGuard>> {
     SH_READ.try_with(Arc::clone).ok()
 }
 
-pub async fn stamp_chain_view_mw(State(st): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn stamp_chain_view_mw(
+    State(st): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let asof = match asof_hash_from_uri(req.uri()) {
         Ok(v) => v,
         Err(()) => return not_found(),
@@ -471,6 +466,9 @@ pub async fn stamp_chain_view_mw(State(st): State<AppState>, req: Request, next:
             }
         }
     };
+    if let Some(view) = pre_view {
+        req.extensions_mut().insert(view);
+    }
     let mut resp = match &sh_guard {
         Some(g) => SH_READ.scope(Arc::clone(g), next.run(req)).await,
         None => next.run(req).await,
@@ -1959,26 +1957,33 @@ pub async fn run_esplora(
     }
 }
 
-pub async fn tip_height(State(st): State<AppState>) -> Response {
-    match st.query.tip_height() {
-        Some(h) => (StatusCode::OK, format!("{}", h.0)).into_response(),
+/// The tip [`stamp_chain_view_mw`] pinned for this request, which it also
+/// puts in the reply's tip headers. `None` on an empty chain.
+type PinnedTip = Option<Extension<ChainView>>;
+
+pub async fn tip_height(tip: PinnedTip) -> Response {
+    match tip {
+        Some(Extension(view)) => (StatusCode::OK, view.height.0.to_string()).into_response(),
         None => (StatusCode::SERVICE_UNAVAILABLE, "no chain tip").into_response(),
     }
 }
 
-pub async fn tip_hash(State(st): State<AppState>) -> Response {
-    let Some(h) = st.query.tip_height() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "no chain tip").into_response();
-    };
-    match st.query.header_at_height(h) {
-        Ok(Some((_fk, rec))) => plain_ok(block_hash_hex(&rec.hash)),
-        Ok(None) => (StatusCode::SERVICE_UNAVAILABLE, "no tip header").into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+pub async fn tip_hash(tip: PinnedTip) -> Response {
+    match tip {
+        Some(Extension(view)) => plain_ok(block_hash_hex(&view.hash)),
+        None => (StatusCode::SERVICE_UNAVAILABLE, "no chain tip").into_response(),
     }
 }
 
 /// `GET /block-height/:height` → display-order block hash (plain text).
-pub async fn block_height(State(st): State<AppState>, Path(height): Path<u32>) -> Response {
+pub async fn block_height(
+    State(st): State<AppState>,
+    tip: PinnedTip,
+    Path(height): Path<u32>,
+) -> Response {
+    if tip.is_none_or(|Extension(view)| height > view.height.0) {
+        return not_found();
+    }
     match st.query.header_at_height(Height(height)) {
         Ok(Some((_fk, rec))) => plain_ok(block_hash_hex(&rec.hash)),
         Ok(None) => not_found(),
@@ -2013,10 +2018,17 @@ pub async fn tx_full(State(st): State<AppState>, Path(txid_hex): Path<String>) -
             Err(r) => return r,
         };
         match tx_body_source(&st, &txid) {
-            Ok(Some(TxBody::Stored(fk))) => match build_tx_json(&st.query, fk, st.network, None) {
-                Ok(v) => json_reply_here(v),
-                Err(e) => tx_store_err(e),
-            },
+            Ok(Some(TxBody::Stored(fk))) => {
+                // Pinned after the row was found confirmed, so it covers it.
+                let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                };
+                match build_tx_json(&st.query, fk, st.network, view.as_ref()) {
+                    Ok(v) => maybe_attach_view(json_reply_here(v), view),
+                    Err(e) => tx_store_err(e),
+                }
+            }
             Ok(Some(TxBody::Mempool(tx))) => {
                 match build_tx_json_from_tx(&st.query, &tx, st.network, None, st.mempool.as_deref())
                 {
@@ -2306,27 +2318,58 @@ pub enum TxBody {
 }
 
 /// Pick the body of `txid`: the stored row while it is confirmed, else the
-/// mempool's copy, else `None` (404). A gone row is `None` only once the pool
-/// has settled. See [`tx_listing`].
+/// mempool's copy, else `None` (404), and that only once the pool has
+/// settled: a transaction of a connecting block can be in neither place. See
+/// [`tx_listing`].
 pub fn tx_body_source(
     st: &AppState,
     txid: &[u8; 32],
 ) -> Result<Option<TxBody>, rbitcoin_query::QueryError> {
     let settle0 = pool_settle(st.mempool.as_deref());
-    let Some(fk) = st.query.tx_fk_by_txid(txid)? else {
-        return Ok(mempool_wire(st, txid).map(TxBody::Mempool));
-    };
-    match stored_tx_listing(st, fk, txid, settle0)? {
-        Listing::Confirmed => Ok(Some(TxBody::Stored(fk))),
-        Listing::Mempool => match mempool_wire(st, txid) {
-            Some(tx) => Ok(Some(TxBody::Mempool(tx))),
-            None => {
-                require_settled(st.mempool.as_deref(), settle0)?;
-                Ok(None)
-            }
-        },
-        Listing::Gone => Ok(None),
+    if let Some(fk) = st.query.tx_fk_by_txid(txid)? {
+        match stored_tx_listing(st, fk, txid, settle0)? {
+            Listing::Confirmed => return Ok(Some(TxBody::Stored(fk))),
+            Listing::Mempool => {}
+            Listing::Gone => return Ok(None),
+        }
     }
+    let pooled = mempool_wire(st, txid);
+    if pooled.is_none() {
+        require_settled(st.mempool.as_deref(), settle0)?;
+    }
+    Ok(pooled.map(TxBody::Mempool))
+}
+
+/// Output count of `txid` for an outspends read, `None` when it is not
+/// listed. At a named block (`asof`) that is a tx confirmed there. Live it is
+/// one that is confirmed or in the mempool, and it is only called missing
+/// once the pool has settled since `settle0`.
+pub(crate) fn listed_output_count(
+    st: &AppState,
+    txid: &[u8; 32],
+    asof: Option<&ChainView>,
+    settle0: u64,
+) -> Result<Option<u32>, rbitcoin_query::QueryError> {
+    let stored = st.query.tx_fk_by_txid(txid)?;
+    let listed = match (stored, asof) {
+        (None, Some(_)) => false,
+        (Some(fk), Some(view)) => st
+            .query
+            .store()
+            .is_confirmed_strong_at(fk, Some(view.height.0))?,
+        (Some(fk), None) => stored_tx_listing(st, fk, txid, settle0)? != Listing::Gone,
+        (None, None) => {
+            let pooled = mempool_wire(st, txid);
+            if pooled.is_none() {
+                require_settled(st.mempool.as_deref(), settle0)?;
+            }
+            return Ok(pooled.map(|tx| tx.output.len() as u32));
+        }
+    };
+    stored
+        .filter(|_| listed)
+        .map(|fk| handlers::confirmed_output_count(&st.query, fk))
+        .transpose()
 }
 
 /// Parse a `/scripthash/:hash` segment or POST entry: SHA256(scriptPubKey)

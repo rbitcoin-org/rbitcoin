@@ -2,15 +2,15 @@
 
 use crate::server::{
     attach_chain_view, bad_request, block_hash_hex, block_not_found, block_store_err, hash_or_400,
-    json_bytes_reply, json_reply_here, maybe_attach_view, not_found, parse_hash32,
-    parse_path_hash32, parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400,
-    shared_json_response, store_err, stored_tx_listing, tx_body_source, tx_not_found, tx_store_err,
+    json_bytes_reply, json_reply_here, listed_output_count, maybe_attach_view, not_found,
+    parse_hash32, parse_path_hash32, parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400,
+    shared_json_response, store_err, tx_body_source, tx_not_found, tx_store_err,
     tx_unconfirmed_not_found, tx_unconfirmed_store_err, AppState, AsOf, FlightGuard, FlightSlot,
     GbtCache, GbtFlightOutcome, JoinClient, SharedReply, TxBody, TxidsBuildResult,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
-    settle_unless_asof, tx_status_json_in, utxo_list_body, vout_fields, Listing,
+    settle_unless_asof, tx_status_json_in, utxo_list_body, vout_fields,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query as AxumQuery, State};
@@ -341,10 +341,13 @@ fn clamp_block_start(h: u32, tip: u32) -> u32 {
 
 #[doc(hidden)]
 pub fn blocks_from(st: &AppState, start: Option<u32>) -> Response {
-    let Some(tip) = st.query.tip_height() else {
-        return json_reply_here(json!([]));
+    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+        Ok(Some(v)) => v,
+        Ok(None) => return json_reply_here(json!([])),
+        Err(r) => return r,
     };
-    let mut h = clamp_block_start(start.unwrap_or(tip.0), tip.0);
+    let tip = view.height.0;
+    let mut h = clamp_block_start(start.unwrap_or(tip), tip);
     let mut out = Vec::new();
     for _ in 0..10 {
         let height = Height(h);
@@ -360,7 +363,7 @@ pub fn blocks_from(st: &AppState, start: Option<u32>) -> Response {
         }
         h -= 1;
     }
-    json_reply_here(out)
+    maybe_attach_view(json_reply_here(out), Some(view))
 }
 
 pub async fn block_txids(State(st): State<AppState>, Path(hash_hex): Path<String>) -> Response {
@@ -436,16 +439,21 @@ pub fn block_txs_impl(st: AppState, hash_hex: &str, start: u32) -> Response {
     if start >= count {
         return (StatusCode::NOT_FOUND, "start index out of range").into_response();
     }
+    // Pinned after the block was found connected, so it covers the block.
+    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let end = start.saturating_add(25).min(count);
     let mut out = Vec::with_capacity((end - start) as usize);
     for index in start..end {
         let fk = Fk(first.0 + u64::from(index));
-        match build_tx_json(&st.query, fk, st.network, None) {
+        match build_tx_json(&st.query, fk, st.network, view.as_ref()) {
             Ok(v) => out.push(v),
             Err(e) => return block_store_err(e),
         }
     }
-    json_reply_here(out)
+    maybe_attach_view(json_reply_here(out), view)
 }
 
 pub async fn tx_merkle_proof(State(st): State<AppState>, Path(txid_hex): Path<String>) -> Response {
@@ -468,7 +476,15 @@ pub fn tx_merkle_proof_sync(st: AppState, txid_hex: String) -> Response {
         Ok(None) => return tx_unconfirmed_not_found(),
         Err(e) => return tx_unconfirmed_store_err(e),
     };
-    match st.query.store().is_confirmed_strong(fk) {
+    let view = match pinned_tip(&st.query, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match st
+        .query
+        .store()
+        .is_confirmed_strong_at(fk, Some(view.height.0))
+    {
         Ok(true) => {}
         Ok(false) => return tx_unconfirmed_not_found(),
         Err(e) => return tx_unconfirmed_store_err(e),
@@ -476,11 +492,12 @@ pub fn tx_merkle_proof_sync(st: AppState, txid_hex: String) -> Response {
     match st.query.merkle_proof(Height(height), &txid) {
         Ok(proof) => {
             let merkle: Vec<String> = proof.merkle.iter().map(block_hash_hex).collect();
-            json_reply_here(json!({
+            let body = json_reply_here(json!({
                 "block_height": proof.block_height,
                 "merkle": merkle,
                 "pos": proof.pos,
-            }))
+            }));
+            maybe_attach_view(body, Some(view))
         }
         Err(e) => tx_unconfirmed_store_err(e),
     }
@@ -804,23 +821,16 @@ pub async fn tx_outspend(
             Err(r) => return r,
         };
         let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-        let in_class_a = match st.query.tx_fk_by_txid(&txid) {
-            Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(&st, fk, &txid, settle0) {
-                Ok(listing) => listing != Listing::Gone,
-                Err(e) => return tx_store_err(e),
-            },
-            Ok(v) => v.is_some(),
-            Err(e) => return tx_store_err(e),
-        };
-        let tid = Txid::from_byte_array(txid);
-        let in_mempool = st.mempool.as_ref().is_some_and(|m| m.contains(&tid));
-        if !in_class_a && (asof.is_some() || !in_mempool) {
-            return tx_not_found();
-        }
         let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
             Ok(v) => v,
             Err(r) => return r,
         };
+        let named = view.as_ref().filter(|_| asof.is_some());
+        match listed_output_count(&st, &txid, named, settle0) {
+            Ok(Some(_)) => {}
+            Ok(None) => return tx_not_found(),
+            Err(e) => return tx_store_err(e),
+        }
         let mp = if asof.is_none() {
             st.mempool.as_deref()
         } else {
@@ -875,32 +885,15 @@ pub async fn tx_outspends(
             Err(r) => return r,
         };
         let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-        let fk = match st.query.tx_fk_by_txid(&txid) {
-            Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(&st, fk, &txid, settle0) {
-                Ok(Listing::Gone) => return tx_not_found(),
-                Ok(_) => Some(fk),
-                Err(e) => return tx_store_err(e),
-            },
+        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
             Ok(v) => v,
-            Err(e) => return tx_store_err(e),
+            Err(r) => return r,
         };
-        let nout = if let Some(fk) = fk {
-            match confirmed_output_count(&st.query, fk) {
-                Ok(n) => n,
-                Err(e) => return tx_store_err(e),
-            }
-        } else {
-            if asof.is_some() {
-                return tx_not_found();
-            }
-            let Some(mp) = st.mempool.as_ref() else {
-                return tx_not_found();
-            };
-            let tid = Txid::from_byte_array(txid);
-            let Some(tx) = mp.get_tx(&tid) else {
-                return tx_not_found();
-            };
-            tx.output.len() as u32
+        let named = view.as_ref().filter(|_| asof.is_some());
+        let nout = match listed_output_count(&st, &txid, named, settle0) {
+            Ok(Some(n)) => n,
+            Ok(None) => return tx_not_found(),
+            Err(e) => return tx_store_err(e),
         };
         let (first, end) = match outspends_page(start, nout) {
             Ok(r) => r,
@@ -909,10 +902,6 @@ pub async fn tx_outspends(
         let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
             Ok(t) => t,
             Err(e) => return tx_store_err(e),
-        };
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
-            Ok(v) => v,
-            Err(r) => return r,
         };
         let mp = if asof.is_none() {
             st.mempool.as_deref()

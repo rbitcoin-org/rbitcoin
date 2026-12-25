@@ -480,6 +480,8 @@ async fn junk_paths_asof_and_post(addr: SocketAddr, genesis: &[u8; 32]) {
         ("/blocks/nope".into(), 400),
         (format!("/tx/{h0hex}?asof={h0hex}"), 404),
         (format!("/mempool?asof={h0hex}"), 404),
+        (format!("/mempool?%61sof={h0hex}"), 404),
+        (format!("/blocks?asof=%{:x}{}", h0hex.as_bytes()[0], &h0hex[1..]), 404),
         (format!("/tx/{h0hex}/status?asof=zz"), 404),
         (format!("/tx/{h0hex}/status?asof="), 404),
         ("/tx/aa/status?asof=nothex".into(), 404),
@@ -1789,6 +1791,12 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
     assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
     let (st, _) = http_get(pad.addr, &format!("/tx/{unknown}/status?asof={asof}")).await;
     assert_eq!(st, 404, "asof never answers for a txid the store never saw");
+    // A transaction that is not confirmed at that block has no outputs there.
+    for route in ["outspend/0", "outspends"] {
+        let path = format!("/tx/{}/{route}?asof={asof}", ids[1]);
+        let got = http_get(pad.addr, &path).await;
+        assert_eq!(got, (404, "Transaction not found".into()), "{path}");
+    }
 
     handle.shutdown().await;
 }
@@ -2030,10 +2038,21 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
     for (path, st, body) in tx_routes(pad.addr, &id).await {
         assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
     }
-    // A txid the store never saw is unconfirmed at any time.
-    let (st, body) = http_get(pad.addr, &format!("/tx/{}/status", "ee".repeat(32))).await;
-    assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#));
+    // A txid the store never saw is unconfirmed at any time. The routes that
+    // need the transaction do not call it missing: a block that is
+    // connecting can hold it.
+    let unseen = "ee".repeat(32);
+    let bulk = format!("/txs/outspends?txids={unseen}");
+    for (path, st, body) in tx_routes(pad.addr, &unseen).await {
+        if path.ends_with("/status") {
+            assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#), "{path}");
+        } else {
+            assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
+        }
+    }
+    assert_eq!(http_get(pad.addr, &bulk).await, (503, "chain view moved".into()));
     drop(hold);
+    assert_eq!(http_get(pad.addr, &bulk).await, (200, "[[]]".into()));
     for (path, st, body) in tx_routes(pad.addr, &id).await {
         if path.ends_with("/status") {
             assert_eq!((st, body.as_str()), (200, r#"{"confirmed":false}"#), "{path}");

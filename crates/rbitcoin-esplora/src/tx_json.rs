@@ -820,6 +820,16 @@ pub fn last_push_data(script: &[u8]) -> Option<&[u8]> {
             }
             last = Some(&script[i..i + n]);
             i += n;
+        } else if op == rbitcoin_primitives::OP_PUSHDATA4 {
+            let Some((len, rest)) = script[i..].split_first_chunk::<4>() else {
+                break;
+            };
+            let n = u32::from_le_bytes(*len) as usize;
+            if n > rest.len() {
+                break;
+            }
+            last = Some(&rest[..n]);
+            i += 4 + n;
         } else {
             last = None;
         }

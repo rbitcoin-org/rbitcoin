@@ -1473,8 +1473,16 @@ async fn bulk_routes_answer_503_for_an_unlisted_row_while_a_reorg_holds_the_pool
     assert_eq!((st, body.as_str()), (503, "chain view moved"));
     let (st, body) = http_get_unix(&sock, &format!("/txs/outspends?txids={fan}")).await;
     assert_eq!((st, body.as_str()), (503, "chain view moved"));
+    // A txid the store never saw can be in the block that is connecting.
+    let unseen = serde_json::to_vec(&json!(["ee".repeat(32)])).unwrap();
+    for path in ["/internal/txs", "/internal/txs/outspends/by-txid"] {
+        let (st, body) = http_post_unix(&sock, path, &unseen).await;
+        assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
+    }
     drop(hold);
 
+    let (st, body) = http_post_unix(&sock, "/internal/txs", &unseen).await;
+    assert_eq!((st, body.as_str()), (200, "[]"));
     let (st, body) = http_post_unix(&sock, "/internal/txs", &ids).await;
     assert_eq!((st, body.as_str()), (200, "[]"));
     let (st, body) = http_post_unix(&sock, "/internal/txs/outspends/by-txid", &ids).await;

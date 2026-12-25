@@ -981,6 +981,99 @@ async fn history_walk_poll_gate_and_stall_cutoff() {
     let rows: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(rows.len(), 5);
     producer.await.unwrap();
+
+    // An unlink batch is rewriting keys while the walk reads them.
+    let (_dir, q, walk) = five_block_history("esplora-history-frozen");
+    let freeze = q.freeze_sh_readers();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let (start, started) = tokio::sync::oneshot::channel();
+    start.send(()).unwrap();
+    write_history(Arc::clone(&q), walk, tx, Duration::from_secs(120), started).await;
+    drop(freeze);
+    let body = axum::body::Body::new(ChunkBody::new(rx, tokio::sync::oneshot::channel().0));
+    assert!(axum::body::to_bytes(body, 1 << 20).await.is_err());
+}
+
+/// A block connects after the middleware pinned the tip and before the
+/// handler reads. The body and the tip headers name the same chain.
+#[tokio::test]
+async fn a_block_connected_before_the_handler_reads_is_in_the_tip_headers() {
+    let (_dir, q) = temp_query("esplora-tip-headers");
+    connect_genesis(&q);
+    let q = Arc::new(q);
+    type Next = Arc<Mutex<Option<(HeaderRecord, TxApply)>>>;
+    let next: Next = Next::default();
+    let (q_mw, next_mw) = (Arc::clone(&q), Arc::clone(&next));
+    let connect = middleware::from_fn(
+        move |req: axum::extract::Request, run: axum::middleware::Next| {
+            if let Some((header, cb)) = next_mw.lock().unwrap().take() {
+                let at = Height(q_mw.tip_height().unwrap().0 + 1);
+                q_mw.connect_block(at, &header, &[cb]).unwrap();
+            }
+            run.run(req)
+        },
+    );
+    let state = test_app_state(Arc::clone(&q));
+    let app = Router::new()
+        .route("/blocks/tip/height", get(tip_height))
+        .route("/blocks/tip/hash", get(tip_hash))
+        .route("/block-height/{height}", get(block_height))
+        .route("/blocks", get(handlers::blocks_tip))
+        .route("/block/{hash}/txs", get(handlers::block_txs_0))
+        .route("/tx/{txid}", get(tx_full))
+        .route("/tx/{txid}/merkle-proof", get(handlers::tx_merkle_proof))
+        .route_layer(connect)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            stamp_chain_view_mw,
+        ))
+        .with_state(state);
+    let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    for route in [
+        "/blocks/tip/height",
+        "/blocks/tip/hash",
+        "/block-height/H",
+        "/blocks",
+        "/block/B/txs",
+        "/tx/T",
+        "/tx/T/merkle-proof",
+    ] {
+        let tip = q.pin_chain_view().unwrap().unwrap();
+        let (header, cb) = coinbase(tip.height.0 + 1, tip.header_fk, Some(tip.hash));
+        let path = route
+            .replace('H', &(tip.height.0 + 1).to_string())
+            .replace('B', &block_hash_hex(&header.hash))
+            .replace('T', &block_hash_hex(&cb.tx.txid));
+        *next.lock().unwrap() = Some((header, cb));
+        let (st, raw, body) = http_get_raw(addr, &path).await;
+        assert!(
+            next.lock().unwrap().is_none(),
+            "{path}: the block connected"
+        );
+        let stamp = header_value(&raw, HDR_CHAIN_TIP).expect("tip hash header");
+        let (_, at) = q
+            .get_header_by_hash(&parse_hash32(&stamp).unwrap())
+            .unwrap()
+            .expect("stamped block");
+        let at = q.height_of_hash(&at.hash).unwrap().unwrap().0;
+        let json = |ptr: &str| {
+            let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+            v.pointer(ptr).cloned().unwrap_or_default()
+        };
+        match route {
+            "/blocks/tip/height" => assert_eq!(body, at.to_string(), "{path}"),
+            "/blocks/tip/hash" => assert_eq!(body, stamp, "{path}"),
+            "/block-height/H" => assert_eq!(st == 200, at > tip.height.0, "{path}: {body}"),
+            "/blocks" => assert_eq!(json("/0/id"), stamp, "{path}"),
+            "/block/B/txs" => assert_eq!(json("/0/status/block_height"), at, "{path}"),
+            "/tx/T" => assert_eq!(json("/status/block_height"), at, "{path}"),
+            _ => assert_eq!(json("/block_height"), at, "{path}"),
+        }
+    }
 }
 
 /// With the SH index off, TCP leaves `/internal` unmounted (404), public
@@ -1045,6 +1138,19 @@ async fn sh_off_and_chain_view_middleware() {
         resp.extensions().get::<rbitcoin_query::ChainView>(),
         Some(&tip)
     );
+
+    #[cfg(unix)]
+    {
+        let resp = rbitcoin_esplora::internal::post_outspends_by_outpoint(
+            State(join_st.clone()),
+            Bytes::from_static(b"[]"),
+        )
+        .await;
+        assert_eq!(
+            resp.extensions().get::<rbitcoin_query::ChainView>(),
+            Some(&tip)
+        );
+    }
 
     async fn die_tip(State(st): State<AppState>) -> &'static str {
         st.query.disconnect_tip().unwrap();
@@ -1257,6 +1363,7 @@ fn assert_route_asof_and_chain_view_gates() {
         "/mempool/removed",
         "/fee-estimates",
         "/tx",
+        "/blindbit/v1/forward-tx",
     ] {
         assert!(path_never_pins(path), "expected never-pin: {path}");
     }
