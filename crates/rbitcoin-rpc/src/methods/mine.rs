@@ -1719,6 +1719,7 @@ pub fn decode_block_hex(hex: &str) -> Result<Block, Value> {
 /// Core `DecodeHexTx` with its defaults: the witness form only. Each caller
 /// words the failure as Core's method does.
 pub fn decode_tx_hex(hex: &str) -> Option<Transaction> {
+    rbitcoin_net::assert_light_on_reactor(hex.len(), "rpc tx decode");
     let raw = rbitcoin_primitives::hex_decode(hex).ok()?;
     rbitcoin_consensus::wire::decode_tx(&raw, false, true)
 }

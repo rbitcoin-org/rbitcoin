@@ -31,6 +31,8 @@ pub mod i2p_sam;
 #[doc(hidden)]
 pub mod inv_bucket;
 #[doc(hidden)]
+pub mod json_cpu;
+#[doc(hidden)]
 pub mod listen;
 #[doc(hidden)]
 pub mod mempool_reply;
@@ -114,6 +116,7 @@ pub use fee_look::{
 pub use i2p_sam::{
     i2p_addr_from_sam_b64, I2pBackoff, I2pKeeper, I2pSam, SAM_RETRY, SAM_RETRY_TEST,
 };
+pub use json_cpu::{assert_light_on_reactor, heavy_off_reactor, json_is_cpu_heavy, JSON_CPU_MIN};
 pub use most_work::{saturating_add_work, sum_work, WorkOverflow};
 pub use msg_decode::{
     block_decode_permits, block_decode_permits_for, blocking_pool_size, blocking_pool_size_for,

@@ -209,7 +209,6 @@ pub async fn serve(
         built_at: None,
         rebuild_at: None,
         superseded: 0,
-        holding: false,
         held_logged: false,
         hold_check_at: None,
         fee_check_at: None,
@@ -247,13 +246,12 @@ pub struct Session {
     pub rebuild_at: Option<Instant>,
     /// Budgets that replaced a queued rebuild's since the last build.
     superseded: u32,
-    /// Last `publish` returned without a template because the node was in IBD,
-    /// relay was off, or the next block's time was past the future limit.
-    /// Cleared when a template is sent.
-    holding: bool,
     held_logged: bool,
-    /// While `holding`, the next time to try again. Relay turns on after the
-    /// catch-up tip, so that tip's event can run before the pool is ready.
+    /// Set while the session holds: its last build gave no template because
+    /// the node was in IBD, the pool was not maintained, or the next block's
+    /// time was past the future limit. The time is the next try, which also
+    /// applies a budget that came meanwhile. The pool can become ready after
+    /// the catch-up tip's event. Cleared when a template is built.
     hold_check_at: Option<Instant>,
     /// Next fee check: one interval after the last push or check.
     pub fee_check_at: Option<Instant>,
@@ -346,7 +344,7 @@ impl Session {
                 // Publishing here would queue a rebuild that the check drops.
                 let same = c == self.constraints;
                 self.constraints = c;
-                if same || self.holding {
+                if same || self.hold_check_at.is_some() {
                     return Ok(true);
                 }
                 match self.built_at.and_then(|t| {
@@ -380,28 +378,22 @@ impl Session {
         self.rebuild_at = None;
         self.superseded = 0;
         match self.build().await? {
-            Some(t) => {
-                self.hold_check_at = None;
-                self.send(t).await
-            }
-            None => {
-                if self.holding {
-                    self.hold_check_at = Some(Instant::now() + self.fee_push.interval);
-                }
-                Ok(())
-            }
+            Some(t) => self.send(t).await,
+            None => Ok(()),
         }
     }
 
     /// With the tip unchanged, send a rebuild whose fees reach the last sent
     /// template's plus the delta. A rebuild on a new prev hash is dropped:
     /// its tip event publishes. A queued constraints rebuild publishes the
-    /// latest mempool anyway, so the check leaves it alone.
+    /// latest mempool anyway, so the check leaves it alone. So does a hold
+    /// check.
     pub async fn check_fees(&mut self) -> io::Result<()> {
         self.fee_check_at = Some(Instant::now() + self.fee_push.interval);
         self.stats.fee_checks.note(0);
         let updates = self.chain.mempool().map_or(0, |m| m.template_updates());
-        if updates == self.seen_updates || self.rebuild_at.is_some() {
+        if updates == self.seen_updates || self.rebuild_at.is_some() || self.hold_check_at.is_some()
+        {
             return Ok(());
         }
         // A check races ChainHub with no tip event in flight: a reorg pops the
@@ -486,18 +478,18 @@ impl Session {
             None
         };
         self.seen_updates = updates;
-        if t.is_none() {
-            self.holding = true;
-            if !self.held_logged {
-                rbitcoin_log::info!("sv2: holding templates until the node can build one");
-                self.held_logged = true;
-            }
+        self.hold_check_at = match t {
+            Some(_) => None,
+            None => Some(Instant::now() + self.fee_push.interval),
+        };
+        if t.is_none() && !self.held_logged {
+            rbitcoin_log::info!("sv2: holding templates until the node can build one");
+            self.held_logged = true;
         }
         Ok(t)
     }
 
     pub async fn send(&mut self, mut t: template::Template) -> io::Result<()> {
-        self.holding = false;
         self.templates.last_id += 1;
         let template_id = self.templates.last_id;
         // sv2-spec 07 §7.3: a template on a new prev hash is future, then activated.
@@ -735,7 +727,7 @@ pub async fn on_request_transaction_data(
     }
     let found = templates.get(template_id).filter(|_| !over_limit);
     let Some(Retained { t, .. }) = found else {
-        let code = if over_limit || template_id <= templates.last_id {
+        let code = if over_limit || (1..=templates.last_id).contains(&template_id) {
             ERROR_CODE_REQUEST_TRANSACTION_DATA_STALE_TEMPLATE_ID
         } else {
             ERROR_CODE_REQUEST_TRANSACTION_DATA_TEMPLATE_ID_NOT_FOUND

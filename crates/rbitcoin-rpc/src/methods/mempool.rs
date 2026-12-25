@@ -888,7 +888,9 @@ pub async fn sendrawtransaction_async(
         _ => opt_maxfeerate_sat_kvb(params, 1)?,
     };
     let max_burn = opt_maxburn_sat(params, 2)?;
-    let tx = decode_sendraw_tx_hex(hex)?;
+    let hex = hex.to_string();
+    let tx =
+        rbitcoin_net::heavy_off_reactor(hex.len(), move || decode_sendraw_tx_hex(&hex)).await?;
     let mp = Arc::clone(&ctx.mempool);
     reject_burn_over_max(&tx, max_burn)?;
     // Core checks burn, then CoinsTip, then version and max fee.
@@ -997,6 +999,11 @@ fn testmempoolaccept_args(params: &RpcParams) -> Result<(&[Value], u64), Value> 
     Ok((arr, max_feerate))
 }
 
+/// Hex characters across the string members.
+fn hex_members_len(arr: &[Value]) -> usize {
+    arr.iter().filter_map(Value::as_str).map(str::len).sum()
+}
+
 fn decode_rawtxs(arr: &[Value]) -> Result<Vec<Transaction>, Value> {
     arr.iter()
         .map(|v| {
@@ -1057,7 +1064,9 @@ pub async fn testmempoolaccept_async(
 ) -> Result<Value, Value> {
     let (arr, max_feerate) = testmempoolaccept_args(params)?;
     let mp = Arc::clone(&ctx.mempool);
-    let decoded = decode_rawtxs(arr)?;
+    let arr = arr.to_vec();
+    let decoded =
+        rbitcoin_net::heavy_off_reactor(hex_members_len(&arr), move || decode_rawtxs(&arr)).await?;
     Ok(test_accept_json(
         mp.test_accept_rows_async(decoded, max_feerate).await,
     ))
@@ -1552,7 +1561,11 @@ pub async fn submitpackage_hex_async(
             ),
         ));
     }
-    let txs = submitpackage_txs(hexes, max_burn, dialect)?;
+    let hexes = hexes.to_vec();
+    let txs = rbitcoin_net::heavy_off_reactor(hex_members_len(&hexes), move || {
+        submitpackage_txs(&hexes, max_burn, dialect)
+    })
+    .await?;
     let mp_s = Arc::clone(mp);
     let txs_s = txs.clone();
     if let Some(done) =

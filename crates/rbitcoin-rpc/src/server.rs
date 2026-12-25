@@ -865,11 +865,10 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         Ok(body) => body,
         Err(response) => return response,
     };
-    let parsed: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => {
-            return parse_error_response();
-        }
+    let Some(parsed) =
+        rbitcoin_net::heavy_off_reactor(body.len(), move || parse_rpc_body(&body)).await
+    else {
+        return parse_error_response();
     };
     let ctx = Arc::clone(&state.ctx);
     let has_scan = http_body_has_scan(&parsed);
@@ -900,7 +899,15 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
                 "Work queue depth exceeded\n",
             )
                 .into_response(),
-            Ok(HttpRpcOut::Json(status, body)) => json_rpc_response(status, body),
+            Ok(HttpRpcOut::Json(status, body)) => {
+                let least = if rbitcoin_net::json_is_cpu_heavy(&body) {
+                    rbitcoin_net::JSON_CPU_MIN
+                } else {
+                    0
+                };
+                rbitcoin_net::heavy_off_reactor(least, move || json_rpc_response(status, &body))
+                    .await
+            }
             Ok(HttpRpcOut::Empty(status)) => status.into_response(),
         };
     }
@@ -927,12 +934,14 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         // A disconnected client drops this handler, but the blocking work
         // keeps running. Keep its permit with the blocking work.
         let _store = store_permit;
-        exec_http_rpc(&ctx, parsed, &[])
+        match exec_http_rpc(&ctx, parsed, &[]) {
+            HttpRpcOut::Json(status, body) => json_rpc_response(status, &body),
+            HttpRpcOut::Empty(status) => status.into_response(),
+        }
     })
     .await;
     match joined {
-        Ok(HttpRpcOut::Json(status, body)) => json_rpc_response(status, body),
-        Ok(HttpRpcOut::Empty(status)) => status.into_response(),
+        Ok(response) => response,
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rpc join: {e}")).into_response(),
     }
 }
@@ -941,7 +950,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
 pub fn parse_error_response() -> Response {
     json_rpc_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        reply_v1(
+        &reply_v1(
             Some(serde_json::Value::Null),
             None,
             Some(serde_json::json!({ "code": -32700, "message": "Parse error" })),
@@ -951,16 +960,24 @@ pub fn parse_error_response() -> Response {
 
 /// `serde_json` maps sort keys. The wire order is `jsonrpc`, `result`,
 /// `error`, `id`, and the body ends with `\n`.
-fn json_rpc_response(status: StatusCode, value: serde_json::Value) -> Response {
+fn json_rpc_response(status: StatusCode, value: &serde_json::Value) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
-        json_rpc_body(&value),
+        json_rpc_body(value),
     )
         .into_response()
 }
 
+fn parse_rpc_body(body: &[u8]) -> Option<serde_json::Value> {
+    rbitcoin_net::assert_light_on_reactor(body.len(), "rpc request parse");
+    serde_json::from_slice(body).ok()
+}
+
 fn json_rpc_body(value: &serde_json::Value) -> Vec<u8> {
+    if rbitcoin_net::json_is_cpu_heavy(value) {
+        rbitcoin_net::reactor::assert_not_reactor("rpc reply encode");
+    }
     let mut out = Vec::new();
     write_json_rpc_top(&mut out, value);
     out.push(b'\n');

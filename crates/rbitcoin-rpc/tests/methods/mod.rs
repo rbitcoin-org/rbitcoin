@@ -3580,8 +3580,10 @@ fn gettxout_unspendable_leftover_and_script_pubkey() {
     {
         let (ctx, _dir, _hub) = mature_ctx();
         let p2wpkh = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x07; 20]].concat());
-        let (hex, spend) = mature_coinbase_spend(&ctx, 50_0000_0000 - 1_000, p2wpkh);
-        send_raw_ok(&ctx, &hex);
+        let (_, mut spend) = mature_coinbase_spend(&ctx, 50_0000_0000 - 1_000, p2wpkh);
+        let data = ScriptBuf::from_bytes(vec![0x6a, 0x01, 0x07]);
+        spend.output.push(tx_out(0, data));
+        send_raw_ok(&ctx, &serialize_hex(&spend));
         let cb_txid = hash_hex_display(&spend.input[0].previous_output.txid.to_byte_array());
         let hidden = rpc_ok(&ctx, "gettxout", vec![json!(cb_txid.clone()), json!(0)]);
         assert!(
@@ -3607,6 +3609,12 @@ fn gettxout_unspendable_leftover_and_script_pubkey() {
         let unconfirmed = rpc_ok(&ctx, "gettxout", vec![json!(txid), json!(0)]);
         assert_eq!(unconfirmed["confirmations"], 0, "{unconfirmed}");
         assert_eq!(unconfirmed["scriptPubKey"], described());
+        let data = rpc_ok(&ctx, "gettxout", vec![json!(txid), json!(1)]);
+        assert!(data.is_null(), "a mempool OP_RETURN is not a coin: {data}");
+        let both = format!("/rest/getutxos/checkmempool/{txid}-0/{txid}-1.json");
+        let (status, body) = rest_text(&ctx, &both, "");
+        assert_rest_ok(status, &body);
+        assert!(body.contains("\"bitmap\":\"10\""), "{body}");
         assert_eq!(unconfirmed["scriptPubKey"]["type"], "witness_v0_keyhash");
         assert!(
             unconfirmed["scriptPubKey"]["address"]
@@ -8193,6 +8201,16 @@ fn http_request_task_methods_mine_and_accept_a_package() {
     let child_hex = rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(
         &child_of(&parent, 1_000),
     ));
+    // Past the size a decode, a parse, or an encode may do on a Tokio worker.
+    let heavy = |height| {
+        let (_, mut tx) = spend_generated_coinbase(&ctx, height, 20_833_000, op_true_script());
+        tx.output.extend(vec![tx.output[0].clone(); 239]);
+        tx
+    };
+    let (sent, package_parent) = (heavy(1), heavy(2));
+    let sent_hex = serialize_hex(&sent);
+    let package = [&package_parent, &child_of(&package_parent, 20_000)].map(serialize_hex);
+    assert!(sent_hex.len() > 4_096 && package[0].len() > 4_096);
     let ctx = Arc::new(ctx);
     let state = || rbitcoin_rpc::server::AppState {
         ctx: Arc::clone(&ctx),
@@ -8247,6 +8265,31 @@ fn http_request_task_methods_mine_and_accept_a_package() {
             assert_eq!(rows.as_array().map(|a| a.len()), Some(2), "{rows}");
             assert_eq!(rows[0]["allowed"], json!(true), "{rows}");
             assert_eq!(rows[1]["allowed"], json!(true), "{rows}");
+            assert_eq!(
+                starved_ctx.mempool.lock_read().removed_rows().rows,
+                vec![],
+                "the dry run's undo writes no removal row"
+            );
+            // `block_on` runs on the test's thread. A spawned call runs on a
+            // Tokio worker, as a request does.
+            let on_worker = |method, params| {
+                let call = tokio::spawn(call(method, params));
+                async move { call.await.expect(method) }
+            };
+            let rows = on_worker("testmempoolaccept", json!([[sent_hex]])).await;
+            assert_eq!(rows[0]["allowed"], json!(true), "{rows}");
+            let txid = on_worker("sendrawtransaction", json!([sent_hex])).await;
+            assert_eq!(txid, json!(sent.compute_txid().to_string()));
+            let done = on_worker("submitpackage", json!([package])).await;
+            assert_eq!(done["package_msg"], json!("success"), "{done}");
+            let tmpl = on_worker("getblocktemplate", json!([{"rules": ["segwit"]}])).await;
+            assert_eq!(
+                tmpl["transactions"].as_array().map(Vec::len),
+                Some(3),
+                "{tmpl}"
+            );
+            let raw = on_worker("getrawtransaction", json!([txid])).await;
+            assert_eq!(raw, json!(sent_hex));
             let mined = call("generatetoaddress", json!([1, addr])).await;
             assert_eq!(mined.as_array().map(|a| a.len()), Some(1), "{mined}");
             let desc = call("generatetodescriptor", json!([1, "raw(51)"])).await;
@@ -8390,11 +8433,6 @@ fn http_request_task_methods_mine_and_accept_a_package() {
     assert!(
         !ctx.mempool.contains(&parent.compute_txid()),
         "testmempoolaccept must remove the package"
-    );
-    assert_eq!(
-        ctx.mempool.lock_read().removed_rows().rows,
-        vec![],
-        "the dry run's undo writes no removal row"
     );
 }
 
