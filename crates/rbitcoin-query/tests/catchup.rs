@@ -397,6 +397,25 @@ fn backfill_includes_create_that_lands_after_count_sample() {
         rbitcoin_query::catchup::ShBackfillStep::Continue(_)
     ));
     q.backfill_sh_creates_from_class_a().expect("backfill");
+
+    // A long tail is recorded chunk by chunk, so a backfill that fails part
+    // way does not start again from the first create.
+    let done = q.store.scripthash.include_hwm();
+    extend_direct_chain(&q, 4);
+    let body = q.store.txs.body.body_read_fd();
+    let mut partial = Vec::new();
+    for skip in 0.. {
+        let mut sample = q.sample_sh_backfill_tail().unwrap();
+        sample.chunk = 1;
+        rbitcoin_store::io_handle::arm_fail_pread_after(body, skip, 1);
+        let r = q.apply_sh_backfill_sample(sample);
+        rbitcoin_store::io_handle::arm_fail_preads(body, 0);
+        if r.is_ok() {
+            break;
+        }
+        partial.push(q.store.scripthash.include_hwm() - done);
+    }
+    assert!(partial.iter().any(|n| (1..4).contains(n)), "{partial:?}");
     assert!(
         q.sh_is_tip_ready(),
         "a create confirmed after the count sample stays inside include_hwm"

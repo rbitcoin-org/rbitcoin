@@ -4931,6 +4931,61 @@ fn put_create_batch_append_inserts_missing_lower_fk_below_tail() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A restart replays blocks a busy key already holds. The replay reads the
+/// pages the batch reaches, not the key's whole list: here the first page is
+/// unreadable, and only a batch that needs it says so.
+#[test]
+fn a_replayed_batch_reads_only_the_pages_it_reaches() {
+    let (_dir, t) = sh_tiny();
+    let sh = script_hash(&[0xd4]);
+    // Even fks leave holes. The first batch packs one extent. The rest go
+    // onto pages linked after it, with another key's page in between.
+    let key = |lo: u64, hi: u64| (lo..hi).map(|i| rec(sh, i * 2, 0)).collect::<Vec<_>>();
+    assert_eq!(put_create_batch(&t, key(1, 20_001)), 20_000);
+    for i in 0..3u64 {
+        let other = script_hash(&[0xd5, i as u8]);
+        put_create_batch(&t, (1..=300).map(|f| rec(other, f, 0)).collect::<Vec<_>>());
+        let lo = 20_001 + i * 5_000;
+        assert_eq!(put_create_batch(&t, key(lo, lo + 5_000)), 5_000);
+    }
+    let mut want: Vec<u64> = (1..=35_000).map(|i| i * 2).collect();
+    assert_eq!(create_fks(&t, &sh), want);
+
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("a key this size is paged");
+    };
+    let body = t.ovf_file();
+    let first = paged_first_from_last(body, last_page).unwrap();
+    let mut page = [0u8; SH_PAGE_SIZE];
+    body.read_at(first, &mut page).unwrap();
+    body.write_at(first, &[0xff; SH_PAGE_SIZE]).unwrap();
+    assert!(t.entries(&sh).is_err(), "the whole list is unreadable");
+
+    // The last page, a page linked after the extent, the extent's last page,
+    // and one two pages further down.
+    for lo in [34_990, 24_000, 19_000, 12_000] {
+        assert_eq!(put_create_batch(&t, key(lo, 35_001)), 0, "replay from {lo}");
+    }
+    // Part replay, part new.
+    assert_eq!(put_create_batch(&t, key(18_000, 35_011)), 10);
+    want.extend((35_001..=35_010).map(|i| i * 2));
+    // The first page holds the start of the batch, or a create is missing.
+    t.put_create_batch_append(&key(1, 3)).unwrap_err();
+    t.put_create_batch_append(&[rec(sh, 60_001, 0)])
+        .unwrap_err();
+
+    body.write_at(first, &page).unwrap();
+    assert_eq!(create_fks(&t, &sh), want);
+    assert_eq!(
+        put_create_batch(&t, [rec(sh, 60_001, 0), rec(sh, 60_002, 0)]),
+        1
+    );
+    want.push(60_001);
+    want.sort_unstable();
+    assert_eq!(create_fks(&t, &sh), want);
+    assert_eq!(put_create_batch(&t, key(1, 35_011)), 0);
+}
+
 fn colliding_sh(tag: u8, mix: u64) -> [u8; 32] {
     let lo = (u64::from(tag) << 8) | 0x40;
     let hi = lo ^ mix;

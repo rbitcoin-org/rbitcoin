@@ -502,7 +502,11 @@ impl Query {
         let last = self.store.txs.settled_count();
         // `include_hwm` names creates through `last`; they reach the device first.
         self.store.txs.sync_class_a_named(last)?;
-        Ok(ShBackfillSample { gen_before, last })
+        Ok(ShBackfillSample {
+            gen_before,
+            last,
+            chunk: 64_000,
+        })
     }
 
     /// Apply one sampled tail-backfill pass under `sh.appender`.
@@ -513,8 +517,11 @@ impl Query {
     ) -> Result<ShBackfillStep, QueryError> {
         use crate::sh_builder::durable_sh_inclusion_floor;
 
-        const CHUNK: u64 = 64_000;
-        let ShBackfillSample { gen_before, last } = sample;
+        let ShBackfillSample {
+            gen_before,
+            last,
+            chunk,
+        } = sample;
         let mut added = 0u64;
         // Hold `sh.appender` from floor sample through flush and
         // watermark publication so a concurrent disconnect cannot
@@ -545,7 +552,7 @@ impl Query {
         rbitcoin_log::info!("node: scripthash Class A tail backfill first={first} last={last}");
         let mut lo = first;
         while lo <= last {
-            let hi = lo.saturating_add(CHUNK.saturating_sub(1)).min(last);
+            let hi = lo.saturating_add(chunk.saturating_sub(1)).min(last);
             let mut recs = Vec::new();
             self.store
                 .txs
@@ -557,11 +564,12 @@ impl Query {
                 added = added.saturating_add(recs.len() as u64);
                 self.store.scripthash.put_create_batch_append(&recs)?;
             }
+            // Per chunk, so a restart does not replay the ones that landed.
+            self.store.scripthash.flush()?;
+            self.store.scripthash.note_include_hwm(hi)?;
+            self.sh_run.publish_seal_watermark(hi)?;
             lo = hi.saturating_add(1);
         }
-        self.store.scripthash.flush()?;
-        self.store.scripthash.note_include_hwm(last)?;
-        self.sh_run.publish_seal_watermark(last)?;
         if self.store.txs.settled_count() <= last {
             Ok(ShBackfillStep::Done(added))
         } else {
@@ -616,6 +624,8 @@ impl Query {
 pub struct ShBackfillSample {
     gen_before: u64,
     last: u64,
+    /// Creates scanned, appended and recorded at a time.
+    pub chunk: u64,
 }
 
 /// Result of one tail-backfill pass.
