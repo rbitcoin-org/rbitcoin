@@ -409,6 +409,26 @@ pub(crate) fn sh_read_hold() -> Option<Arc<rbitcoin_query::ShReadGuard>> {
     SH_READ.try_with(Arc::clone).ok()
 }
 
+/// The tip a request starts on. A script-history route pins the tip its index
+/// has reached.
+async fn pin_request_view(
+    query: &Arc<Query>,
+    sh_view: bool,
+) -> Result<Option<ChainView>, Response> {
+    let q = Arc::clone(query);
+    let pinned = crate::handlers::store_blocking(move |_| {
+        if sh_view {
+            q.pin_sh_chain_view()
+        } else {
+            q.pin_chain_view()
+        }
+    });
+    match pinned.await {
+        Ok(view) => view.map_err(store_err),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()),
+    }
+}
+
 pub async fn stamp_chain_view_mw(
     State(st): State<AppState>,
     mut req: Request,
@@ -447,23 +467,10 @@ pub async fn stamp_chain_view_mw(
     }
     let pre_view = if path_never_pins(&path) || asof.is_some() {
         None
-    } else if sh_view {
-        let q = std::sync::Arc::clone(&st.query);
-        match crate::handlers::store_blocking(move |_| q.pin_sh_chain_view()).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => return store_err(e),
-            Err(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
-        }
     } else {
-        let q = std::sync::Arc::clone(&st.query);
-        match crate::handlers::store_blocking(move |_| q.pin_chain_view()).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => return store_err(e),
-            Err(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-            }
+        match pin_request_view(&st.query, sh_view).await {
+            Ok(view) => view,
+            Err(refused) => return refused,
         }
     };
     if let Some(view) = pre_view {
