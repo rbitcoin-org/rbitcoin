@@ -1516,8 +1516,8 @@ fn ibd_confirm_pin_fault() {
     use bitcoin::{Amount, Transaction, TxOut, Txid};
     use rbitcoin_consensus::{mine_empty_regtest, mine_regtest_paying, ChainParams};
     use rbitcoin_ibd::ibd::confirm::{
-        finish_connected_write_after_session_fault, load_fail_rewind_wave,
-        reoffer_blocks_to_body_queue, spawn_confirm_engine, write_batch_is_stale, ConfirmEvent,
+        finish_connected_write_after_session_fault, load_fail_rewind_wave, offer_back,
+        prepare_offer_back, spawn_confirm_engine, write_batch_is_stale, ConfirmEvent,
         ConfirmRejectClass, LoadAheadState,
     };
     use rbitcoin_ibd::ibd::status::LoopStats;
@@ -1701,9 +1701,12 @@ fn ibd_confirm_pin_fault() {
 
     // A stale load queue only restores the body queue; lookup stays taken.
     hub.query.set_lookup_taken_hi(Some(t + 3));
-    reoffer_blocks_to_body_queue(
+    offer_back(
         &hub,
-        std::iter::once((t + 3, tail.block_hash(), &tail, None)),
+        prepare_offer_back(
+            &hub,
+            std::iter::once((t + 3, tail.block_hash(), &tail, None)),
+        ),
     );
     assert_eq!(
         hub.query.block_queue_payload(t + 3).unwrap().as_deref(),
@@ -2398,7 +2401,7 @@ fn parent_check_reads_the_tip() {
 fn stale_reoffer_load_rewind_and_stopped_parent_check() {
     use rbitcoin_consensus::mine_empty_regtest;
     use rbitcoin_ibd::ibd::confirm::{
-        check_missing_parent, reoffer_blocks_to_body_queue, rewind_after_load_reject,
+        check_missing_parent, offer_back, prepare_offer_back, rewind_after_load_reject,
         LoadAheadState, ParentCheck,
     };
     use std::time::{Duration, Instant};
@@ -2444,12 +2447,15 @@ fn stale_reoffer_load_rewind_and_stopped_parent_check() {
 
     // Stale load re-offers unconnected bodies and skips already connected ones.
     assert!(hub.has_block(&genesis.block_hash()) && !hub.has_block(&fresh.block_hash()));
-    reoffer_blocks_to_body_queue(
+    offer_back(
         &hub,
-        [
-            (1, genesis.block_hash(), &genesis, None),
-            (2, fresh.block_hash(), &fresh, None),
-        ],
+        prepare_offer_back(
+            &hub,
+            [
+                (1, genesis.block_hash(), &genesis, None),
+                (2, fresh.block_hash(), &fresh, None),
+            ],
+        ),
     );
     assert!(!hub.query.block_queue_has_height(1));
     assert!(hub.query.block_queue_has_height(2));
@@ -3123,6 +3129,11 @@ fn load_claims_a_whole_wave_or_gives_it_back() {
     }
     assert!(claim_load_wave(&hub, &feed, wave(), feed.epoch(), gen).is_none());
     assert!(feed.holds(2) && !feed.holds(1));
+    assert_eq!(
+        feed.isolate_until(),
+        2,
+        "lookup waits for the held height instead of taking what is above it"
+    );
     assert!(queued(1) && queued(2));
     assert_eq!(hub.query.lookup_taken_hi(), Some(0), "lookup retakes them");
     feed.finish([2]);

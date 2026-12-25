@@ -1035,14 +1035,6 @@ pub fn offer_back(hub: &ChainHub, prepared: Vec<PreparedOffer>) {
     }
 }
 
-#[doc(hidden)]
-pub fn reoffer_blocks_to_body_queue<'a>(
-    hub: &ChainHub,
-    items: impl IntoIterator<Item = OfferBack<'a>>,
-) {
-    offer_back(hub, prepare_offer_back(hub, items));
-}
-
 /// The script wave that goes back on the body queue. A one-block verdict
 /// drops its block. A retry, an engine fault, or a session fault keeps it.
 #[doc(hidden)]
@@ -2602,19 +2594,30 @@ pub fn claim_load_wave(
     // Clear the stale claim and its reservation before the bodies are
     // selectable again. A reoffered height must charge the lead when lookup
     // takes it anew.
-    let _handoff = feed.retry_handoff();
-    feed.release_unclaimed(items.iter().map(|(h, _, _)| *h), claim_epoch);
-    if wave_gen == hub.query.lookup_taken_gen() {
-        let gen = hub.query.set_lookup_taken_hi(hub.tip_height());
-        hub.query.set_lookup_started_hi(gen, hub.tip_height());
-    }
-    reoffer_blocks_to_body_queue(
+    let prepared = prepare_offer_back(
         hub,
         items.iter().map(|(h, raw, w)| {
             let hash = BlockHash::from_byte_array(*raw);
             (*h, hash, w.block.as_ref(), w.sender)
         }),
     );
+    let _handoff = feed.retry_handoff();
+    feed.release_unclaimed(items.iter().map(|(h, _, _)| *h), claim_epoch);
+    if held {
+        // Lookup skips a height in flight, and what is above it would reach
+        // load without its parent. One block at a time waits for it.
+        if let Some((last, _, _)) = items.last() {
+            feed.request_single_block(*last);
+        }
+    }
+    let tip = hub.tip_height();
+    if let Some(gen) = hub
+        .query
+        .lower_lookup_taken_since(wave_gen, tip.unwrap_or(0))
+    {
+        hub.query.set_lookup_started_hi(gen, tip);
+    }
+    offer_back(hub, prepared);
     feed.notify();
     None
 }
