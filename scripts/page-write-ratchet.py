@@ -90,6 +90,26 @@ DECLS = {
 # every later call. Door `write_at` calls in such a file count too.
 FILEEXT_WRITE = ("FileExt_write", r"(?<![A-Za-z0-9_])write(?:_all)?_at\s*\(")
 
+_TOKEN_NEEDLES = {
+    "FileExt": "FileExt",
+    "WriteOp": "WriteOp",
+    "opcode_Write": "opcode::Write::new",
+    "fs_write": "fs::write",
+    "handle_pwrite_all": "handle_pwrite_all",
+    "pwrite": "pwrite",
+    "pwrite_batch": "pwrite_batch",
+    "pwrite_exact": "pwrite_exact",
+    "set_file_len": "set_file_len",
+    "set_len": "set_len",
+    "truncate": "truncate",
+    "write_all": "write_all",
+    "io_write": ".write",
+    "WriteFile": "WriteFile",
+    "seek_write": "seek_write",
+    "win_set_eof": "win_set_eof",
+    "FileExt_write": "write",
+}
+
 
 def load_unwrap():
     path = os.path.join(os.path.dirname(__file__), "unwrap-ratchet.py")
@@ -132,25 +152,34 @@ def scan(root: str) -> dict[str, int]:
                     continue
                 rel = f"{rel_dir}/{name}"
                 full = os.path.join(dirpath, name)
+                text = open(full, encoding="utf-8", errors="replace").read()
+                if not any(ndl in text for ndl in _TOKEN_NEEDLES.values()):
+                    continue
+                lines = ratchet.visible_lines(full, text=text)
+                if not lines:
+                    continue
+                joined = "\n".join(code for code, _ in lines)
                 for token, rx, only, splits in compiled:
                     if only is not None and crate not in only:
                         continue
                     if token == FILEEXT_WRITE[0] and f"{rel}\tFileExt" not in counts:
                         continue
-
-                    def line_fn(code, prev, rx=rx, splits=splits, token=token):
+                    needle = _TOKEN_NEEDLES[token]
+                    if needle not in joined:
+                        continue
+                    decl = DECLS.get(token)
+                    got = 0
+                    for code, prev in lines:
                         n = len(rx.findall(code))
                         for a, b in splits:
                             if a.search(prev) and b.search(code):
                                 n += 1
-                        decl = DECLS.get(token)
                         if decl:
                             n -= len(decl[0].findall(code))
                             if decl[1].search(prev) and decl[2].search(code):
                                 n -= 1
-                        return max(n, 0)
-
-                    got = ratchet.file_count(full, line_fn)
+                        if n > 0:
+                            got += n
                     if got:
                         counts[f"{rel}\t{token}"] = got
     return counts

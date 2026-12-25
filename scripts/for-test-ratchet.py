@@ -48,8 +48,12 @@ def scan(root: str) -> dict[str, int]:
         for name in filenames:
             if not name.endswith(".rs") or _UR.is_test_module_filename(name) or name == "testutil.rs":
                 continue
+            full = os.path.join(dirpath, name)
+            text = open(full, encoding="utf-8", errors="replace").read()
+            if "for_test" not in text:
+                continue
             rel = f"{rel_dir}/{name}"
-            got = _UR.file_count(os.path.join(dirpath, name), for_test_on_line)
+            got = sum(for_test_on_line(code, prev) for code, prev in _UR.visible_lines(full, text=text))
             if got:
                 counts[rel] = got
     return counts

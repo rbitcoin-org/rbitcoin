@@ -103,16 +103,6 @@ def load_unwrap():
 def production_lines(root: str, ratchet) -> dict[str, list[str]]:
     """Code lines outside cfg(test) items, per file the unwrap ratchet scans."""
     out: dict[str, list[str]] = {}
-
-    def record(path: str):
-        lines = out.setdefault(path, [])
-
-        def line_fn(code: str, _prev: str) -> int:
-            lines.append(code)
-            return 0
-
-        return line_fn
-
     for dirpath, dirnames, filenames in os.walk(os.path.join(root, "crates")):
         dirnames[:] = sorted(d for d in dirnames if d != "target")
         rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
@@ -124,8 +114,12 @@ def production_lines(root: str, ratchet) -> dict[str, list[str]]:
         for name in sorted(filenames):
             if not name.endswith(".rs") or ratchet.is_test_module_filename(name):
                 continue
+            full = os.path.join(dirpath, name)
+            text = open(full, encoding="utf-8", errors="replace").read()
+            if "0x" not in text and "0X" not in text:
+                continue
             rel = f"{rel_dir}/{name}"
-            ratchet.file_count(os.path.join(dirpath, name), record(rel))
+            out[rel] = [code for code, _ in ratchet.visible_lines(full, text=text)]
     return out
 
 

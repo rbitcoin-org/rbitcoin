@@ -15,7 +15,14 @@ source "$ROOT/scripts/contract-assert.sh"
 
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/rbtc-tmpfs-runner-test.XXXXXX")"
-trap 'rm -rf -- "$WORK"' EXIT
+HOLD_PID_FILE="$WORK/hold.pid"
+cleanup() {
+  if [[ -f "$HOLD_PID_FILE" ]]; then
+    kill "$(cat "$HOLD_PID_FILE")" 2>/dev/null || true
+  fi
+  rm -rf -- "$WORK"
+}
+trap cleanup EXIT
 BASE="$WORK/base"
 CALLER="$WORK/caller"
 mkdir -p "$BASE" "$CALLER"
@@ -103,12 +110,15 @@ assert_ok "timing mode logs stdout under the crate and binary name" \
 # A child the binary leaves behind keeps its stdout open. The runner must
 # return when the binary exits, not when that child does.
 HOLD="$WORK/suite-holdsstdout0000"
-printf '#!/usr/bin/env bash\nsleep 20 &\necho "test a ... ok <0.001s>"\n' >"$HOLD"
+printf '#!/usr/bin/env bash\nsleep 20 &\necho $! >"%s"\necho "test a ... ok <0.001s>"\n' "$HOLD_PID_FILE" >"$HOLD"
 chmod +x "$HOLD"
 start=$SECONDS
 RBTC_TEST_TIMES_DIR="$TIMES" CARGO_PKG_NAME=rbitcoin-x \
   RBTC_TEST_TMPFS="$BASE" RBTC_TEST_TMPFS_MIN_MB=0 "$RUN" "$HOLD" >/dev/null
 assert_ok "timing mode returns when the binary exits" test $((SECONDS - start)) -lt 10
+if [[ -f "$HOLD_PID_FILE" ]]; then
+  kill "$(cat "$HOLD_PID_FILE")" 2>/dev/null || true
+fi
 
 rc=0
 SEEN_ARGS="$WORK/args" env -u RUSTC_BOOTSTRAP -u RBTC_TEST_TIMES_DIR \

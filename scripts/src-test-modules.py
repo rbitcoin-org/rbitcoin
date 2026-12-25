@@ -35,7 +35,10 @@ def scan(root: str):
         if "rbitcoin-bench" in parts:
             continue
         with open(path, encoding="utf-8") as f:
-            text = blank_non_code(f.read())
+            raw = f.read()
+        if "cfg" not in raw or "test" not in raw:
+            continue
+        text = blank_non_code(raw)
         for m in CFG_START.finditer(text):
             end = text.find("]", m.end())
             if end < 0:

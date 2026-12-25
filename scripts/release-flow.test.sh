@@ -16,6 +16,8 @@ export GIT_AUTHOR_NAME=rbitcoin-release-test
 export GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=rbitcoin-release-test
 export GIT_COMMITTER_EMAIL=test@example.invalid
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/rbitcoin-release-flow.XXXXXX")"
 cleanup() { rm -rf "$WORKDIR"; }
 trap cleanup EXIT

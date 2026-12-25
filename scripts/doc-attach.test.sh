@@ -417,6 +417,26 @@ sed -i 's|^fn a() {}$|fn b() {}\n\nfn a() {}|' "$WORK/moved-file/src/moved.rs"
 git -C "$WORK/moved-file" commit -q -am after
 assert_fail_quiet "an insert in a file the change also renames fails" check moved-file
 
+change diff-header-in-body <<'EOF2'
+const OLD: &str = "
+-- a/src/other.rs
+";
+
+/// Docs for a.
+fn a() {}
+====
+const NEW: &str = "
+++ b/src/other.rs
+";
+
+/// Docs for a.
+fn b() {}
+
+fn a() {}
+EOF2
+assert_fail_quiet "diff-like lines inside a hunk body do not redirect hunk parsing" \
+  check diff-header-in-body
+
 if [[ "$FAIL" -ne 0 ]]; then
   echo "doc-attach.test.sh: $PASS passed, $FAIL failed"
   exit 1

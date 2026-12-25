@@ -31,22 +31,26 @@ import sys
 
 SCAN_DIRS = ("crates", "fuzz", "script-oracle")
 PUB_ITEM = re.compile(
-    r"^[ \t]*pub[ \t]+(?:(?:const|async|unsafe|extern)[ \t]+)*"
+    r"\bpub[ \t]+(?:(?:const|async|unsafe|extern)[ \t]+)*"
     r"(fn|struct|enum|trait|type|const|static|union)[ \t]+(?:mut[ \t]+)?"
-    r"(?:r#)?([A-Za-z_][A-Za-z0-9_]*)",
-    re.M,
+    r"(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"
 )
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-IMPL_HEADER = re.compile(
-    r"^[ \t]*(?:unsafe[ \t]+)?impl\b(?:<[^>]*>)?[ \t]+([^{;\n]*)", re.M
-)
+IMPL_KW = re.compile(r"\bimpl\b(?:<[^>]*>)?[ \t]+([^{;\n]*)")
 PATH = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)")
-FORMAT_CAPTURE = re.compile(
-    r"\{([A-Za-z_][A-Za-z0-9_]*)[:}]|[:.]([A-Za-z_][A-Za-z0-9_]*)\$"
-)
+FORMAT_BRACE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)[:}]")
+FORMAT_SIZE = re.compile(r"[:.]([A-Za-z_][A-Za-z0-9_]*)\$")
 STRING_PATH = re.compile(
     r"=\s*r?#*\"(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)\""
 )
+
+
+def _is_line_leading(code: str, start: int, allow_unsafe: bool = False) -> bool:
+    nl = code.rfind("\n", 0, start)
+    prefix = code[nl + 1 : start].strip(" \t")
+    if not prefix:
+        return True
+    return allow_unsafe and prefix == "unsafe"
 
 
 def own_impl_types(code: str) -> list[str]:
@@ -55,9 +59,13 @@ def own_impl_types(code: str) -> list[str]:
     `impl Name` and `impl Trait for Name<'a>` give `Name`. An impl for an
     array, a reference, or a tuple names no type of its own.
     """
+    if "impl" not in code:
+        return []
     names = []
-    for header in IMPL_HEADER.findall(code):
-        subject = header.rsplit(" for ", 1)[-1].lstrip()
+    for m in IMPL_KW.finditer(code):
+        if not _is_line_leading(code, m.start(), allow_unsafe=True):
+            continue
+        subject = m.group(1).rsplit(" for ", 1)[-1].lstrip()
         path = PATH.match(subject)
         if path:
             names.append(path.group(1))
@@ -90,16 +98,25 @@ def unused(root: str) -> list[str]:
             src = f.read()
         code = blank_non_code(src)
         uses.update(IDENT.findall(code))
-        uses.subtract(own_impl_types(code))
-        for braced, sized in FORMAT_CAPTURE.findall(src):
-            uses[braced or sized] += 1
-        uses.update(STRING_PATH.findall(src))
+        for name in own_impl_types(code):
+            uses[name] -= 1
+        if "{" in src:
+            uses.update(FORMAT_BRACE.findall(src))
+        if "$" in src:
+            uses.update(FORMAT_SIZE.findall(src))
+        if '"' in src and "=" in src:
+            uses.update(STRING_PATH.findall(src))
         rel = os.path.relpath(path, root).replace(os.sep, "/")
         parts = rel.split("/")
-        if parts[0] != "crates" or "src" not in parts:
+        if parts[0] != "crates" or "src" not in parts or "pub" not in code:
             continue
+        line = 1
+        prev = 0
         for m in PUB_ITEM.finditer(code):
-            line = code.count("\n", 0, m.start()) + 1
+            if not _is_line_leading(code, m.start()):
+                continue
+            line += code.count("\n", prev, m.start())
+            prev = m.start()
             declared[m.group(2)].append((rel, line, m.group(1)))
     errors = []
     for name, sites in declared.items():
