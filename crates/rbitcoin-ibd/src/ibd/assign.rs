@@ -567,25 +567,26 @@ pub fn assign_densify(
             break;
         }
         let cap = caps.get(&pid).copied().unwrap_or(1);
-        while !densify_q.is_empty() {
-            if !peer_has_slot(st, pid, cap) {
-                break;
-            }
+        // Blocks this peer cannot be asked for. The next peer tries them first.
+        let mut passed = Vec::new();
+        while passed.len() < DENSIFY_PASS_MAX && peer_has_slot(st, pid, cap) {
             let Some(h) = pop_need(&mut densify_q, st, hub) else {
                 break;
             };
-            if st.inflight.get(&h).is_some_and(|req| req.holds(pid)) {
-                densify_q.push_front(h);
-                break;
-            }
-            if !densify_issue_allowed(room, st.inflight.get(&h)) {
-                densify_q.push_front(h);
+            let req = st.inflight.get(&h);
+            if !densify_issue_allowed(room, req)
+                || (req.is_none() && !intake_reserve_fits(st, st.inflight.len() + 1))
+            {
                 break 'peers;
             }
-            if !issue_one(st, pid, h, &mut room, &mut issued) {
-                densify_q.push_front(h);
-                break;
+            if req.is_some_and(|req| req.holds(pid))
+                || !issue_one(st, pid, h, &mut room, &mut issued)
+            {
+                passed.push(h);
             }
+        }
+        for h in passed.into_iter().rev() {
+            densify_q.push_front(h);
         }
     }
 
@@ -602,6 +603,10 @@ pub fn finish_assign(loop_stats: &LoopStats, t0: Instant, issued: u64) {
             .fetch_add(issued, Ordering::Relaxed);
     }
 }
+
+/// Blocks one peer may pass over in a densify assign. It bounds the pass when
+/// a peer is on a shorter chain and has none of the queue.
+const DENSIFY_PASS_MAX: usize = 64;
 
 /// Single-peer need list over an inclusive height band.
 ///
@@ -1333,7 +1338,7 @@ pub fn retire_hash_owner(st: &mut IbdWorkState, hash: BlockHash, pid: usize) {
 }
 
 /// Re-send `hash` to the longest-held retired owner once it has held for at
-/// least [`TIP_HOLE_RX_STALE`]. Getdata cannot be cancelled, so the peer just
+/// least [`TIP_HOLE_RX_STALE`] and may still be asked. Getdata cannot be cancelled, so the peer just
 /// gets a second request; the original may still answer. This keeps an
 /// all-retired hole moving instead of freezing once every live peer has been
 /// asked once.
@@ -1341,6 +1346,7 @@ fn reask_aged_retired_owner(st: &mut IbdWorkState, hash: BlockHash) -> bool {
     let now = Instant::now();
     let Some(pid) = st.inflight.get(&hash).and_then(|req| {
         req.retired_ids()
+            .filter(|&pid| super::header_walk::may_serve(st, pid, &hash))
             .filter_map(|pid| {
                 let asked = req.holder_asked_at(pid);
                 (now.duration_since(asked) >= TIP_HOLE_RX_STALE).then_some((pid, asked))

@@ -1386,8 +1386,7 @@ pub fn apply_peer_dead(
     reason: String,
 ) {
     warn!("ibd: peer[{peer}] dead: {reason}");
-    st.addr_buckets.remove(&peer);
-    super::header_walk::forget_walk_peer(st, peer);
+    super::dial::forget_peer(st, peer);
     if let Some(s) = st.slots.iter().find(|s| s.id == peer) {
         if reason == "peer misbehavior threshold" {
             note_misbehavior_dead(peer_book, &mut st.addr_cooldown, s.net, Instant::now());

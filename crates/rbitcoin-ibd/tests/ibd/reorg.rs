@@ -827,6 +827,70 @@ fn rewind_commit_survives_a_busy_tip_commit() {
     }
 }
 
+/// Stands in for a confirm reject that marks a path hash invalid after the
+/// prepare disconnected and before the commit.
+fn refuse_path_after_prepare() {
+    let shared = HOOK_SHARED.lock().unwrap_or_else(|err| err.into_inner());
+    let shared = shared.as_ref().expect("shared armed");
+    let side = HOOK_G1.lock().unwrap_or_else(|err| err.into_inner());
+    let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
+    st.reorg
+        .invalid
+        .mark(side.expect("side hash armed").to_byte_array());
+    HOOK_RAN.store(true, Ordering::Release);
+}
+
+/// The off-lock prepare already disconnected the confirmed blocks when the
+/// path turns out refused. The path is not planted, and the state still
+/// leaves the chain that is no longer confirmed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_refused_path_still_cleans_up_what_the_prepare_disconnected() {
+    let _serial = AFTER_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _clear = ClearRewindHook;
+    HOOK_RAN.store(false, Ordering::Release);
+    let (_dir, hub) = tmp_hub();
+    let t = 1_500_100_060;
+    let chain = confirmed_chain(&hub, 2, t);
+    let fork = side_headers(&hub, &chain, 0, 5, t + 1);
+    let next = mine(chain[2], t + 900, 3);
+    hub.ensure_header(&next.header).unwrap();
+    hub.query
+        .block_queue_offer(
+            3,
+            next.block_hash().to_byte_array(),
+            1,
+            &bitcoin::consensus::serialize(&next),
+        )
+        .unwrap();
+    let mut st = work_state(&hub);
+    st.record_height(chain[1], 1);
+    st.record_height(chain[2], 2);
+    st.record_height(next.block_hash(), 3);
+    st.max_ready_height = 3;
+    st.headers_done = true;
+    st.reorg
+        .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
+    let shared = Arc::new(Mutex::new(st));
+    *HOOK_SHARED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&shared));
+    *HOOK_G1.lock().unwrap_or_else(|err| err.into_inner()) = Some(fork[2]);
+    arm_after_header_rewind_prepare_for_test(Some(refuse_path_after_prepare));
+
+    assert!(!rewind_off_coord_lock(&shared, &hub).unwrap());
+    assert!(HOOK_RAN.load(Ordering::Acquire));
+    assert_eq!(hub.tip_height(), Some(0));
+    let st = shared.lock().unwrap_or_else(|err| err.into_inner());
+    assert!((1..=3).all(|h| !st.height_to_hash.contains_key(&h)));
+    assert_eq!(st.max_ready_height, 0);
+    assert!(!st.headers_done, "headers are asked for again");
+    assert!(!hub.query.block_queue_has_height(3));
+    assert_ne!(
+        st.confirm_quiesce,
+        rbitcoin_ibd::ibd::state::ConfirmQuiesce::Live,
+        "confirm drops its plan above the lca"
+    );
+}
+
 /// A real block whose prev is not a stored header fails the live confirm
 /// load as BadPrev. That reject is soft reget: the tip stays, the slot is
 /// evicted, and the hash is not blacklisted or fetched again.

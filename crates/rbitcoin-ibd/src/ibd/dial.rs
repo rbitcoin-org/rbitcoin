@@ -151,10 +151,11 @@ pub fn relative_slow_with_hysteresis(
 }
 
 /// Build mature relative-slow samples from live slots (`active_ms` floor).
+/// A `--connect` peer is neither kicked for its rate nor part of the pack.
 pub fn mature_relative_slow_samples(slots: &[PeerSlot], now_ms: u64) -> Vec<RelativeSlowSample> {
     let mut out = Vec::new();
     for s in slots {
-        if !s.alive {
+        if !s.alive || s.conn_type == PeerConnType::Manual {
             continue;
         }
         if s.rate.active_ms < RELSLOW_ACTIVE_MS {
@@ -822,13 +823,29 @@ pub fn drop_banned_slots(st: &mut super::state::IbdWorkState) {
     for peer in &banned {
         let freed = release_peer_block_work(&mut st.slots, &mut st.inflight, &mut st.body, *peer);
         st.reopen_for_densify(&freed);
-        // The header lane must not keep naming a removed peer: while
-        // it does, no replacement getheaders is armed until it expires. Nor
-        // may the walk wait for a probe answer the peer owed.
-        super::header_walk::clear_peer_ask(st, *peer);
-        super::header_walk::forget_walk_peer(st, *peer);
+        forget_peer(st, *peer);
     }
     st.slots.retain(|s| !banned.contains(&s.id));
+}
+
+/// Remove the slots of peers that are gone. Whatever marked a slot dead
+/// already released its block requests. An aborted task sends no `PeerDead`,
+/// so the rest of the peer's state goes here.
+pub fn drop_dead_slots(st: &mut super::state::IbdWorkState) {
+    let dead: Vec<usize> = st.slots.iter().filter(|s| !s.alive).map(|s| s.id).collect();
+    for peer in dead {
+        forget_peer(st, peer);
+    }
+    st.slots.retain(|s| s.alive);
+}
+
+/// Drop what the header walk and the address intake keep for a peer that is
+/// gone. While the header lane names it, no replacement getheaders is armed
+/// until the ask expires, and the walk waits for answers it owed.
+pub fn forget_peer(st: &mut super::state::IbdWorkState, peer: usize) {
+    st.addr_buckets.remove(&peer);
+    super::header_walk::clear_peer_ask(st, peer);
+    super::header_walk::forget_walk_peer(st, peer);
 }
 
 pub fn expire_addr_cooldown(

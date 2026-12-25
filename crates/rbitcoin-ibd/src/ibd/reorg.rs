@@ -878,7 +878,12 @@ fn finish_prepared_header_rewind(
         .query
         .lock_tip_commit()
         .map_err(|e| NetError::Store(e.to_string()))?;
-    if (check_refused && path_refused_at_commit(st, path)) || !rewind_tip_still(hub, prep) {
+    if !rewind_tip_still(hub, prep) {
+        return Ok(false);
+    }
+    if check_refused && path_refused_at_commit(st, path) {
+        // Nothing to plant, but the blocks above the LCA are disconnected.
+        commit_header_rewind(st, hub, &[], prep);
         return Ok(false);
     }
     commit_header_rewind(st, hub, path, prep);
@@ -978,9 +983,10 @@ pub fn arm_after_header_rewind_prepare_for_test(hook: Option<fn()>) {
 
 /// Select the heavier path with the most work, disconnect, and commit it.
 /// Caller does not hold `shared`. One exclusion covers the select, the
-/// disconnect, and the commit. A moved tip, a hash marked invalid, or a hash
-/// abandoned as unservable skips the commit, so `clear_path_above` and
-/// `set_lookup_taken_hi` stay off that stale height. A selected path that is
+/// disconnect, and the commit. A moved tip skips the commit, so
+/// `clear_path_above` and `set_lookup_taken_hi` stay off that stale height. A
+/// hash marked invalid or abandoned as unservable since the select leaves the
+/// path unplanted; the state above the LCA is still cleared. A selected path that is
 /// not committed defers `cands` to the next coordinator turn, which reseeds
 /// and plants from the LCA. No candidates is no gate and no chain-work read.
 #[doc(hidden)]

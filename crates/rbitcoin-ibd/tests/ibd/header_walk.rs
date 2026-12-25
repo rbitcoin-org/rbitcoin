@@ -8181,6 +8181,91 @@ fn a_reconnect_of_the_same_address_cannot_witness_itself() {
     assert!(st.header_walk.witness_height.is_some());
 }
 
+/// Testnet's min-difficulty walk-back reads the bits of the chain the batch
+/// is on. The confirmed chain opened its period at a harder target. The fork
+/// opened the same height at the limit, so its next blocks stay there, both
+/// within one batch and when the period opened in an earlier one.
+#[test]
+fn a_min_difficulty_fork_keeps_its_own_period_bits() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("header-walk-min-diff-fork");
+    let mut p = rbitcoin_consensus::ChainParams::regtest();
+    p.btc.no_pow_retargeting = false;
+    let spacing = p.btc.pow_target_spacing as u32;
+    p.btc.pow_target_timespan = 4 * p.btc.pow_target_spacing;
+    let mut hub = ChainHub::new(q, p, rbitcoin_consensus::Milestone::NONE);
+    hub.ensure_genesis().unwrap();
+    let gen = hub.tip_hash().unwrap();
+    // Low enough that a retarget product stays in 256 bits.
+    let limit = CompactTarget::from_consensus(0x1f03ffff);
+    hub.params.pow_limit = bitcoin::Target::from_compact(limit);
+    hub.params.btc.max_attainable_target = hub.params.pow_limit;
+    let child = |parent: &Header, step: u32, bits: CompactTarget, salt: u8| {
+        let mut h = *parent;
+        h.version = bitcoin::block::Version::from_consensus(4);
+        h.prev_blockhash = parent.block_hash();
+        h.time = parent.time + step;
+        h.bits = bits;
+        h.merkle_root = TxMerkleNode::from_byte_array([salt; 32]);
+        rbitcoin_consensus::grind_regtest_pow(&mut h);
+        h
+    };
+    let genesis = hub.header_of(&gen).unwrap();
+    let (s0, _rx0) = slot(0);
+    let mut st = IbdWorkState::new(vec![s0], Some(gen), Some(0));
+
+    // The first period is slow enough to allow the limit at every height.
+    let mut main = vec![genesis];
+    for salt in 1..=4u8 {
+        main.push(child(
+            &main[salt as usize - 1],
+            2 * spacing + 1,
+            limit,
+            salt,
+        ));
+    }
+    let mut fork = main.clone();
+    // Fast blocks: height 8 retargets below the limit.
+    for salt in 5..=7u8 {
+        main.push(child(&main[salt as usize - 1], 1, limit, salt));
+    }
+    let harder = rbitcoin_consensus::next_work_bits(
+        &hub.params,
+        8,
+        limit,
+        main[7].time,
+        main[7].time + 1,
+        Some(rbitcoin_consensus::PeriodFirst::of(&main[4])),
+        |_| None,
+    )
+    .unwrap();
+    assert_ne!(harder, limit);
+    main.push(child(&main[7], 1, harder, 8));
+    main.push(child(&main[8], 1, harder, 9));
+    let none = DiffSnap::default();
+    assert!(batch_context_ok(&st, &hub, &main[1..], &none));
+    for (height, hdr) in main.iter().enumerate().skip(1) {
+        hub.ensure_header(hdr).unwrap();
+        st.record_height(hdr.block_hash(), height as u32);
+    }
+
+    // Slow blocks: height 8 stays at the limit.
+    for salt in 5..=11u8 {
+        let step = if salt < 8 { 2 * spacing } else { spacing };
+        fork.push(child(&fork[salt as usize - 1], step, limit, 0x10 + salt));
+    }
+    assert!(batch_context_ok(&st, &hub, &fork[5..], &none));
+    let wrong = child(&fork[9], spacing, harder, 0x30);
+    let mut bad = fork[5..=9].to_vec();
+    bad.push(wrong);
+    assert!(!batch_context_ok(&st, &hub, &bad, &none));
+
+    let at = fork[4].block_hash();
+    note_challenger(&mut st, &hub, at, 4, genesis.work(), &fork[5..=9], Some(0));
+    let diff = st.header_walk.challenger.as_ref().unwrap().tip.diff;
+    assert!(batch_context_ok(&st, &hub, &fork[10..], &diff));
+    assert!(!batch_context_ok(&st, &hub, &[wrong], &diff));
+}
+
 /// Header time can sit on the node clock while the wall clock is behind it.
 #[test]
 fn the_walk_clock_follows_the_node_clock() {
@@ -8204,12 +8289,16 @@ fn the_walk_clock_follows_the_node_clock() {
         nonce: 1,
     };
     rbitcoin_consensus::grind_regtest_pow(&mut hdr);
-    hub.clock.with_frozen(|| {
-        hub.ensure_headers_batch(&[hdr]).unwrap();
-    });
     let (s0, rx0) = slot(0);
     std::mem::forget(rx0);
     let mut st = IbdWorkState::new(vec![s0], Some(gen), Some(0));
+    assert!(
+        batch_context_ok(&st, &hub, &[hdr], &DiffSnap::default()),
+        "a batch at the node clock is not too far in the future"
+    );
+    hub.clock.with_frozen(|| {
+        hub.ensure_headers_batch(&[hdr]).unwrap();
+    });
     rbitcoin_ibd::ibd::path::seed_work_path_from_store(&mut st, &hub);
     ensure_origin(&mut st, &hub);
     assert!(
@@ -8435,7 +8524,7 @@ fn assert_hw_context_bounds() {
             full_diff_height: h,
             ..DiffSnap::default()
         };
-        assert_eq!(lookahead_bits_at(&snap, &st, &hub, 4), None);
+        assert_eq!(lookahead_bits_at(&snap, &st, &hub, 4, 4), None);
     }
 
     let side = mine_at(gen_hash, 3, gen.time.saturating_add(1));
