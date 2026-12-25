@@ -1180,9 +1180,8 @@ pub struct ChainHub {
     /// Set once shutdown begins draining tip accepts or flushes the store so no
     /// queued or late connect mutates the chain after the final checkpoint.
     shutdown_closed: AtomicBool,
-    /// Debug-only counter incremented when `trim_prealloc_for_tip` or
-    /// `flush_for_shutdown` observes `connect_lock` already held (used by
-    /// contention tests).
+    /// Debug-only counter of `lock_connect_with_contention_note` calls that
+    /// found `connect_lock` held (used by contention tests).
     #[cfg(all(debug_assertions, feature = "testutil"))]
     connect_lock_waiters: std::sync::atomic::AtomicU64,
     /// A tip-pair script race (and its single-block commit) is running.
@@ -2172,7 +2171,7 @@ impl ChainHub {
     /// `connect_lock` for a tip connect, refused while catch-up owns the chain
     /// or once shutdown has closed the chain.
     fn tip_connect_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, NetError> {
-        let guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_connect_with_contention_note();
         if self.catch_up_owns_chain() {
             return Err(NetError::CatchUpOwnsChain);
         }
@@ -3973,6 +3972,12 @@ impl ChainHub {
 
     #[doc(hidden)]
     pub fn invalidate_block_inner(&self, hash: BlockHash) -> Result<(), NetError> {
+        let held_mp = self.mempool().cloned();
+        // Before the tip is read, so every block above `hash` is in the walk
+        // below, and before the template hold, the order a connect takes the
+        // two in. Kept until the replacement fork is active, which reorgs
+        // under that hold.
+        let guard = self.tip_connect_lock()?;
         let tip = self.tip_height().unwrap_or(0);
         let on_tip = self
             .query
@@ -3989,15 +3994,12 @@ impl ChainHub {
         // commit into it and do not publish, so the drop below is the only
         // template send. `template_prev` stays locked, so the Arc has to
         // outlive the hold.
-        let held_mp = if on_tip.is_some() {
-            self.mempool().cloned()
-        } else {
-            None
-        };
-        let mut template_hold = held_mp.as_ref().map(|mp| mp.template_hold());
+        let mut template_hold = held_mp
+            .as_ref()
+            .filter(|_| on_tip.is_some())
+            .map(|mp| mp.template_hold());
         let was_ibd = on_tip.is_some() && self.in_ibd();
         if let Some(h) = on_tip {
-            let _guard = self.tip_connect_lock()?;
             let mut path = Vec::new();
             for ht in h.0..=tip {
                 if let Some(b) = self.block_at_height(ht)? {
@@ -4020,7 +4022,6 @@ impl ChainHub {
             self.revalidate_header_report();
             disconnected?;
             let stump = self.tip_hash();
-            drop(_guard);
             if let Some(stump) = stump {
                 disconnected_to = Some((removed, stump));
             }
@@ -4038,7 +4039,7 @@ impl ChainHub {
         } else {
             return Err(NetError::Consensus("Block not found".into()));
         }
-        let activated = self.activate_best_side_branch(&[], &HashSet::new());
+        let activated = self.activate_best_side_branch(&guard, &[], &HashSet::new());
         // The fork's own hold is nested, so it did not publish. Commit the
         // tip this call leaves, then drop: one send, after that tip is final.
         // Activation may already have moved the tip, including before a fault.
@@ -4052,6 +4053,7 @@ impl ChainHub {
             }
         }
         drop(template_hold);
+        drop(guard);
         if on_tip.is_some() {
             self.maintain_pool_after_ibd(was_ibd);
         }
@@ -4180,7 +4182,9 @@ impl ChainHub {
         restored: &HashSet<BlockHash>,
         validated: &HashSet<BlockHash>,
     ) -> Result<(), NetError> {
-        let activated = self.activate_best_side_branch(leaves, restored);
+        let activated = self
+            .tip_connect_lock()
+            .and_then(|guard| self.activate_best_side_branch(&guard, leaves, restored));
         // The paths that named these leaves are gone, so park before a fault
         // is returned.
         self.park_restored_leaves(leaves, restored, validated);
@@ -4193,6 +4197,7 @@ impl ChainHub {
     /// does; it is not the caller's error. A store fault is.
     fn activate_best_side_branch(
         &self,
+        _connect: &std::sync::MutexGuard<'_, ()>,
         leaves: &[BlockHash],
         restored: &HashSet<BlockHash>,
     ) -> Result<(), NetError> {
@@ -4207,11 +4212,7 @@ impl ChainHub {
             };
             let branch_tip = branch[branch.len() - 1].block_hash();
             tried.insert(branch_tip);
-            let attempt = {
-                let _guard = self.tip_connect_lock()?;
-                self.accept_branch_prefix(&branch)
-            };
-            match attempt {
+            match self.accept_branch_prefix(&branch) {
                 Ok((AcceptOutcome::Accepted { .. }, Some(_))) => {}
                 Ok(_) => break,
                 Err(NetError::Protocol(s)) if s.contains("branch parent not on chain") => {}
@@ -5430,7 +5431,7 @@ impl ChainHub {
     /// a connected ancestor through the branch tip, or this returns `None`.
     fn held_heavier_branch(&self, child: &Block) -> Option<Vec<Arc<Block>>> {
         use crate::most_work::{checked_add_work, work_better};
-        let child_work = child.header.work();
+        let child_work = crate::most_work::header_work_checked(&child.header).ok()?;
         let held: Vec<BlockHash> = self.held_bodies.read().unwrap().keys().collect();
         if held.is_empty() {
             return None;
@@ -5472,11 +5473,13 @@ impl ChainHub {
             if !work_better(branch_work, with_child) {
                 continue;
             }
-            if best
-                .as_ref()
-                .is_none_or(|(w, _)| work_better(branch_work, *w))
-            {
-                best = Some((branch_work, branch));
+            // Two branches may leave the chain at different heights, so they
+            // are ranked by their whole chains.
+            let Ok(total) = self.branch_chain_work(&branch) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(w, _)| work_better(total, *w)) {
+                best = Some((total, branch));
             }
         }
         best.map(|(_, b)| b)
@@ -6146,6 +6149,9 @@ impl ChainHub {
             // A failed disconnect can still have lowered the store tip.
             let now = self.query.tip_height().map_or(0, |t| t.0);
             self.cache.truncate_to_height(now);
+            if let Some(mp) = &mp {
+                mp.truncate_fee_history(now);
+            }
             res.map_err(NetError::store)?;
         }
         if let Some(mp) = mp {

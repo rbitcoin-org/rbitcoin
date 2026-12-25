@@ -1,7 +1,7 @@
 use super::*;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::hashes::Hash;
-use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, Txid};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, Txid, Wtxid};
 use rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
 use rbitcoin_net::{
     package_has_conflicts, submit_tx_version_nonstandard, MempoolHub, TestAcceptRow,
@@ -1752,7 +1752,19 @@ fn submitpackage_apply(
     // A `version` member is a Core pre-check failure, which skips package
     // evaluation and its reason.
     let mut reason = outcome.reason.filter(|_| !any_fail);
+    // Core `DIFFERENT_WITNESS`: the txid is live under another witness.
+    let other_witness = |tx: &Transaction, other: Wtxid| {
+        json!({
+            "txid": hash_hex_display(&tx.compute_txid().to_byte_array()),
+            "other-wtxid": hash_hex_display(&other.to_byte_array()),
+        })
+    };
     for (tx, row) in eval_txs.iter().zip(outcome.rows) {
+        if let Some(other) = row.other_wtxid {
+            let wtxid = hash_hex_display(&tx.compute_wtxid().to_byte_array());
+            tx_results.insert(wtxid, other_witness(tx, other));
+            continue;
+        }
         match row.result {
             Ok(ok) => {
                 for old in &ok.replaced {
@@ -1801,11 +1813,7 @@ fn submitpackage_apply(
                 reason = None;
                 json!({ "txid": txid_s, "error": "mempool full" })
             }
-            // Core `DIFFERENT_WITNESS`: the txid is live under another witness.
-            Some(other) if other != tx.compute_wtxid() => json!({
-                "txid": txid_s,
-                "other-wtxid": hash_hex_display(&other.to_byte_array()),
-            }),
+            Some(other) if other != tx.compute_wtxid() => other_witness(tx, other),
             Some(_) => match (mp.get_live_meta(&txid), mp.get_live_adjusted_weight(&txid)) {
                 (Some((fee, _)), Some(weight)) => json!({
                     "txid": txid_s,
