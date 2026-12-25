@@ -6119,7 +6119,7 @@ fn full_reply_with_easy_second(parent: Header, salt: u32) -> Vec<Header> {
     let n = rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
     let mut batch = headers_after(parent, n, salt);
     let mut easy = batch[1];
-    easy.bits = CompactTarget::from_consensus(0x210fffff);
+    easy.bits = CompactTarget::from_consensus(0x2100ffff);
     easy.nonce = 0;
     rbitcoin_consensus::grind_regtest_pow(&mut easy);
     batch[1] = easy;
