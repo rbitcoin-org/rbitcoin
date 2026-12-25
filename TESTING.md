@@ -296,7 +296,9 @@ The same wrapper sets the child's address space to `RBTC_TEST_AS_MB` (6144, 6 Gi
 `RBTC_TEST_AS_MB=0` leaves the caller's limit.
 
 `windows` and the required `macos` smoke step stay on real disk.
-Local opt-in: export the same variable with an absolute path.
+The Linux Nix dev shell (`nix develop` / `nix-shell`) exports `CARGO_TARGET_<TRIPLE>_RUNNER`
+to `scripts/tmpfs-test-runner.sh` when unset (set it to `""` to opt out); non-Nix
+setups can export the same variable with an absolute path.
 Keep default-tier fixtures small: on tmpfs, test bytes are RAM.
 
 A test that stretches a file with a sparse `set_len` leaves sparse room past the bytes it then writes.
@@ -527,7 +529,7 @@ uses LCOV line hit/total (`LH`/`LF`). HTML remains a diagnostic report under
 `badge.json` and `crap.json`.
 
 ```bash
-nix-shell
+nix develop
 ./scripts/coverage.sh
 ```
 

@@ -33,10 +33,44 @@ need_files=(
 )
 
 have_files() {
-  local rel
+  local dir="${1:-$DEST}" rel
   for rel in "${need_files[@]}"; do
-    [[ -f "${DEST}/${rel}" ]] || return 1
+    [[ -f "${dir}/${rel}" ]] || return 1
   done
+}
+
+# Linked git worktrees start without third_party/bitcoin. When any sibling
+# worktree already holds a self-contained checkout at PIN_SHA, copy it locally
+# instead of hitting the network. (git clone --local fails on shallow/promisor
+# partial clones.)
+try_copy_worktree_donor() {
+  [[ "$DEST" == "${ROOT}/third_party/bitcoin" ]] || return 1
+  local line wt donor stage
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*) wt="${line#worktree }" ;;
+      *) continue ;;
+    esac
+    donor="${wt}/third_party/bitcoin"
+    if [[ "$donor" == "$DEST" || ! -d "${donor}/.git" ]]; then
+      continue
+    fi
+    if [[ "$(git -C "$donor" rev-parse --verify -q HEAD 2>/dev/null || true)" != "$PIN_SHA" ]]; then
+      continue
+    fi
+    have_files "$donor" || continue
+    stage="$(mktemp -d "$(dirname "$DEST")/.bitcoin-copy.XXXXXX")"
+    if cp -a "${donor}/." "$stage" &&
+       git -C "$stage" checkout -f -q "$PIN_SHA" 2>/dev/null &&
+       have_files "$stage" &&
+       [[ "$(git -C "$stage" rev-parse HEAD 2>/dev/null || true)" == "$PIN_SHA" ]]; then
+      rm -rf "$DEST"
+      mv "$stage" "$DEST"
+      return 0
+    fi
+    rm -rf "$stage"
+  done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null || true)
+  return 1
 }
 
 # cargo test may stage fixtures from several processes at once.
@@ -47,7 +81,7 @@ flock 9
 # Local object only. A missing pin falls through to fetch or clone.
 # checkout resets a dirty fixture file without sparsifying a full tree.
 if [[ -e "${DEST}/.git" || -f "${DEST}/.git" ]]; then
-  if git -C "$DEST" checkout -f -q "$PIN_SHA" 2>/dev/null && have_files; then
+  if git -C "$DEST" checkout -f -q "$PIN_SHA" 2>/dev/null && have_files "$DEST"; then
     got="$(git -C "$DEST" rev-parse HEAD)"
     if [[ "$got" == "$PIN_SHA" ]]; then
       echo "init-submodule: ok $got (pin) at $DEST"
@@ -57,6 +91,10 @@ if [[ -e "${DEST}/.git" || -f "${DEST}/.git" ]]; then
 fi
 
 if [[ ! -e "${DEST}/.git" && ! -f "${DEST}/.git" ]]; then
+  if try_copy_worktree_donor; then
+    echo "init-submodule: ok $PIN_SHA (worktree copy) at $DEST"
+    exit 0
+  fi
   git clone --filter=blob:none --sparse --depth 1 --no-checkout "$URL" "$DEST"
   git -C "$DEST" fetch --depth 1 origin "$PIN_SHA"
   git -C "$DEST" sparse-checkout set src/test/data test

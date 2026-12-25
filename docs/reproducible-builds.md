@@ -154,7 +154,7 @@ Do not expect host `cargo test` / coverage to warm the musl release (or the reve
 
 | Silo | Location | Command |
 |------|----------|---------|
-| Dev (gnu debug) | `target/dev` | `nix-shell` → fmt / clippy / `cargo test` |
+| Dev (gnu debug) | `target/dev` | `nix develop` → fmt / clippy / `cargo test` |
 | Coverage (gnu + llvm-cov) | `target/cov` | `./scripts/coverage.sh` |
 | Musl release | Nix store + install to `target/release/` | `nix build .#rbitcoin-musl` |
 

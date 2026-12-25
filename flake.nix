@@ -100,6 +100,20 @@
             config = { };
             overlays = [ ];
           };
+          rustTarget =
+            pkgs.stdenv.hostPlatform.rust.rustcTarget
+              or pkgs.stdenv.hostPlatform.rust.cargoShortTarget
+              or pkgs.stdenv.hostPlatform.config;
+          rustTargetEnv = nixpkgs.lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] rustTarget);
+          # Linux dev shells link with lld (already in llvmPackages.bintools) instead of ld.bfd.
+          devRustflags =
+            "-Dwarnings"
+            + nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux " -C link-arg=-fuse-ld=lld";
+          tmpfsRunnerHook = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            if [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER+x}" ] && [ -x "$PWD/scripts/tmpfs-test-runner.sh" ]; then
+              export CARGO_TARGET_${rustTargetEnv}_RUNNER="$PWD/scripts/tmpfs-test-runner.sh"
+            fi
+          '';
         in
         {
           default = pkgs.mkShell {
@@ -112,12 +126,13 @@
               llvmPackages.bintools
               llvmPackages_23.llvm
               cargo-llvm-cov
+              cargo-deny
               ast-grep
               pkg-config
             ];
             RUST_BACKTRACE = "1";
             # Dev shell still denies warnings; release package uses its own RUSTFLAGS.
-            RUSTFLAGS = "-Dwarnings";
+            RUSTFLAGS = devRustflags;
             shellHook = ''
               export LLVM_COV="${pkgs.llvmPackages_23.llvm}/bin/llvm-cov"
               export LLVM_PROFDATA="${pkgs.llvmPackages_23.llvm}/bin/llvm-profdata"
@@ -127,6 +142,7 @@
               if [ -z "''${CARGO_TARGET_DIR:-}" ]; then
                 export CARGO_TARGET_DIR="$PWD/target/dev"
               fi
+              ${tmpfsRunnerHook}
               echo "rbitcoin devShell: rustc=$(rustc --version) (pinned nixpkgs via flake) CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
             '';
           };
@@ -152,12 +168,13 @@
               iputils
             ];
             RUST_BACKTRACE = "1";
-            RUSTFLAGS = "-Dwarnings";
+            RUSTFLAGS = devRustflags;
             shellHook = ''
               export OVERLAY_IN_NIX=1
               if [ -z "''${CARGO_TARGET_DIR:-}" ]; then
                 export CARGO_TARGET_DIR="$PWD/target/dev"
               fi
+              ${tmpfsRunnerHook}
               echo "rbitcoin overlayFunctional: rustc=$(rustc --version) tor=$(tor --version | head -n1) CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
             '';
           };

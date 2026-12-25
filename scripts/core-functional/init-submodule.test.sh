@@ -104,6 +104,29 @@ rm -rf "$WORKDIR/empty"
 assert_fail "missing tree clones" run_init "$WORKDIR/empty"
 assert_ok "missing tree tried clone" grep -q clone "$WORKDIR/git.log"
 
+# A linked git worktree reuses the main worktree's pinned third_party/bitcoin
+# without hitting the network.
+mkdir -p "$WORKDIR/main-wt/scripts/core-functional"
+cp "$WORKDIR/init-submodule.sh" "$WORKDIR/main-wt/scripts/core-functional/init-submodule.sh"
+git -C "$WORKDIR/main-wt" init -q
+git -C "$WORKDIR/main-wt" add -A
+git -C "$WORKDIR/main-wt" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
+git -C "$WORKDIR/main-wt" worktree add -q "$WORKDIR/linked-wt" HEAD
+mkdir -p "$WORKDIR/main-wt/third_party"
+cp -a "$WORKDIR/repo" "$WORKDIR/main-wt/third_party/bitcoin"
+: >"$WORKDIR/git.log"
+assert_ok "linked worktree reuses main worktree pin" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+no_network "linked worktree reuse did not fetch or clone"
+assert_ok "linked worktree checkout is at PIN_SHA" \
+  test "$(git -C "$WORKDIR/linked-wt/third_party/bitcoin" rev-parse HEAD)" = "$pin"
+assert_ok "linked worktree has corpus file" \
+  test -f "$WORKDIR/linked-wt/third_party/bitcoin/src/test/data/script_tests.json"
+assert_ok "linked worktree checkout is clean" \
+  bash -c 'out="$(git -C "$1" status --porcelain)" && test -z "$out"' _ "$WORKDIR/linked-wt/third_party/bitcoin"
+git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/linked-wt"
+
 assert_fail "two args" bash "$SCRIPT" /tmp/a /tmp/b
 
 # The checkout pins Core three ways. A commit that stages a moved submodule
