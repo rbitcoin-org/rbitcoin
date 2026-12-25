@@ -2028,10 +2028,17 @@ struct PoolPad {
     tip_tx: broadcast::Sender<TipNotify>,
     client: BufReader<tokio::io::DuplexStream>,
     sh: String,
+    session: tokio::task::JoinHandle<Result<(), std::io::Error>>,
     _dir: rbitcoin_query::testutil::TempDir,
 }
 
 impl PoolPad {
+    async fn send(&mut self, req: Value) {
+        let line = format!("{req}\n");
+        let client = self.client.get_mut();
+        client.write_all(line.as_bytes()).await.unwrap();
+    }
+
     async fn read(&mut self) -> Value {
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(5), self.client.read_line(&mut line))
@@ -2097,11 +2104,12 @@ async fn pool_pad_with_idle(idle: Option<Duration>) -> PoolPad {
     let mp = MempoolHub::open(dir.join("mempool"), Arc::clone(&q)).unwrap();
     let (tip_tx, tip_rx) = broadcast::channel(4);
     let mut cfg = local_cfg(&params);
+    cfg.batch_window = 4;
     if let Some(idle) = idle {
         cfg.limits.idle_timeout = idle;
     }
     let (client, server) = tokio::io::duplex(1 << 16);
-    tokio::spawn(handle_client(
+    let session = tokio::spawn(handle_client(
         server,
         "127.0.0.1:9".parse().unwrap(),
         Arc::clone(&q),
@@ -2118,6 +2126,7 @@ async fn pool_pad_with_idle(idle: Option<Duration>) -> PoolPad {
         tip_tx,
         client: BufReader::new(client),
         sh: electrum_scripthash_hex(&[0x51]),
+        session,
     }
 }
 
@@ -2249,7 +2258,7 @@ async fn ping_then_null_push(pad: &mut PoolPad, hold: rbitcoin_net::tx_relay::Te
 
 /// The coin reads of `sh`, and of a script nothing pays yet: its first payment
 /// can be in neither part of a read that straddles a connect.
-fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 7] {
+fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 8] {
     let mut txid = [0u8; 32];
     txid[31] = 0xce;
     let op = json!([rbitcoin_primitives::display_hash_hex(txid), 0]);
@@ -2262,6 +2271,7 @@ fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 7] {
         ("blockchain.scripthash.get_history", json!([unpaid, 0, -1])),
         ("blockchain.scripthash.listunspent", json!([unpaid])),
         ("blockchain.scripthash.get_balance", json!([unpaid])),
+        ("blockchain.scripthash.subscribe", json!([unpaid])),
     ]
 }
 
@@ -2336,6 +2346,16 @@ async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
             "{method} while held: {r}"
         );
     }
+    // A transaction that is confirmed answers, any other can be in the block.
+    let mut coinbase = [0u8; 32];
+    coinbase[31] = 0xce;
+    let coinbase = rbitcoin_primitives::display_hash_hex(coinbase);
+    let unseen = "77".repeat(32);
+    let get = "blockchain.transaction.get";
+    let r = pad.call(28, get, json!([coinbase])).await;
+    assert!(r["result"].is_string(), "{r}");
+    let r = pad.call(29, get, json!([unseen])).await;
+    assert_eq!(r["error"]["message"], "chain view moved", "{r}");
     drop(hold);
     let unspent = pad.call(30, calls[0].0, calls[0].1.clone()).await;
     assert_eq!(unspent["result"][0]["value"], 1, "{unspent}");
@@ -2343,6 +2363,25 @@ async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
     assert_eq!(bal["result"]["confirmed"], 1, "{bal}");
     let status = pad.call(32, calls[2].0, calls[2].1.clone()).await;
     assert_eq!(status["result"], json!({"funder_height": 0}), "{status}");
+
+    // 4. `transaction.get` counts confirmations at its block, and a
+    // disconnected block's transaction is unknown.
+    let gone = pad_coinbase(2, 0);
+    pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0)]);
+    pad_block(&pad.q, 2, 0, std::slice::from_ref(&gone));
+    let (_, one) = pad.q.header_at_height(Height(1)).unwrap().unwrap();
+    let asof = format!("asof:{}", rbitcoin_primitives::display_hash_hex(one.hash));
+    let r = pad.call(40, get, json!([coinbase, true])).await;
+    assert_eq!(r["result"]["confirmations"], 3, "{r}");
+    let r = pad.call(41, get, json!([coinbase, true, asof])).await;
+    assert_eq!(r["result"]["confirmations"], 2, "{r}");
+    let gone = rbitcoin_primitives::display_hash_hex(gone.tx.txid);
+    let r = pad.call(42, get, json!([gone])).await;
+    assert!(r["result"].is_string(), "{r}");
+    pad.q.disconnect_tip().unwrap();
+    let r = pad.call(43, get, json!([gone])).await;
+    let unknown = pad.call(44, get, json!([unseen])).await;
+    assert_eq!(r["error"], unknown["error"], "{r}");
 }
 
 /// A block connect during a balance read retries once and answers at the new
@@ -2429,7 +2468,7 @@ async fn balance_read_across_a_reorg_pins_again_on_a_new_sample() {
 /// budget. With a budget of two and the other surfaces on, Electrum may hold
 /// one permit: with it held, a read waits although the budget has room, so
 /// Electrum clients alone never hold every permit; it answers once the
-/// permit is free.
+/// permit is free. A session that ends takes the reads it queued with it.
 #[tokio::test]
 async fn electrum_reads_wait_at_their_ceiling_of_the_store_budget() {
     use rbitcoin_query::ApiSurface::Electrum;
@@ -2457,6 +2496,40 @@ async fn electrum_reads_wait_at_their_ceiling_of_the_store_budget() {
     drop(held);
     let bal = pad.read().await;
     assert_eq!(bal["result"]["confirmed"], 1, "{bal}");
+
+    // A timestamp start reads headers, so unsubscribe waits as well.
+    let held = budget.acquire(Electrum).await;
+    let unsub = "blockchain.silentpayments.unsubscribe";
+    pad.send(json!({"jsonrpc":"2.0","id":2,"method":unsub,"params":[]}))
+        .await;
+    let waited = tokio::time::timeout(Duration::from_millis(300), pad.read()).await;
+    assert!(waited.is_err(), "answered at the ceiling: {waited:?}");
+    drop(held);
+    assert_eq!(pad.read().await["id"], 2);
+
+    let held = budget.acquire(Electrum).await;
+    let get = |id: u32| {
+        json!({"jsonrpc":"2.0","id":id,"method":"blockchain.scripthash.get_balance",
+            "params":[pad.sh.clone()]})
+    };
+    let batch = json!([get(3), get(4), get(5)]);
+    pad.send(batch).await;
+    wait_for_waiters(&budget, 3).await;
+    pad.session.abort();
+    wait_for_waiters(&budget, 0).await;
+    drop(held);
+}
+
+/// Wait until `n` Electrum reads are queued for a store-read permit.
+async fn wait_for_waiters(budget: &rbitcoin_query::ApiReadBudget, n: usize) {
+    let t0 = Instant::now();
+    while budget.waiting(rbitcoin_query::ApiSurface::Electrum) != n {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "never {n} queued reads"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 fn empty_mempool_announce(i: u32) -> rbitcoin_net::tx_relay::MempoolAnnounce {
@@ -3968,6 +4041,36 @@ async fn tweaks_subscribe_count_done_and_pre_taproot_collapse() {
         0,
         "a due chunk does not write the next wave"
     );
+
+    // A client that leaves takes the wave it waits for with it.
+    empty_q.set_api_read_budget(1);
+    let budget = empty_q.api_read_budget();
+    let held = budget.acquire(rbitcoin_query::ApiSurface::Electrum).await;
+    let (client, server) = tokio::io::duplex(1024);
+    let (server_r, server_w) = tokio::io::split(server);
+    let mut server_r = LineReader::new(server_r, DEFAULT_MAX_LINE_BYTES);
+    let mut server_w = rbitcoin_electrum::server::ConnWrite::new(server_w, idle);
+    let mut next = 0u32;
+    let serve = serve_tweaks_follow_waves(
+        &mut server_r,
+        &mut server_w,
+        &empty_q,
+        &chain,
+        &peer,
+        last,
+        limits,
+        0,
+        started,
+        &mut next,
+    );
+    let leave = async {
+        wait_for_waiters(&budget, 1).await;
+        drop(client);
+    };
+    let (served, ()) = tokio::join!(serve, leave);
+    served.unwrap();
+    wait_for_waiters(&budget, 0).await;
+    drop(held);
 
     // 3. Pre-Taproot mainnet collapses empty heights 1..=4 into one notify.
     let params = ChainParams::mainnet();

@@ -16,9 +16,12 @@ use rbitcoin_query::{ApiSurface, ChainView, ChainViewKind, HistoryFilter, Query,
 use rbitcoin_store::StoreError;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Notify, Semaphore};
@@ -1193,7 +1196,26 @@ type Dispatched = (
 struct InFlight {
     index: usize,
     asked: Asked,
-    task: JoinHandle<Result<Landing, tokio::task::JoinError>>,
+    task: OwnedTask<Result<Landing, tokio::task::JoinError>>,
+}
+
+/// A task that ends with its owner. A request that waits for a store-read
+/// permit gives up its place when the client is gone; one that is already
+/// reading on the blocking pool finishes that read first.
+struct OwnedTask<T>(JoinHandle<T>);
+
+impl<T> Drop for OwnedTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> Future for OwnedTask<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
 }
 
 /// Bytes of finished batch replies one connection holds unwritten. A read
@@ -1243,10 +1265,10 @@ fn json_len(v: &Value) -> usize {
 /// held is dropped, so a client that stops reading holds at most that, or
 /// one reply.
 fn hold_reply(
-    task: JoinHandle<Dispatched>,
+    task: OwnedTask<Dispatched>,
     held: Arc<AtomicUsize>,
-) -> JoinHandle<Result<Landing, tokio::task::JoinError>> {
-    tokio::spawn(async move {
+) -> OwnedTask<Result<Landing, tokio::task::JoinError>> {
+    OwnedTask(tokio::spawn(async move {
         let done = task.await?;
         let size = done.0.as_ref().map_or(0, json_len);
         let now = held.fetch_add(size, Ordering::SeqCst) + size;
@@ -1257,7 +1279,7 @@ fn hold_reply(
         #[cfg(debug_assertions)]
         BATCH_HELD_PEAK.with(|p| p.set(p.get().max(now)));
         Ok(Landing::Ready(Box::new(done), size))
-    })
+    }))
 }
 
 /// JSON-RPC 2.0 batch, one array line on the wire, slots in request order.
@@ -1422,7 +1444,7 @@ impl Took {
 }
 
 /// Methods that take the shared store-read budget in a batch: the read-only
-/// ones, plus these subscribes, which change connection state and stay serial.
+/// ones, plus these, which change connection state and stay serial.
 fn method_reads_store(method: &str) -> bool {
     method_reads_only(method)
         || matches!(
@@ -1430,6 +1452,8 @@ fn method_reads_store(method: &str) -> bool {
             "blockchain.headers.subscribe"
                 | "blockchain.scripthash.subscribe"
                 | "blockchain.outpoint.subscribe"
+                // A timestamp start reads headers.
+                | "blockchain.silentpayments.unsubscribe"
         )
 }
 
@@ -1437,7 +1461,7 @@ fn spawn_dispatch(
     ctx: &RequestCtx<'_>,
     work: ElectrumConn,
     asked: &Asked,
-) -> JoinHandle<Dispatched> {
+) -> OwnedTask<Dispatched> {
     let q = Arc::clone(ctx.query);
     let cfg = Arc::clone(ctx.config);
     let p = Arc::clone(ctx.params);
@@ -1449,7 +1473,7 @@ fn spawn_dispatch(
     // after a slot is free, so a budget of 1 serializes the reads.
     // A heavy join that finds the turn taken hands `work` back in its
     // refused answer; the rerun picks it up there.
-    tokio::spawn(async move {
+    OwnedTask(tokio::spawn(async move {
         let turn = Arc::clone(&q.heavy_sh_join);
         let reader = Arc::clone(&q);
         let permit = || {
@@ -1479,7 +1503,7 @@ fn spawn_dispatch(
         )
         .await;
         rbitcoin_net::finish_join(joined, "electrum dispatch join")
-    })
+    }))
 }
 
 /// Wait for one store-read permit on this task, then run `f` on the blocking
@@ -2533,15 +2557,6 @@ struct SpScanStep {
     progress: f64,
 }
 
-/// A scan task that is aborted when its owner drops it.
-struct SpScanTask(JoinHandle<()>);
-
-impl Drop for SpScanTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// A history scan running beside the session. Dropping it stops the scan
 /// before its next chunk and frees its slot.
 struct SpScanRun {
@@ -2552,7 +2567,7 @@ struct SpScanRun {
     /// First height whose step the session has not taken.
     next: u32,
     chunk: u32,
-    task: SpScanTask,
+    task: OwnedTask<()>,
     /// This scan's share of [`ElectrumConfig::sp_scan_slots`].
     slot: tokio::sync::OwnedSemaphorePermit,
 }
@@ -2599,7 +2614,7 @@ impl SpScanRun {
         chunk: u32,
     ) -> (
         tokio::sync::mpsc::Receiver<Result<SpScanStep, String>>,
-        SpScanTask,
+        OwnedTask<()>,
     ) {
         // One step of slack: the scan reads the next chunk while the session
         // writes this one, and no further ahead of a slow client.
@@ -2613,7 +2628,7 @@ impl SpScanRun {
             chunk,
             tx,
         ));
-        (steps, SpScanTask(task))
+        (steps, OwnedTask(task))
     }
 }
 
@@ -3006,7 +3021,7 @@ where
         let c = Arc::clone(chain);
         let lim = limits;
         let last_h = last;
-        tokio::spawn(async move {
+        OwnedTask(tokio::spawn(async move {
             let permit = q.acquire_api_read(ApiSurface::Electrum).await;
             match tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -3018,13 +3033,13 @@ where
                 Ok(v) => v,
                 Err(e) => Err(e.to_string()),
             }
-        })
+        }))
     };
     let mut batch_start = *next;
     let mut handle = spawn_wave(batch_start);
     loop {
         let batch = loop {
-            match tweaks_wait_wave_or_ping(reader, writer, &mut handle).await? {
+            match tweaks_wait_wave_or_ping(reader, writer, &mut handle.0).await? {
                 TweaksWait::Wave(map) => break map,
                 TweaksWait::Continue => continue,
                 TweaksWait::Eof => return Ok(()),
@@ -3633,7 +3648,10 @@ where
 /// history window that ends at a height never meets the pool.
 fn method_reads_settled(method: &str, params: &Value) -> bool {
     match method {
-        "blockchain.scripthash.get_balance" | "blockchain.scripthash.listunspent" => true,
+        "blockchain.scripthash.get_balance"
+        | "blockchain.scripthash.listunspent"
+        | "blockchain.scripthash.subscribe"
+        | "blockchain.transaction.get" => true,
         "blockchain.scripthash.get_history" => {
             parse_get_history_window(params).is_ok_and(|(_, include_mempool)| include_mempool)
         }
@@ -4258,7 +4276,9 @@ fn dispatch_method(
                     config.max_scripthash_subs
                 ));
             }
+            let settle = settle(false);
             let (status, pool) = scripthash_status_full(query, mempool, &sh, sh_join)?;
+            settle.require(mempool).map_err(|e| e.to_string())?;
             sh_subs.insert(sh, pool);
             Ok(status_json(status))
         }
@@ -4300,17 +4320,20 @@ fn dispatch_method(
                 .and_then(|a| a.get(1))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let settle = settle(false);
             if let Some(fk) = query.tx_fk_by_txid(&txid).map_err(|e| e.to_string())? {
-                let confirmed_ok = if is_asof {
-                    let view = pinned.ok_or_else(|| "asof not on chain".to_string())?;
-                    query
-                        .store()
-                        .is_confirmed_strong_at(fk, Some(view.height.0))
-                        .map_err(|e| e.to_string())?
+                let tip = if is_asof {
+                    pinned.map(|v| v.height)
                 } else {
-                    true
+                    query.tip_height()
                 };
-                if confirmed_ok {
+                // A stored row of a disconnected block is not an answer, and
+                // the mempool's copy can have another witness.
+                if query
+                    .store()
+                    .is_confirmed_strong_at(fk, tip.map(|h| h.0))
+                    .map_err(|e| e.to_string())?
+                {
                     let map_missing = |e: StoreError| {
                         if matches!(e, StoreError::Pruned { .. }) {
                             "pruned".to_string()
@@ -4324,7 +4347,7 @@ fn dispatch_method(
                             query,
                             &tx,
                             &txid,
-                            Some(fk),
+                            Some((fk, pinned.map(|v| v.height).or(tip))),
                             chain.network,
                         ));
                     }
@@ -4344,6 +4367,8 @@ fn dispatch_method(
                         return Ok(json!(rbitcoin_primitives::hex_encode(&raw)));
                     }
                 }
+                // In a connect or reorg it can be in neither place.
+                settle.require(mempool).map_err(|e| e.to_string())?;
             }
             Err(RAW_TX_NOT_FOUND.into())
         }
@@ -4848,14 +4873,15 @@ pub fn id_from_pos(query: &Query, params: &Value) -> Result<Value, String> {
     }))
 }
 
-/// Electrs-shaped verbose `transaction.get`. `fk` Some = confirmed (header
-/// stamp); None = mempool (`confirmations: 0`, no block fields).
+/// Electrs-shaped verbose `transaction.get`. `confirmed` is the stored row
+/// and the tip `confirmations` counts to; None = mempool (`confirmations: 0`,
+/// no block fields).
 #[doc(hidden)]
 pub fn verbose_tx_from_tx(
     query: &Query,
     tx: &bitcoin::Transaction,
     txid: &[u8; 32],
-    fk: Option<Fk>,
+    confirmed: Option<(Fk, Option<Height>)>,
     network: bitcoin::Network,
 ) -> Value {
     let raw = bitcoin::consensus::serialize(tx);
@@ -4869,15 +4895,15 @@ pub fn verbose_tx_from_tx(
         "vin": tx.input.iter().map(verbose_vin).collect::<Vec<_>>(),
         "vout": tx.output.iter().enumerate().map(|(n, o)| verbose_vout(n, o, network)).collect::<Vec<_>>(),
     });
-    match fk {
-        Some(fk) => {
+    match confirmed {
+        Some((fk, tip)) => {
             if let Ok(Some(h)) = query.store().tx_height_get(fk) {
                 if let Ok(hdr) = query.wire_header_at_height(Height(h)) {
                     let ts = hdr.time;
                     obj["time"] = json!(ts);
                     obj["blocktime"] = json!(ts);
                     obj["blockhash"] = json!(hash_hex_rev(&hdr.block_hash().to_byte_array()));
-                    let tip = query.tip_height().map(|t| t.0).unwrap_or(h);
+                    let tip = tip.map_or(h, |t| t.0);
                     obj["confirmations"] = json!(tip.saturating_sub(h).saturating_add(1));
                 }
             }
