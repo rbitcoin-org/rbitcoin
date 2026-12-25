@@ -53,8 +53,12 @@ pkgs.mkShell {
       export CARGO_TARGET_DIR="$PWD/target/dev"
     fi
     ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-      if [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER+x}" ] && [ -x "$PWD/scripts/tmpfs-test-runner.sh" ]; then
-        export CARGO_TARGET_${rustTargetEnv}_RUNNER="$PWD/scripts/tmpfs-test-runner.sh"
+      if [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER+x}" ]; then
+        if [ -x "$PWD/scripts/tmpfs-test-runner.sh" ]; then
+          export CARGO_TARGET_${rustTargetEnv}_RUNNER="$PWD/scripts/tmpfs-test-runner.sh"
+        fi
+      elif [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER}" ]; then
+        unset CARGO_TARGET_${rustTargetEnv}_RUNNER
       fi
     ''}
     echo "rbitcoin shell.nix: rustc=$(rustc --version) (pinned via flake.lock) CARGO_TARGET_DIR=$CARGO_TARGET_DIR"

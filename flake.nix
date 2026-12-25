@@ -110,8 +110,12 @@
             "-Dwarnings"
             + nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux " -C link-arg=-fuse-ld=lld";
           tmpfsRunnerHook = nixpkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-            if [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER+x}" ] && [ -x "$PWD/scripts/tmpfs-test-runner.sh" ]; then
-              export CARGO_TARGET_${rustTargetEnv}_RUNNER="$PWD/scripts/tmpfs-test-runner.sh"
+            if [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER+x}" ]; then
+              if [ -x "$PWD/scripts/tmpfs-test-runner.sh" ]; then
+                export CARGO_TARGET_${rustTargetEnv}_RUNNER="$PWD/scripts/tmpfs-test-runner.sh"
+              fi
+            elif [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER}" ]; then
+              unset CARGO_TARGET_${rustTargetEnv}_RUNNER
             fi
           '';
         in
@@ -168,13 +172,12 @@
               iputils
             ];
             RUST_BACKTRACE = "1";
-            RUSTFLAGS = devRustflags;
+            RUSTFLAGS = "-Dwarnings";
             shellHook = ''
               export OVERLAY_IN_NIX=1
               if [ -z "''${CARGO_TARGET_DIR:-}" ]; then
                 export CARGO_TARGET_DIR="$PWD/target/dev"
               fi
-              ${tmpfsRunnerHook}
               echo "rbitcoin overlayFunctional: rustc=$(rustc --version) tor=$(tor --version | head -n1) CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
             '';
           };

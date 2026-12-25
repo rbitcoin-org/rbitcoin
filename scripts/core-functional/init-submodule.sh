@@ -39,13 +39,26 @@ have_files() {
   done
 }
 
+STAGE=""
+cleanup_stage() {
+  if [[ -n "$STAGE" ]]; then
+    rm -rf "$STAGE"
+  fi
+}
+trap cleanup_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # Linked git worktrees start without third_party/bitcoin. When any sibling
-# worktree already holds a self-contained checkout at PIN_SHA, copy it locally
+# worktree already holds a compact self-contained checkout at PIN_SHA (<=64 MiB;
+# a fresh sparse clone is ~17 MiB, while long-lived checkouts can accumulate
+# hundreds of MiB of old packs), copy the smallest eligible donor locally
 # instead of hitting the network. (git clone --local fails on shallow/promisor
 # partial clones.)
+DONOR_MAX_KB=65536
 try_copy_worktree_donor() {
   [[ "$DEST" == "${ROOT}/third_party/bitcoin" ]] || return 1
-  local line wt donor stage
+  local line wt donor kb best_donor="" best_kb=""
   while IFS= read -r line; do
     case "$line" in
       "worktree "*) wt="${line#worktree }" ;;
@@ -59,17 +72,29 @@ try_copy_worktree_donor() {
       continue
     fi
     have_files "$donor" || continue
-    stage="$(mktemp -d "$(dirname "$DEST")/.bitcoin-copy.XXXXXX")"
-    if cp -a "${donor}/." "$stage" &&
-       git -C "$stage" checkout -f -q "$PIN_SHA" 2>/dev/null &&
-       have_files "$stage" &&
-       [[ "$(git -C "$stage" rev-parse HEAD 2>/dev/null || true)" == "$PIN_SHA" ]]; then
-      rm -rf "$DEST"
-      mv "$stage" "$DEST"
-      return 0
+    kb="$(du -sk "$donor" 2>/dev/null | awk '{print $1}')" || continue
+    [[ "$kb" =~ ^[0-9]+$ ]] || continue
+    (( kb <= DONOR_MAX_KB )) || continue
+    if [[ -z "$best_kb" || "$kb" -lt "$best_kb" ]]; then
+      best_kb="$kb"
+      best_donor="$donor"
     fi
-    rm -rf "$stage"
   done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null || true)
+  [[ -n "$best_donor" ]] || return 1
+  STAGE="$(mktemp -d "$(dirname "$DEST")/.bitcoin-copy.XXXXXX")"
+  if cp -a "${best_donor}/." "$STAGE" &&
+     git -C "$STAGE" checkout -f -q "$PIN_SHA" 2>/dev/null &&
+     git -C "$STAGE" clean -fdq 2>/dev/null &&
+     have_files "$STAGE" &&
+     [[ "$(git -C "$STAGE" rev-parse HEAD 2>/dev/null || true)" == "$PIN_SHA" ]] &&
+     rm -rf "$DEST" &&
+     [[ ! -e "$DEST" ]] &&
+     mv "$STAGE" "$DEST"; then
+    STAGE=""
+    return 0
+  fi
+  rm -rf "$STAGE"
+  STAGE=""
   return 1
 }
 

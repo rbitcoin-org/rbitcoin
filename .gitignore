@@ -24,8 +24,9 @@ lcov.info
 /dist/
 # Generated SBOM (scripts/sbom.sh)
 /rbitcoin.cdx.json
-# Lock file created by scripts/core-functional/init-submodule.sh
+# Lock file and staging dirs created by scripts/core-functional/init-submodule.sh
 /third_party/.init-bitcoin.lock
+/third_party/.bitcoin-copy.*
 .repro-out/
 # Operator IBD / soak logs (keep out of commits)
 *-ibd.log

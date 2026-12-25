@@ -104,18 +104,20 @@ rm -rf "$WORKDIR/empty"
 assert_fail "missing tree clones" run_init "$WORKDIR/empty"
 assert_ok "missing tree tried clone" grep -q clone "$WORKDIR/git.log"
 
-# A linked git worktree reuses the main worktree's pinned third_party/bitcoin
-# without hitting the network.
+# A linked git worktree reuses a sibling worktree's pinned third_party/bitcoin
+# without hitting the network (replacing an empty gitlink dir and cleaning
+# untracked donor files).
 mkdir -p "$WORKDIR/main-wt/scripts/core-functional"
 cp "$WORKDIR/init-submodule.sh" "$WORKDIR/main-wt/scripts/core-functional/init-submodule.sh"
 git -C "$WORKDIR/main-wt" init -q
 git -C "$WORKDIR/main-wt" add -A
 git -C "$WORKDIR/main-wt" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
 git -C "$WORKDIR/main-wt" worktree add -q "$WORKDIR/linked-wt" HEAD
-mkdir -p "$WORKDIR/main-wt/third_party"
+mkdir -p "$WORKDIR/main-wt/third_party" "$WORKDIR/linked-wt/third_party/bitcoin"
 cp -a "$WORKDIR/repo" "$WORKDIR/main-wt/third_party/bitcoin"
+printf 'stray\n' >"$WORKDIR/main-wt/third_party/bitcoin/untracked.tmp"
 : >"$WORKDIR/git.log"
-assert_ok "linked worktree reuses main worktree pin" \
+assert_ok "linked worktree reuses main worktree pin over empty gitlink dir" \
   env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
   bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
 no_network "linked worktree reuse did not fetch or clone"
@@ -123,8 +125,45 @@ assert_ok "linked worktree checkout is at PIN_SHA" \
   test "$(git -C "$WORKDIR/linked-wt/third_party/bitcoin" rev-parse HEAD)" = "$pin"
 assert_ok "linked worktree has corpus file" \
   test -f "$WORKDIR/linked-wt/third_party/bitcoin/src/test/data/script_tests.json"
+assert_ok "linked worktree copy drops untracked donor files" \
+  test ! -e "$WORKDIR/linked-wt/third_party/bitcoin/untracked.tmp"
 assert_ok "linked worktree checkout is clean" \
   bash -c 'out="$(git -C "$1" status --porcelain)" && test -z "$out"' _ "$WORKDIR/linked-wt/third_party/bitcoin"
+
+# Donor missing a required corpus file is skipped (falls back to clone).
+rm -rf "$WORKDIR/linked-wt/third_party/bitcoin"
+rm -f "$WORKDIR/main-wt/third_party/bitcoin/src/test/data/sighash.json"
+: >"$WORKDIR/git.log"
+assert_fail "incomplete donor is skipped and falls back to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "incomplete donor tried clone" grep -q clone "$WORKDIR/git.log"
+
+# Donor whose .git is a gitfile (not self-contained .git dir) is skipped.
+cp "$WORKDIR/repo/src/test/data/sighash.json" "$WORKDIR/main-wt/third_party/bitcoin/src/test/data/sighash.json"
+mv "$WORKDIR/main-wt/third_party/bitcoin/.git" "$WORKDIR/donor-gitdir"
+printf 'gitdir: %s\n' "$WORKDIR/donor-gitdir" >"$WORKDIR/main-wt/third_party/bitcoin/.git"
+: >"$WORKDIR/git.log"
+assert_fail "gitfile donor is skipped and falls back to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "gitfile donor tried clone" grep -q clone "$WORKDIR/git.log"
+
+# Multiple sibling donors: prefers the smaller compact donor over a bloated one.
+rm -rf "$WORKDIR/main-wt/third_party/bitcoin"
+cp -a "$WORKDIR/repo" "$WORKDIR/main-wt/third_party/bitcoin"
+dd if=/dev/zero of="$WORKDIR/main-wt/third_party/bitcoin/big-untracked" bs=1M count=2 2>/dev/null
+git -C "$WORKDIR/main-wt" worktree add -q "$WORKDIR/small-wt" HEAD
+mkdir -p "$WORKDIR/small-wt/third_party"
+cp -a "$WORKDIR/repo" "$WORKDIR/small-wt/third_party/bitcoin"
+: >"$WORKDIR/git.log"
+assert_ok "smallest eligible sibling donor is copied" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+no_network "multi-donor copy did not fetch or clone"
+assert_ok "linked worktree checkout after multi-donor copy is clean" \
+  bash -c 'out="$(git -C "$1" status --porcelain)" && test -z "$out"' _ "$WORKDIR/linked-wt/third_party/bitcoin"
+git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/small-wt"
 git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/linked-wt"
 
 assert_fail "two args" bash "$SCRIPT" /tmp/a /tmp/b
