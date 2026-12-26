@@ -998,10 +998,7 @@ async fn satisfy_gbt_longpoll(
                 _ => return HttpWaitPrep::Skip,
             };
             rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
-            let params_s = parsed
-                .get("params")
-                .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
-                .unwrap_or_else(|| "[]".into());
+            let params_s = params_for_log(parsed);
             rbitcoin_log::api_call(
                 "rpc",
                 "-",
@@ -1195,11 +1192,10 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         Ok(body) => body,
         Err(response) => return response,
     };
-    let parsed: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(_) => {
-            return parse_error_response();
-        }
+    let Some(parsed) =
+        rbitcoin_net::heavy_off_reactor(body.len(), move || parse_rpc_body(&body)).await
+    else {
+        return parse_error_response();
     };
     let ctx = Arc::clone(&state.ctx);
     let has_scan = http_body_has_scan(&parsed);
@@ -1230,7 +1226,15 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
                 "Work queue depth exceeded\n",
             )
                 .into_response(),
-            Ok(HttpRpcOut::Json(status, body)) => json_rpc_response(status, body),
+            Ok(HttpRpcOut::Json(status, body)) => {
+                let least = if rbitcoin_net::json_is_cpu_heavy(&body) {
+                    rbitcoin_net::JSON_CPU_MIN
+                } else {
+                    0
+                };
+                rbitcoin_net::heavy_off_reactor(least, move || json_rpc_response(status, &body))
+                    .await
+            }
             Ok(HttpRpcOut::Empty(status)) => status.into_response(),
         };
     }
@@ -1255,14 +1259,18 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
     let joined = tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         // A disconnected client drops this handler, but the blocking work
-        // keeps running. Keep its permit with the blocking work.
-        let _store = store_permit;
-        exec_http_rpc(&ctx, parsed, &[])
+        // keeps running. Keep its permit with the blocking work, up to the
+        // encode, which reads no store.
+        let out = exec_http_rpc(&ctx, parsed, &[]);
+        drop(store_permit);
+        match out {
+            HttpRpcOut::Json(status, body) => json_rpc_response(status, &body),
+            HttpRpcOut::Empty(status) => status.into_response(),
+        }
     })
     .await;
     match joined {
-        Ok(HttpRpcOut::Json(status, body)) => json_rpc_response(status, body),
-        Ok(HttpRpcOut::Empty(status)) => status.into_response(),
+        Ok(response) => response,
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("rpc join: {e}")).into_response(),
     }
 }
@@ -1271,7 +1279,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
 pub fn parse_error_response() -> Response {
     json_rpc_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        reply_v1(
+        &reply_v1(
             Some(serde_json::Value::Null),
             None,
             Some(serde_json::json!({ "code": -32700, "message": "Parse error" })),
@@ -1281,16 +1289,24 @@ pub fn parse_error_response() -> Response {
 
 /// `serde_json` maps sort keys. The wire order is `jsonrpc`, `result`,
 /// `error`, `id`, and the body ends with `\n`.
-fn json_rpc_response(status: StatusCode, value: serde_json::Value) -> Response {
+fn json_rpc_response(status: StatusCode, value: &serde_json::Value) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
-        json_rpc_body(&value),
+        json_rpc_body(value),
     )
         .into_response()
 }
 
+fn parse_rpc_body(body: &[u8]) -> Option<serde_json::Value> {
+    rbitcoin_net::assert_light_on_reactor(body.len(), "rpc request parse");
+    serde_json::from_slice(body).ok()
+}
+
 fn json_rpc_body(value: &serde_json::Value) -> Vec<u8> {
+    if rbitcoin_net::json_is_cpu_heavy(value) {
+        rbitcoin_net::reactor::assert_not_reactor("rpc reply encode");
+    }
     let mut out = Vec::new();
     write_json_rpc_top(&mut out, value);
     out.push(b'\n');
@@ -1927,6 +1943,35 @@ fn dispatch_reply(env: &Envelope, result: Result<serde_json::Value, serde_json::
     })
 }
 
+/// The start of a call's params as JSON, for the API log. The log keeps a few
+/// hundred bytes, so the encode stops at [`rbitcoin_net::JSON_CPU_MIN`]
+/// whatever the call carries: this runs on a Tokio worker.
+#[doc(hidden)]
+pub fn params_for_log(req: &serde_json::Value) -> String {
+    struct Head(Vec<u8>);
+    impl std::io::Write for Head {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let room = rbitcoin_net::JSON_CPU_MIN - self.0.len();
+            let n = room.min(bytes.len());
+            self.0.extend_from_slice(&bytes[..n]);
+            // 0 bytes taken ends the encode with `WriteZero`.
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let Some(params) = req.get("params") else {
+        return "[]".into();
+    };
+    let mut head = Head(Vec::new());
+    // The only error is the full head.
+    let _ = serde_json::to_writer(&mut head, params);
+    let text = String::from_utf8_lossy(&head.0);
+    text.trim_end_matches(char::REPLACEMENT_CHARACTER)
+        .to_string()
+}
+
 async fn exec_one_async(
     ctx: &Arc<RpcContext>,
     req: &serde_json::Value,
@@ -1946,10 +1991,7 @@ async fn exec_one_async(
         Ok(p) => p,
         Err(err) => return invalid_request_reply(&env, err),
     };
-    let params_s = req
-        .get("params")
-        .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|| "[]".into());
+    let params_s = params_for_log(req);
     let t0 = Instant::now();
     let dispatched = crate::methods::dispatch_tip_connect(ctx, method, params).await;
     let wall_ms = t0.elapsed().as_millis() as u64;
@@ -2070,10 +2112,7 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
     if method == "getblocktemplate" && !crate::methods::http_wait_satisfied() {
         rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
     }
-    let params_s = req
-        .get("params")
-        .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|| "[]".into());
+    let params_s = params_for_log(req);
     let t0 = Instant::now();
     let dispatched = handle_request_dispatch(ctx, method, params);
     let wall_ms = t0.elapsed().as_millis() as u64;

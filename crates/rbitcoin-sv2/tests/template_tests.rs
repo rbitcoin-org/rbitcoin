@@ -293,7 +293,7 @@ async fn holding_session_publishes_after_maintenance_records_the_first_tip() {
 /// The heavy output is counted out under `u16::MAX`.
 #[tokio::test(flavor = "multi_thread")]
 async fn constraints_cooldown_publishes_the_next_budget() {
-    let tc = shared_regtest(1);
+    let tc = shared_regtest(2);
     mock_live_tip(&tc);
     let heavy = spend(
         tc.coinbases[0],
@@ -301,9 +301,14 @@ async fn constraints_cooldown_publishes_the_next_budget() {
         ScriptBuf::from_bytes(vec![OP_CHECKSIG; 4_000]),
     );
     tc.mempool.admit(&heavy).expect("mempool accept");
-    let tp = run_sv2_tp(test_tp_config(Arc::clone(&tc.chain), [7; 32]))
-        .await
-        .expect("listen");
+    let interval = Duration::from_millis(100);
+    let tp = run_sv2_tp({
+        let mut cfg = test_tp_config(Arc::clone(&tc.chain), [7; 32]);
+        cfg.template_interval = interval;
+        cfg
+    })
+    .await
+    .expect("listen");
     let mut c = TpClient::connect(tp.local_addr, tp.authority_pubkey)
         .await
         .expect("handshake");
@@ -321,6 +326,30 @@ async fn constraints_cooldown_publishes_the_next_budget() {
         .expect("message");
     assert!(started.elapsed() >= CONSTRAINTS_COOLDOWN_TEST);
     check_template(&mut c, &tc, f, &[], false).await;
+
+    // The clock falls behind the tip, so a fee check finds that no template
+    // can be built. A budget sent then waits for the clock.
+    let checks = tp.stats.fee_checks.totals().0;
+    let tip_time = tc.chain.tip_header().expect("tip").time;
+    tc.chain.clock.set_mock(i64::from(tip_time) - 86_400);
+    let light = spend(tc.coinbases[1], 2_000, ScriptBuf::from_bytes(vec![0x51]));
+    tc.mempool.admit(&light).expect("mempool accept");
+    while tp.stats.fee_checks.totals().0 < checks + 2 {
+        tokio::time::sleep(interval / 10).await;
+    }
+    c.coinbase_output_constraints(1, u16::MAX).await.unwrap();
+    let f = {
+        let recv = c.recv();
+        tokio::pin!(recv);
+        let held = tokio::time::timeout(3 * CONSTRAINTS_COOLDOWN_TEST, &mut recv).await;
+        assert!(held.is_err(), "no template while its time is too far ahead");
+        mock_live_tip(&tc);
+        tokio::time::timeout(Duration::from_secs(3), recv)
+            .await
+            .expect("the held budget is published once a template can be built")
+            .expect("message")
+    };
+    check_template(&mut c, &tc, f, &[&light], false).await;
 
     tp.shutdown().await;
 }
@@ -635,12 +664,19 @@ async fn repeated_transaction_data_requests_get_an_error_and_keep_the_session() 
         assert_eq!(e.template_id, template_id);
         assert_eq!(e.error_code.as_utf8_or_hex(), "stale-template-id");
     }
-    // Other requests on the session keep their own answers.
-    c.request_transaction_data(template_id + 1).await.unwrap();
-    let mut f = recv_in_time(&mut c).await;
-    assert_eq!(f.msg_type, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR);
-    let e: RequestTransactionDataError = binary_sv2::from_bytes(&mut f.payload).expect("decode");
-    assert_eq!(e.error_code.as_utf8_or_hex(), "template-id-not-found");
+    // Other requests on the session keep their own answers. Ids start at 1.
+    for never_sent in [template_id + 1, 0] {
+        c.request_transaction_data(never_sent).await.unwrap();
+        let mut f = recv_in_time(&mut c).await;
+        assert_eq!(f.msg_type, MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR);
+        let e: RequestTransactionDataError =
+            binary_sv2::from_bytes(&mut f.payload).expect("decode");
+        assert_eq!(
+            e.error_code.as_utf8_or_hex(),
+            "template-id-not-found",
+            "template {never_sent}"
+        );
+    }
     tp.shutdown().await;
 }
 

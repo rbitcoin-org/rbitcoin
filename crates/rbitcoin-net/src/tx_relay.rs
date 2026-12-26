@@ -10949,7 +10949,12 @@ impl MempoolHub {
                 }
                 let out = g
                     .get_tx(&op.txid)
-                    .and_then(|tx| tx.output.get(op.vout as usize).cloned());
+                    .and_then(|tx| tx.output.get(op.vout as usize))
+                    // Core never adds these to the coins a pool tx makes.
+                    .filter(|o| {
+                        !rbitcoin_consensus::policy::is_unspendable(o.script_pubkey.as_bytes())
+                    })
+                    .cloned();
                 MempoolOutpoint::Unspent(out)
             })
             .collect()

@@ -300,16 +300,16 @@ pub async fn generateblock_async(ctx: &RpcContext, params: &RpcParams) -> Result
     // replace the last assembly.
     chain.note_block_assembled(0, 0);
     if !submit {
-        let block = rbitcoin_net::off_pool_budgeted(move || {
-            chain
+        return rbitcoin_net::off_pool_budgeted(move || {
+            let block = chain
                 .assemble_block_to_script(script, extra)
-                .map_err(|e| generateblock_validity_error(&submit_reject_reason(&e)))
+                .map_err(|e| generateblock_validity_error(&submit_reject_reason(&e)))?;
+            Ok(json!({
+                "hash": block.block_hash().to_string(),
+                "hex": serialize_hex(&block),
+            }))
         })
-        .await?;
-        return Ok(json!({
-            "hash": block.block_hash().to_string(),
-            "hex": serialize_hex(&block),
-        }));
+        .await;
     }
     let extra_for_err = extra.clone();
     let hashes = chain
@@ -1719,6 +1719,7 @@ pub fn decode_block_hex(hex: &str) -> Result<Block, Value> {
 /// Core `DecodeHexTx` with its defaults: the witness form only. Each caller
 /// words the failure as Core's method does.
 pub fn decode_tx_hex(hex: &str) -> Option<Transaction> {
+    rbitcoin_net::assert_light_on_reactor(hex.len(), "rpc tx decode");
     let raw = rbitcoin_primitives::hex_decode(hex).ok()?;
     rbitcoin_consensus::wire::decode_tx(&raw, false, true)
 }
