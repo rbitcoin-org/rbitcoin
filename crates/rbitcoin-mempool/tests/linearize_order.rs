@@ -1,6 +1,6 @@
 //! `DepGraph::linearize` is what a cluster chunk uses.
 
-use rbitcoin_mempool::linearize::{DepGraph, FeeFrac};
+use rbitcoin_mempool::linearize::{chunk_feerates, improves_diagram, DepGraph, FeeFrac};
 use std::collections::HashSet;
 
 /// Sixty-five independent txs, one past a 64-bit word. The highest feerate
@@ -136,4 +136,41 @@ fn backward_pass_runs_before_the_forward_pass() {
         ],
     );
     assert_eq!(order, vec![0, 3, 4, 6, 1, 5, 2], "{order:?}");
+}
+
+/// Core `CompareChunks`: better somewhere, worse nowhere, flat past the end.
+#[test]
+fn a_diagram_improves_only_when_it_is_nowhere_below() {
+    let d = |chunks: &[(i64, u64)]| -> Vec<FeeFrac> {
+        chunks.iter().map(|&(f, s)| FeeFrac::new(f, s)).collect()
+    };
+    let old = d(&[(100, 10), (10, 10)]);
+    assert!(!improves_diagram(&old, &old));
+    assert!(!improves_diagram(&old, &[]) && improves_diagram(&[], &old));
+    assert!(improves_diagram(&old, &d(&[(100, 10), (11, 10)])));
+    assert!(!improves_diagram(&d(&[(100, 10), (11, 10)]), &old));
+    // The same total in less space, and in more.
+    assert!(improves_diagram(&old, &d(&[(110, 11)])));
+    assert!(!improves_diagram(&old, &d(&[(110, 21)])));
+    // More in total, but the first block earns less, and the other way round.
+    assert!(!improves_diagram(&old, &d(&[(500, 100)])));
+    assert!(!improves_diagram(&old, &d(&[(105, 10)])));
+    // Only a corner of the old diagram is under the new line.
+    assert!(improves_diagram(&d(&[(20, 10), (10, 10)]), &d(&[(60, 20)])));
+    // Split points of one line do not matter. A negative tail does.
+    assert!(!improves_diagram(
+        &d(&[(20, 20)]),
+        &d(&[(10, 10), (10, 10)])
+    ));
+    assert!(!improves_diagram(
+        &d(&[(10, 10), (10, 10)]),
+        &d(&[(20, 20)])
+    ));
+    assert!(improves_diagram(&d(&[(10, 10), (-1, 10)]), &d(&[(10, 10)])));
+
+    let huge = d(&[(9, u64::MAX), (1, u64::MAX)]);
+    assert!(!improves_diagram(&huge, &huge));
+
+    let merged = chunk_feerates(&d(&[(1, 10), (99, 10), (5, 10)]));
+    assert_eq!(merged, d(&[(100, 20), (5, 10)]));
 }

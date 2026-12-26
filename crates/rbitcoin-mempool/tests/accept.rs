@@ -82,7 +82,7 @@ fn prepare_opts(report_orphans: bool) -> PrepareOpts {
         waive: false,
         sibling_eviction: SiblingEviction::Off,
         tested: None,
-        allow_replacement: true,
+        replacement: rbitcoin_mempool::Replacement::Priced,
     }
 }
 
@@ -466,7 +466,7 @@ fn prepare_admit_rejects_bad_outputs_fees_vouts_and_dry_run_conflicts() {
             TIP_OK,
             PrepareOpts {
                 tested: Some(Arc::new(tested)),
-                allow_replacement: false,
+                replacement: rbitcoin_mempool::Replacement::Refused,
                 ..prepare_opts(true)
             },
         )
@@ -482,7 +482,7 @@ fn prepare_admit_rejects_bad_outputs_fees_vouts_and_dry_run_conflicts() {
             TIP_OK,
             PrepareOpts {
                 tested: Some(Arc::new(TestedMembers::default())),
-                allow_replacement: false,
+                replacement: rbitcoin_mempool::Replacement::Refused,
                 ..prepare_opts(true)
             },
         )
@@ -913,6 +913,45 @@ fn zero_value_anchor_enters_with_the_child_that_spends_it() {
         matches!(err, AcceptError::Policy("missing-ephemeral-spends")),
         "{err}"
     );
+    // The outputs of the parents are only read within the cluster cap.
+    mp.graph.set_cluster_limits(Some(1), None);
+    let err = mp.accept_tx(&replace_skips, &utxos, TIP_OK).unwrap_err();
+    assert!(matches!(err, AcceptError::ClusterTooLarge { .. }), "{err}");
+    let staged = PrepareOpts {
+        tested: Some(Arc::new(TestedMembers::default())),
+        ..prepare_opts(false)
+    };
+    let err = mp
+        .prepare_admit(&replace_skips, &utxos, TIP_OK, staged)
+        .unwrap_err();
+    assert!(
+        matches!(err, AcceptError::ClusterTooLarge { .. }),
+        "nor for a member of a package: {err}"
+    );
+    // A dry-run member leaves the cap to the check of the whole package.
+    let dir = tmp_dir();
+    let (op, _, utxos) = chain_utxo(200_000);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let wide = ver_tx(&[op], 2, vec![pay(100_000), pay(100_000), anchor_out()]);
+    let spender = ver_tx(&[out_of(&wide, 0), out_of(&wide, 2)], 2, vec![pay(99_000)]);
+    mp.accept_package(&[wide.clone(), spender], &utxos, TIP_OK)
+        .unwrap();
+    let member = ver_tx(&[out_of(&wide, 1)], 2, vec![pay(99_000)]);
+    let dry_run = |mp: &ActiveMempool| {
+        let opts = PrepareOpts {
+            tested: Some(Arc::new(TestedMembers::default())),
+            replacement: rbitcoin_mempool::Replacement::Refused,
+            ..prepare_opts(false)
+        };
+        mp.prepare_admit(&member, &utxos, TIP_OK, opts)
+    };
+    let err = dry_run(&mp).unwrap_err();
+    assert!(
+        matches!(err, AcceptError::Policy("missing-ephemeral-spends")),
+        "{err}"
+    );
+    mp.graph.set_cluster_limits(Some(1), None);
+    dry_run(&mp).expect("too many parents to read, so the package check refuses it");
 }
 
 fn package_live_set(mp: &ActiveMempool) -> BTreeSet<Txid> {
@@ -1425,42 +1464,28 @@ fn prepare_and_preview_enforce_cluster_limits() {
 
 #[test]
 fn rbf_and_pure_rbfr_fee_rules() {
-    assert!(rbf_pays_for_replacement(10_000, 4000, 1000, 4000));
-    assert!(!rbf_pays_for_replacement(1000, 4000, 10_000, 4000));
-    assert!(!rbf_pays_for_replacement(1000, 4000, 1000, 4000));
+    assert!(rbf_pays_for_replacement(10_000, 4000, 1000));
+    assert!(!rbf_pays_for_replacement(1000, 4000, 10_000));
+    assert!(!rbf_pays_for_replacement(1000, 4000, 1000));
     // Exact incremental ceiling even when truncated sat/kvB rates tie.
-    assert!(rbf_pays_for_replacement(100_101, 4004, 100_000, 4000));
-    assert!(!rbf_pays_for_replacement(100_099, 4000, 100_000, 4000));
-    assert!(!rbf_pays_for_replacement(1, 0, 0, 4000));
+    assert!(rbf_pays_for_replacement(100_101, 4004, 100_000));
+    assert!(!rbf_pays_for_replacement(100_099, 4000, 100_000));
+    assert!(!rbf_pays_for_replacement(1, 0, 0));
     // Large fee * vsize exceeding u64::MAX under MAX_MONEY (ceiling 10_100 sat).
     let old_fee = 200_000_000_000_000u64;
     let weight = 404_000u64;
-    assert!(rbf_pays_for_replacement(
-        old_fee + 10_100,
-        weight,
-        old_fee,
-        weight
-    ));
-    assert!(!rbf_pays_for_replacement(
-        old_fee + 10_099,
-        weight,
-        old_fee,
-        weight
-    ));
+    assert!(rbf_pays_for_replacement(old_fee + 10_100, weight, old_fee));
+    assert!(!rbf_pays_for_replacement(old_fee + 10_099, weight, old_fee));
 
     // Pure RBFR 1.25x ratio, zero/overflow edge cases, and fat conflict set bypass.
     assert!(pure_rbfr_pays(1_250, 4000, 1_000, 4000));
     assert!(!pure_rbfr_pays(1_249, 4000, 1_000, 4000));
     assert!(!pure_rbfr_pays(0, 4000, 0, 4000));
     assert!(!pure_rbfr_pays(0, 4000, 0, 8000));
-    assert!(!rbf_allows_replacement(0, 4000, 0, 4000, 0, 4000));
     assert!(!pure_rbfr_pays(1_250, 0, 1_000, 4000));
     assert!(!pure_rbfr_pays(1_250, 4000, 1_000, 0));
-    assert!(!rbf_pays_for_replacement(2_000, 4000, 50_000, 40_000));
+    assert!(!rbf_pays_for_replacement(2_000, 4000, 50_000));
     assert!(pure_rbfr_pays(2_000, 4000, 1_000, 4000));
-    assert!(rbf_allows_replacement(
-        2_000, 4000, 50_000, 40_000, 1_000, 4000
-    ));
     let near = u64::MAX / 4 + 1;
     assert!(!pure_rbfr_pays(near, 4000, near, 4000));
 }
@@ -3046,7 +3071,7 @@ fn waive_opts() -> PrepareOpts {
         waive: true,
         sibling_eviction: SiblingEviction::Off,
         tested: None,
-        allow_replacement: true,
+        replacement: rbitcoin_mempool::Replacement::Priced,
     }
 }
 
@@ -4365,7 +4390,7 @@ fn rbf_uses_prioritised_conflict_modified_fees() {
         waive: false,
         sibling_eviction: SiblingEviction::On,
         tested: None,
-        allow_replacement: true,
+        replacement: rbitcoin_mempool::Replacement::Priced,
     };
     let admit_with = |mp: &mut ActiveMempool,
                       tx: &Transaction,
@@ -4467,7 +4492,7 @@ fn assert_rbf_snapshot_consistency(
         waive: false,
         sibling_eviction: SiblingEviction::On,
         tested: None,
-        allow_replacement: true,
+        replacement: rbitcoin_mempool::Replacement::Priced,
     };
 
     // 8. Mixed-snapshot race: incoming boost withdrawn and conflict lowered between

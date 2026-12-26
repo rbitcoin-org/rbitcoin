@@ -11,8 +11,8 @@ regression. No reproduction steps.
 | D3 | high | History catch-up scans every block in the window | fixed | `history_window_wider_than_eight_weeks_is_refused`, `height_window_reads_spend_slots_not_blocks` ([093](./093-history-window.md)) |
 | D4 | high | Electrum writes have no deadline | fixed | `stalled_electrum_write_is_closed`, `stalled_scripthash_push_ends_the_connection` ([094](./094-electrum-write-deadline.md)) |
 | D5 | high | SV2 session has no idle deadline after setup | opt-in | `session_silent_after_constraints_is_dropped_at_the_idle_deadline` ([095](./095-sv2-idle-deadline.md)) |
-| D6 | — | Replacement feerate uses the full descendant set | won't-fix | Direct-set pricing stays. See [051](./051-rbfr-direct-set.md) |
-| D7 | medium | Replacement may add an unconfirmed input | fixed | `replacement_unconfirmed_inputs_follow_libre_rule` ([096](./096-unconfirmed-rbf-input.md)) |
+| D6 | — | Replacement feerate uses the full descendant set | won't-fix | Descendants stay out of the feerate rule. See [051](./051-rbfr-direct-set.md) |
+| D7 | medium | Replacement may add an unconfirmed input | fixed | `replacement_is_priced_with_the_unconfirmed_coins_it_adds` ([096](./096-unconfirmed-rbf-input.md)) |
 | D8 | low | Invalid-txid set clears at 4096 | fixed | `recent_invalid_keeps_the_oldest` ([097](./097-recent-invalid-cap.md)) |
 | D9 | medium | Overlay misbehavior is not remembered | fixed | `overlay_misbehavior_discourages_that_net`, `overlay_refusal_ignores_the_port`, `slot_evict_does_not_block_an_outbound_dial`, `only_a_manual_dial_reaches_a_discouraged_address`, `ibd_dial_refuses_a_discouraged_net` ([098](./098-overlay-discourage.md)) |
 | D10 | medium | GET /broadcast has no Origin check | fixed | `esplora_unix_internal` ([099](./099-esplora-get-broadcast.md)) |

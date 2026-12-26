@@ -1,19 +1,28 @@
-# 051 — Replacement feerate is the direct conflict set
+# 051 — Replacement feerate is asked of the direct conflicts
 
 **Severity:** low
-**Status:** won't-fix
+**Status:** fixed
 **Found by:** @otaliptus (L-7)
 
-Libre RBFR is documented as `new_rate ≥ 1.25 ×` the **direct** conflict
-set's feerate, not each conflict individually and not the descendant
-package. `pure_rbfr_pays` takes that direct fee and weight.
-`rbf_allows_replacement` still also allows a BIP125-style payment against
-the full conflict set. A high-feerate replacement with a lower absolute
-fee than a fat descendant package is admitted by the direct-set rule.
-An unconfirmed input must be a parent of the direct conflicts. Several
-of those conflicts may be replaced together. That input rule does not
-change direct-set pricing.
+Libre RBFR asks `new_rate ≥ 1.25 ×` the feerate of each **direct** conflict,
+not of the descendant package. The new rate is the one a block would take the
+replacement at, with its unconfirmed ancestors. A conflict counts at its own
+feerate or at that of the chunk it is mined in, whichever is higher. A
+high-feerate replacement with a lower absolute fee than a fat, cheap
+descendant package is still admitted by that rule.
 
-**Regression:** `rbitcoin-mempool`
-`accept::tests::mempool_accept_life`,
-`accept::tests::pure_rbfr_1_25x_ratio`.
+`check_replacement_pays` also takes Core's rule: the fee covers the full
+conflict set and the relay of the replacement, and the mempool's feerate
+diagram improves (`replacement_improves_diagram`).
+
+The direct conflicts used to be priced as one sum. A large cheap conflict
+then hid a small dear one: a combined replacement could evict both below the
+dear one's rate, and the dear one could come back and evict it, over and over
+(#2897).
+
+A replacement may add unconfirmed coins. See
+[096](./096-unconfirmed-rbf-input.md).
+
+**Regression:** `rbitcoin-mempool` `mempool_accept_life`,
+`replacement_is_priced_with_the_unconfirmed_coins_it_adds`,
+`a_diagram_improves_only_when_it_is_nowhere_below`.

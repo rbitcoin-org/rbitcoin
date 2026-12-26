@@ -517,7 +517,7 @@ fn a_failed_replacement_keeps_its_row_until_the_victim_is_back() {
                 waive: false,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             },
         )
         .expect("bump prepares");

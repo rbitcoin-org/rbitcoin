@@ -147,7 +147,7 @@ fn orphan_parks_then_promotes(life: &mut Life) {
                 waive: false,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             },
         )
         .unwrap_err();
@@ -218,7 +218,7 @@ fn full_rbf_and_staged_commit(life: &mut Life) -> (OutPoint, Txid) {
                 waive: false,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             },
         )
         .unwrap_err();
@@ -240,7 +240,7 @@ fn full_rbf_and_staged_commit(life: &mut Life) -> (OutPoint, Txid) {
                 waive: false,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             },
         )
         .expect("prevout free at prepare");
@@ -845,11 +845,258 @@ fn orphan_chain_promotes_to_the_cluster_cap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An unconfirmed input must already be a parent of the direct conflicts.
-/// Several of those conflicts may be replaced together. A single-conflict
-/// CPFP of that parent stays allowed.
+/// The added coin comes from a large low-fee tx, itself under a small tx
+/// whose fee would lift the average. A block pays for the large one with
+/// the replacement alone.
+fn added_ancestors_are_priced_in(life: &mut Life) {
+    let hot = spend_tx(life.chain.fund(50_000_000), 30_000_000);
+    life.accept(&hot).unwrap();
+    let mut heavy = spend_tx(out(hot.compute_txid(), 0), 29_990_000);
+    heavy.output.push(op_return_pad(50_000));
+    life.accept(&heavy).unwrap();
+    let anchor = life.chain.fund(100_000);
+    let held = spend_tx(anchor, 90_000);
+    life.accept(&held).unwrap();
+    let coins = [anchor, out(heavy.compute_txid(), 0)];
+    let err = life.accept(&spend_all(&coins, 30_060_000)).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    assert!(life.live(&held));
+    // Replacing a child of the large tx as well does not hide its weight.
+    let dummy = spend_tx(out(heavy.compute_txid(), 0), 29_989_900);
+    life.accept(&dummy).unwrap();
+    let err = life.accept(&spend_all(&coins, 30_060_000)).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    assert!(life.live(&held) && life.live(&dummy));
+    let paying = spend_all(&coins, 15_000_000);
+    life.accept(&paying)
+        .expect("a fee that carries the large parent past the conflict");
+    assert!(!life.live(&held) && life.live(&heavy));
+
+    // A conflict that a child pays for is not worth only its own feerate.
+    let mut bulky = spend_tx(life.chain.fund(2_000_000), 1_990_000);
+    bulky.output.push(op_return_pad(50_000));
+    life.accept(&bulky).unwrap();
+    let coin = life.chain.fund(100_000);
+    let paid_for = spend_tx(coin, 99_400);
+    let payer = spend_tx(out(paid_for.compute_txid(), 0), 79_400);
+    life.accept(&paid_for).unwrap();
+    life.accept(&payer).unwrap();
+    let slow = spend_all(&[coin, out(bulky.compute_txid(), 0)], 2_090_000 - 541_000);
+    let err = life.accept(&slow).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    assert!(life.live(&payer));
+}
+
+/// A large cheap conflict does not lower the rate asked for a small dear one.
+fn conflicts_are_priced_apart(life: &mut Life) {
+    let [bulk_in, dear_in] = [100_000, 100_000].map(|v| life.chain.fund(v));
+    let mut bulk = spend_tx(bulk_in, 90_000);
+    bulk.output.push(op_return_pad(10_000));
+    let dear = spend_tx(dear_in, 99_000);
+    life.accept(&bulk).unwrap();
+    life.accept(&dear).unwrap();
+    let combo = spend_all(&[bulk_in, dear_in], 199_500);
+    let err = life.accept(&combo).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    assert!(life.live(&bulk) && life.live(&dear));
+    // More in total than both, below the rate of the small one.
+    let mut wide = spend_all(&[bulk_in, dear_in], 185_000);
+    wide.output.push(op_return_pad(5_000));
+    let err = life.accept(&wide).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    life.accept(&spend_all(&[bulk_in, dear_in], 196_000))
+        .expect("1.25 times the rate of each conflict");
+    assert!(!life.live(&bulk) && !life.live(&dear));
+
+    // Two cheap parents, each with a child paying for it. One child of both
+    // replaces the two: each conflict had such a parent to carry too.
+    let parents = [0, 1].map(|_| {
+        let mut parent = spend_tx(life.chain.fund(100_000), 99_800);
+        parent.output.push(op_return_pad(400));
+        life.accept(&parent).unwrap();
+        out(parent.compute_txid(), 0)
+    });
+    let children = parents.map(|op| spend_tx(op, 98_800));
+    for child in &children {
+        life.accept(child).unwrap();
+    }
+    life.accept(&spend_all(&parents, 194_600))
+        .expect("one child may take over from two");
+    assert!(children.iter().all(|child| !life.live(child)));
+}
+
+/// What the conflict leaves behind in its cluster is on both sides, and what an
+/// earlier member of the same package replaces is on neither.
+fn only_the_evicted_txs_change(life: &mut Life) {
+    let mut cheap = fan_out(life.chain.fund(1_000_000), &[400_000, 598_000]);
+    cheap.output.push(op_return_pad(10_000));
+    life.accept(&cheap).unwrap();
+    let coin = life.chain.fund(100_000);
+    let evicted = spend_all(&[out(cheap.compute_txid(), 0), coin], 499_000);
+    let dear = spend_tx(out(cheap.compute_txid(), 1), 398_000);
+    life.accept(&evicted).unwrap();
+    life.accept(&dear).unwrap();
+
+    // Pays more in total, at less than 1.25 times the rate.
+    let mut better = spend_tx(coin, 98_600);
+    better.output.push(op_return_pad(90));
+    let staged = |replaced: &[&Transaction]| {
+        let mut members = TestedMembers::default();
+        members.note_replaced(replaced.iter().map(|tx| tx.compute_txid()));
+        PrepareOpts {
+            tested: Some(Arc::new(members)),
+            ..prepare_opts(false)
+        }
+    };
+    let prepare = |life: &Life, opts| life.mp.prepare_admit(&better, &life.chain, life.tip, opts);
+    // While `dear` pays for the parent, `evicted` is mined at its own rate.
+    let err = prepare(life, staged(&[])).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    prepare(life, staged(&[&dear])).expect("alone, it was mined with the cheap parent");
+
+    better.output[0].value = Amount::from_sat(98_100);
+    life.accept(&better)
+        .expect("the parent and the other child stay, and are not a loss");
+    assert!(life.live(&cheap) && life.live(&dear) && !life.live(&evicted));
+}
+
+/// A cheap parent counts at the rate its child pays for it. Priced alone, it
+/// and the child could be replaced, brought back through another unconfirmed
+/// coin, and replaced again without end.
+fn a_paid_for_parent_is_not_cheap(life: &mut Life) {
+    let [left, right] = [100_000, 100_000].map(|v| life.chain.fund(v));
+    let parent = spend_tx(left, 99_000);
+    life.accept(&parent).unwrap();
+    let child = spend_all(&[out(parent.compute_txid(), 0), right], 189_000);
+    life.accept(&child).unwrap();
+    let err = life.accept(&spend_tx(left, 98_500)).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    assert!(life.live(&parent) && life.live(&child));
+
+    // Nor is a child cheap for paying for a large parent.
+    let coin = life.chain.fund(100_000);
+    let mut large = spend_tx(life.chain.fund(1_000_000), 998_000);
+    large.output.push(op_return_pad(10_000));
+    life.accept(&large).unwrap();
+    let payer = spend_all(&[out(large.compute_txid(), 0), coin], 1_048_000);
+    life.accept(&payer).unwrap();
+    let err = life.accept(&spend_tx(coin, 97_000)).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    assert!(life.live(&payer));
+
+    // A large cheap descendant is no such payer, and does not pin the parent.
+    let coin = life.chain.fund(100_000);
+    let pinned = spend_tx(coin, 99_000);
+    life.accept(&pinned).unwrap();
+    let mut pin = spend_tx(out(pinned.compute_txid(), 0), 89_000);
+    pin.output.push(op_return_pad(50_000));
+    life.accept(&pin).unwrap();
+    life.accept(&spend_tx(coin, 98_500))
+        .expect("1.25 times the rate the parent is mined at");
+    assert!(!life.live(&pin));
+}
+
+/// A tx back from a disconnected block joins clusters past the cap until the
+/// end of the disconnect. Like the cap, the price does not cross that join.
+fn a_returned_tx_is_not_walked(life: &mut Life) {
+    let mut mined = spend_tx(life.chain.fund(1_000_000), 990_000);
+    mined.output.push(op_return_pad(50_000));
+    let spent = out(mined.compute_txid(), 0);
+    life.chain
+        .unspent
+        .insert(spent, coin(mined.output[0].clone()));
+    let live = spend_tx(spent, 980_000);
+    life.accept(&live).unwrap();
+    life.chain.unspent.remove(&spent);
+    life.accept(&mined).unwrap();
+    assert_eq!(life.cluster_len(&live), 2);
+
+    let coin = life.chain.fund(100_000);
+    let mut low = spend_tx(coin, 95_000);
+    low.output.push(op_return_pad(100));
+    life.accept(&low).unwrap();
+    life.accept(&spend_all(&[coin, out(live.compute_txid(), 0)], 1_075_500))
+        .expect("priced with the coin's own parent only");
+    life.mp.trim_joined_clusters();
+}
+
+/// A replacement is judged on what a block would earn, with the same price for
+/// a transaction whatever it conflicts with.
+fn blocks_must_earn_more(life: &mut Life) {
+    // `rival` takes over from `bump`, a child paying for a large cheap parent,
+    // and from `side`, which has no such parent. `bump` pays less in total and
+    // no block takes it at a better rate, so it does not come back.
+    let large_in = life.chain.fund(2_000_000);
+    let mut large = spend_tx(large_in, 1_990_000);
+    large.output.push(op_return_pad(10_000));
+    life.accept(&large).unwrap();
+    let shared = out(large.compute_txid(), 0);
+    let [bump_in, side_in] = [100_000, 100_000].map(|v| life.chain.fund(v));
+    let bump = spend_all(&[shared, bump_in], 1_990_000);
+    let side = spend_tx(side_in, 99_900);
+    life.accept(&bump).unwrap();
+    life.accept(&side).unwrap();
+    let mut rival = spend_all(&[shared, side_in], 2_090_000 - 195_000);
+    rival.output.push(op_return_pad(5_000));
+    life.accept(&rival)
+        .expect("pays for both and raises what every block earns");
+    let err = life.accept(&bump).unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    assert!(life.live(&rival) && !life.live(&bump));
+
+    // A parent that pays for itself does not lift the price of its child.
+    let v3 = |mut tx: Transaction| {
+        tx.version = bitcoin::transaction::Version(3);
+        tx
+    };
+    let hot = v3(fan_out(life.chain.fund(300_000), &[100_000, 100_000]));
+    life.accept(&hot).unwrap();
+    let other_in = life.chain.fund(100_000);
+    let sibling = v3(spend_tx(out(hot.compute_txid(), 0), 99_800));
+    let other = v3(spend_tx(other_in, 99_800));
+    life.accept(&sibling).unwrap();
+    life.accept(&other).unwrap();
+    let better = v3(spend_all(&[out(hot.compute_txid(), 1), other_in], 190_000));
+    life.accept(&better)
+        .expect("fifty times the rate of both conflicts");
+    assert!(!life.live(&sibling) && !life.live(&other));
+
+    // Two conflicts with a dear child each, and one large cheap child of both.
+    // Each looks cheap with that large one. A block takes the dear pairs first.
+    let ins = [0, 1].map(|_| life.chain.fund(1_000_000));
+    let firsts = ins.map(|op| {
+        let mut tx = fan_out(op, &[499_000, 500_000]);
+        let vsize = tx.weight().to_vbytes_ceil();
+        tx.output[0].value = Amount::from_sat(500_000 - vsize * 6 / 5);
+        tx
+    });
+    for first in &firsts {
+        life.accept(first).unwrap();
+        let dear = spend_tx(out(first.compute_txid(), 1), 490_000);
+        life.accept(&dear).unwrap();
+    }
+    let both = firsts.each_ref().map(|tx| out(tx.compute_txid(), 0));
+    let sum: u64 = firsts.iter().map(|tx| tx.output[0].value.to_sat()).sum();
+    let mut wide = spend_all(&both, sum - 1_100);
+    wide.output.push(op_return_pad(10_000));
+    life.accept(&wide).unwrap();
+    let mut slow = spend_tx(life.chain.fund(1_000_000), 997_900);
+    slow.output.push(op_return_pad(20_000));
+    life.accept(&slow).unwrap();
+    let coins = [ins[0], ins[1], out(slow.compute_txid(), 0)];
+    let err = life
+        .accept(&spend_all(&coins, 2_997_900 - 25_000))
+        .unwrap_err();
+    assert!(matches!(err, AcceptError::RbfInsufficient), "{err}");
+    assert!(life.live(&wide) && firsts.iter().all(|tx| life.live(tx)));
+}
+
+/// A replacement may add an unconfirmed coin, and is then priced with the
+/// ancestors that coin brings. Several conflicts may be replaced together, at
+/// a rate that beats each one. A single-conflict CPFP of a shared parent
+/// stays allowed.
 #[test]
-fn replacement_unconfirmed_inputs_follow_libre_rule() {
+fn replacement_is_priced_with_the_unconfirmed_coins_it_adds() {
     let dir = tmp_dir();
     let mut life = Life {
         mp: ActiveMempool::open_or_create(&dir).unwrap(),
@@ -878,13 +1125,17 @@ fn replacement_unconfirmed_inputs_follow_libre_rule() {
     let low = spend_tx(c, 90_000);
     life.accept(&low).unwrap();
     let high = spend_all(&[c, out(extra_tx.compute_txid(), 0)], 50_000);
-    let err = life.accept(&high).unwrap_err();
-    assert!(
-        matches!(err, AcceptError::Policy("adds unconfirmed input")),
-        "{err}"
-    );
-    assert!(life.live(&low));
+    life.accept(&high)
+        .expect("an anchor bump may add the wallet's own unconfirmed change");
+    assert!(!life.live(&low));
     assert!(life.live(&extra_tx));
+
+    added_ancestors_are_priced_in(&mut life);
+    conflicts_are_priced_apart(&mut life);
+    blocks_must_earn_more(&mut life);
+    only_the_evicted_txs_change(&mut life);
+    a_paid_for_parent_is_not_cheap(&mut life);
+    a_returned_tx_is_not_walked(&mut life);
 
     let own = life.chain.fund(100_000);
     let victim = spend_tx(own, 90_000);

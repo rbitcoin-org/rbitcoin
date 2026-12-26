@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use std::sync::OnceLock;
 
-use crate::linearize::{chunk_lengths, DepGraph, FeeFrac};
+use crate::linearize::{chunk_feerates, chunk_lengths, improves_diagram, DepGraph, FeeFrac};
 
 /// Hard cap on txs in one cluster.
 pub const MAX_CLUSTER_COUNT: usize = 64;
@@ -988,6 +988,16 @@ impl TxGraph {
         seeds: &BTreeSet<Txid>,
         except: &BTreeSet<Txid>,
     ) -> (usize, u64) {
+        let members = self.connected_except(seeds, except);
+        (members.len(), self.raw_weight_of(&members))
+    }
+
+    /// Members of the clusters of `seeds`, without entering `except`.
+    pub(crate) fn connected_except(
+        &self,
+        seeds: &BTreeSet<Txid>,
+        except: &BTreeSet<Txid>,
+    ) -> BTreeSet<Txid> {
         let mut seen = BTreeSet::new();
         let mut q = VecDeque::new();
         for seed in seeds {
@@ -1011,11 +1021,88 @@ impl TxGraph {
                 }
             }
         }
-        let weight = seen
-            .iter()
-            .filter_map(|t| self.entries.get(t).map(|e| e.weight))
-            .sum();
-        (seen.len(), weight)
+        seen
+    }
+
+    /// Whether the pool's feerate diagram improves when `own`, a child of
+    /// `parents`, takes the place of `evicted` (Core `ImprovesFeerateDiagram`).
+    /// `gone` left the pool earlier and is on neither side.
+    pub(crate) fn replacement_improves_diagram(
+        &self,
+        own: FeeFrac,
+        parents: &BTreeSet<Txid>,
+        evicted: &BTreeSet<Txid>,
+        gone: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> bool {
+        let without = evicted | gone;
+        let joined = self.connected_except(parents, &without);
+        let mut old = Vec::new();
+        let mut new = self.chunks_with(&joined, Some((own, parents)), delta);
+        let mut seen = BTreeSet::new();
+        for id in evicted.iter().chain(parents) {
+            if seen.contains(id) {
+                continue;
+            }
+            let cluster = self.connected_except(&BTreeSet::from([*id]), gone);
+            old.extend(self.chunks_with(&cluster, None, delta));
+            let left: BTreeSet<Txid> = cluster
+                .iter()
+                .filter(|t| !evicted.contains(*t) && !joined.contains(*t))
+                .copied()
+                .collect();
+            new.extend(self.chunks_with(&left, None, delta));
+            seen.extend(cluster);
+        }
+        for side in [&mut old, &mut new] {
+            side.sort_by(|a, b| b.rank(a));
+        }
+        improves_diagram(&old, &new)
+    }
+
+    /// Fee and weight of each chunk a block takes one of `txids` in, once
+    /// `gone` left. A cluster is linearized once, however many it holds.
+    pub(crate) fn mined_chunks_of(
+        &self,
+        txids: &BTreeSet<Txid>,
+        gone: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> Vec<(u64, u64)> {
+        let mut seen = BTreeSet::new();
+        let mut chunks = Vec::new();
+        for id in txids {
+            if seen.contains(id) {
+                continue;
+            }
+            let cluster = self.connected_except(&BTreeSet::from([*id]), gone);
+            chunks.extend(
+                self.chunkify_delta(&self.linearize_delta(&cluster, delta), delta)
+                    .into_iter()
+                    .filter(|chunk| chunk.txids.iter().any(|t| txids.contains(t)))
+                    .map(|chunk| (chunk.fee_sat, chunk.weight)),
+            );
+            seen.extend(cluster);
+        }
+        chunks
+    }
+
+    /// Chunk feerates of `members`, with a tx that is not in the pool as a
+    /// child of `added.1`.
+    fn chunks_with(
+        &self,
+        members: &BTreeSet<Txid>,
+        added: Option<(FeeFrac, &BTreeSet<Txid>)>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> Vec<FeeFrac> {
+        let ids: Vec<Txid> = members.iter().copied().collect();
+        let (mut feerates, mut parents) = self.dep_parts(&ids, delta);
+        if let Some((own, of)) = added {
+            parents.push((0..ids.len()).filter(|i| of.contains(&ids[*i])).collect());
+            feerates.push(own);
+        }
+        let order = DepGraph::new(feerates.clone(), &parents).linearize();
+        let in_order: Vec<FeeFrac> = order.into_iter().map(|i| feerates[i]).collect();
+        chunk_feerates(&in_order)
     }
 
     /// Whether `txids` touch more than `limit` distinct clusters. Each
@@ -1148,9 +1235,13 @@ impl TxGraph {
             .saturating_add(delta(*t))
     }
 
-    /// `members` (txid order) as a [`DepGraph`] on `base + delta` and
-    /// sigop-adjusted weight.
-    fn dep_graph(&self, members: &[Txid], delta: &impl Fn(Txid) -> i64) -> DepGraph {
+    /// `members` (txid order) as the feerates, on `base + delta` and
+    /// sigop-adjusted weight, and parents of a [`DepGraph`].
+    fn dep_parts(
+        &self,
+        members: &[Txid],
+        delta: &impl Fn(Txid) -> i64,
+    ) -> (Vec<FeeFrac>, Vec<Vec<usize>>) {
         let pos: HashMap<Txid, usize> = members.iter().enumerate().map(|(i, t)| (*t, i)).collect();
         let feerate = members
             .iter()
@@ -1173,7 +1264,7 @@ impl TxGraph {
                     .unwrap_or_default()
             })
             .collect();
-        DepGraph::new(feerate, &parents)
+        (feerate, parents)
     }
 
     /// Mining linearization of `members` on `base + delta`
@@ -1185,7 +1276,8 @@ impl TxGraph {
         delta: &impl Fn(Txid) -> i64,
     ) -> Vec<Txid> {
         let ids: Vec<Txid> = members.iter().copied().collect();
-        self.dep_graph(&ids, delta)
+        let (feerates, parents) = self.dep_parts(&ids, delta);
+        DepGraph::new(feerates, &parents)
             .linearize()
             .into_iter()
             .map(|i| ids[i])

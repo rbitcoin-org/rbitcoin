@@ -54,7 +54,7 @@ fn package_and_one_parent_rollbacks_write_no_row() {
                     waive: false,
                     sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
                     tested: None,
-                    allow_replacement: true,
+                    replacement: rbitcoin_mempool::Replacement::Priced,
                 },
             )
             .expect("bump prepares");
@@ -113,7 +113,7 @@ fn rollback_batch_skips_victim_whose_parent_left() {
                     waive: false,
                     sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
                     tested: None,
-                    allow_replacement: true,
+                    replacement: rbitcoin_mempool::Replacement::Priced,
                 },
             )
             .expect("bump prepares");
@@ -174,7 +174,7 @@ fn rollback_batch_restore_full_pool_never_evicts_victims_parent() {
                     waive: false,
                     sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
                     tested: None,
-                    allow_replacement: true,
+                    replacement: rbitcoin_mempool::Replacement::Priced,
                 },
             )
             .expect("bump prepares");
