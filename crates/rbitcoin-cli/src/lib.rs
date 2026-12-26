@@ -566,7 +566,9 @@ fn acceptable_host(host: &str) -> bool {
     if let Some((addr, zone)) = host.split_once('%') {
         return addr.parse::<Ipv6Addr>().is_ok() && valid_zone(zone);
     }
-    host.parse::<IpAddr>().is_ok() || !inet_aton_literal(host)
+    // It goes into the Host header as it is.
+    let breaks_header = |c: char| c.is_whitespace() || c.is_control();
+    host.parse::<IpAddr>().is_ok() || !(inet_aton_literal(host) || host.contains(breaks_header))
 }
 
 fn valid_zone(zone: &str) -> bool {
@@ -737,6 +739,13 @@ pub fn read_token(path: &Path) -> Result<String, String> {
     if t.is_empty() {
         return Err(format!("token file {}: empty", path.display()));
     }
+    // It goes into the Authorization header as it is.
+    if t.contains(char::is_control) {
+        return Err(format!(
+            "token file {}: holds a line break or other control character",
+            path.display()
+        ));
+    }
     Ok(t.to_string())
 }
 
@@ -880,7 +889,7 @@ pub fn rpc_http(
     let mut wire = req.into_bytes();
     wire.extend_from_slice(&body);
     stream.write_all(&wire).map_err(|e| io_error("write", &e))?;
-    let (status, resp_body) = read_http(&mut stream)?;
+    let (status, resp_body) = read_http(&mut stream, MAX_REPLY)?;
     if status == 401 {
         return Err("RPC unauthorized (check rpc.token or --rpc-token-file)".into());
     }
@@ -937,24 +946,64 @@ fn io_error(op: &str, e: &std::io::Error) -> String {
     }
 }
 
+/// Above any reply the node builds. A verbose mempool is the largest.
+const MAX_REPLY: u64 = 1 << 30;
+
+/// Status and body of the one reply on `stream`, which may be `max` bytes long.
 #[doc(hidden)]
-pub fn read_http(stream: &mut impl Read) -> Result<(u16, String), String> {
+pub fn read_http(stream: &mut impl Read, max: u64) -> Result<(u16, String), String> {
     let mut buf = Vec::new();
     stream
+        .take(max.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| io_error("read", &e))?;
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
+    if buf.len() as u64 > max {
+        return Err(format!("HTTP response is longer than {max} bytes"));
+    }
+    let (head, body) = split_at_seq(&buf, b"\r\n\r\n")
+        .or_else(|| split_at_seq(&buf, b"\n\n"))
         .ok_or("invalid HTTP response")?;
+    let head = String::from_utf8_lossy(head);
+    let chunked = head.lines().any(|l| {
+        l.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    });
+    let body = if chunked {
+        std::borrow::Cow::Owned(join_chunks(body).ok_or("damaged chunked HTTP response")?)
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    Ok((status, body.to_string()))
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn split_at_seq<'a>(buf: &'a [u8], seq: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let at = buf.windows(seq.len()).position(|w| w == seq)?;
+    Some((&buf[..at], &buf[at + seq.len()..]))
+}
+
+/// The data of a chunked body, up to its zero-length chunk. `None` when it is
+/// cut short or malformed. Trailers are ignored.
+fn join_chunks(mut body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let (line, rest) = split_at_seq(body, b"\r\n")?;
+        let line = std::str::from_utf8(line).ok()?;
+        let size = line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size, 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        out.extend_from_slice(rest.get(..size)?);
+        body = rest[size..].strip_prefix(b"\r\n")?;
+    }
 }
 
 #[doc(hidden)]

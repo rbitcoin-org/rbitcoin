@@ -66,7 +66,6 @@ fn write_json_rpc_ok(s: &mut impl Write, result_json: &str) {
     let _ = s.write_all(resp.as_bytes());
 }
 
-#[cfg(unix)]
 fn read_http_json_request(s: &mut impl Read) -> serde_json::Value {
     let mut raw = Vec::new();
     let mut tmp = [0u8; 1024];
@@ -246,6 +245,8 @@ fn rpc_addr_default_ports_and_usage_surface() {
         "127.1:8332",
         "2130706433:8332",
         "[fe80::1%]:8332",
+        "node\r\nx:8332",
+        "rpc lan:8332",
     ] {
         let err = parse_rpc_addr(bad).unwrap_err();
         assert!(err.contains("host:port"), "{bad} -> {err}");
@@ -367,6 +368,61 @@ fn tcp_token_auth_equals_spaced_and_unauthorized() {
         "getblockcount",
     ]);
     assert!(!exit_ok(code));
+}
+
+/// A reverse proxy may send the reply in chunks. They are joined as bytes, so
+/// a character may span two. A cut or malformed one is an error, not a result.
+#[test]
+fn a_chunked_reply_is_joined_and_a_damaged_one_refused() {
+    let dir = TmpDir::new();
+    let ask = |body: &[u8]| {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut reply =
+            b"HTTP/1.1 200 OK\r\nVia: 1.1 proxy\r\ntransfer-encoding: Chunked\r\n\r\n".to_vec();
+        reply.extend_from_slice(body);
+        let h = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = read_http_json_request(&mut s);
+            s.write_all(&reply).unwrap();
+        });
+        let got = dispatch_call(&tcp_call_cfg(dir.path(), &local(port), &[]));
+        h.join().unwrap();
+        got
+    };
+    let whole = "{\"result\":\"né\"}".as_bytes();
+    let (a, b) = whole.split_at(13);
+    assert!(
+        std::str::from_utf8(a).is_err(),
+        "the split is inside a character"
+    );
+    let mut chunks = format!("{:X};ext=1\r\n", a.len()).into_bytes();
+    chunks.extend_from_slice(a);
+    chunks.extend_from_slice(format!("\r\n{:x}\r\n", b.len()).as_bytes());
+    chunks.extend_from_slice(b);
+    let cut = chunks.clone();
+    chunks.extend_from_slice(b"\r\n0\r\nTrailer: x\r\n\r\n");
+    assert_eq!(ask(&chunks).unwrap(), "né");
+    for bad in [
+        &cut[..],
+        b"zz\r\n{}\r\n0\r\n\r\n",
+        b"ffffffffffffffff\r\n{}",
+        b"",
+    ] {
+        let err = ask(bad).unwrap_err();
+        assert!(err.contains("chunk"), "{err}");
+    }
+
+    let reply = b"HTTP/1.1 200 OK\r\n\r\n{}";
+    let len = reply.len() as u64;
+    assert_eq!(read_http(&mut &reply[..], len).unwrap(), (200, "{}".into()));
+    let err = read_http(&mut std::io::repeat(b'x'), len).unwrap_err();
+    assert!(err.contains("longer than"), "{err}");
+
+    // A line break in the token would add a header to the request.
+    std::fs::write(dir.join("rpc.token"), "s3cret\r\nX-Evil: 1\n").unwrap();
+    let err = read_token(&dir.join("rpc.token")).unwrap_err();
+    assert!(err.contains("control character"), "{err}");
 }
 
 /// CLI argument parsing: single/double dash options, `--` sentinel, negative

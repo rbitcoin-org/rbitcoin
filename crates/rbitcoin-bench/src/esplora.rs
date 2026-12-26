@@ -41,10 +41,14 @@ impl EsploraClient {
     }
 
     pub async fn get_json(&mut self, path: &str) -> Result<(Value, u64), String> {
+        let (host, port) = (&self.host, self.port);
+        let host_hdr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: keep-alive\r\nAccept: application/json\r\n\r\n",
-            host = self.host,
-            port = self.port
+            "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: keep-alive\r\nAccept: application/json\r\n\r\n"
         );
         let t0 = Instant::now();
         self.stream
@@ -55,10 +59,13 @@ impl EsploraClient {
         let mut headers = Vec::new();
         loop {
             let mut line = String::new();
-            tokio::time::timeout(self.timeout, self.stream.read_line(&mut line))
+            let n = tokio::time::timeout(self.timeout, self.stream.read_line(&mut line))
                 .await
                 .map_err(|_| "read timeout".to_string())?
                 .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("connection closed inside the response headers".into());
+            }
             if line == "\r\n" || line == "\n" {
                 break;
             }
@@ -100,14 +107,37 @@ impl EsploraClient {
     }
 }
 
+/// `host`, `host:port`, `[v6]` or `[v6]:port`. The host comes back without
+/// brackets, as the resolver takes it.
 fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
     let hostport = hostport.trim().trim_end_matches('/');
-    if let Some((h, p)) = hostport.rsplit_once(':') {
-        let port: u16 = p.parse().map_err(|_| format!("bad port {p}"))?;
-        Ok((h.trim_matches('[').trim_matches(']').to_string(), port))
-    } else {
-        Ok((hostport.to_string(), 80))
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(rest) => {
+            let (host, after) = rest
+                .split_once(']')
+                .ok_or_else(|| format!("no ] in {hostport}"))?;
+            match after.strip_prefix(':') {
+                Some(port) => (host, Some(port)),
+                None if after.is_empty() => (host, None),
+                None => return Err(format!("bad port {after}")),
+            }
+        }
+        None => match hostport.split_once(':') {
+            Some((_, port)) if port.contains(':') => {
+                return Err(format!("an IPv6 host takes brackets: [{hostport}]"));
+            }
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        },
+    };
+    if host.is_empty() {
+        return Err(format!("no host in {hostport}"));
     }
+    let port = match port {
+        Some(p) => p.parse().map_err(|_| format!("bad port {p}"))?,
+        None => 80,
+    };
+    Ok((host.to_string(), port))
 }
 
 #[cfg(test)]
@@ -121,6 +151,18 @@ mod tests {
         let (h, p) = EsploraClient::parse_url("http://127.0.0.1:3000").unwrap();
         assert_eq!((h, p), ("127.0.0.1".into(), 3000));
         assert!(EsploraClient::parse_url("https://x").is_err());
+        for (url, port) in [("http://[::1]:3000/", 3000), ("http://[::1]", 80)] {
+            let got = EsploraClient::parse_url(url).unwrap();
+            assert_eq!(got, ("::1".into(), port), "{url}");
+        }
+        for bad in [
+            "http://::1",
+            "http://[::1",
+            "http://[::1]3000",
+            "http://:3000",
+        ] {
+            assert!(EsploraClient::parse_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]
@@ -148,5 +190,35 @@ mod tests {
         let (v, ns) = c.get_json("/scripthash/aa").await.unwrap();
         assert_eq!(v["chain_stats"]["tx_count"], 3);
         assert!(ns > 0);
+        // The server is gone: the next request ends, and is an error.
+        let next = tokio::time::timeout(Duration::from_secs(5), c.get_json("/")).await;
+        assert!(next.expect("no endless read").is_err());
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_host_header_has_brackets() {
+        let Ok(l) = TcpListener::bind("[::1]:0").await else {
+            return; // no IPv6 loopback here
+        };
+        let port = l.local_addr().unwrap().port();
+        let asked = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).await.unwrap();
+            // Headers cut short: the reader must not wait for a blank line.
+            s.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let url = format!("http://[::1]:{port}");
+        let mut c = EsploraClient::connect(&url, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let err = c.get_json("/").await.unwrap_err();
+        assert!(err.contains("closed"), "{err}");
+        let asked = asked.await.unwrap();
+        assert!(
+            asked.contains(&format!("Host: [::1]:{port}\r\n")),
+            "{asked}"
+        );
     }
 }
