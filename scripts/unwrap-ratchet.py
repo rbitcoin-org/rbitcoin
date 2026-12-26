@@ -119,63 +119,23 @@ def is_test_module_filename(name: str) -> bool:
     return stem == "tests" or stem.endswith("_tests")
 
 
-def _blank(chars: list[str], start: int, end: int, mark: str | None = None) -> None:
-    for j in range(start, end):
-        if chars[j] != "\n":
-            chars[j] = " "
-    # A literal still produces a value. The mark keeps `== "x" &&` visible
-    # after the quotes and the interior are gone. Comments pass no mark.
-    if mark and start < end and chars[start] == " ":
-        chars[start] = mark
+_NON_CODE_LEAD = re.compile(r'//[^\n]*|/\*|[\'"]')
+_BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
+_COOKED_TAIL = re.compile(r'(?:[^"\\]+|\\.)*(?:"|\\?$)', re.DOTALL)
+_RAW_TWO = frozenset(
+    ("br", "bR", "Br", "BR", "rb", "rB", "Rb", "RB", "cr", "cR", "Cr", "CR", "rc", "rC", "Rc", "RC")
+)
 
 
-def _string_end(src: str, i: int) -> int | None:
-    """Index just past a string that starts at i, or None."""
-    n = len(src)
-    if i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_"):
-        return None
-    k = i
-    raw = False
-    # `rb`/`rc` are raw, same as `br`/`cr`. Checked before the cooked `b"`/`c"` arm.
-    if src.startswith(
-        ("br", "bR", "Br", "BR", "rb", "rB", "Rb", "RB", "cr", "cR", "Cr", "CR", "rc", "rC", "Rc", "RC"),
-        i,
-    ):
-        k = i + 2
-        raw = True
-    elif i + 1 < n and src[i] in "bBcC" and src[i + 1] == '"':
-        k = i + 1
-    elif src[i] in "rR":
-        k = i + 1
-        raw = True
-    elif src[i] != '"':
-        return None
-    if raw:
-        hashes = 0
-        while k < n and src[k] == "#":
-            hashes += 1
-            k += 1
-        if k >= n or src[k] != '"':
-            return None
-        k += 1
-        closer = '"' + ("#" * hashes)
-        while k < n:
-            if src.startswith(closer, k):
-                return k + len(closer)
-            k += 1
-        return n
-    if k >= n or src[k] != '"':
-        return None
-    k += 1
-    while k < n:
-        if src[k] == "\\":
-            k += 2
-            continue
-        # A cooked string may span lines. Its `/*` or `//` is text.
-        if src[k] == '"':
-            return k + 1
-        k += 1
-    return n
+def _blank_chunk(chunk: str, mark: str | None = None) -> str:
+    if "\n" not in chunk:
+        if mark and chunk:
+            return mark + (" " * (len(chunk) - 1))
+        return " " * len(chunk)
+    blanked = "\n".join(" " * len(part) for part in chunk.split("\n"))
+    if mark and blanked and blanked[0] == " ":
+        return mark + blanked[1:]
+    return blanked
 
 
 def _char_end(src: str, i: int) -> int | None:
@@ -194,9 +154,10 @@ def _char_end(src: str, i: int) -> int | None:
             j += 1
             if j >= n or src[j] != "{":
                 return None
-            while j < n and src[j] != "}":
-                j += 1
-            j += 1
+            close = src.find("}", j + 1)
+            if close < 0:
+                return None
+            j = close + 1
         else:
             j += 1
     else:
@@ -206,52 +167,90 @@ def _char_end(src: str, i: int) -> int | None:
     return None
 
 
+def _is_word_char(src: str, idx: int) -> bool:
+    return idx >= 0 and (src[idx].isalnum() or src[idx] == "_")
+
+
 def blank_non_code(src: str, literal_mark: str | None = None) -> str:
     """Spaces out comments, strings, and char literals. Newlines stay.
 
     `literal_mark` replaces the first character of each string or char
     literal so a caller can still see that a value was there.
     """
-    chars = list(src)
     n = len(src)
-    i = 0
-    while i < n:
-        if src.startswith("//", i):
-            j = i
-            while j < n and src[j] != "\n":
-                j += 1
-            _blank(chars, i, j)
-            i = j
-            continue
-        if src.startswith("/*", i):
-            # Rust nests block comments, including `/**` and `/*!`.
-            depth_c = 1
-            j = i + 2
-            while j < n and depth_c:
-                if src.startswith("/*", j):
-                    depth_c += 1
-                    j += 2
-                elif src.startswith("*/", j):
-                    depth_c -= 1
-                    j += 2
-                else:
-                    j += 1
-            _blank(chars, i, j)
-            i = j
-            continue
-        if src[i] == "'":
-            end = _char_end(src, i)
-            if end is not None:
-                _blank(chars, i, end, literal_mark)
-                i = end
+    out: list[str] = []
+    pos = 0
+    search = _NON_CODE_LEAD.search
+    while pos < n:
+        match = search(src, pos)
+        if not match:
+            out.append(src[pos:])
+            break
+        start, end = match.start(), match.end()
+        ch = src[start]
+        if ch == "/":
+            if src[start + 1] == "/":
+                out.append(src[pos:start])
+                out.append(" " * (end - start))
+                pos = end
                 continue
-        end = _string_end(src, i)
-        if end is not None:
-            _blank(chars, i, end, literal_mark)
-            i = end
+            out.append(src[pos:start])
+            depth_c = 1
+            j = end
+            for edge in _BLOCK_COMMENT_EDGE.finditer(src, end):
+                if edge.group(0) == "/*":
+                    depth_c += 1
+                else:
+                    depth_c -= 1
+                    if depth_c == 0:
+                        j = edge.end()
+                        break
+            else:
+                j = n
+            out.append(_blank_chunk(src[start:j]))
+            pos = j
             continue
-        i += 1
-    return "".join(chars)
+        if ch == "'":
+            end_c = _char_end(src, start)
+            if end_c is not None:
+                out.append(src[pos:start])
+                out.append(_blank_chunk(src[start:end_c], literal_mark))
+                pos = end_c
+            else:
+                out.append(src[pos:end])
+                pos = end
+            continue
+        # `ch == '"'`: walk back over any `#`s to detect a raw string prefix.
+        h = start
+        while h > pos and src[h - 1] == "#":
+            h -= 1
+        raw_start: int | None = None
+        if h >= pos + 2 and src[h - 2 : h] in _RAW_TWO and not _is_word_char(src, h - 3):
+            raw_start = h - 2
+        elif h >= pos + 1 and src[h - 1] in "rR" and not _is_word_char(src, h - 2):
+            raw_start = h - 1
+        if raw_start is not None:
+            closer = '"' + ("#" * (start - h))
+            found = src.find(closer, end)
+            j = n if found < 0 else found + len(closer)
+            out.append(src[pos:raw_start])
+            out.append(_blank_chunk(src[raw_start:j], literal_mark))
+            pos = j
+            continue
+        if start >= pos + 1 and src[start - 1] in "bBcC" and not _is_word_char(src, start - 2):
+            s_start = start - 1
+        elif not _is_word_char(src, start - 1):
+            s_start = start
+        else:
+            out.append(src[pos:end])
+            pos = end
+            continue
+        tail = _COOKED_TAIL.match(src, end)
+        j = tail.end() if tail else n
+        out.append(src[pos:s_start])
+        out.append(_blank_chunk(src[s_start:j], literal_mark))
+        pos = j
+    return "".join(out)
 
 
 def bare_on_line(code: str, prev: str) -> int:
@@ -438,9 +437,23 @@ def _mask_test_items(
     return "".join(out), pending, saw_item, False, paren, bracket, brace, semi
 
 
-def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None) -> int:
-    text = open(path, encoding="utf-8", errors="replace").read()
-    lines = blank_non_code(text, literal_mark).splitlines()
+def visible_lines(
+    path: str, literal_mark: str | None = None, text: str | None = None
+) -> list[tuple[str, str]]:
+    """Non-empty production `(code, prev)` lines outside `#[cfg(test)]` items."""
+    if text is None:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    blanked = blank_non_code(text, literal_mark)
+    lines = blanked.splitlines()
+    if CFG_OPEN.search(blanked) is None:
+        out: list[tuple[str, str]] = []
+        prev = ""
+        for code in lines:
+            if code.strip():
+                out.append((code, prev))
+                prev = code.rstrip()
+        return out
+    out = []
     depth = 0
     test_stack: list[int] = []
     pending = False
@@ -450,7 +463,6 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
     sig_brace = 0
     sig_semi = False
     prev = ""
-    n = 0
     cfg_collect = False
     cfg_buf: list[str] = []
     for line in lines:
@@ -489,11 +501,12 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
         visible = look
         body_open = False
         if not in_test and not (held_attr and not look.strip() and not saw_item):
-            visible, pending, saw_item, body_open, sig_paren, sig_bracket, sig_brace, sig_semi = (
-                _mask_test_items(
-                    look, pending, saw_item, sig_paren, sig_bracket, sig_brace, sig_semi
+            if pending or saw_item or "#" in look or ITEM_RE.search(look):
+                visible, pending, saw_item, body_open, sig_paren, sig_bracket, sig_brace, sig_semi = (
+                    _mask_test_items(
+                        look, pending, saw_item, sig_paren, sig_bracket, sig_brace, sig_semi
+                    )
                 )
-            )
             if body_open:
                 test_stack.append(depth)
                 in_test = True
@@ -510,7 +523,7 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
                     prefix = code[: code.find("]") + 1]
                 scanned = prefix + visible
             if scanned.strip():
-                n += line_fn(scanned, prev)
+                out.append((scanned, prev))
         depth += code.count("{") - code.count("}")
         while test_stack and depth <= test_stack[-1]:
             test_stack.pop()
@@ -520,7 +533,7 @@ def file_count(path: str, line_fn=bare_on_line, literal_mark: str | None = None)
         # so a call split across it still sees its name or receiver.
         if stripped:
             prev = code.rstrip()
-    return n
+    return out
 
 
 def scan(root: str, line_fn=bare_on_line) -> dict[str, int]:
@@ -537,8 +550,12 @@ def scan(root: str, line_fn=bare_on_line) -> dict[str, int]:
         for name in filenames:
             if not name.endswith(".rs") or is_test_module_filename(name):
                 continue
+            full = os.path.join(dirpath, name)
+            text = open(full, encoding="utf-8", errors="replace").read()
+            if line_fn is bare_on_line and ".unwrap" not in text:
+                continue
             rel = f"{rel_dir}/{name}"
-            got = file_count(os.path.join(dirpath, name), line_fn)
+            got = sum(line_fn(code, prev) for code, prev in visible_lines(full, text=text))
             if got:
                 counts[rel] = got
     return counts
