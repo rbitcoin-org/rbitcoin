@@ -951,7 +951,7 @@ scrape_configs:
 | Min relay | **0.1 sat/vB** (100 sat/kvB) |
 | Dust | **not enforced** |
 | Script templates | allow if consensus-valid (within weight/CPU) |
-| RBF | **full RBF** (no BIP125 signaling required). An unconfirmed input is allowed only when it is a parent of a transaction this one replaces. Several of those may be replaced together |
+| RBF | **full RBF** (no BIP125 signaling required). A replacement pays more than everything it evicts and improves the mempool's feerate diagram, as in Core, or its feerate, with its unconfirmed ancestors, is 1.25 times that of each direct conflict |
 | Annex | empty OK; non-empty only if first data byte after `0x50` is `0x00` |
 | Cluster caps | 64 txs / 101 kvB (404 kWU) |
 | Eviction | worst linearization **chunk** when over weight budget |

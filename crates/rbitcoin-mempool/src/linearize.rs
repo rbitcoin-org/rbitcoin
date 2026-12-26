@@ -383,6 +383,61 @@ pub fn chunk_lengths(in_order: &[FeeFrac]) -> Vec<usize> {
     chunks.into_iter().map(|(_, len)| len).collect()
 }
 
+/// The chunks of `in_order` as fee and size sums, best feerate first.
+pub fn chunk_feerates(in_order: &[FeeFrac]) -> Vec<FeeFrac> {
+    let mut rest = in_order;
+    chunk_lengths(in_order)
+        .into_iter()
+        .map(|len| {
+            let (chunk, tail) = rest.split_at(len);
+            rest = tail;
+            chunk.iter().fold(FeeFrac::default(), |mut sum, fr| {
+                sum.add(fr);
+                sum
+            })
+        })
+        .collect()
+}
+
+/// Whether the feerate diagram of `new` is above that of `old` somewhere and
+/// below it nowhere (Core `CompareChunks`). Both are chunks, best first. Past
+/// its last chunk a diagram is flat.
+pub fn improves_diagram(old: &[FeeFrac], new: &[FeeFrac]) -> bool {
+    let from_new = corners_against(new, old);
+    let from_old = corners_against(old, new);
+    !from_new.contains(&Ordering::Less)
+        && !from_old.contains(&Ordering::Greater)
+        && (from_new.contains(&Ordering::Greater) || from_old.contains(&Ordering::Less))
+}
+
+/// How each corner of the diagram of `chunks` compares with the diagram of
+/// `line` at the same size.
+fn corners_against(chunks: &[FeeFrac], line: &[FeeFrac]) -> Vec<Ordering> {
+    let mut at = FeeFrac::default();
+    let mut done = FeeFrac::default();
+    let mut rest = line.iter().peekable();
+    chunks
+        .iter()
+        .map(|chunk| {
+            at.add(chunk);
+            while let Some(next) =
+                rest.next_if(|next| done.size.saturating_add(next.size) <= at.size)
+            {
+                done.add(next);
+            }
+            let mut above = at;
+            above.sub(&done);
+            match rest.peek() {
+                Some(next) if above.size != 0 => {
+                    let (a, b) = above.cross(next);
+                    a.cmp(&b)
+                }
+                _ => above.fee.cmp(&0),
+            }
+        })
+        .collect()
+}
+
 /// One `PostLinearize` group: transactions in pass order, their deps
 /// (ancestors forward, descendants backward) and their feerate (fee negated
 /// on the backward pass).

@@ -137,7 +137,7 @@ compiled. A regtest node with those features on would disagree with us.
 | Milestone script skip is two header hashes on the path, not assumevalid chainwork | `milestone` gate, confirm | `anchored_milestone_skips_a_failing_p2pkh_script` |
 | Testnet4 is its own network: BIP94 on, BIP34 hash null, so the BIP30 ancestry skip never applies | `ChainParams::testnet4` | `params.rs` |
 | Signet challenge bytes are re-encoded like Core `CScript <<`, and the challenge runs without `CLEANSTACK` | `signet::validate_signet_block_solution` | `signet_section_reencodes_pushes_like_core_cscript`; `signet_challenge_op_true_twice_is_not_cleanstack`; `signet_challenge_p2wpkh_empty_witness_rejected` |
-| Mempool has no 65-byte non-witness floor (their MEM-003). Replacement does not require an RBF signal (their “standard” mode, not the conservative mode) | `mempool::accept::prepare_admit`, `rbf_pays_for_replacement` | `accept_life_journey`; `replacement_unconfirmed_inputs_follow_libre_rule` |
+| Mempool has no 65-byte non-witness floor (their MEM-003). Replacement does not require an RBF signal (their “standard” mode, not the conservative mode) | `mempool::accept::prepare_admit`, `rbf_pays_for_replacement` | `accept_life_journey`; `replacement_is_priced_with_the_unconfirmed_coins_it_adds` |
 
 ## Register map
 
@@ -406,7 +406,7 @@ Production is `script/p2tr.rs` and the tapscript arm of
 | MEM-001 | No coinbase in the mempool | `prepare_admit` returns `AcceptError::Coinbase` | `accept_error_display_and_reject_paths` | match |
 | MEM-002 | CheckTransaction and standardness | `check_tx_shape` then Libre policy (`policy.rs`). Dust is allowed. Standard weight cap is 400,000 | `accept_life_journey` | differs |
 | MEM-003 | Non-witness size ≥ 65 | not enforced | — | absent |
-| MEM-004 | RBF needs a conflict and a higher fee rate. Conservative mode also needs a sequence signal | `rbf_pays_for_replacement` has no signal requirement | `replacement_unconfirmed_inputs_follow_libre_rule` | differs |
+| MEM-004 | RBF needs a conflict and a higher fee rate. Conservative mode also needs a sequence signal | `rbf_pays_for_replacement` has no signal requirement | `replacement_is_priced_with_the_unconfirmed_coins_it_adds` | differs |
 
 ## What this does not claim
 

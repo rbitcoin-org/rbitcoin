@@ -5,6 +5,7 @@ use crate::graph::{
     sigops_adjusted_weight, Chunk, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
     MAX_BLOCK_SIGOPS_COST,
 };
+use crate::linearize::FeeFrac;
 use crate::orphanage::{OrphanSnapshot, Orphanage, PromoteOutcome};
 use crate::packed::VinAux;
 use crate::sequence::{PoolSequence, Removal, RemovalReason, RemovedRows};
@@ -795,14 +796,26 @@ impl PreparedAdmit {
     }
 }
 
+/// The pool txs a replacement takes the place of.
+struct ReplacedTxs<'a> {
+    /// Spenders of an input it spends, and an evicted TRUC sibling.
+    direct: &'a BTreeSet<Txid>,
+    /// Those and their descendants.
+    all: &'a BTreeSet<Txid>,
+    /// Txs that earlier members of its package replace.
+    earlier: &'a BTreeSet<Txid>,
+    /// A TRUC sibling is one of them.
+    sibling: bool,
+}
+
 /// The members of a multi-tx `testmempoolaccept` dry run or an atomic
 /// pair/package staging walk so far that passed every check before scripts.
 /// A later member spends their outputs as unconfirmed parents and ignores
 /// pool conflicts they already replace during staging; commit-time planning
 /// always re-runs against the live graph with `tested = None`.
 ///
-/// The admit leaves the cluster limit to the check after the walk, which
-/// bounds each cluster these members make with the pool.
+/// The check after the walk bounds each cluster these members make with the
+/// pool.
 #[derive(Debug, Clone, Default)]
 pub struct TestedMembers {
     members: BTreeMap<Txid, TestedMember>,
@@ -2642,43 +2655,6 @@ impl ActiveMempool {
         })
     }
 
-    /// An unconfirmed input on a replacement must be a parent of the direct
-    /// conflicts. Spending an output of a direct conflict is
-    /// `bad-txns-spends-conflicting-tx`.
-    #[doc(hidden)]
-    pub fn reject_new_unconfirmed(
-        &self,
-        tx: &Transaction,
-        direct: &BTreeSet<Txid>,
-    ) -> Result<(), AcceptError> {
-        let mut parents_of_conflicts = BTreeSet::new();
-        for id in direct {
-            let conflict = self
-                .bodies
-                .get(id)
-                .ok_or_else(|| AcceptError::Durable("conflict body missing".into()))?;
-            for inp in &conflict.input {
-                parents_of_conflicts.insert(inp.previous_output.txid);
-            }
-        }
-        for inp in &tx.input {
-            let parent = inp.previous_output.txid;
-            if !self.bodies.contains_key(&parent) {
-                continue;
-            }
-            if !parents_of_conflicts.contains(&parent) {
-                // Spending the output of a tx this replacement evicts. Core
-                // names that case; any other new unconfirmed parent is the
-                // broader Libre refusal.
-                if direct.contains(&parent) {
-                    return Err(AcceptError::Policy("bad-txns-spends-conflicting-tx"));
-                }
-                return Err(AcceptError::Policy("adds unconfirmed input"));
-            }
-        }
-        Ok(())
-    }
-
     fn parent_body<'a>(
         &'a self,
         id: &Txid,
@@ -2866,30 +2842,24 @@ impl ActiveMempool {
             Some(_) => return Err(AcceptError::Policy("TRUC-violation")),
             None => None,
         };
-        self.check_ephemeral_spends(tx, &scan, tested)?;
 
         // The sibling joins the replaced set and pays for it like any
         // conflict (Core adds it to `m_conflicts`).
-        let mut direct_conflicts = scan.direct_conflicts;
+        let mut direct_conflicts = scan.direct_conflicts.clone();
         direct_conflicts.extend(sibling);
-        let conflict_set = self.resolve_conflict_set(
-            prep,
-            tested,
-            &direct_conflicts,
-            sibling.is_some(),
-            (admit_fee, weight),
-            deltas,
-        )?;
-        let parent_txids = scan.parent_txids;
+        let conflict_set =
+            self.resolve_conflict_set(prep, tested, &direct_conflicts, sibling.is_some())?;
+        let parent_txids = &scan.parent_txids;
         // Cluster limits count raw weight (Libre): at 20 B/sigop an adjusted
-        // cap would reject any tx above ~20,200 sigop cost. A package dry run
-        // (tested members present) leaves the cap to the check after its
+        // cap would reject any tx above ~20,200 sigop cost. A member of a
+        // `testmempoolaccept` package leaves the cap to the check after its
         // walk, which counts every member that passed its checks before
-        // scripts and asks before scripts and `maxfeerate`, as Core does.
-        if prep.tested.is_none() {
-            let (n_members, base_w) = self
-                .graph
-                .connected_weight_except(&parent_txids, &conflict_set);
+        // scripts and asks before scripts and `maxfeerate`, as Core does. It
+        // replaces nothing. A package being submitted asks here too, without
+        // the pool txs its earlier members replace.
+        if prep.tested.is_none() || prep.allow_replacement {
+            let gone = &conflict_set | &tested.replaced;
+            let (n_members, base_w) = self.graph.connected_weight_except(parent_txids, &gone);
             let combined_w = base_w.saturating_add(prep.weight);
             if self.graph.over_cluster_limits(n_members + 1, combined_w) {
                 return Err(AcceptError::ClusterTooLarge {
@@ -2898,18 +2868,124 @@ impl ActiveMempool {
                 });
             }
         }
-        // Parents of the direct conflicts only, not their ancestor closure.
-        // After the cap, so an over-size cluster is `too-large-cluster`.
-        if !direct_conflicts.is_empty() {
-            self.reject_new_unconfirmed(tx, &direct_conflicts)?;
-        }
         // Core `bad-txns-spends-conflicting-tx`. A parent in the conflict set
         // is evicted by this accept, and its outputs with it.
         if parent_txids.iter().any(|p| conflict_set.contains(p)) {
             return Err(AcceptError::Policy("bad-txns-spends-conflicting-tx"));
         }
+        // A dry-run member with this many parents is over the cap that the
+        // check after the walk asks.
+        if parent_txids.len() < self.graph.cluster_count_limit() {
+            self.check_ephemeral_spends(tx, &scan, tested)?;
+        }
+        self.check_replacement_pays(
+            (admit_fee, weight),
+            parent_txids,
+            &ReplacedTxs {
+                direct: &direct_conflicts,
+                all: &conflict_set,
+                earlier: &tested.replaced,
+                sibling: sibling.is_some(),
+            },
+            deltas,
+        )?;
 
         Ok((conflict_set, fee_sat, admit_fee, weight))
+    }
+
+    /// Whether the replacement `own` (modified fee, adjusted weight) pays for
+    /// what it evicts, by one of two rules.
+    ///
+    /// Core's: the fee covers every evicted tx and the relay of this one, and
+    /// the feerate diagram improves.
+    ///
+    /// Libre's: the feerate a block would take it at, with its unconfirmed
+    /// ancestors, is 1.25 times that of each direct conflict. A conflict counts
+    /// at its own feerate or at that of the chunk it is mined in, whichever is
+    /// higher: a child is not worth less for paying for a cheap parent, nor is
+    /// the parent worth only its own fee. No evicted descendant is mined at a
+    /// higher feerate than that chunk, so a chain of such replacements only
+    /// goes up.
+    fn check_replacement_pays(
+        &self,
+        own: (u64, u64),
+        parents: &BTreeSet<Txid>,
+        replaced: &ReplacedTxs<'_>,
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<(), AcceptError> {
+        if replaced.direct.is_empty() {
+            return Ok(());
+        }
+        let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
+        let fee_weight = |set: &BTreeSet<Txid>| {
+            let (_, weight) = self.graph.set_fee_weight(set);
+            (self.graph.set_modified_fee_sat(set, &delta), weight)
+        };
+        let pays_by_feerate = || {
+            let mined = self.last_chunk_with(own, parents, &delta);
+            let beats = |(fee, weight)| pure_rbfr_pays(mined.0, mined.1, fee, weight);
+            let mut alone = replaced.direct.iter().map(|id| BTreeSet::from([*id]));
+            alone.all(|id| beats(fee_weight(&id)))
+                && self
+                    .graph
+                    .mined_chunks_of(replaced.direct, replaced.earlier, &delta)
+                    .into_iter()
+                    .all(beats)
+        };
+        let pays_core = || {
+            let (old_fee, _) = fee_weight(replaced.all);
+            let own_rate = FeeFrac {
+                fee: i128::from(own.0),
+                size: own.1,
+            };
+            rbf_pays_for_replacement(own.0, own.1, old_fee)
+                && self.graph.replacement_improves_diagram(
+                    own_rate,
+                    parents,
+                    replaced.all,
+                    replaced.earlier,
+                    &delta,
+                )
+        };
+        if replaced.sibling {
+            // Sibling eviction is Core's rule. Libre's could lower the fee.
+            return pays_core()
+                .then_some(())
+                .ok_or(AcceptError::RbfInsufficientSibling);
+        }
+        (pays_by_feerate() || pays_core())
+            .then_some(())
+            .ok_or(AcceptError::RbfInsufficient)
+    }
+
+    /// Fee and weight of the last chunk of the ancestors with `own` after
+    /// them: the lowest feerate over every tail of that linearization.
+    fn last_chunk_with(
+        &self,
+        own: (u64, u64),
+        parents: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> (u64, u64) {
+        // Within the cluster the cap counted. Until the end of a disconnect, a
+        // returned tx can have joined others to it past the cap.
+        let cluster = self.graph.connected_except(parents, &BTreeSet::new());
+        let ancestors: BTreeSet<Txid> = parents
+            .iter()
+            .filter_map(|id| self.graph.ancestor_set(id))
+            .flatten()
+            .filter(|id| cluster.contains(id))
+            .collect();
+        let (mut fee, mut weight) = (i128::from(own.0), own.1);
+        let mut lowest = own;
+        for id in self.graph.linearize_delta(&ancestors, delta).iter().rev() {
+            fee = fee.saturating_add(i128::from(self.graph.modified_fee(id, delta)));
+            weight = weight.saturating_add(self.graph.adjusted_weight_of(id));
+            let tail = (fee.clamp(0, i128::from(u64::MAX)) as u64, weight);
+            if higher_feerate(lowest, tail) {
+                lowest = tail;
+            }
+        }
+        lowest
     }
 
     fn resolve_conflict_set(
@@ -2918,13 +2994,10 @@ impl ActiveMempool {
         tested: &TestedMembers,
         direct_conflicts: &BTreeSet<Txid>,
         is_sibling: bool,
-        fee_weight: (u64, u64),
-        deltas: &std::collections::HashMap<Txid, i64>,
     ) -> Result<BTreeSet<Txid>, AcceptError> {
         if direct_conflicts.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let (admit_fee, weight) = fee_weight;
         let direct: Vec<Txid> = direct_conflicts.iter().copied().collect();
         // Core rule 5 (`GetEntriesForConflicts`): at most 100 distinct
         // conflicting clusters, before the conflict set is walked.
@@ -2949,33 +3022,6 @@ impl ActiveMempool {
             package.intersects(&set) || set.iter().any(|id| tested.has_child(id))
         }) {
             return Err(AcceptError::PackageConflict);
-        }
-        let (_, old_weight) = self.graph.set_fee_weight(&set);
-        let direct_set: BTreeSet<_> = direct.iter().copied().collect();
-        let (_, direct_weight) = self.graph.set_fee_weight(&direct_set);
-        let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
-        let old_fee = self.graph.set_modified_fee_sat(&set, &delta);
-        let direct_fee = self.graph.set_modified_fee_sat(&direct_set, &delta);
-        // Sibling eviction is Core's rule, so it pays Core's absolute fee
-        // (`PaysForRBF`); Libre's replace-by-feerate could lower it.
-        let pays = if is_sibling {
-            rbf_pays_for_replacement(admit_fee, weight, old_fee, old_weight)
-        } else {
-            rbf_allows_replacement(
-                admit_fee,
-                weight,
-                old_fee,
-                old_weight,
-                direct_fee,
-                direct_weight,
-            )
-        };
-        if !pays {
-            return Err(if is_sibling {
-                AcceptError::RbfInsufficientSibling
-            } else {
-                AcceptError::RbfInsufficient
-            });
         }
         Ok(set)
     }
@@ -4293,40 +4339,30 @@ impl ActiveMempool {
 
 /// BIP125-style full-RBF fee check (no signaling required — Libre full RBF).
 ///
-/// Requires strictly higher absolute fee over the **conflict set** (incl.
-/// descendants), a strictly higher true feerate, and the incremental relay
-/// fee on replacement vsize. Feerate is `new_fee * old_vsize > old_fee *
-/// new_vsize` in `u128`, so a replacement that lands in the same whole
-/// sat/kvB bucket still pays when its real rate is higher, including when
-/// either product exceeds `u64::MAX`.
-pub fn rbf_pays_for_replacement(
-    new_fee: u64,
-    new_weight: u64,
-    old_fee: u64,
-    old_weight: u64,
-) -> bool {
-    if new_fee <= old_fee {
-        return false;
-    }
+/// The fee has to cover the **conflict set** (incl. descendants) and the
+/// incremental relay fee on the replacement's own vsize (Core `PaysForRBF`).
+pub fn rbf_pays_for_replacement(new_fee: u64, new_weight: u64, old_fee: u64) -> bool {
     let new_v = policy::vbytes_ceil(new_weight);
-    let old_v = policy::vbytes_ceil(old_weight);
-    if new_v == 0 || old_v == 0 {
-        return false;
-    }
-    if u128::from(new_fee) * u128::from(old_v) <= u128::from(old_fee) * u128::from(new_v) {
+    if new_v == 0 {
         return false;
     }
     let inc = new_v
         .saturating_mul(INCREMENTAL_RELAY_FEE_RATE_SAT_PER_KVB)
         .saturating_add(999)
         / 1000;
-    new_fee.saturating_sub(old_fee) >= inc
+    new_fee.checked_sub(old_fee).is_some_and(|more| more >= inc)
+}
+
+/// Whether `a`'s (fee, weight) has a strictly higher feerate per vbyte.
+fn higher_feerate(a: (u64, u64), b: (u64, u64)) -> bool {
+    let (a_v, b_v) = (policy::vbytes_ceil(a.1), policy::vbytes_ceil(b.1));
+    u128::from(a.0) * u128::from(b_v) > u128::from(b.0) * u128::from(a_v)
 }
 
 /// Pure replace-by-fee-rate (Libre Relay): `new_rate ≥ 1.25 × direct_conflict_rate`.
 ///
-/// Uses only **direct** conflict fee/weight (not the full descendant set), so a
-/// high-feerate replacement can unpin low-feerate descendant packages.
+/// Asked of each **direct** conflict, not of the descendants it takes along,
+/// so a high-feerate replacement can unpin low-feerate descendant packages.
 ///
 /// Integer form: `new_fee * DEN * direct_vsize ≥ direct_fee * NUM * new_vsize`
 /// with `NUM/DEN = 5/4`.
@@ -4345,19 +4381,6 @@ pub fn pure_rbfr_pays(new_fee: u64, new_weight: u64, direct_fee: u64, direct_wei
     }
     u128::from(new_fee) * u128::from(RBFR_RATIO_DEN) * u128::from(old_v)
         >= u128::from(direct_fee) * u128::from(RBFR_RATIO_NUM) * u128::from(new_v)
-}
-
-/// Admit replacement if BIP125-style rules **or** pure RBFR (Libre).
-pub fn rbf_allows_replacement(
-    new_fee: u64,
-    new_weight: u64,
-    conflict_fee: u64,
-    conflict_weight: u64,
-    direct_fee: u64,
-    direct_weight: u64,
-) -> bool {
-    rbf_pays_for_replacement(new_fee, new_weight, conflict_fee, conflict_weight)
-        || pure_rbfr_pays(new_fee, new_weight, direct_fee, direct_weight)
 }
 
 /// Whether this eviction logs a bump. The floor is assigned either way.
