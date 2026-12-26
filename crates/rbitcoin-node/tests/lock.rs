@@ -48,6 +48,27 @@ fn second_lock_on_same_datadir_is_busy() {
     );
 }
 
+/// Two datadirs naming one `--datadir-cold`: the second node is refused while
+/// the first runs, and gets the directory once it stops.
+#[test]
+fn a_cold_dir_in_use_by_another_node_is_busy() {
+    let (first, second, cold) = (tmp(), tmp(), tmp());
+    let config = |datadir: &TempDir| {
+        let mut cfg = NodeConfig::default()
+            .with_datadir(datadir)
+            .with_tiny_heads();
+        cfg.datadir.cold = Some(cold.path().to_path_buf());
+        cfg
+    };
+    let held = lock_node_dirs(&config(&first)).expect("first node");
+    match lock_node_dirs(&config(&second)).expect_err("shared cold dir") {
+        NodeError::Locked(p) => assert_eq!(p, cold.path()),
+        other => panic!("expected Locked, got {other}"),
+    }
+    drop(held);
+    lock_node_dirs(&config(&second)).expect("the first node stopped");
+}
+
 /// A duplicated fd shares the flock. Dropping the guard must release it,
 /// or the next launch in this process reports the datadir as busy.
 #[cfg(unix)]

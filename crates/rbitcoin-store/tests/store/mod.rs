@@ -2358,6 +2358,187 @@ fn split_store_refuses_hot_leftovers_and_dual_copies() {
     );
 }
 
+/// Two nodes with their own cold stores. Each opens only its own, a refused
+/// open changes no cold file, and a cold store from before `cold.owner` is
+/// adopted only when its creates line up with the datadir.
+#[test]
+fn split_store_refuses_another_datadirs_cold_store_untouched() {
+    let root = tmp();
+    let layout =
+        |hot: &str, cold: &str| StoreLayout::tiny(root.join(hot)).with_cold_dir(root.join(cold));
+    let mv = |from: &str, to: &str| std::fs::rename(root.join(from), root.join(to)).unwrap();
+    let build = |hot: &str, cold: &str, creates: u8| {
+        let s = Store::create_layout(layout(hot, cold)).unwrap();
+        for i in 0..creates {
+            let item = coinbase_item([i + 1; 32], vec![OutputRecord::unspent(1, vec![0x51])]);
+            s.txs
+                .put_full_batch_indexed(std::slice::from_ref(&item), true)
+                .unwrap();
+        }
+        s.txs.sync_class_a_named(s.txs.count()).unwrap();
+        s.flush().unwrap();
+    };
+    let files = |cold: &str| {
+        let mut out: Vec<(std::ffi::OsString, Vec<u8>)> = std::fs::read_dir(root.join(cold))
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()))
+            .collect();
+        out.sort();
+        out
+    };
+    // Also drives the first start of a datadir that does not exist yet.
+    let refused = |hot: &str, cold: &str| {
+        let before = files(cold);
+        let msg = Store::open_or_create_layout(layout(hot, cold))
+            .err()
+            .expect("another datadir's cold store must be refused")
+            .to_string();
+        assert!(files(cold) == before, "a refused open changed {cold}");
+        msg
+    };
+    let refused_as = |hot: &str, cold: &str, why: &str| {
+        let msg = refused(hot, cold);
+        assert!(msg.contains(why), "{msg}");
+    };
+    build("small", "small-cold", 2);
+    build("big", "big-cold", 5);
+
+    refused_as("small", "big-cold", "another datadir");
+    let s = Store::open_layout(layout("big", "big-cold")).unwrap();
+    assert_eq!(s.txs.count(), 5);
+    drop(s);
+
+    // Stores from before the owner file.
+    for cold in ["small-cold", "big-cold"] {
+        std::fs::remove_file(root.join(cold).join("cold.owner")).unwrap();
+    }
+    refused_as("small", "big-cold", "holds 5 transactions");
+    for (hot, cold, creates) in [("small", "small-cold", 2), ("big", "big-cold", 5)] {
+        let s = Store::open_layout(layout(hot, cold)).unwrap();
+        assert_eq!(s.txs.count(), creates);
+        assert!(root.join(cold).join("cold.owner").is_file());
+    }
+
+    // An unmounted volume is an empty directory, also for a split store that
+    // has archived nothing yet.
+    std::fs::create_dir(root.join("empty-cold")).unwrap();
+    refused_as("small", "empty-cold", "no store files");
+    build("fresh", "fresh-cold", 0);
+    refused_as("fresh", "empty-cold", "no store files");
+
+    // A first start neither wipes nor claims a cold store that has an owner,
+    // whether or not the owner has archived a transaction.
+    for cold in ["fresh-cold", "big-cold"] {
+        refused_as("new", cold, "another datadir");
+    }
+
+    // Nor one from before the owner file, under its current or older names.
+    let cold_file = |cold: &str, name: &str| root.join(cold).join(name);
+    std::fs::remove_file(cold_file("fresh-cold", "cold.owner")).unwrap();
+    std::fs::remove_file(cold_file("big-cold", "cold.owner")).unwrap();
+    for cold in ["fresh-cold", "big-cold"] {
+        refused_as("new", cold, "another datadir");
+    }
+    let older = [
+        ("seqsigwit.body", "inwit.body"),
+        ("seqsigwit.loc", "inwit.loc"),
+        ("input.body", "inputs.body"),
+    ];
+    for (now, before) in older {
+        std::fs::rename(cold_file("big-cold", now), cold_file("big-cold", before)).unwrap();
+    }
+    refused("new", "big-cold");
+    build("torn", "torn-cold", 0);
+    let meta = std::fs::read(root.join("torn/meta")).unwrap();
+    std::fs::write(root.join("torn/meta"), b"XXXXXX").unwrap();
+    refused("torn", "big-cold");
+    refused("torn", "fresh-cold");
+    std::fs::remove_file(root.join("torn/meta")).unwrap();
+    refused("torn", "fresh-cold");
+    std::fs::write(root.join("torn/meta"), meta).unwrap();
+    // A cold store whose counted file has a torn header still has the rest.
+    let txstat = std::fs::read(cold_file("big-cold", "txstat.body")).unwrap();
+    std::fs::write(cold_file("big-cold", "txstat.body"), b"RB").unwrap();
+    refused("torn", "big-cold");
+    std::fs::write(cold_file("big-cold", "txstat.body"), txstat).unwrap();
+    // A store that was never split names the file to move, and renames
+    // nothing in the cold store.
+    Store::create_tiny(root.join("single")).unwrap();
+    refused_as("single", "big-cold", "exists in both");
+    // Its own older names in the hot store read the same way.
+    mv("single/seqsigwit.body", "single/inwit.body");
+    mv("single/seqsigwit.loc", "single/inwit.loc");
+    refused_as("single", "empty-cold", "move seqsigwit.body");
+    mv("fresh/seqsigwit.reloc", "fresh/inwit.reloc");
+    refused_as("fresh", "empty-cold", "no store files");
+    for (now, before) in older {
+        std::fs::rename(cold_file("big-cold", before), cold_file("big-cold", now)).unwrap();
+    }
+
+    // A `txstat.body` left in the hot store skips no check, whether or not
+    // the cold store has its own copy.
+    std::fs::copy(
+        root.join("small-cold/txstat.body"),
+        root.join("small/txstat.body"),
+    )
+    .unwrap();
+    refused_as("small", "big-cold", "holds 5 transactions");
+    mv("big-cold/txstat.body", "big-txstat.body");
+    refused_as("small", "big-cold", "holds 5 transactions");
+    std::fs::remove_file(root.join("small/txstat.body")).unwrap();
+
+    // Nor is its own cold store cut before the hot store's leftover is
+    // named, when the witness locator is ahead of the synced count.
+    let synced = std::fs::read(root.join("small/class_a.synced")).unwrap();
+    std::fs::remove_file(root.join("small/class_a.synced")).unwrap();
+    mv("small-cold/txstat.body", "small/txstat.body");
+    refused_as("small", "small-cold", "txstat.body is still in");
+    mv("small/txstat.body", "small-cold/txstat.body");
+    std::fs::write(root.join("small/class_a.synced"), synced).unwrap();
+
+    // Before schema 25 a cold store had no `txstat.body`, and the witness
+    // locator was `inwit.loc`.
+    refused_as("small", "big-cold", "holds 5 transactions");
+    mv("big-cold/seqsigwit.loc", "big-cold/inwit.loc");
+    refused_as("small", "big-cold", "holds 5 transactions");
+
+    // Pruning cut that locator to nothing. The datadir's prune marker says so.
+    std::fs::copy(
+        cold_file("fresh-cold", "seqsigwit.loc"),
+        cold_file("big-cold", "inwit.loc"),
+    )
+    .unwrap();
+    refused_as("big", "big-cold", "holds 0 transactions");
+    std::fs::write(root.join("big/inwit.prune"), b"").unwrap();
+    let _ = Store::open_layout(layout("big", "big-cold"));
+    assert!(cold_file("big-cold", "cold.owner").is_file());
+
+    // A torn owner file names no one.
+    std::fs::write(root.join("small-cold/cold.owner"), b"short").unwrap();
+    refused_as("small", "small-cold", "cold.owner");
+}
+
+/// Clearing an interrupted first creation stops partway in the cold store.
+/// The retry still knows the cold files are its own.
+#[cfg(unix)]
+#[test]
+fn split_store_creation_cleared_partway_is_still_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tmp();
+    let layout = StoreLayout::tiny(root.join("hot")).with_cold_dir(root.join("cold"));
+    drop(Store::create_layout(layout.clone()).unwrap());
+    std::fs::remove_file(root.join("hot/meta")).unwrap();
+    let stuck = root.join("cold/stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("file"), b"x").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(Store::open_or_create_layout(layout.clone()).is_err());
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let s = Store::open_or_create_layout(layout).unwrap();
+    assert_eq!(s.txs.count(), 0);
+}
+
 /// One output of a wide transaction is read without decoding its siblings:
 /// one body read, and only the requested outputs materialized.
 #[test]

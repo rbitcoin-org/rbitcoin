@@ -21,6 +21,7 @@ pub mod block_wire;
 pub mod bulk_io;
 #[doc(hidden)]
 pub mod chain;
+mod cold_owner;
 #[doc(hidden)]
 pub mod compact;
 #[doc(hidden)]

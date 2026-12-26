@@ -330,16 +330,16 @@ pub fn refuse_cold_index_dirs(hot: &Path, cold: &Path) -> Result<(), StoreError>
 
 #[doc(hidden)]
 pub fn seqsigwit_files_present(dir: &Path) -> bool {
-    if dir.join("seqsigwit.body").exists() {
-        return true;
-    }
-    if dir.join("seqsigwit.loc").exists() {
-        return true;
-    }
-    if dir.join("seqsigwit.idx").exists() {
-        return true;
-    }
-    false
+    [
+        "seqsigwit.body",
+        "seqsigwit.loc",
+        "seqsigwit.idx",
+        "inwit.body",
+        "inwit.loc",
+        "inwit.idx",
+    ]
+    .iter()
+    .any(|name| dir.join(name).exists())
 }
 
 #[doc(hidden)]
@@ -363,14 +363,17 @@ pub fn resolve_seqsigwit_dir(layout: &StoreLayout) -> Result<PathBuf, StoreError
         return Ok(layout.dir.clone());
     }
     let cold = layout.seqsigwit_dir();
-    rename_legacy_inwit_files(cold)?;
-    rename_legacy_input_files(cold)?;
+    let hot_has = seqsigwit_files_present(&layout.dir);
+    // With witness files in both, the cold ones may be another datadir's.
+    if !hot_has {
+        rename_legacy_inwit_files(cold)?;
+        rename_legacy_input_files(cold)?;
+    }
     if !cold.exists() {
         std::fs::create_dir_all(cold).map_err(|e| StoreError::io(cold, e))?;
     } else if !cold.is_dir() {
         return Err(StoreError::NotDirectory(cold.to_path_buf()));
     }
-    let hot_has = seqsigwit_files_present(&layout.dir);
     let cold_has = seqsigwit_files_present(cold);
     match (hot_has, cold_has) {
         (true, true) => Err(StoreError::Layout(format!(
@@ -717,6 +720,7 @@ impl Store {
         } else {
             std::fs::create_dir_all(&path).map_err(|e| StoreError::io(&path, e))?;
         }
+        crate::cold_owner::claim_for_creation(&layout)?;
         let seqsigwit_dir = resolve_seqsigwit_dir(&layout)?;
         let opts = layout.open_opts();
         let txs = TxTable::create_with_head_layout_seqsigwit_and_spend_policy(
@@ -776,6 +780,7 @@ impl Store {
             return Err(StoreError::NotDirectory(path));
         }
         let meta_ver = check_meta(&path)?;
+        crate::cold_owner::check_or_adopt(&layout)?;
         restore_open_marks(&layout)?;
         open_layout_refuse_old(&path, meta_ver)?;
         open_layout_rewrite_spend_delta(&path, meta_ver)?;
@@ -852,6 +857,8 @@ impl Store {
 
     pub fn open_or_create_layout(layout: StoreLayout) -> Result<Self, StoreError> {
         let dir = layout.dir.clone();
+        // Before an incomplete creation is cleared: that clears the cold dir.
+        crate::cold_owner::refuse_another_owner(&layout)?;
         if !dir.join("meta").exists() {
             if creation_has_chain(&layout) || has_guard_mark(&layout.dir)? {
                 return Err(StoreError::Corrupt("store meta missing"));
@@ -3176,11 +3183,10 @@ fn incomplete_creation_files(layout: &StoreLayout) -> bool {
 }
 
 fn clear_incomplete_creation(layout: &StoreLayout) -> Result<(), StoreError> {
-    clear_store_children(&layout.dir)?;
-    if layout.is_split() {
-        clear_store_children(layout.seqsigwit_dir())?;
-    }
-    Ok(())
+    // The cold store goes first, and durably: `store.secret` in the hot store
+    // is what says the cold files left by a crash here are this datadir's.
+    crate::cold_owner::clear_creation(layout)?;
+    clear_store_children(&layout.dir, None)
 }
 
 fn store_dir_has_child(dir: &Path) -> bool {
@@ -3190,7 +3196,8 @@ fn store_dir_has_child(dir: &Path) -> bool {
         .is_some()
 }
 
-fn clear_store_children(dir: &Path) -> Result<(), StoreError> {
+/// Remove everything in `dir`, except a file named `keep`.
+pub(crate) fn clear_store_children(dir: &Path, keep: Option<&str>) -> Result<(), StoreError> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -3198,6 +3205,9 @@ fn clear_store_children(dir: &Path) -> Result<(), StoreError> {
     };
     for ent in rd {
         let ent = ent.map_err(|e| StoreError::io(dir, e))?;
+        if keep.is_some_and(|keep| ent.file_name() == keep) {
+            continue;
+        }
         let path = ent.path();
         if path.is_dir() {
             std::fs::remove_dir_all(&path).map_err(|e| StoreError::io(&path, e))?;

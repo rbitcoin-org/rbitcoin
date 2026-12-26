@@ -554,6 +554,14 @@ own indexes.
 A hot-store sidecar `seqsigwit.reloc` records the split. Opening without
 `--datadir-cold` then refuses. Do not leave a cold file in both places.
 
+One cold directory belongs to one datadir. `{datadir-cold}/store/cold.owner`
+records which, and a node started with another datadir's cold directory, or
+with an empty mount point, refuses to start and changes no file in
+`{datadir-cold}/store`. A running node also locks the cold directory
+(`{datadir-cold}/.lock`). A copy of
+`--datadir` has the same identity as the original, so give the copy its own
+copy of the cold directory: the record cannot tell the two apart.
+
 `--prune-seqsigwit` is not this split. It writes `{store}/seqsigwit.prune` (the
 pruneheight) and keeps the configured keep window
 (`--prune-seqsigwit-keep-heights`, default 288) plus pinned heights at
