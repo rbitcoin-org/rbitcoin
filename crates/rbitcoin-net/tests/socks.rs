@@ -91,6 +91,18 @@ async fn socks5_connect_domain_does_not_resolve_locally() {
         .await
         .unwrap();
     server.await.unwrap();
+
+    // With no proxy to ask, a misspelled overlay name goes nowhere.
+    for name in ["www.short.ONION", "x.I2P."] {
+        let dialed = Dialer::Direct.connect_domain(name, port).await;
+        assert!(
+            matches!(
+                dialed,
+                Err(NetError::Protocol("not an onion or I2P address"))
+            ),
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -362,7 +362,7 @@ impl HeaderTable {
 
     /// Insert the tail rows `header.head` does not name.
     ///
-    /// `ensure_batch` makes each chunk's rows and length durable before its
+    /// `ensure_chain` makes each chunk's rows and length durable before its
     /// head insert, and starts a chunk only after the one before it is in
     /// the head. A crash can leave only the last chunk partly unnamed, and in
     /// any order: a head generation flushes its slot-ordered rows and then
@@ -465,15 +465,35 @@ impl HeaderTable {
     ///
     /// Lookup + insert hold [`Self::put_lock`] (I4).
     pub fn ensure(&self, rec: &HeaderRecord) -> Result<Fk, StoreError> {
-        let mut fks = self.ensure_batch(std::slice::from_ref(rec))?;
-        fks.pop().ok_or(StoreError::Corrupt("ensure_batch empty"))
+        let mut fks = self.ensure_rows(std::slice::from_ref(rec), None)?;
+        fks.pop().ok_or(StoreError::Corrupt("ensure_rows empty"))
     }
 
     /// Batch [`Self::ensure`]: one `put_lock`, then one `header.body` append and
     /// head insert per [`TAIL_CHUNK`] fresh rows.
     ///
     /// Output fks align with `recs`. Duplicate hashes in the batch share one body row.
-    pub fn ensure_batch(&self, recs: &[HeaderRecord]) -> Result<Vec<Fk>, StoreError> {
+    ///
+    /// `prevs` names each record's parent by hash. All zero is no parent. The
+    /// parent's fk is found under `put_lock`, where neither a concurrent insert
+    /// nor a duplicate in the batch can move it, and replaces the record's
+    /// `prev_fk`.
+    pub fn ensure_chain(
+        &self,
+        recs: &[HeaderRecord],
+        prevs: &[[u8; 32]],
+    ) -> Result<Vec<Fk>, StoreError> {
+        if recs.len() != prevs.len() {
+            return Err(StoreError::Rejected("one parent hash per header"));
+        }
+        self.ensure_rows(recs, Some(prevs))
+    }
+
+    fn ensure_rows(
+        &self,
+        recs: &[HeaderRecord],
+        prevs: Option<&[[u8; 32]]>,
+    ) -> Result<Vec<Fk>, StoreError> {
         use std::sync::atomic::Ordering;
         if recs.is_empty() {
             return Ok(Vec::new());
@@ -487,7 +507,7 @@ impl HeaderTable {
         let mut fresh: Vec<(Fk, HeaderRecord)> = Vec::new();
         let mut seen: HashMap<[u8; 32], Fk> = HashMap::with_capacity(recs.len());
         let mut next = self.count.load(Ordering::Acquire);
-        for rec in recs {
+        for (i, rec) in recs.iter().enumerate() {
             if let Some(fk) = seen.get(&rec.hash) {
                 out.push(*fk);
                 continue;
@@ -497,14 +517,18 @@ impl HeaderTable {
                 out.push(fk);
                 continue;
             }
-            if !rec.prev_fk.is_null() {
-                let parent = self.parent_for_batch(rec.prev_fk, &fresh)?;
+            let prev_fk = match prevs {
+                Some(prevs) => self.fk_of_parent(&prevs[i], &seen)?,
+                None => rec.prev_fk,
+            };
+            if !prev_fk.is_null() {
+                let parent = self.parent_for_batch(prev_fk, &fresh)?;
                 Self::check_parent_edge(rec, &parent)?;
             }
             next = next.saturating_add(1);
             let fk = Fk(next);
             let mut stored = rec.clone();
-            stored.prev_fk = rec.prev_fk;
+            stored.prev_fk = prev_fk;
             fresh.push((fk, stored));
             seen.insert(rec.hash, fk);
             out.push(fk);
@@ -513,6 +537,22 @@ impl HeaderTable {
             self.append_chunk(chunk)?;
         }
         Ok(out)
+    }
+
+    /// The caller holds `put_lock`. `seen` is what its batch has placed.
+    fn fk_of_parent(
+        &self,
+        prev: &[u8; 32],
+        seen: &HashMap<[u8; 32], Fk>,
+    ) -> Result<Fk, StoreError> {
+        if *prev == [0u8; 32] {
+            return Ok(Fk::NULL);
+        }
+        if let Some(fk) = seen.get(prev) {
+            return Ok(*fk);
+        }
+        let stored = self.get_by_hash_unlocked(prev)?;
+        stored.map(|(fk, _)| fk).ok_or(StoreError::NotFound)
     }
 
     /// Append one chunk of fresh rows to the body, then name them in the head.

@@ -1012,7 +1012,6 @@ pub async fn run_prepared_outbound(prepared: PreparedOutbound) -> Result<(), Net
 async fn feeler_dial(
     peer_addr: SocketAddr,
     magic: Magic,
-    local: SocketAddr,
     hub: &ChainHub,
     peers: &PeerHub,
     user_agent: &str,
@@ -1035,7 +1034,7 @@ async fn feeler_dial(
         return Err(NetError::Protocol("banned"));
     }
     let height = hub.tip_height().map(|h| h as i32).unwrap_or(0);
-    crate::peer::run_feeler(stream, magic, local, peer_addr, height, user_agent, peers).await
+    crate::peer::run_feeler(stream, magic, peer_addr, height, user_agent, peers).await
 }
 
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
@@ -1055,7 +1054,7 @@ pub async fn run_outbound_session(
         let DialTarget::Socket(addr) = peer else {
             return Err(NetError::Encode("feeler requires ip:port target".into()));
         };
-        let out = feeler_dial(addr, magic, local, &hub, &peers, &user_agent, &dialer).await;
+        let out = feeler_dial(addr, magic, &hub, &peers, &user_agent, &dialer).await;
         peers.note_dial_result(crate::NetAddr::from_socket(addr), out.as_ref().err());
         return out;
     }

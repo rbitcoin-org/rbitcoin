@@ -2999,7 +2999,7 @@ impl ChainHub {
         Ok(fk)
     }
 
-    /// Persist a headers-message batch (one store `ensure_batch`).
+    /// Persist a headers-message batch (one store `ensure_chain`).
     ///
     /// Fail closed: missing parent is the same error as [`Self::ensure_header_fk`].
     /// Output fks align with `headers`.
@@ -3025,9 +3025,10 @@ impl ChainHub {
             return Ok(vec![self.ensure_header_fk(&headers[0])?]);
         }
         let mut out = vec![Fk::NULL; headers.len()];
-        let mut recs: Vec<(usize, rbitcoin_store::HeaderRecord)> = Vec::new();
+        let mut fresh: Vec<usize> = Vec::new();
+        let mut recs: Vec<rbitcoin_store::HeaderRecord> = Vec::new();
+        let mut prevs: Vec<[u8; 32]> = Vec::new();
         let mut in_batch: HashMap<[u8; 32], HeaderSyncNode> = HashMap::new();
-        let mut next = self.query.store().header_count();
         for (i, header) in headers.iter().enumerate() {
             let hash = header.block_hash().to_byte_array();
             if let Some((fk, _)) = self
@@ -3042,31 +3043,33 @@ impl ChainHub {
                 });
                 continue;
             }
-            let prev_fk = self.header_sync_prev_fk(header, &in_batch)?;
+            self.header_sync_prev_fk(header, &in_batch)?;
             let height = self
                 .sync_parent_height(&header.prev_blockhash, &in_batch)
                 .map(|p| p.saturating_add(1))
                 .unwrap_or(0);
-            next = next.saturating_add(1);
-            let fk = Fk(next);
             let min_diff_walk = self.min_diff_walk_bits(header, height, &in_batch);
             in_batch.insert(
                 hash,
                 HeaderSyncNode {
-                    fk,
+                    // The store picks the row, and links children to it.
+                    fk: Fk::NULL,
                     header: *header,
                     height: Some(height),
                     min_diff_walk: Some(min_diff_walk),
                 },
             );
-            recs.push((i, header_to_record(prev_fk, header, hash)));
-            out[i] = fk;
+            fresh.push(i);
+            recs.push(header_to_record(Fk::NULL, header, hash));
+            prevs.push(header.prev_blockhash.to_byte_array());
         }
         if !recs.is_empty() {
-            let only: Vec<_> = recs.iter().map(|(_, r)| r.clone()).collect();
-            let got = self.query.ensure_headers(&only).map_err(NetError::store)?;
-            for ((i, _), fk) in recs.iter().zip(got) {
-                out[*i] = fk;
+            let got = self
+                .query
+                .ensure_headers(&recs, &prevs)
+                .map_err(NetError::store)?;
+            for (i, fk) in fresh.into_iter().zip(got) {
+                out[i] = fk;
             }
         }
         for header in headers {

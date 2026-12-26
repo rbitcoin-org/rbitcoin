@@ -1684,14 +1684,7 @@ impl LivePeer {
         let Some(h) = self.owner.upgrade() else {
             return crate::net_permissions::NetPermissionFlags::NONE;
         };
-        let Some(bind) = self.addrbind.socket_addr() else {
-            return crate::net_permissions::NetPermissionFlags::NONE;
-        };
-        if let Some(addr) = self.net.socket_addr() {
-            return h.permission_flags(addr, self.inbound, bind);
-        }
-        let table = h.net_perms.lock().unwrap_or_else(|e| e.into_inner());
-        table.flags_for_net(self.net, self.inbound, bind)
+        h.endpoint_permission_flags(self.net, self.inbound, self.addrbind)
     }
 
     pub fn has_net_perm(&self, flag: crate::net_permissions::NetPermissionFlags) -> bool {
@@ -2410,7 +2403,7 @@ impl DiscourageKey {
             crate::NetAddr::Cjdns { ip, .. } => Some(Self::Ip(IpAddr::V6(ip))),
             crate::NetAddr::Name { .. } => None,
             crate::NetAddr::Ip(sock) => {
-                let ip = sock.ip();
+                let ip = sock.ip().to_canonical();
                 if ip_skips_discourage(ip) {
                     None
                 } else {
@@ -2635,6 +2628,8 @@ pub struct PeerHub {
     /// Manual bans (`setban`): targets → expiry, persisted when the node
     /// wired a ban file with [`Self::set_ban_file`].
     pub bans: Mutex<crate::ban::BanList>,
+    /// Held across a ban change and its file write, before `bans`.
+    ban_writes: Mutex<()>,
     /// Netgroup → unix second a slot-loss refusal ends.
     pub discouraged_groups: Mutex<HashMap<u64, u64>>,
     /// This process's secret SipHash key for keyed netgroups (Core
@@ -2977,6 +2972,7 @@ impl PeerHub {
             inbound_policy_entries: AtomicUsize::new(0),
             discouraged_addrs: Mutex::new(HashMap::new()),
             bans: Mutex::new(crate::ban::BanList::default()),
+            ban_writes: Mutex::new(()),
             discouraged_groups: Mutex::new(HashMap::new()),
             netgroup_key: std::hash::RandomState::new(),
             rate_strikes: Mutex::new(HashMap::new()),
@@ -4177,7 +4173,7 @@ impl PeerHub {
             return false;
         }
         // `key_refused` drops expired rows.
-        if self.key_refused(DiscourageKey::Ip(addr.ip())) {
+        if self.key_refused(DiscourageKey::Ip(addr.ip().to_canonical())) {
             return true;
         }
         if self.forwarded_ingress(addr.ip(), bind) {
@@ -4221,11 +4217,7 @@ impl PeerHub {
     /// and load the entries stored there. Without this the list is
     /// in-memory only, as in tests.
     pub fn set_ban_file(&self, path: std::path::PathBuf) {
-        let now = self.now_secs();
-        self.bans
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_file(path, now);
+        self.update_bans(|bans, now| bans.set_file(path, now), |()| ());
     }
 
     /// Add a manual ban ending at `banned_until` (unix seconds) and
@@ -4258,20 +4250,35 @@ impl PeerHub {
         self.ban_add_with(target, bare_host, |now| now.saturating_add(secs))
     }
 
+    /// Change the ban list and its file, then run `installed` under the lock
+    /// that enforces it.
+    ///
+    /// The change is made on a copy, so a slow file write holds up other
+    /// changes and no ban check. Until it is saved the previous list is in
+    /// force. The clock is read under the lock, like the checks.
+    fn update_bans<T, U>(
+        &self,
+        change: impl FnOnce(&mut crate::ban::BanList, u64) -> T,
+        installed: impl FnOnce(T) -> U,
+    ) -> U {
+        let _writer = self.ban_writes.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut next, now) = {
+            let bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+            (bans.clone(), self.now_secs())
+        };
+        let out = change(&mut next, now);
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        *bans = next;
+        installed(out)
+    }
+
     fn ban_add_with(
         &self,
         target: crate::ban::BanTarget,
         bare_host: bool,
         until: impl FnOnce(u64) -> u64,
     ) -> Result<crate::ban::BanEntry, crate::ban::BanUpdateError> {
-        // The add and the live scan are one step under the ban lock:
-        // publication takes the same lock (register_handshaken_net), so
-        // a session being published while this runs is either refused
-        // there or already in the table here and disconnected below.
-        // The clock is read inside the lock, like the checks.
-        let (result, ids) = {
-            let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
-            let now = self.now_secs();
+        let add = |bans: &mut crate::ban::BanList, now| {
             if bare_host {
                 let covered = match &target {
                     crate::ban::BanTarget::V4 { addr, .. } => {
@@ -4287,25 +4294,30 @@ impl PeerHub {
                 // add, which retries the write. Any other covering
                 // ban refuses here.
                 if covered && !bans.pending_retry(&target) {
-                    return Err(crate::ban::BanUpdateError::AlreadyBanned(
-                        crate::ban::AlreadyBanned,
-                    ));
+                    return (
+                        Err(crate::ban::BanUpdateError::AlreadyBanned(
+                            crate::ban::AlreadyBanned,
+                        )),
+                        now,
+                    );
                 }
             }
             let banned_until = until(now);
-            let result = bans.add(target, now, banned_until);
+            (bans.add(target, now, banned_until), banned_until)
+        };
+        // The new list and the live scan are one step under the ban lock:
+        // publication takes the same lock (register_handshaken_net), so
+        // a session being published while this runs is either refused
+        // there or already in the table here and disconnected below.
+        let (result, ids) = self.update_bans(add, |(result, banned_until)| {
             // The scan runs whenever the change applied: a plain
             // success, or a directory-sync failure, which leaves the
             // ban in force. A rolled-back write disconnects nobody.
-            // Read the clock again for the scan: the add can wait on
-            // the file write, and a ban that expired in between
-            // disconnects nobody.
-            let now = self.now_secs();
-            // A ban that is already inactive (it expires now) is listed
-            // but enforces nothing, so it disconnects nobody: admission
-            // would let the same endpoint straight back in.
+            // The clock is read again: a ban that expired during the
+            // write, or that expires now, is listed but enforces nothing.
+            // Admission would let the same endpoint straight back in.
             let applied = matches!(result, Ok(_) | Err(crate::ban::BanUpdateError::Unsynced(_)));
-            let ids: Vec<u64> = if applied && banned_until > now {
+            let ids: Vec<u64> = if applied && banned_until > self.now_secs() {
                 self.live_peers()
                     .into_iter()
                     .filter(|p| ban_matches_session(&target, p))
@@ -4315,7 +4327,7 @@ impl PeerHub {
                 Vec::new()
             };
             (result, ids)
-        };
+        });
         for id in ids {
             self.disconnect_id(id);
         }
@@ -4327,9 +4339,7 @@ impl PeerHub {
         &self,
         target: crate::ban::BanTarget,
     ) -> Result<crate::ban::RemovedBan, crate::ban::BanUpdateError> {
-        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
-        let now = self.now_secs();
-        bans.remove(target, now)
+        self.update_bans(|bans, now| bans.remove(target, now), |out| out)
     }
 
     /// Whether `target` is the change whose directory sync failed, so
@@ -4344,9 +4354,7 @@ impl PeerHub {
 
     /// Drop every manual ban. Returns how many entries were stored.
     pub fn ban_clear(&self) -> Result<usize, crate::ban::BanUpdateError> {
-        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
-        let now = self.now_secs();
-        bans.clear(now)
+        self.update_bans(|bans, now| bans.clear(now), |out| out)
     }
 
     /// Current manual bans, oldest first, with expired entries swept,
@@ -4381,11 +4389,40 @@ impl PeerHub {
     /// when it is a real one — an unspecified placeholder must not
     /// let a ban on `0.0.0.0` refuse every I2P peer, nor let a banned
     /// I2P destination pass as an unbanned placeholder.
+    ///
+    /// As in Core, a peer with the `noban` permission is let in. `setban` still
+    /// ends the session it has.
     pub fn inbound_endpoint_banned(&self, endpoint: &PeerEndpoint) -> bool {
+        if self.inbound_noban(endpoint) {
+            return false;
+        }
         let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
         let now = self.now_secs();
         bans.is_banned_net(endpoint.net, now)
             || (!endpoint.addr.ip().is_unspecified() && bans.is_banned_ip(endpoint.addr.ip(), now))
+    }
+
+    fn endpoint_permission_flags(
+        &self,
+        net: crate::NetAddr,
+        inbound: bool,
+        bind: crate::NetAddr,
+    ) -> crate::net_permissions::NetPermissionFlags {
+        let Some(bind) = bind.socket_addr() else {
+            return crate::net_permissions::NetPermissionFlags::NONE;
+        };
+        if let Some(addr) = net.socket_addr() {
+            return self.permission_flags(addr, inbound, bind);
+        }
+        let table = self.net_perms.lock().unwrap_or_else(|e| e.into_inner());
+        table.flags_for_net(net, inbound, bind)
+    }
+
+    /// Only a grant that names the peer or its listener counts. The hub-wide
+    /// `noban` covers every peer and would leave bans nothing to refuse.
+    fn inbound_noban(&self, endpoint: &PeerEndpoint) -> bool {
+        self.endpoint_permission_flags(endpoint.net, true, endpoint.addrbind)
+            .has(crate::net_permissions::NetPermissionFlags::NOBAN)
     }
 
     pub fn now_secs(&self) -> u64 {
@@ -4617,7 +4654,8 @@ impl PeerHub {
     /// counters, and is complete before it is in the table, so no reader
     /// sees it half set.
     ///
-    /// `None` when a manual ban names the endpoint: the ban check and
+    /// `None` when a manual ban names the endpoint, unless it is an inbound
+    /// one with the `noban` permission: the ban check and
     /// the row swap are one step under the ban lock, and `ban_add`
     /// scans the live table under the same lock, so a ban added at any
     /// moment either refuses this publication or sees the published
@@ -4630,12 +4668,13 @@ impl PeerHub {
         conn_type: PeerConnType,
         counters: Arc<SocketCounters>,
     ) -> Option<Arc<LivePeer>> {
+        let admitted = from.inbound && self.inbound_noban(&endpoint);
         let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
         // The clock is read under the lock, as in the ban checks: a
         // sample taken before waiting on a ban update could refuse a
         // ban that has since expired.
         let now = self.now_secs();
-        if bans.is_banned_net(endpoint.net, now) {
+        if !admitted && bans.is_banned_net(endpoint.net, now) {
             return None;
         }
         // A session dialed by a hostname the node resolved itself
@@ -4747,7 +4786,7 @@ impl PeerHub {
             addr_rate_limited: AtomicU64::new(0),
             connected_at: AtomicU64::new(connected_at),
             conntime: AtomicU64::new(connected_at),
-            netgroup: crate::netgroup::netgroup_net(endpoint.net, None),
+            netgroup: crate::netgroup::netgroup_net(endpoint.net, self.asmap().as_deref()),
             inv_gen_floor: AtomicU64::new(0),
             writer_abort: Mutex::new(None),
             tcp_shutdown: Mutex::new(None),
@@ -6091,6 +6130,14 @@ pub fn parse_peer_addr_with_port(
         return Ok(SocketAddr::new(ip, port));
     }
     let with_port = ensure_host_port(s, default_port).map_err(|_| bad())?;
+    if with_port
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| crate::netaddr::is_overlay_name(host))
+    {
+        return Err(NetError::Encode(format!(
+            "bad peer address {s}: not an onion or I2P address"
+        )));
+    }
     let addrs: Vec<SocketAddr> = with_port.to_socket_addrs().map_err(|_| bad())?.collect();
     addrs
         .iter()

@@ -1648,7 +1648,6 @@ pub async fn connect_and_handshake_timed(
 pub async fn run_feeler(
     stream: TcpStream,
     magic: Magic,
-    our_addr: SocketAddr,
     their_addr: SocketAddr,
     start_height: i32,
     user_agent: &str,
@@ -1658,7 +1657,6 @@ pub async fn run_feeler(
         HANDSHAKE_TIMEOUT,
         stream,
         magic,
-        our_addr,
         their_addr,
         start_height,
         user_agent,
@@ -1668,12 +1666,10 @@ pub async fn run_feeler(
 }
 
 /// Feeler handshake with an explicit timeout (production uses [`HANDSHAKE_TIMEOUT`]).
-#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 pub async fn run_feeler_timed(
     limit: Duration,
     stream: TcpStream,
     magic: Magic,
-    our_addr: SocketAddr,
     their_addr: SocketAddr,
     start_height: i32,
     user_agent: &str,
@@ -1681,15 +1677,7 @@ pub async fn run_feeler_timed(
 ) -> Result<(), NetError> {
     tokio::time::timeout(
         limit,
-        run_feeler_inner(
-            stream,
-            magic,
-            our_addr,
-            their_addr,
-            start_height,
-            user_agent,
-            peers,
-        ),
+        run_feeler_inner(stream, magic, their_addr, start_height, user_agent, peers),
     )
     .await
     .map_err(|_| NetError::Timeout)?
@@ -1698,7 +1686,6 @@ pub async fn run_feeler_timed(
 pub async fn run_feeler_inner(
     stream: TcpStream,
     magic: Magic,
-    our_addr: SocketAddr,
     their_addr: SocketAddr,
     start_height: i32,
     user_agent: &str,
@@ -1716,7 +1703,7 @@ pub async fn run_feeler_inner(
         services,
         timestamp: now,
         receiver: Address::new(&their_addr, ServiceFlags::NONE),
-        sender: Address::new(&our_addr, services),
+        sender: hidden_addr_from(),
         nonce: rand_nonce(),
         user_agent: user_agent.to_string(),
         start_height,

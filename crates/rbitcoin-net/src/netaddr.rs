@@ -19,6 +19,13 @@ pub const I2P_B32_LEN: usize = 52;
 #[doc(hidden)]
 pub const I2P_SUFFIX: &str = ".b32.i2p";
 
+/// A name only Tor or I2P can resolve. The system resolver must not see it,
+/// even when it is misspelled.
+pub(crate) fn is_overlay_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host.ends_with(".onion") || host.ends_with(".i2p")
+}
+
 /// Network label for a peer without a known publicly routable address.
 pub const NOT_PUBLICLY_ROUTABLE: &str = "not_publicly_routable";
 
@@ -514,13 +521,16 @@ impl NetAddr {
         NameId::get(host).map(|id| NetAddr::Name { id, port })
     }
 
+    /// An IPv4 host a dual-stack `[::]` listener reports as `::ffff:a.b.c.d`
+    /// is that IPv4 host.
     pub fn from_socket(s: SocketAddr) -> Self {
-        match s.ip() {
+        match s.ip().to_canonical() {
             IpAddr::V6(v) if is_cjdns_ip(v) => NetAddr::Cjdns {
                 ip: v,
                 port: s.port(),
             },
-            _ => NetAddr::Ip(s),
+            IpAddr::V6(_) => NetAddr::Ip(s),
+            v4 => NetAddr::Ip(SocketAddr::new(v4, s.port())),
         }
     }
 

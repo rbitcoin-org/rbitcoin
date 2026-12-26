@@ -1672,7 +1672,10 @@ enum IsolatedTurn {
         order: u64,
         sends: u32,
     },
+    /// The loop has it. `turn` is the order it waited under, so no two turns
+    /// of a txid share one.
     Taken {
+        turn: u64,
         returned: bool,
         sends: u32,
     },
@@ -1724,10 +1727,11 @@ impl LocalOrigin {
                 Some((order, *txid, sends))
             })
             .collect();
-        let (_, txid, sends) = waiting.iter().copied().min_by_key(|(order, _, _)| *order)?;
+        let (turn, txid, sends) = waiting.iter().copied().min_by_key(|(order, _, _)| *order)?;
         self.txs.insert(
             txid,
             IsolatedTurn::Taken {
+                turn,
                 returned: false,
                 sends,
             },
@@ -4420,7 +4424,9 @@ impl MempoolHub {
             .tx_fk_by_txid_tip(&txid.to_byte_array())
             .map_or(true, |fk| fk.is_some());
         if in_block {
-            self.finish_isolated(txid, 0);
+            if let Some(turn) = self.isolated_turn(txid) {
+                self.finish_isolated(txid, turn, 0);
+            }
             return IsolatedTake::InBlock;
         }
         IsolatedTake::Send(tx)
@@ -10719,15 +10725,20 @@ impl MempoolHub {
         requeued
     }
 
-    pub fn isolated_sent(&self, txid: &Txid) {
-        self.finish_isolated(txid, 1);
+    /// The send of `turn` ended. Nothing happens when the txid has a later turn.
+    pub fn isolated_sent(&self, txid: &Txid, turn: u64) {
+        self.finish_isolated(txid, turn, 1);
     }
 
-    fn finish_isolated(&self, txid: &Txid, counted: u32) {
+    fn finish_isolated(&self, txid: &Txid, ending: u64, counted: u32) {
         let ended = {
             let mut origin = self.local_origin.lock().unwrap();
             match origin.txs.get(txid) {
-                Some(IsolatedTurn::Taken { returned, sends }) => {
+                Some(IsolatedTurn::Taken {
+                    turn,
+                    returned,
+                    sends,
+                }) if *turn == ending => {
                     let ended = *returned;
                     // `Ending` keeps the row through the age stamp when `ended`.
                     // The echo has not arrived yet when it is not.
@@ -10799,14 +10810,14 @@ impl MempoolHub {
         }
     }
 
-    /// Whether the turn the isolated loop took for `txid` is still that of the
-    /// live tx. A later admit of the txid starts over ([`Self::note_committed`]).
+    /// The turn the isolated loop took for `txid`, while it is that of the live
+    /// tx. A later admit of the txid starts over ([`Self::note_committed`]).
     #[doc(hidden)]
-    pub fn isolated_turn_is_open(&self, txid: &Txid) -> bool {
-        matches!(
-            self.local_origin.lock().unwrap().txs.get(txid),
-            Some(IsolatedTurn::Taken { .. })
-        )
+    pub fn isolated_turn(&self, txid: &Txid) -> Option<u64> {
+        match self.local_origin.lock().unwrap().txs.get(txid) {
+            Some(IsolatedTurn::Taken { turn, .. }) => Some(*turn),
+            _ => None,
+        }
     }
 
     pub fn is_local_origin(&self, txid: &Txid) -> bool {

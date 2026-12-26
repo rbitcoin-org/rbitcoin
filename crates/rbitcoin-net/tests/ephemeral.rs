@@ -652,6 +652,7 @@ async fn ephemeral_broadcast() {
             Arc::new(Mutex::new(am)),
             Magic::REGTEST,
             ISOLATED_RESEND_SWEEP,
+            ISOLATED_TURN,
         )
     };
 
@@ -679,11 +680,11 @@ async fn ephemeral_broadcast() {
         .txdata[0]
         .compute_txid();
     let mut fan = spend(OutPoint { txid: cb2, vout: 0 }, 90_000_000);
-    fan.output = vec![fan.output[0].clone(); BURST as usize + 11];
+    fan.output = vec![fan.output[0].clone(); BURST as usize + 15];
     let fan_id = fan.compute_txid();
     hub.mine(1, rbitcoin_consensus::testutil::op_true_script(), vec![fan])
         .expect("fan-out block");
-    let locals: Vec<Transaction> = (0..BURST + 11)
+    let locals: Vec<Transaction> = (0..BURST + 15)
         .map(|vout| spend(OutPoint { txid: fan_id, vout }, 89_990_000))
         .collect();
     let submit = async |tx: &Transaction| {
@@ -706,6 +707,7 @@ async fn ephemeral_broadcast() {
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
+        ISOLATED_TURN,
     );
     submit(&locals[0]).await;
     tokio::time::timeout(Duration::from_secs(30), busy_rx)
@@ -767,6 +769,7 @@ async fn ephemeral_broadcast() {
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
+        ISOLATED_TURN,
     );
     let gone = &locals[BURST as usize + 3];
     let kept = &locals[BURST as usize + 4];
@@ -814,6 +817,7 @@ async fn ephemeral_broadcast() {
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
+        ISOLATED_TURN,
     );
     let back = &locals[BURST as usize + 10];
     submit(back).await;
@@ -867,6 +871,7 @@ async fn ephemeral_broadcast() {
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         ISOLATED_RESEND_SWEEP,
+        ISOLATED_TURN,
     );
     let [first, held, after, idle] = [5, 6, 7, 8].map(|i| &locals[BURST as usize + i]);
     let never_admitted = spend(
@@ -1008,6 +1013,87 @@ async fn ephemeral_broadcast() {
         "failed isolated send must not fall back to standing INV"
     );
 
+    // A target that takes the dial and never answers holds the queue for its
+    // turn only. The next tx goes out while that dial is still open.
+    let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
+    let mut am = AddrMan::new();
+    am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
+    let (busy_tx, _busy_rx) = tokio::sync::oneshot::channel();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    gate_tx.send(()).unwrap();
+    let (got_tx, mut got_rx) = mpsc::unbounded_channel();
+    let recipient = tokio::spawn(async move {
+        let _dead = socks.accept().await.unwrap();
+        gated_recipient(socks, busy_tx, gate_rx, got_tx).await;
+    });
+    let sender = spawn_isolated_broadcast_loop(
+        mp.clone(),
+        Dialer::socks(proxy, true).into(),
+        rbitcoin_net::PeerHub::new(),
+        Arc::new(Mutex::new(am)),
+        Magic::REGTEST,
+        ISOLATED_RESEND_SWEEP,
+        Duration::from_millis(100),
+    );
+    let [dead, next] = [11, 12].map(|i| &locals[BURST as usize + i]);
+    submit(dead).await;
+    submit(next).await;
+    assert_eq!(next_sent(&mut got_rx).await, next.compute_txid());
+    assert!(
+        mp.isolated_turn(&dead.compute_txid()).is_some(),
+        "the slow send is still running"
+    );
+    stop_task(sender).await;
+    stop_task(recipient).await;
+
+    // A tx comes back while the slow send of its first admit still runs. That
+    // send stops at the peer it is on. Only the second turn reaches both.
+    let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
+    let mut am = AddrMan::new();
+    am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
+    am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2), 18444)));
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let (slow_tx, slow_rx) = tokio::sync::oneshot::channel();
+    let (got_tx, mut got_rx) = mpsc::unbounded_channel();
+    let recipient = tokio::spawn(async move {
+        slow_tx.send(socks.accept().await.unwrap()).unwrap();
+        gated_recipient(socks, busy_tx, gate_rx, got_tx).await;
+    });
+    let sender = spawn_isolated_broadcast_loop(
+        mp.clone(),
+        Dialer::socks(proxy, true).into(),
+        rbitcoin_net::PeerHub::new(),
+        Arc::new(Mutex::new(am)),
+        Magic::REGTEST,
+        ISOLATED_RESEND_SWEEP,
+        Duration::from_millis(100),
+    );
+    let [back, end] = [13, 14].map(|i| &locals[BURST as usize + i]);
+    submit(back).await;
+    let slow = slow_rx.await.unwrap();
+    let (mp_l, back_id) = (mp.clone(), back.compute_txid());
+    std::thread::spawn(move || {
+        mp_l.lock_write()
+            .remove_txid_tree(&back_id, rbitcoin_mempool::Removal::Undo)
+    })
+    .join()
+    .unwrap();
+    submit(back).await;
+    tokio::time::timeout(Duration::from_secs(30), busy_rx)
+        .await
+        .expect("the second turn starts beside the first send")
+        .unwrap();
+    drop(slow);
+    gate_tx.send(()).unwrap();
+    let both = [next_sent(&mut got_rx).await, next_sent(&mut got_rx).await];
+    assert_eq!(both, [back_id; 2]);
+    submit(end).await;
+    let both = [next_sent(&mut got_rx).await, next_sent(&mut got_rx).await];
+    assert_eq!(both, [end.compute_txid(); 2], "the first turn went on");
+    stop_task(sender).await;
+    stop_task(recipient).await;
+
     let (socks, proxy) = rbitcoin_net::testutil::bind_loopback().await;
     let mut am = AddrMan::new();
     am.add(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), 18444)));
@@ -1022,6 +1108,7 @@ async fn ephemeral_broadcast() {
         Arc::new(Mutex::new(am)),
         Magic::REGTEST,
         Duration::from_millis(50),
+        ISOLATED_TURN,
     );
     let retried = &locals[BURST as usize + 9];
     let txid = retried.compute_txid();

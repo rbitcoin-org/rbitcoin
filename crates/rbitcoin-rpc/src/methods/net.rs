@@ -354,7 +354,6 @@ pub fn listbanned(ctx: &RpcContext) -> Value {
                 "banned_until": e.banned_until,
                 "ban_duration": e.banned_until.saturating_sub(e.created),
                 "time_remaining": e.banned_until.saturating_sub(now),
-                "ban_reason": "manually added",
             })
         })
         .collect();

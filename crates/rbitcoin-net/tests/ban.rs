@@ -405,11 +405,98 @@ fn inbound_endpoint_banned_reads_the_net_identity_not_the_placeholder() {
     assert!(hub.inbound_endpoint_banned(&endpoint(i2p_net)));
     let v4: SocketAddr = "203.0.113.9:8333".parse().unwrap();
     hub.ban_add(tgt("203.0.113.9"), 9_000, false).unwrap();
-    assert!(hub.inbound_endpoint_banned(&PeerEndpoint {
+    let banned = PeerEndpoint {
         addr: v4,
         net: NetAddr::from_socket(v4),
         addrbind: NetAddr::from_socket("127.0.0.1:8333".parse().unwrap()),
-    }));
+    };
+    assert!(hub.inbound_endpoint_banned(&banned));
+
+    // As in Core, `noban` lets a banned inbound peer in, up to publication. It
+    // does nothing for an outbound dial.
+    let publish = |inbound: bool| {
+        let typ = if inbound {
+            PeerConnType::Inbound
+        } else {
+            PeerConnType::Manual
+        };
+        let from = hub.register_connecting_net(
+            v4,
+            banned.net,
+            "127.0.0.1:8333".parse().unwrap(),
+            inbound,
+            typ,
+        );
+        hub.register_handshaken_net(&from, banned.clone(), &ver(), typ, Arc::default())
+            .is_some()
+    };
+    hub.set_noban(true);
+    assert!(
+        !publish(true),
+        "hub-wide noban covers everyone, bans included"
+    );
+    hub.set_noban(false);
+    let mut perms = rbitcoin_net::NetPermTable::default();
+    perms
+        .whitelist
+        .push(rbitcoin_net::parse_whitelist("noban@203.0.113.0/24").unwrap());
+    hub.set_net_perms(perms);
+    assert!(!hub.inbound_endpoint_banned(&banned));
+    assert!(publish(true));
+    assert!(!publish(false));
+    assert!(hub.net_banned(banned.net), "the ban itself stands");
+}
+
+/// The list goes to disk outside the lock every dial and accept takes.
+#[cfg(unix)]
+#[test]
+fn a_slow_ban_file_write_does_not_hold_up_ban_checks() {
+    let (dir, path, hub) = file_hub("ban-slow-write");
+    // A list longer than a pipe holds.
+    let rows: Vec<_> = (0..2_000u32)
+        .map(|i| {
+            serde_json::json!({
+                "version": 1,
+                "address": format!("10.0.{}.{}/32", i / 256, i % 256),
+                "ban_created": 10,
+                "banned_until": 9_000,
+            })
+        })
+        .collect();
+    std::fs::write(
+        &path,
+        serde_json::json!({ "banned_nets": rows }).to_string(),
+    )
+    .unwrap();
+    hub.set_ban_file(path);
+    let pipe = dir.path().join("banlist.json.new");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let adding = std::thread::spawn({
+        let hub = Arc::clone(&hub);
+        move || hub.ban_add(tgt("203.0.113.2"), 9_000, false).is_ok()
+    });
+    // This returns once the writer has the other end, and it cannot finish.
+    let mut reader = std::fs::File::open(&pipe).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let hub = Arc::clone(&hub);
+        move || {
+            let at = |ip| NetAddr::Ip(SocketAddr::new(ip, 8333));
+            let _ = tx.send((
+                hub.net_banned(at(ip(10, 0, 0, 1))),
+                hub.net_banned(at(ip(203, 0, 113, 2))),
+            ));
+        }
+    });
+    let seen = rx.recv_timeout(std::time::Duration::from_secs(5));
+    assert_eq!(seen, Ok((true, false)), "the check waited for the file");
+    assert!(!adding.is_finished());
+    std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
+    // A pipe may refuse the sync. The ban is in force only if it was saved.
+    let saved = adding.join().unwrap();
+    let new = NetAddr::Ip(SocketAddr::new(ip(203, 0, 113, 2), 8333));
+    assert_eq!(hub.net_banned(new), saved);
 }
 
 /// The interleaving the ban lock closes: `ban_add` and publication race, and

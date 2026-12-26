@@ -32,8 +32,9 @@ pub fn netgroup(addr: SocketAddr, asmap: Option<&AsMap>) -> u64 {
     }
 }
 
-/// Key for the ten-minute inbound pause after a slot eviction: the
-/// eviction group, except for CJDNS. Core uses its sixteen CJDNS groups only
+/// Key for the ten-minute inbound pause after a slot eviction: the prefix
+/// group, except for CJDNS. Eviction itself groups by ASN under `--asmap`, but
+/// a pause on an ASN could refuse a whole hosting provider. Core uses its sixteen CJDNS groups only
 /// to pick an eviction victim and has no pause. Pausing one would refuse a
 /// sixteenth of CJDNS, so the pause keys a CJDNS peer on its `/32`.
 pub fn slot_pause_group(addr: SocketAddr) -> u64 {

@@ -6516,7 +6516,6 @@ async fn handshake_timeout_after_silence() {
             client,
             Magic::REGTEST,
             addr,
-            addr,
             0,
             "/rbitcoin:test/",
             feeler_peers.as_ref(),
@@ -6660,7 +6659,11 @@ async fn v2_handshake_and_feeler_command_filtering_and_totals() {
         let frame = read_v2_frame(&mut r, Magic::REGTEST)
             .await
             .expect("feeler version");
-        assert_eq!(framed_cmd(&frame), "version");
+        let NetworkMessage::Version(ours) = frame.try_decode().unwrap().into_payload() else {
+            panic!("a feeler starts with version");
+        };
+        // The address it listens on is not the peer's to know.
+        assert_eq!(ours.sender, hidden_addr_from());
         write_v2_msg(
             &mut w,
             NetworkMessage::Unknown {
@@ -6679,7 +6682,6 @@ async fn v2_handshake_and_feeler_command_filtering_and_totals() {
     run_feeler_inner(
         client,
         Magic::REGTEST,
-        bind_addr,
         bind_addr,
         0,
         "/rbitcoin:test/",
@@ -7359,7 +7361,6 @@ async fn outbound_handshake_and_feeler_reject_decoy_and_frame_floods() {
             run_feeler_inner(
                 client,
                 Magic::REGTEST,
-                bind_addr,
                 bind_addr,
                 0,
                 "/rbitcoin:test/",

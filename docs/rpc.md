@@ -653,7 +653,9 @@ or /16 (IPv6) is refused.
   banned target is refused before an outbound dial, until the ban expires
   or is removed. A ban takes precedence over `addnode`, `--connect`, and
   `--trust-peer`: a banned peer is disconnected and refused even if it
-  was added by hand or is trusted.
+  was added by hand or is trusted. As in Core, a banned peer with the
+  `noban` permission (`--net-permission`, `--net-permission-bind`) is still
+  let in when it connects to us; `setban` ends the session it has.
 - **Loopback.** A manual ban matches loopback: `setban` can ban
   `127.0.0.1` or `::1`. This is Core parity (Core's own ban tests ban
   `127.0.0.0/24`) and differs from automatic discouragement, which never

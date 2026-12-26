@@ -1166,6 +1166,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             std::sync::Arc::clone(&shared_peers),
             node.magic(),
             rbitcoin_net::ephemeral::ISOLATED_RESEND_SWEEP,
+            rbitcoin_net::ephemeral::ISOLATED_TURN,
         );
     }
     if proxy_seeds_queued && addrman.is_empty() {

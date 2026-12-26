@@ -5284,8 +5284,13 @@ impl Query {
     }
 
     /// Batch [`Self::ensure_header`] (header-sync write path).
-    pub fn ensure_headers(&self, recs: &[HeaderRecord]) -> Result<Vec<Fk>, QueryError> {
-        self.store.put_headers(recs)
+    /// `prevs` names each record's parent by hash.
+    pub fn ensure_headers(
+        &self,
+        recs: &[HeaderRecord],
+        prevs: &[[u8; 32]],
+    ) -> Result<Vec<Fk>, QueryError> {
+        self.store.put_headers(recs, prevs)
     }
 
     pub fn flush(&self) -> Result<(), QueryError> {

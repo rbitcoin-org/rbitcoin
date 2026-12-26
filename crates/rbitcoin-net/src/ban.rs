@@ -311,7 +311,7 @@ enum PendingKind {
 
 /// The manual ban list, plus the ban file it is persisted to when the node
 /// wired one with [`crate::PeerHub::set_ban_file`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BanList {
     entries: Vec<BanEntry>,
     file: Option<PathBuf>,

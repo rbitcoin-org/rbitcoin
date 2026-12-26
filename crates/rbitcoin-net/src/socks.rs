@@ -132,6 +132,15 @@ const I2P_CONNECT_TIMEOUT: Duration = crate::i2p_sam::SAM_REPLY_TIMEOUT
     .saturating_mul(2)
     .saturating_add(crate::peer::HANDSHAKE_TIMEOUT);
 
+/// The system resolver's first address for `host`.
+async fn lookup_first(host: &str, port: u16) -> Result<SocketAddr, NetError> {
+    if crate::netaddr::is_overlay_name(host) {
+        return Err(NetError::Protocol("not an onion or I2P address"));
+    }
+    let mut addrs = tokio::net::lookup_host((host, port)).await?;
+    addrs.next().ok_or(NetError::Protocol("dns lookup empty"))
+}
+
 impl Dialer {
     /// Dial bound for `addr` over this dialer: `base` for a direct socket,
     /// at least the production SOCKS floor (30s) through a proxy, at least
@@ -242,15 +251,10 @@ impl Dialer {
             return self.connect_net(addr).await;
         }
         let stream = match self {
-            Dialer::Direct => {
-                let mut addrs = tokio::net::lookup_host((host, port)).await?;
-                let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
-                self.connect(addr).await
-            }
+            Dialer::Direct => self.connect(lookup_first(host, port).await?).await,
             Dialer::Socks { proxy, .. } => {
                 let Some(proxy) = proxy else {
-                    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-                    let addr = addrs.next().ok_or(NetError::Protocol("dns lookup empty"))?;
+                    let addr = lookup_first(host, port).await?;
                     return self.connect_net(crate::NetAddr::from_socket(addr)).await;
                 };
                 let creds = self.dial_creds();
