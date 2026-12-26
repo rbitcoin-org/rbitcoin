@@ -109,7 +109,7 @@ stub_suite() { # crate dry-run-key
   cat >"$WORK/bin/$1-suite" <<EOF
 #!/bin/sh
 if [ "\$1" = "--list" ]; then cat "$WORK/$1.list"; exit 0; fi
-echo "\$PWD \$*" >"$WORK/$1.ran"
+printf '%s %s\n' "\$PWD" "\$*" >"$WORK/$1.ran"
 EOF
   artifact "$1" lib suite null
   artifact "$1" test suite "\"$WORK/bin/$1-suite\""
@@ -148,6 +148,177 @@ assert_ok "a failing test fails the smoke" fails_with "$json" "a test failed"
 cp "$WORK/query-suite" "$WORK/bin/rbitcoin-query-suite"
 : >"$WORK/rbitcoin-query.list"
 assert_ok "a stale filter fails against a built workspace" fails_with "$json" "stale filter"
+
+# Standalone mode (no CI_OS_SMOKE_BUILD_JSON): builds platform targets via
+# --no-run / cargo build --message-format=json-render-diagnostics, then executes
+# each test binary directly instead of invoking cargo twice per crate.
+cat >"$WORK/bin/cargo" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$WORK/cargo-log"
+case "\$*" in
+  *--workspace*)
+    cat "$json"
+    ;;
+  *"--test listen"*)
+    printf '{"reason":"compiler-artifact","manifest_path":"%s/crates/rbitcoin-net/Cargo.toml","target":{"kind":["test"],"name":"listen"},"executable":"%s/bin/rbitcoin-net-listen"}\n' "$WORK" "$WORK"
+    ;;
+  *"--test suite"*)
+    grep -v '"rbitcoin-node"' "$json"
+    ;;
+  "build "*)
+    grep '"rbitcoin-node"' "$json"
+    ;;
+  *)
+    echo "unexpected cargo args: \$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+mkdir -p "$WORK/crates/rbitcoin-net"
+printf 'reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port: test\n' >"$WORK/rbitcoin-net.list"
+cat >"$WORK/bin/rbitcoin-net-listen" <<EOF
+#!/bin/sh
+if [ "\$1" = "--list" ]; then cat "$WORK/rbitcoin-net.list"; exit 0; fi
+echo "\$PWD \$*" >"$WORK/rbitcoin-net.ran"
+EOF
+chmod +x "$WORK/bin/cargo" "$WORK/bin/rbitcoin-net-listen"
+# Restore rbitcoin-query.list after the stale-filter test cleared it.
+sed -n 's/^query=//p' <<<"$dry" | tr ' ' '\n' | sed 's/$/x: test/' >"$WORK/rbitcoin-query.list"
+
+run_smoke() { # uname [args...]
+  local u="$1"
+  shift
+  PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME="$u" "$RUN" "$@" >"$WORK/out" 2>&1
+}
+
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "standalone Linux smoke builds suites once and node once" run_smoke Linux
+assert_ok "standalone Linux runs exactly 2 cargo commands" \
+  test "$(wc -l <"$WORK/cargo-log")" -eq 2
+assert_ok "standalone Linux builds store and query suites together" \
+  grep -qx "test --no-run --message-format=json-render-diagnostics -p rbitcoin-store -p rbitcoin-query --test suite" "$WORK/cargo-log"
+assert_ok "standalone Linux builds node and cli with json output" \
+  grep -qx "build -p rbitcoin-node -p rbitcoin-cli --message-format=json-render-diagnostics" "$WORK/cargo-log"
+
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "--workspace mode runs a single workspace --no-run build" run_smoke Linux --workspace
+assert_ok "--workspace mode invokes cargo exactly once" \
+  test "$(wc -l <"$WORK/cargo-log")" -eq 1
+assert_ok "--workspace mode reuses workspace feature unification" \
+  grep -qx "test --workspace --exclude rbitcoin-bench --no-run --message-format=json-render-diagnostics" "$WORK/cargo-log"
+assert_ok "--workspace mode runs rbitcoin-node --smoke" \
+  grep -q -- "^--smoke --network regtest" "$WORK/node-args"
+
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "--workspace forwards extra cargo args after --" \
+  run_smoke Linux --workspace -- --features skip-flushes
+assert_ok "--workspace passes forwarded features to cargo test --no-run" \
+  grep -qx "test --workspace --exclude rbitcoin-bench --features skip-flushes --no-run --message-format=json-render-diagnostics" "$WORK/cargo-log"
+
+# Windows standalone builds suite crates together, rbitcoin-net --test listen
+# separately (never rbitcoin-net --test suite), and node+cli once.
+win_dry="$(CI_OS_SMOKE_DRY_RUN=1 CI_OS_SMOKE_UNAME=MINGW64_NT-10.0-20348 "$RUN")"
+sed -n 's/^filters=//p' <<<"$win_dry" | tr ' ' '\n' | sed 's/$/x: test/' >"$WORK/rbitcoin-store.list"
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "standalone Windows smoke builds suite, net listen, and node" \
+  run_smoke MINGW64_NT-10.0-20348
+assert_ok "standalone Windows runs exactly 3 cargo commands" \
+  test "$(wc -l <"$WORK/cargo-log")" -eq 3
+assert_ok "standalone Windows suite build omits rbitcoin-net" \
+  grep -qx "test --no-run --message-format=json-render-diagnostics -p rbitcoin-store -p rbitcoin-query -p rbitcoin-primitives --test suite" "$WORK/cargo-log"
+assert_ok "standalone Windows builds rbitcoin-net --test listen without suite" \
+  grep -qx "test --no-run --message-format=json-render-diagnostics -p rbitcoin-net --test listen" "$WORK/cargo-log"
+assert_ok "standalone Windows runs net listen filter" \
+  grep -q "reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port" "$WORK/rbitcoin-net.ran"
+
+# Darwin standalone builds all five platform suite crates together and node+cli once.
+sed -n 's/^filters=//p' <<<"$dry" | tr ' ' '\n' | sed 's/$/x: test/' >"$WORK/rbitcoin-store.list"
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "standalone Darwin smoke builds all five suite crates and node" \
+  run_smoke Darwin
+assert_ok "standalone Darwin runs exactly 2 cargo commands" \
+  test "$(wc -l <"$WORK/cargo-log")" -eq 2
+assert_ok "standalone Darwin builds store, query, primitives, rpc, and esplora suites together" \
+  grep -qx "test --no-run --message-format=json-render-diagnostics -p rbitcoin-store -p rbitcoin-query -p rbitcoin-primitives -p rbitcoin-rpc -p rbitcoin-esplora --test suite" "$WORK/cargo-log"
+# Restore Windows store filter list for the Windows backslash fixture below.
+sed -n 's/^filters=//p' <<<"$win_dry" | tr ' ' '\n' | sed 's/$/x: test/' >"$WORK/rbitcoin-store.list"
+
+# On Windows, backslash paths are normalized to POSIX slashes, and non-ASCII
+# UTF-8 bytes (U+201D) in compiler messages parse cleanly through built_exe.
+win_json="$WORK/win-paths.json"
+python3 - "$json" "$win_json" "$WORK" <<'PY'
+import json, sys
+src, dst, work = sys.argv[1:]
+with open(src, encoding="utf-8") as f, open(dst, "wb") as out:
+    out.write('{"reason":"compiler-message","message":{"rendered":"warning: \u201d"}}\n'.encode("utf-8"))
+    for line in f:
+        if not line.startswith("{"):
+            continue
+        m = json.loads(line)
+        if m.get("reason") == "compiler-artifact" and m.get("executable"):
+            m["manifest_path"] = m["manifest_path"].replace("/", "\\")
+            m["executable"] = m["executable"].replace("/", "\\")
+        out.write((json.dumps(m) + "\n").encode("utf-8"))
+    net_art = {
+        "reason": "compiler-artifact",
+        "manifest_path": f"{work}/crates/rbitcoin-net/Cargo.toml".replace("/", "\\"),
+        "target": {"kind": ["test"], "name": "listen"},
+        "executable": f"{work}/bin/rbitcoin-net-listen".replace("/", "\\"),
+    }
+    out.write((json.dumps(net_art) + "\n").encode("utf-8"))
+PY
+smoke_built_win_c_locale() {
+  PATH="$WORK/bin:$PATH" LC_ALL=C CI_OS_SMOKE_UNAME=MINGW64_NT-10.0-20348 CI_OS_SMOKE_BUILD_JSON="$1" "$RUN" >"$WORK/out" 2>&1
+}
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "Windows backslash paths and UTF-8 JSON bytes run cleanly" smoke_built_win_c_locale "$win_json"
+assert_ok "Windows backslash manifest_path resolves to POSIX crate dir" \
+  grep -q "^$WORK/crates/rbitcoin-store " "$WORK/rbitcoin-store.ran"
+
+# On POSIX (Linux/macOS), literal backslashes in directory names are preserved.
+BS_DIR="$WORK/dir\\with\\bs"
+mkdir -p "$BS_DIR/crates/rbitcoin-store" "$BS_DIR/crates/rbitcoin-query" "$BS_DIR/bin"
+cp "$WORK/bin/rbitcoin-store-suite" "$BS_DIR/bin/rbitcoin-store-suite"
+cp "$WORK/bin/rbitcoin-query-suite" "$BS_DIR/bin/rbitcoin-query-suite"
+cp "$WORK/bin/rbitcoin-node" "$BS_DIR/bin/rbitcoin-node"
+bs_json="$WORK/posix-bs.json"
+python3 - "$bs_json" "$BS_DIR" <<'PY'
+import json, sys
+dst, base = sys.argv[1:]
+rows = [
+    ("rbitcoin-store", "test", "suite", f"{base}/bin/rbitcoin-store-suite"),
+    ("rbitcoin-query", "test", "suite", f"{base}/bin/rbitcoin-query-suite"),
+    ("rbitcoin-node", "bin", "rbitcoin-node", f"{base}/bin/rbitcoin-node"),
+]
+with open(dst, "w", encoding="utf-8") as out:
+    for pkg, kind, name, exe in rows:
+        out.write(json.dumps({
+            "reason": "compiler-artifact",
+            "manifest_path": f"{base}/crates/{pkg}/Cargo.toml",
+            "target": {"kind": [kind], "name": name},
+            "executable": exe,
+        }) + "\n")
+PY
+smoke_built_linux() {
+  PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME=Linux CI_OS_SMOKE_BUILD_JSON="$1" "$RUN" >"$WORK/out" 2>&1
+}
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "POSIX literal backslashes in checkout and executable paths are preserved" \
+  smoke_built_linux "$bs_json"
+assert_ok "POSIX literal-backslash crate dir matches exactly" \
+  grep -qF "$BS_DIR/crates/rbitcoin-store " "$WORK/rbitcoin-store.ran"
+
+assert_fail_quiet "extra args after -- require --workspace" \
+  env PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME=Linux "$RUN" -- --features skip-flushes
+assert_fail_quiet "--workspace conflicts with CI_OS_SMOKE_BUILD_JSON" \
+  env PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME=Linux CI_OS_SMOKE_BUILD_JSON="$json" "$RUN" --workspace
+assert_fail_quiet "unknown flag fails" \
+  env PATH="$WORK/bin:$PATH" CI_OS_SMOKE_UNAME=Linux "$RUN" --bogus
 
 if [[ "$FAIL" -ne 0 ]]; then
   echo "ci-os-smoke.test.sh: $PASS passed, $FAIL failed"
