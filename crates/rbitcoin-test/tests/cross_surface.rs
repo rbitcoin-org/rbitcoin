@@ -1746,6 +1746,49 @@ async fn listing_diff_finds_each_removal_reason_on_esplora() {
     );
 }
 
+/// `rbitcoin-cli --netinfo` and `--addrinfo` over the node's unix socket:
+/// the real `getpeerinfo`, `getnetworkinfo` and `getnodeaddresses` shapes,
+/// which the CLI suite only knows as fixtures.
+#[cfg(unix)]
+async fn pin_cli_dashboards(sock: std::path::PathBuf) {
+    let (netinfo, addrinfo) = tokio::task::spawn_blocking(move || {
+        let run = |extra: &[&str]| {
+            let mut argv = vec![
+                "rbitcoin-cli",
+                "--network",
+                "regtest",
+                "--rpc-socket",
+                sock.to_str().unwrap(),
+            ];
+            argv.extend_from_slice(extra);
+            let argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
+            match rbitcoin_cli::parse_args(&argv) {
+                Ok(rbitcoin_cli::Action::Call(cfg)) => rbitcoin_cli::dispatch_call(&cfg),
+                Ok(_) => panic!("{extra:?}: expected a call"),
+                Err(e) => panic!("{extra:?}: {e}"),
+            }
+        };
+        (run(&["--netinfo", "4"]), run(&["--addrinfo"]))
+    })
+    .await
+    .unwrap();
+    let netinfo = netinfo.expect("--netinfo 4 against the node");
+    assert!(
+        netinfo.starts_with(&format!(
+            "rbitcoin client v{} regtest - server 70016/",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{netinfo}"
+    );
+    assert!(netinfo.contains("\nout   "), "{netinfo}");
+    assert!(netinfo.contains("\n\nLocal addresses"), "{netinfo}");
+    let addrinfo = addrinfo.expect("--addrinfo against the node");
+    assert!(
+        addrinfo.starts_with(r#"{"addresses_known":{"ipv4":"#) && addrinfo.ends_with("}}"),
+        "{addrinfo}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     let td = TestDatadir::new().unwrap();
@@ -1826,6 +1869,7 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
             unix_count["result"], 106,
             "unix --rpc-socket getblockcount without Authorization: {unix_count}"
         );
+        pin_cli_dashboards(rpc_sock.clone()).await;
     }
 
     let (st, height) = http_get_status(esplora_addr, "/blocks/tip/height", 200).await;

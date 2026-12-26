@@ -201,7 +201,9 @@ const LONG_OPTIONS: &[(&str, LongOpt)] = &[
         }),
     ),
     ("named", LongOpt::Switch(|c| c.named = true)),
-    ("getinfo", LongOpt::Switch(|c| c.getinfo = true)),
+    ("getinfo", LongOpt::Dashboard(Dashboard::Getinfo)),
+    ("addrinfo", LongOpt::Dashboard(Dashboard::Addrinfo)),
+    ("netinfo", LongOpt::Dashboard(Dashboard::Netinfo)),
 ];
 
 /// What one long option does when it parses.
@@ -213,6 +215,27 @@ enum LongOpt {
     Switch(fn(&mut CliConfig)),
     /// Takes `=VALUE` or the next argument.
     Value(fn(&mut CliConfig, &str) -> Result<(), String>),
+    /// Takes no value. Selects a dashboard in place of an RPC method.
+    Dashboard(Dashboard),
+}
+
+/// A Core-style summary the client assembles from several RPCs.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dashboard {
+    Getinfo,
+    Addrinfo,
+    Netinfo,
+}
+
+impl Dashboard {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Getinfo => "--getinfo",
+            Self::Addrinfo => "--addrinfo",
+            Self::Netinfo => "--netinfo",
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -254,6 +277,9 @@ pub fn usage() -> String {
                                   (a negative N is refused; Core reads it as no limit)\n\
            --named                pass named (name=value) parameters instead of positional\n\
            --getinfo              print a Core-style chain/network summary\n\
+           --addrinfo             count the addresses the node knows, per network\n\
+           --netinfo [LEVEL [outonly]] | help\n\
+                                  Core-style peer dashboard (LEVEL 0-4)\n\
          \n\
          Each option also takes Core's single dash (-rpcwait, -datadir=PATH).\n\
          Options are read anywhere before --, so a parameter spelled like an\n\
@@ -279,7 +305,7 @@ pub struct CliConfig {
     pub rpcclienttimeout: TimeoutArg,
     pub rpcwaittimeout: TimeoutArg,
     pub named: bool,
-    pub getinfo: bool,
+    pub dashboard: Option<Dashboard>,
 }
 
 /// A seconds option where `0` means no limit, as Core reads it.
@@ -396,7 +422,7 @@ impl Default for CliConfig {
             rpcclienttimeout: TimeoutArg::Omitted,
             rpcwaittimeout: TimeoutArg::Omitted,
             named: false,
-            getinfo: false,
+            dashboard: None,
         }
     }
 }
@@ -464,6 +490,19 @@ fn apply_long_option(
         LongOpt::Version => return Ok(Some(Action::Version)),
         LongOpt::Switch(set) => {
             set(cfg);
+            return Ok(None);
+        }
+        LongOpt::Dashboard(d) => {
+            match cfg.dashboard {
+                Some(other) if other != d => {
+                    return Err(format!(
+                        "{} cannot be combined with {}",
+                        d.flag(),
+                        other.flag()
+                    ))
+                }
+                _ => cfg.dashboard = Some(d),
+            }
             return Ok(None);
         }
     };
@@ -1016,11 +1055,19 @@ fn rpc_call(
 
 #[doc(hidden)]
 pub fn dispatch_call(cfg: &CliConfig) -> Result<String, String> {
-    if cfg.getinfo {
-        if cfg.command.is_some() || !cfg.params.is_empty() {
-            return Err("--getinfo takes no arguments".to_string());
-        }
-        return getinfo(cfg);
+    if let Some(d) = cfg.dashboard {
+        let args: Vec<&str> = cfg
+            .command
+            .iter()
+            .chain(&cfg.params)
+            .map(String::as_str)
+            .collect();
+        return match d {
+            Dashboard::Netinfo => netinfo(cfg, &args),
+            _ if !args.is_empty() => Err(format!("{} takes no arguments", d.flag())),
+            Dashboard::Getinfo => getinfo(cfg),
+            Dashboard::Addrinfo => addrinfo(cfg),
+        };
     }
     let cmd = cfg.command.as_deref().ok_or_else(usage)?;
     if cmd == "help" {
@@ -1083,23 +1130,17 @@ fn getinfo(cfg: &CliConfig) -> Result<String, String> {
 }
 
 fn format_getinfo(chain: &Value, network: &Value) -> Result<String, String> {
-    let chain_name = getinfo_field(chain, "chain")?
-        .as_str()
-        .ok_or_else(|| "getinfo: chain not a string".to_string())?;
-    let blocks = getinfo_field(chain, "blocks")?.to_string();
-    let headers = getinfo_field(chain, "headers")?.to_string();
-    let progress = getinfo_field(chain, "verificationprogress")?
-        .as_f64()
-        .ok_or_else(|| "getinfo: verificationprogress not a number".to_string())?;
-    let difficulty = getinfo_field(chain, "difficulty")?.to_string();
-    let connections_in = getinfo_field(network, "connections_in")?.to_string();
-    let connections_out = getinfo_field(network, "connections_out")?.to_string();
-    let connections = getinfo_field(network, "connections")?.to_string();
-    let version = getinfo_field(network, "version")?.to_string();
-    let timeoffset = getinfo_field(network, "timeoffset")?.to_string();
-    let relayfee = getinfo_field(network, "relayfee")?
-        .as_f64()
-        .ok_or_else(|| "getinfo: relayfee not a number".to_string())?;
+    let chain_name = GETINFO.str(chain, "chain")?;
+    let blocks = GETINFO.get(chain, "blocks")?.to_string();
+    let headers = GETINFO.get(chain, "headers")?.to_string();
+    let progress = GETINFO.f64(chain, "verificationprogress")?;
+    let difficulty = GETINFO.get(chain, "difficulty")?.to_string();
+    let connections_in = GETINFO.get(network, "connections_in")?.to_string();
+    let connections_out = GETINFO.get(network, "connections_out")?.to_string();
+    let connections = GETINFO.get(network, "connections")?.to_string();
+    let version = GETINFO.get(network, "version")?.to_string();
+    let timeoffset = GETINFO.get(network, "timeoffset")?.to_string();
+    let relayfee = GETINFO.f64(network, "relayfee")?;
     let bar = if progress < 0.99 {
         progress_bar(progress)
     } else {
@@ -1188,8 +1229,746 @@ pub fn format_warnings(network: &Value) -> String {
     }
 }
 
-fn getinfo_field<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
-    v.get(key).ok_or_else(|| format!("getinfo: missing {key}"))
+fn addrinfo(cfg: &CliConfig) -> Result<String, String> {
+    let rows = rpc_call(
+        connect(cfg)?,
+        cfg,
+        "getnodeaddresses",
+        &Value::Array(vec![Value::from(0)]),
+    )?;
+    format_addrinfo(&rows)
+}
+
+/// Core's `-addrinfo` reply, counted from `getnodeaddresses 0` because the
+/// node has no `getaddrmaninfo`. Keys keep Core's network order.
+fn format_addrinfo(rows: &Value) -> Result<String, String> {
+    const NETWORKS: [&str; 5] = ["ipv4", "ipv6", "onion", "i2p", "cjdns"];
+    let rows = ADDRINFO.as_array(rows, "getnodeaddresses")?;
+    let mut counts = [0u64; NETWORKS.len()];
+    for row in rows {
+        let net = ADDRINFO.str(row, "network")?;
+        if let Some(i) = NETWORKS.iter().position(|n| *n == net) {
+            counts[i] += 1;
+        }
+    }
+    let per_net: Vec<String> = NETWORKS
+        .iter()
+        .zip(counts)
+        .map(|(n, c)| format!("\"{n}\":{c}"))
+        .collect();
+    Ok(format!(
+        "{{\"addresses_known\":{{{},\"total\":{}}}}}",
+        per_net.join(","),
+        rows.len()
+    ))
+}
+
+/// Core's `-netinfo` network names, in its column order. The short name
+/// heads a column; `npr` and `int` get one only when a peer uses them.
+const NETINFO_NETWORKS: [(&str, &str); 7] = [
+    ("not_publicly_routable", "npr"),
+    ("ipv4", "ipv4"),
+    ("ipv6", "ipv6"),
+    ("onion", "onion"),
+    ("i2p", "i2p"),
+    ("cjdns", "cjdns"),
+    ("internal", "int"),
+];
+const NETINFO_UNREACHABLE: [usize; 2] = [0, 6];
+const NETINFO_MAX_LEVEL: u8 = 4;
+/// Core's `-netinfo help` text (bitcoin-cli.cpp at fbe6287), naming this
+/// client, its stricter argument count, and the node's missing
+/// `addr_relay_enabled`.
+const NETINFO_HELP: &str = r#"-netinfo (level [outonly]) | help
+
+Returns a network peer connections dashboard with information from the remote server.
+This human-readable interface will change regularly and is not intended to be a stable API.
+Under the hood, -netinfo fetches the data by calling getpeerinfo and getnetworkinfo.
+An optional argument from 0 to 4 can be passed for different peers listings; values above 4 up to 255 are parsed as 4.
+If that argument is passed, an optional additional "outonly" argument may be passed to obtain the listing with outbound peers only.
+Pass "help" or "h" to see this detailed help documentation.
+More than two arguments is an error.
+Suggestion: use -netinfo with the Linux watch(1) command for a live dashboard; see example below.
+
+Arguments:
+1. level (integer 0-4, optional)  Specify the info level of the peers dashboard (default 0):
+                                  0 - Peer counts for each reachable network as well as for block relay peers
+                                      and manual peers, and the list of local addresses and ports
+                                  1 - Like 0 but preceded by a peers listing (without address and version columns)
+                                  2 - Like 1 but with an address column
+                                  3 - Like 1 but with a version column
+                                  4 - Like 1 but with both address and version columns
+2. outonly ("outonly" or "o", optional) Return the peers listing with outbound peers only, i.e. to save screen space
+                                        when a node has many inbound peers. Only valid if a level is passed.
+
+help ("help" or "h", optional) Print this help documentation instead of the dashboard.
+
+Result:
+
+* The peers listing in levels 1-4 displays all of the peers sorted by direction and minimum ping time:
+
+  Column   Description
+  ------   -----------
+  <->      Direction
+           "in"  - inbound connections are those initiated by the peer
+           "out" - outbound connections are those initiated by us
+  type     Type of peer connection
+           "full"   - full relay, the default
+           "block"  - block relay; like full relay but does not relay transactions or addresses
+           "manual" - peer we manually added using RPC addnode or the --addnode/--connect options
+           "feeler" - short-lived connection for testing addresses
+           "addr"   - address fetch; short-lived connection for requesting addresses
+           "priv"   - private broadcast; short-lived connection for broadcasting our transactions
+  net      Network the peer connected through ("ipv4", "ipv6", "onion", "i2p", "cjdns", or "npr" (not publicly routable))
+  serv     Services offered by the peer
+           "n" - NETWORK: peer can serve the full block chain
+           "b" - BLOOM: peer can handle bloom-filtered connections (see BIP 111)
+           "w" - WITNESS: peer can be asked for blocks and transactions with witness data (SegWit)
+           "c" - COMPACT_FILTERS: peer can handle basic block filter requests (see BIPs 157 and 158)
+           "l" - NETWORK_LIMITED: peer limited to serving only the last 288 blocks (~2 days)
+           "2" - P2P_V2: peer supports version 2 P2P transport protocol, as defined in BIP 324
+           "u" - UNKNOWN: unrecognized bit flag
+  v        Version of transport protocol used for the connection
+  mping    Minimum observed ping time, in milliseconds (ms)
+  ping     Last observed ping time, in milliseconds (ms)
+  send     Time since last message sent to the peer, in seconds
+  recv     Time since last message received from the peer, in seconds
+  txn      Time since last novel transaction received from the peer and accepted into our mempool, in minutes
+           "*" - we do not relay transactions to this peer (getpeerinfo "relaytxes" is false)
+  blk      Time since last novel block passing initial validity checks received from the peer, in minutes
+  hb       High-bandwidth BIP152 compact block relay
+           "." (to)   - we selected the peer as a high-bandwidth peer
+           "*" (from) - the peer selected us as a high-bandwidth peer
+  addrp    Total number of addresses processed, excluding those dropped due to rate limiting
+           "." - we do not relay addresses to this peer (getpeerinfo "addr_relay_enabled" is false;
+                 blank when the server does not report it)
+  addrl    Total number of addresses dropped due to rate limiting
+  age      Duration of connection to the peer, in minutes
+  asmap    Mapped AS (Autonomous System) number at the end of the BGP route to the peer, used for diversifying
+           peer selection (only displayed when some peer has one)
+  id       Peer index, in increasing order of peer connections since node startup
+  address  IP address and port of the peer
+  version  Peer version and subversion concatenated, e.g. "70016/Satoshi:21.0.0/"
+
+* The peer counts table displays the number of peers for each reachable network as well as
+  the number of block relay peers and manual peers.
+
+* The local addresses table lists each local address broadcast by the node, the port, and the score.
+
+Examples:
+
+Peer counts table of reachable networks and list of local addresses
+> rbitcoin-cli -netinfo
+
+The same, preceded by a peers listing without address and version columns
+> rbitcoin-cli -netinfo 1
+
+Full dashboard
+> rbitcoin-cli -netinfo 4
+
+Full dashboard, but with outbound peers only
+> rbitcoin-cli -netinfo 4 outonly
+
+Full live dashboard, adjust --interval or --no-title as needed (Linux)
+> watch --interval 1 --no-title rbitcoin-cli -netinfo 4
+
+See this help
+> rbitcoin-cli -netinfo help"#;
+const NETINFO_HELP_HINT: &str = "For more information, run: rbitcoin-cli -netinfo help";
+
+/// `--netinfo [level [outonly]]`, read as Core reads it.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NetinfoOpts {
+    level: u8,
+    outonly: bool,
+}
+
+impl NetinfoOpts {
+    /// Core's level 2 and 4 add the address column.
+    fn shows_address(self) -> bool {
+        matches!(self.level, 2 | 4)
+    }
+
+    /// Core's level 3 and 4 add the version column.
+    fn shows_version(self) -> bool {
+        matches!(self.level, 3 | 4)
+    }
+}
+
+#[doc(hidden)]
+pub fn netinfo_opts(args: &[&str]) -> Result<NetinfoOpts, String> {
+    let (raw_level, outonly) = match args {
+        [] => {
+            return Ok(NetinfoOpts {
+                level: 0,
+                outonly: false,
+            })
+        }
+        [level] => (*level, None),
+        [level, outonly] => (*level, Some(*outonly)),
+        _ => return Err("--netinfo takes at most a level and outonly".to_string()),
+    };
+    let n: u8 = raw_level
+        .parse()
+        .ok()
+        .filter(|_| raw_level.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| {
+            format!("invalid -netinfo level argument: {raw_level}\n{NETINFO_HELP_HINT}")
+        })?;
+    let outonly = match outonly {
+        None => false,
+        Some("o" | "outonly") if n > 0 => true,
+        Some(s) if n > 0 => {
+            return Err(format!(
+                "invalid -netinfo outonly argument: {s}\n{NETINFO_HELP_HINT}"
+            ))
+        }
+        Some(s) => {
+            return Err(format!(
+                "invalid -netinfo outonly argument: {s}\nThe outonly argument is only valid \
+                 for a level greater than 0 (the first argument). {NETINFO_HELP_HINT}"
+            ))
+        }
+    };
+    Ok(NetinfoOpts {
+        level: n.min(NETINFO_MAX_LEVEL),
+        outonly,
+    })
+}
+
+fn netinfo(cfg: &CliConfig, args: &[&str]) -> Result<String, String> {
+    match args {
+        ["help" | "h"] => return Ok(NETINFO_HELP.to_string()),
+        ["help" | "h", ..] => return Err("--netinfo help takes no other arguments".into()),
+        _ => {}
+    }
+    let opts = netinfo_opts(args)?;
+    let peers = rpc_call(connect(cfg)?, cfg, "getpeerinfo", &Value::Array(Vec::new()))?;
+    let network = rpc_call(
+        connect(cfg)?,
+        cfg,
+        "getnetworkinfo",
+        &Value::Array(Vec::new()),
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    format_netinfo(&peers, &network, cfg.network, opts, now)
+}
+
+/// Core's `-netinfo` dashboard. `now` is Unix seconds, for the age and
+/// last-seen columns. No server version floor: the node reports Core
+/// 0.19's client version by default.
+#[doc(hidden)]
+pub fn format_netinfo(
+    peers: &Value,
+    network: &Value,
+    chain: Network,
+    opts: NetinfoOpts,
+    now: i64,
+) -> Result<String, String> {
+    let peers = NETINFO.as_array(peers, "getpeerinfo")?;
+    let counts = PeerCounts::of(peers)?;
+    let local_services = service_names(NETINFO.array(network, "localservicesnames")?)?;
+    let chain_suffix = match chain {
+        Network::Mainnet => String::new(),
+        other => format!(" {}", other.as_str()),
+    };
+    let services_suffix = match opts.level {
+        0 => String::new(),
+        _ => format!(" - services {}", service_letters(&local_services)),
+    };
+    let mut out = format!(
+        "rbitcoin client v{}{chain_suffix} - server {}{}{services_suffix}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        NETINFO.i64(network, "protocolversion")?,
+        NETINFO.str(network, "subversion")?,
+    );
+    if opts.level > 0 {
+        write_peer_list(&mut out, peers, opts, now)?;
+    }
+    counts.write_table(&mut out, NETINFO.array(network, "networks")?)?;
+    if opts.level == 0 {
+        out.push_str("\n\nLocal services: ");
+        let list: Vec<String> = local_services
+            .iter()
+            .map(|s| s.replace('_', " ").to_lowercase())
+            .collect();
+        out.push_str(&list.join(", "));
+    }
+    write_local_addresses(&mut out, NETINFO.array(network, "localaddresses")?)?;
+    Ok(out)
+}
+
+/// One `getpeerinfo` row as Core's `-netinfo` lists it.
+struct NetinfoPeer<'a> {
+    addr: &'a str,
+    /// `version` then `subver`, as Core joins them.
+    version: String,
+    conn_type: &'static str,
+    network: &'static str,
+    /// Minutes connected, blank before `conntime` is set.
+    age: String,
+    services: String,
+    /// `1` or `2` from `v1` / `v2`, else blank.
+    transport: char,
+    /// Seconds; `-1` when the node has not measured one.
+    min_ping: f64,
+    ping: f64,
+    addr_processed: i64,
+    addr_rate_limited: i64,
+    last_block: i64,
+    last_recv: i64,
+    last_send: i64,
+    last_transaction: i64,
+    id: i64,
+    mapped_as: i64,
+    /// `None` when the node does not report it: printed blank, not as
+    /// Core's `.` (no address relay).
+    addr_relay: Option<bool>,
+    hb_from: bool,
+    hb_to: bool,
+    outbound: bool,
+    tx_relay: bool,
+}
+
+impl<'a> NetinfoPeer<'a> {
+    fn read(peer: &'a Value, network: &'static str, now: i64) -> Result<Self, String> {
+        let addr = NETINFO.str(peer, "addr")?;
+        let conntime = NETINFO.i64(peer, "conntime")?;
+        let transport = NETINFO
+            .opt_str(peer, "transport_protocol_type")?
+            .unwrap_or("v1");
+        let services = match NETINFO.opt_array(peer, "servicesnames")? {
+            Some(names) => service_letters(&service_names(names)?),
+            None => String::new(),
+        };
+        Ok(Self {
+            addr,
+            version: format!(
+                "{}{}",
+                NETINFO.i64(peer, "version")?,
+                terminal_safe(NETINFO.str(peer, "subver")?)
+            ),
+            conn_type: netinfo_conn_type(NETINFO.str(peer, "connection_type")?),
+            network,
+            age: since_cell(now, conntime, 60),
+            services,
+            transport: match transport.as_bytes() {
+                [b'v', c] => char::from(*c),
+                _ => ' ',
+            },
+            min_ping: NETINFO.opt_f64(peer, "minping")?.unwrap_or(-1.0),
+            ping: NETINFO.opt_f64(peer, "pingtime")?.unwrap_or(-1.0),
+            addr_processed: NETINFO.opt_i64(peer, "addr_processed")?.unwrap_or(0),
+            addr_rate_limited: NETINFO.opt_i64(peer, "addr_rate_limited")?.unwrap_or(0),
+            last_block: NETINFO.i64(peer, "last_block")?,
+            last_recv: NETINFO.i64(peer, "lastrecv")?,
+            last_send: NETINFO.i64(peer, "lastsend")?,
+            last_transaction: NETINFO.i64(peer, "last_transaction")?,
+            id: NETINFO.i64(peer, "id")?,
+            mapped_as: NETINFO.opt_i64(peer, "mapped_as")?.unwrap_or(0),
+            addr_relay: NETINFO.opt_bool(peer, "addr_relay_enabled")?,
+            hb_from: NETINFO.bool(peer, "bip152_hb_from")?,
+            hb_to: NETINFO.bool(peer, "bip152_hb_to")?,
+            outbound: !NETINFO.bool(peer, "inbound")?,
+            tx_relay: NETINFO.opt_bool(peer, "relaytxes")?.unwrap_or(true),
+        })
+    }
+
+    fn addr_processed_cell(&self) -> String {
+        match (self.addr_processed, self.addr_relay) {
+            (0, Some(false)) => ".".to_string(),
+            (0, _) => String::new(),
+            (n, _) => n.to_string(),
+        }
+    }
+}
+
+/// Core's ping cell: milliseconds, blank when unmeasured, `-` past 999999.
+fn ping_cell(seconds: f64) -> String {
+    if seconds < 0.0 {
+        return String::new();
+    }
+    let ms = (1000.0 * seconds).round();
+    if ms > 999_999.0 {
+        "-".to_string()
+    } else {
+        format!("{ms:.0}")
+    }
+}
+
+/// Seconds (or minutes) since `t`, blank when `t` is 0. Saturates on a
+/// reply time no clock could produce instead of overflowing.
+fn since_cell(now: i64, t: i64, unit: i64) -> String {
+    match t {
+        0 => String::new(),
+        t => (now.saturating_sub(t) / unit).to_string(),
+    }
+}
+
+/// Peer-chosen text bound for a terminal: control characters (C0, DEL,
+/// C1) print escaped, so a peer's user agent cannot drive the terminal.
+fn terminal_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The peer table above the counts: inbound first, then lowest minimum
+/// ping. Columns widen to the longest cell, as Core's do.
+fn write_peer_list(
+    out: &mut String,
+    peers: &[Value],
+    opts: NetinfoOpts,
+    now: i64,
+) -> Result<(), String> {
+    let mut rows = Vec::new();
+    for peer in peers {
+        let Some(id) = netinfo_network_id(NETINFO.str(peer, "network")?) else {
+            continue;
+        };
+        if opts.outonly && NETINFO.bool(peer, "inbound")? {
+            continue;
+        }
+        rows.push(NetinfoPeer::read(peer, NETINFO_NETWORKS[id].1, now)?);
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    rows.sort_by(|a, b| {
+        a.outbound
+            .cmp(&b.outbound)
+            .then(a.min_ping.total_cmp(&b.min_ping))
+    });
+    let widest = |floor: usize, cell: fn(&NetinfoPeer<'_>) -> usize| {
+        rows.iter().map(cell).fold(floor, usize::max)
+    };
+    let w_addr = widest(0, |p| p.addr.len() + 1);
+    let w_addrp = widest(5, |p| p.addr_processed.to_string().len());
+    let w_addrl = widest(6, |p| p.addr_rate_limited.to_string().len());
+    let w_age = widest(5, |p| p.age.len());
+    let w_id = widest(2, |p| p.id.to_string().len());
+    let w_serv = widest(6, |p| p.services.len());
+    let asmap = rows.iter().any(|p| p.mapped_as != 0);
+    let (w_address, address_head) = if opts.shows_address() {
+        (w_addr, "address")
+    } else {
+        (0, "")
+    };
+
+    out.push_str(&format!(
+        "<->   type   net {:>w_serv$}  v  mping   ping send recv  txn  blk  hb \
+         {:>w_addrp$}{:>w_addrl$}{:>w_age$} ",
+        "serv", "addrp", "addrl", "age"
+    ));
+    if asmap {
+        out.push_str(" asmap ");
+    }
+    out.push_str(&format!(
+        "{:>w_id$} {:<w_address$}{}\n",
+        "id",
+        address_head,
+        if opts.shows_version() { "version" } else { "" }
+    ));
+    for p in &rows {
+        let txn = match (p.last_transaction, p.tx_relay) {
+            (0, false) => "*".to_string(),
+            (t, _) => since_cell(now, t, 60),
+        };
+        let hb = format!(
+            "{}{}",
+            if p.hb_to { '.' } else { ' ' },
+            if p.hb_from { '*' } else { ' ' }
+        );
+        let addrl = match p.addr_rate_limited {
+            0 => String::new(),
+            n => n.to_string(),
+        };
+        let mapped_as = match p.mapped_as {
+            0 => String::new(),
+            n => n.to_string(),
+        };
+        let w_asmap = if asmap { 7 } else { 0 };
+        let address = if opts.shows_address() { p.addr } else { "" };
+        let version = if opts.shows_version() && p.version != "0" {
+            p.version.as_str()
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "{:>3} {:>6} {:>5} {:>w_serv$} {:>2}{:>7}{:>7}{:>5}{:>5}{:>5}{:>5}  {:>2} \
+             {:>w_addrp$}{:>w_addrl$}{:>w_age$}{:>w_asmap$} {:>w_id$} {:<w_address$}{}\n",
+            if p.outbound { "out" } else { "in" },
+            p.conn_type,
+            p.network,
+            p.services,
+            p.transport,
+            ping_cell(p.min_ping),
+            ping_cell(p.ping),
+            since_cell(now, p.last_send, 1),
+            since_cell(now, p.last_recv, 1),
+            txn,
+            since_cell(now, p.last_block, 60),
+            hb,
+            p.addr_processed_cell(),
+            addrl,
+            p.age,
+            mapped_as,
+            p.id,
+            address,
+            version,
+        ));
+    }
+    out.push_str(&format!(
+        "                {:>w_serv$}         ms     ms  sec  sec  min  min                \
+         {:>w_age$}\n\n",
+        "", "min"
+    ));
+    Ok(())
+}
+
+/// Core's `ConnectionTypeForNetinfo`: `getpeerinfo.connection_type` to the
+/// `type` column. Inbound and any other type print blank.
+const NETINFO_CONN_TYPES: [(&str, &str); 6] = [
+    ("outbound-full-relay", "full"),
+    ("block-relay-only", "block"),
+    ("manual", "manual"),
+    ("feeler", "feeler"),
+    ("addr-fetch", "addr"),
+    ("private-broadcast", "priv"),
+];
+
+fn netinfo_conn_type(conn_type: &str) -> &'static str {
+    NETINFO_CONN_TYPES
+        .iter()
+        .find(|(name, _)| *name == conn_type)
+        .map_or("", |(_, column)| column)
+}
+
+fn netinfo_network_id(name: &str) -> Option<usize> {
+    NETINFO_NETWORKS.iter().position(|(n, _)| *n == name)
+}
+
+/// The strings of a `servicesnames` array.
+fn service_names(names: &[Value]) -> Result<Vec<&str>, String> {
+    names
+        .iter()
+        .map(|n| {
+            n.as_str()
+                .ok_or_else(|| "netinfo: servicesnames not a string".to_string())
+        })
+        .collect()
+}
+
+/// Core's `FormatServices`: one letter each, `l` for `NETWORK_LIMITED` and
+/// `2` for `P2P_V2`.
+fn service_letters(names: &[&str]) -> String {
+    names
+        .iter()
+        .filter_map(|n| match *n {
+            "NETWORK_LIMITED" => Some('l'),
+            "P2P_V2" => Some('2'),
+            other => other.chars().next().map(|c| c.to_ascii_lowercase()),
+        })
+        .collect()
+}
+
+const NETINFO_TOTAL: usize = NETINFO_NETWORKS.len();
+
+/// Peers counted the way Core's `-netinfo` counts them.
+struct PeerCounts {
+    /// `[in, out, total][network id]`; the last column is every network.
+    by_net: [[u32; NETINFO_TOTAL + 1]; 3],
+    block_relay: u32,
+    manual: u32,
+}
+
+impl PeerCounts {
+    /// A peer on a network Core does not name is left out, as Core does.
+    fn of(peers: &[Value]) -> Result<Self, String> {
+        let mut c = Self {
+            by_net: [[0; NETINFO_TOTAL + 1]; 3],
+            block_relay: 0,
+            manual: 0,
+        };
+        for peer in peers {
+            let Some(id) = netinfo_network_id(NETINFO.str(peer, "network")?) else {
+                continue;
+            };
+            let outbound = !NETINFO.bool(peer, "inbound")?;
+            for row in [usize::from(outbound), 2] {
+                c.by_net[row][id] += 1;
+                c.by_net[row][NETINFO_TOTAL] += 1;
+            }
+            match NETINFO.str(peer, "connection_type")? {
+                "block-relay-only" => c.block_relay += 1,
+                "manual" => c.manual += 1,
+                _ => {}
+            }
+        }
+        Ok(c)
+    }
+
+    /// One column per reachable network, then `npr` / `int` when a peer
+    /// uses them, then the totals. Outbound adds block-relay and manual.
+    fn write_table(&self, out: &mut String, networks: &[Value]) -> Result<(), String> {
+        out.push_str("     ");
+        let mut columns = Vec::new();
+        for net in networks {
+            if !NETINFO.bool(net, "reachable")? {
+                continue;
+            }
+            let name = NETINFO.str(net, "name")?;
+            if let Some(id) = netinfo_network_id(name) {
+                out.push_str(&format!("{name:>8}"));
+                columns.push(id);
+            }
+        }
+        for id in NETINFO_UNREACHABLE {
+            if self.by_net[2][id] > 0 {
+                out.push_str(&format!("{:>8}", NETINFO_NETWORKS[id].1));
+                columns.push(id);
+            }
+        }
+        out.push_str("   total   block");
+        if self.manual > 0 {
+            out.push_str("  manual");
+        }
+        for (row, name) in ["in", "out", "total"].iter().enumerate() {
+            out.push_str(&format!("\n{name:<5}"));
+            for &id in &columns {
+                out.push_str(&format!("{:>8}", self.by_net[row][id]));
+            }
+            out.push_str(&format!("   {:>5}", self.by_net[row][NETINFO_TOTAL]));
+            if row == 1 {
+                out.push_str(&format!("   {:>5}", self.block_relay));
+                if self.manual > 0 {
+                    out.push_str(&format!("   {:>5}", self.manual));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `getnetworkinfo.localaddresses`, or `n/a`, padded as Core pads them.
+fn write_local_addresses(out: &mut String, local: &[Value]) -> Result<(), String> {
+    out.push_str("\n\nLocal addresses");
+    if local.is_empty() {
+        out.push_str(": n/a\n");
+        return Ok(());
+    }
+    let mut rows = Vec::with_capacity(local.len());
+    for addr in local {
+        rows.push((
+            NETINFO.str(addr, "address")?,
+            NETINFO.i64(addr, "port")?.to_string(),
+            NETINFO.i64(addr, "score")?.to_string(),
+        ));
+    }
+    let width = rows.iter().map(|(a, _, _)| a.len() + 1).max().unwrap_or(0);
+    for (address, port, score) in rows {
+        out.push_str(&format!(
+            "\n{address:<width$}    port {port:>6}    score {score:>6}"
+        ));
+    }
+    Ok(())
+}
+
+/// Typed reads from a dashboard's RPC replies. Errors name the dashboard
+/// and the key, and never panic on a reply the client did not expect.
+#[derive(Clone, Copy)]
+struct Reply(&'static str);
+
+const GETINFO: Reply = Reply("getinfo");
+const ADDRINFO: Reply = Reply("addrinfo");
+const NETINFO: Reply = Reply("netinfo");
+
+impl Reply {
+    fn get<'a>(self, v: &'a Value, key: &str) -> Result<&'a Value, String> {
+        v.get(key)
+            .ok_or_else(|| format!("{}: missing {key}", self.0))
+    }
+
+    /// `key` read as `kind` (`a string`, `a number`, …).
+    fn typed<'a, T>(
+        self,
+        v: &'a Value,
+        key: &str,
+        kind: &str,
+        read: impl Fn(&'a Value) -> Option<T>,
+    ) -> Result<T, String> {
+        read(self.get(v, key)?).ok_or_else(|| format!("{}: {key} not {kind}", self.0))
+    }
+
+    /// As `typed`, but a missing or `null` key is `None`.
+    fn optional<'a, T>(
+        self,
+        v: &'a Value,
+        key: &str,
+        kind: &str,
+        read: impl Fn(&'a Value) -> Option<T>,
+    ) -> Result<Option<T>, String> {
+        match v.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => self.typed(v, key, kind, read).map(Some),
+        }
+    }
+
+    fn str<'a>(self, v: &'a Value, key: &str) -> Result<&'a str, String> {
+        self.typed(v, key, "a string", Value::as_str)
+    }
+
+    fn f64(self, v: &Value, key: &str) -> Result<f64, String> {
+        self.typed(v, key, "a number", Value::as_f64)
+    }
+
+    fn i64(self, v: &Value, key: &str) -> Result<i64, String> {
+        self.typed(v, key, "an integer", Value::as_i64)
+    }
+
+    fn bool(self, v: &Value, key: &str) -> Result<bool, String> {
+        self.typed(v, key, "a bool", Value::as_bool)
+    }
+
+    fn array<'a>(self, v: &'a Value, key: &str) -> Result<&'a [Value], String> {
+        self.typed(v, key, "an array", |x| x.as_array().map(Vec::as_slice))
+    }
+
+    fn opt_str<'a>(self, v: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+        self.optional(v, key, "a string", Value::as_str)
+    }
+
+    fn opt_f64(self, v: &Value, key: &str) -> Result<Option<f64>, String> {
+        self.optional(v, key, "a number", Value::as_f64)
+    }
+
+    fn opt_i64(self, v: &Value, key: &str) -> Result<Option<i64>, String> {
+        self.optional(v, key, "an integer", Value::as_i64)
+    }
+
+    fn opt_bool(self, v: &Value, key: &str) -> Result<Option<bool>, String> {
+        self.optional(v, key, "a bool", Value::as_bool)
+    }
+
+    fn opt_array<'a>(self, v: &'a Value, key: &str) -> Result<Option<&'a [Value]>, String> {
+        self.optional(v, key, "an array", |x| x.as_array().map(Vec::as_slice))
+    }
+
+    /// `what` names the value: a reply key or the RPC that returned it.
+    fn as_array<'a>(self, v: &'a Value, what: &str) -> Result<&'a [Value], String> {
+        v.as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("{}: {what} not an array", self.0))
+    }
 }
 
 /// Process entry used by `main` and high-level scenarios.

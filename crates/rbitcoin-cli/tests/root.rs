@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 type CapturedCall = Arc<Mutex<Option<(String, serde_json::Value)>>>;
+/// `(method, params)` of every request a dashboard mock served.
+#[cfg(unix)]
+type RpcCalls = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
 
 struct TmpDir(PathBuf);
 impl TmpDir {
@@ -270,6 +273,8 @@ fn rpc_addr_default_ports_and_usage_surface() {
         "--rpcwaittimeout N",
         "--named",
         "--getinfo",
+        "--addrinfo",
+        "--netinfo",
     ] {
         assert!(u.contains(needle), "usage must list {needle}");
     }
@@ -401,7 +406,8 @@ fn parse_args_options_and_timeouts() {
         "getnetworkhashps",
         "-1",
     ]);
-    assert!(cfg.rpcwait && cfg.named && cfg.stdin && cfg.getinfo);
+    assert!(cfg.rpcwait && cfg.named && cfg.stdin);
+    assert_eq!(cfg.dashboard, Some(Dashboard::Getinfo));
     assert_eq!(cfg.datadir, PathBuf::from("/d"));
     assert_eq!(cfg.network, Network::Regtest);
     assert_eq!(cfg.rpc_url.as_deref(), Some("127.0.0.1:18443"));
@@ -1252,36 +1258,30 @@ fn getinfo_prints_a_core_style_summary() {
     let dir = TmpDir::new();
     let sock = dir.join("rpc.sock");
     let cfg = call_cfg(&["rbitcoin-cli", "--getinfo", "--datadir", dir.str()]);
-    let listener = UnixListener::bind(&sock).unwrap();
-    let methods = Arc::new(Mutex::new(Vec::new()));
-    let seen = methods.clone();
-    let h = thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut s, _) = listener.accept().unwrap();
-            let method = read_http_json_request(&mut s)
-                .get("method")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            seen.lock().unwrap().push(method.clone());
-            let result = match method.as_str() {
-                "getblockchaininfo" => {
-                    r#"{"chain":"regtest","blocks":100,"headers":100,"verificationprogress":0.5,"difficulty":1}"#
-                }
-                "getnetworkinfo" => {
-                    r#"{"version":259900,"timeoffset":0,"connections":2,"connections_in":1,"connections_out":1,"relayfee":0.00001,"networks":[{"name":"ipv4","proxy":"127.0.0.1:9050"},{"name":"ipv6","proxy":""},{"name":"onion","proxy":"127.0.0.1:9050"}],"warnings":["fee estimation disabled"]}"#
-                }
-                _ => "null",
-            };
-            write_json_rpc_ok(&mut s, result);
-        }
-    });
+    let (calls, h) = serve_dashboard_mock(
+        UnixListener::bind(&sock).unwrap(),
+        &[
+            (
+                "getblockchaininfo",
+                r#"{"chain":"regtest","blocks":100,"headers":100,"verificationprogress":0.5,"difficulty":1}"#,
+            ),
+            (
+                "getnetworkinfo",
+                r#"{"version":259900,"timeoffset":0,"connections":2,"connections_in":1,"connections_out":1,"relayfee":0.00001,"networks":[{"name":"ipv4","proxy":"127.0.0.1:9050"},{"name":"ipv6","proxy":""},{"name":"onion","proxy":"127.0.0.1:9050"}],"warnings":["fee estimation disabled"]}"#,
+            ),
+        ],
+    );
     let out = dispatch_call(&cfg).unwrap();
     assert_eq!(
         out,
         "Chain: regtest\nBlocks: 100\nHeaders: 100\nVerification progress: ▒▒▒▒▒▒▒▒▒▒░░░░░░░░░░ 50.0000%\nDifficulty: 1\n\nNetwork: in 1, out 1, total 2\nVersion: 259900\nTime offset (s): 0\nProxies: 127.0.0.1:9050 (ipv4, onion)\nMin tx relay fee rate (BTC/kvB): 0.00001000\n\nWarnings: fee estimation disabled"
     );
-    let mut got = methods.lock().unwrap().clone();
+    let mut got: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
     got.sort();
     assert_eq!(
         got,
@@ -1291,4 +1291,495 @@ fn getinfo_prints_a_core_style_summary() {
         ]
     );
     let _ = h.join();
+}
+
+/// Serves one connection per entry of `replies`, answering each with the
+/// result paired to the method it receives. Returns every `(method, params)`.
+#[cfg(unix)]
+fn serve_dashboard_mock(
+    listener: std::os::unix::net::UnixListener,
+    replies: &'static [(&'static str, &'static str)],
+) -> (RpcCalls, thread::JoinHandle<()>) {
+    let calls = RpcCalls::default();
+    let seen = calls.clone();
+    let h = thread::spawn(move || {
+        for _ in replies {
+            let (mut s, _) = listener.accept().unwrap();
+            let req = read_http_json_request(&mut s);
+            let method = req["method"].as_str().unwrap_or_default().to_string();
+            let result = replies
+                .iter()
+                .find(|(m, _)| *m == method)
+                .map_or("null", |(_, r)| r);
+            seen.lock().unwrap().push((method, req["params"].clone()));
+            write_json_rpc_ok(&mut s, result);
+        }
+    });
+    (calls, h)
+}
+
+#[cfg(unix)]
+const NODE_ADDRESSES: &str = r#"[
+    {"time":1,"services":9,"address":"1.2.3.4","port":8333,"network":"ipv4"},
+    {"time":1,"services":9,"address":"5.6.7.8","port":8333,"network":"ipv4"},
+    {"time":1,"services":9,"address":"2001:db8::1","port":8333,"network":"ipv6"},
+    {"time":1,"services":9,"address":"aaaa.onion","port":8333,"network":"onion"},
+    {"time":1,"services":9,"address":"bbbb.b32.i2p","port":0,"network":"i2p"}
+]"#;
+
+/// Every known address (`getnodeaddresses 0`, not its default of one),
+/// counted in Core's network order; a row without a network is an error.
+#[cfg(unix)]
+#[test]
+fn addrinfo_counts_known_addresses_per_network() {
+    use std::os::unix::net::UnixListener;
+    let dir = TmpDir::new();
+    let cfg = call_cfg(&["rbitcoin-cli", "--addrinfo", "--datadir", dir.str()]);
+    let (calls, h) = serve_dashboard_mock(
+        UnixListener::bind(dir.join("rpc.sock")).unwrap(),
+        &[("getnodeaddresses", NODE_ADDRESSES)],
+    );
+    assert_eq!(
+        dispatch_call(&cfg).unwrap(),
+        r#"{"addresses_known":{"ipv4":2,"ipv6":1,"onion":1,"i2p":1,"cjdns":0,"total":5}}"#
+    );
+    let _ = h.join();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![("getnodeaddresses".to_string(), serde_json::json!([0]))]
+    );
+
+    const NO_NETWORK: &[(&str, &str)] = &[("getnodeaddresses", r#"[{"address":"1.2.3.4"}]"#)];
+    const NULL_NETWORK: &[(&str, &str)] = &[(
+        "getnodeaddresses",
+        r#"[{"address":"1.2.3.4","network":null}]"#,
+    )];
+    for (reply, err) in [
+        (NO_NETWORK, "addrinfo: missing network"),
+        (NULL_NETWORK, "addrinfo: network not a string"),
+    ] {
+        let dir = TmpDir::new();
+        let cfg = call_cfg(&["rbitcoin-cli", "--addrinfo", "--datadir", dir.str()]);
+        let (_, h) = serve_dashboard_mock(UnixListener::bind(dir.join("rpc.sock")).unwrap(), reply);
+        assert_eq!(dispatch_call(&cfg).unwrap_err(), err);
+        let _ = h.join();
+    }
+}
+
+/// One dashboard per call, and `--addrinfo` takes no method or parameters.
+#[test]
+fn dashboards_take_no_method_and_do_not_combine() {
+    assert_eq!(
+        call_cfg(&["rbitcoin-cli", "-addrinfo"]).dashboard,
+        Some(Dashboard::Addrinfo)
+    );
+    for args in [
+        &["rbitcoin-cli", "--addrinfo", "getblockcount"][..],
+        &["rbitcoin-cli", "-addrinfo", "getblockcount", "1"][..],
+    ] {
+        assert_eq!(
+            dispatch_call(&call_cfg(args)).unwrap_err(),
+            "--addrinfo takes no arguments",
+            "{args:?}"
+        );
+    }
+    for (args, err) in [
+        (
+            &["rbitcoin-cli", "--addrinfo", "--getinfo"][..],
+            "--getinfo cannot be combined with --addrinfo",
+        ),
+        (
+            &["rbitcoin-cli", "-getinfo", "-addrinfo"][..],
+            "--addrinfo cannot be combined with --getinfo",
+        ),
+    ] {
+        match parse_args(&os_args(args)) {
+            Err(e) => assert_eq!(e, err, "{args:?}"),
+            Ok(_) => panic!("{args:?} must not parse"),
+        }
+    }
+}
+
+/// `conntime` and the `last*` times sit just before `NETINFO_NOW`. Peer 3
+/// leaves out every optional key; `future_net` is a network Core does not name.
+const NETINFO_PEERS: &str = r#"[
+    {"id":0,"network":"ipv4","inbound":true,"connection_type":"inbound","addr":"203.0.113.5:51234","subver":"/Satoshi:27.0.0/","version":70016,"servicesnames":["NETWORK","WITNESS","NETWORK_LIMITED","P2P_V2"],"transport_protocol_type":"v2","minping":0.0123,"pingtime":0.0456,"addr_processed":0,"addr_rate_limited":0,"conntime":1699999400,"lastsend":1699999995,"lastrecv":1699999993,"last_transaction":0,"last_block":0,"bip152_hb_to":false,"bip152_hb_from":false,"relaytxes":true},
+    {"id":1,"network":"ipv4","inbound":false,"connection_type":"outbound-full-relay","addr":"198.51.100.7:8333","subver":"/Satoshi:28.1.0/","version":70016,"servicesnames":["NETWORK","WITNESS"],"transport_protocol_type":"v1","minping":0.2,"pingtime":0.25,"addr_processed":1234,"addr_rate_limited":12,"conntime":1699992800,"lastsend":1699999999,"lastrecv":1699999998,"last_transaction":1699999820,"last_block":1699999940,"bip152_hb_to":true,"bip152_hb_from":true,"relaytxes":true,"mapped_as":64496,"addr_relay_enabled":true},
+    {"id":12,"network":"ipv6","inbound":false,"connection_type":"block-relay-only","addr":"[2001:db8::2]:8333","subver":"/Satoshi:26.0.0/","version":70016,"servicesnames":["NETWORK","WITNESS","NETWORK_LIMITED"],"transport_protocol_type":"v1","minping":0.08,"addr_processed":0,"addr_rate_limited":0,"conntime":0,"lastsend":0,"lastrecv":0,"last_transaction":0,"last_block":0,"bip152_hb_to":false,"bip152_hb_from":false,"relaytxes":false,"addr_relay_enabled":false},
+    {"id":3,"network":"onion","inbound":false,"connection_type":"manual","addr":"abcdefghijklmnop.onion:8333","subver":"","version":0,"servicesnames":[],"transport_protocol_type":"detecting","addr_processed":0,"addr_rate_limited":0,"conntime":1699999970,"lastsend":0,"lastrecv":0,"last_transaction":0,"last_block":0,"bip152_hb_to":false,"bip152_hb_from":false},
+    {"id":4,"network":"not_publicly_routable","inbound":true,"connection_type":"inbound","addr":"127.0.0.1:40000","subver":"/Satoshi:27.0.0/","version":70016,"servicesnames":["NETWORK"],"transport_protocol_type":"v1","minping":0.001,"pingtime":0.002,"addr_processed":0,"addr_rate_limited":0,"conntime":1699999940,"lastsend":1699999997,"lastrecv":1699999996,"last_transaction":0,"last_block":0,"bip152_hb_to":false,"bip152_hb_from":true,"relaytxes":true,"addr_relay_enabled":true},
+    {"id":5,"network":"future_net","inbound":true,"connection_type":"inbound"}
+]"#;
+
+/// `version` is the node's default 190000: below Core's 209900 floor,
+/// which the client must not enforce.
+const NETINFO_NETWORK: &str = r#"{
+    "version":190000,"subversion":"/rbitcoin:0.10.99/","protocolversion":70016,
+    "localservicesnames":["NETWORK","WITNESS","NETWORK_LIMITED","P2P_V2"],
+    "networks":[
+        {"name":"ipv4","reachable":true},{"name":"ipv6","reachable":true},
+        {"name":"onion","reachable":true},{"name":"i2p","reachable":false},
+        {"name":"cjdns","reachable":false}
+    ],
+    "localaddresses":[]
+}"#;
+
+#[cfg(unix)]
+fn netinfo_against(
+    replies: &'static [(&'static str, &'static str)],
+    extra: &[&str],
+) -> (Result<String, String>, Vec<String>) {
+    use std::os::unix::net::UnixListener;
+    let dir = TmpDir::new();
+    let mut args = vec![
+        "rbitcoin-cli",
+        "--netinfo",
+        "--network",
+        "regtest",
+        "--datadir",
+        dir.str(),
+    ];
+    args.extend_from_slice(extra);
+    let cfg = call_cfg(&args);
+    let (calls, h) =
+        serve_dashboard_mock(UnixListener::bind(dir.join("rpc.sock")).unwrap(), replies);
+    let out = dispatch_call(&cfg);
+    let _ = h.join();
+    let mut methods: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
+    methods.sort();
+    (out, methods)
+}
+
+#[cfg(unix)]
+#[test]
+fn netinfo_level_0_counts_peers_per_network() {
+    let (out, methods) = netinfo_against(
+        &[
+            ("getpeerinfo", NETINFO_PEERS),
+            ("getnetworkinfo", NETINFO_NETWORK),
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.unwrap(),
+        concat!(
+            "rbitcoin client v",
+            env!("CARGO_PKG_VERSION"),
+            " regtest - server 70016/rbitcoin:0.10.99/\n\n",
+            "         ipv4    ipv6   onion     npr   total   block  manual\n",
+            "in          1       0       0       1       2\n",
+            "out         1       1       1       0       3       1       1\n",
+            "total       2       1       1       1       5\n\n",
+            "Local services: network, witness, network limited, p2p v2\n\n",
+            "Local addresses: n/a\n",
+        )
+    );
+    assert_eq!(methods, vec!["getnetworkinfo", "getpeerinfo"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn netinfo_level_0_lists_local_addresses() {
+    const NETWORK: &str = r#"{
+        "protocolversion":70016,"subversion":"/rbitcoin:0.10.99/",
+        "localservicesnames":[],
+        "networks":[{"name":"ipv4","reachable":true},{"name":"onion","reachable":false}],
+        "localaddresses":[
+            {"address":"1.2.3.4","port":8333,"score":1},
+            {"address":"2001:db8::1","port":18444,"score":4}
+        ]
+    }"#;
+    let (out, _) = netinfo_against(
+        &[("getpeerinfo", "[]"), ("getnetworkinfo", NETWORK)],
+        &["0"],
+    );
+    assert_eq!(
+        out.unwrap(),
+        concat!(
+            "rbitcoin client v",
+            env!("CARGO_PKG_VERSION"),
+            " regtest - server 70016/rbitcoin:0.10.99/\n\n",
+            "         ipv4   total   block\n",
+            "in          0       0\n",
+            "out         0       0       0\n",
+            "total       0       0\n\n",
+            "Local services: \n\n",
+            "Local addresses\n",
+            "1.2.3.4         port   8333    score      1\n",
+            "2001:db8::1     port  18444    score      4",
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn netinfo_names_a_peer_without_a_network() {
+    let (out, _) = netinfo_against(
+        &[
+            (
+                "getpeerinfo",
+                r#"[{"id":0,"inbound":true,"connection_type":"inbound"}]"#,
+            ),
+            ("getnetworkinfo", NETINFO_NETWORK),
+        ],
+        &[],
+    );
+    assert_eq!(out.unwrap_err(), "netinfo: missing network");
+}
+
+#[test]
+fn netinfo_arguments_follow_core() {
+    const HELP: &str = "For more information, run: rbitcoin-cli -netinfo help";
+    assert_eq!(
+        call_cfg(&["rbitcoin-cli", "-netinfo"]).dashboard,
+        Some(Dashboard::Netinfo)
+    );
+    for (args, err) in [
+        (
+            &["rbitcoin-cli", "--netinfo", "x"][..],
+            format!("invalid -netinfo level argument: x\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "getblockcount"][..],
+            format!("invalid -netinfo level argument: getblockcount\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "256"][..],
+            format!("invalid -netinfo level argument: 256\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "-1"][..],
+            format!("invalid -netinfo level argument: -1\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "1", "x"][..],
+            format!("invalid -netinfo outonly argument: x\n{HELP}"),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "0", "outonly"][..],
+            format!(
+                "invalid -netinfo outonly argument: outonly\nThe outonly argument is only \
+                 valid for a level greater than 0 (the first argument). {HELP}"
+            ),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "1", "o", "extra"][..],
+            "--netinfo takes at most a level and outonly".to_string(),
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "help", "extra"][..],
+            "--netinfo help takes no other arguments".to_string(),
+        ),
+    ] {
+        assert_eq!(dispatch_call(&call_cfg(args)).unwrap_err(), err, "{args:?}");
+    }
+    for (args, err) in [
+        (
+            &["rbitcoin-cli", "--netinfo=1"][..],
+            "--netinfo takes no value",
+        ),
+        (
+            &["rbitcoin-cli", "--netinfo", "--getinfo"][..],
+            "--getinfo cannot be combined with --netinfo",
+        ),
+    ] {
+        match parse_args(&os_args(args)) {
+            Err(e) => assert_eq!(e, err, "{args:?}"),
+            Ok(_) => panic!("{args:?} must not parse"),
+        }
+    }
+}
+
+const NETINFO_NOW: i64 = 1_700_000_000;
+
+fn netinfo_report(
+    peers: &serde_json::Value,
+    network: &serde_json::Value,
+    chain: Network,
+    args: &[&str],
+    now: i64,
+) -> Result<String, String> {
+    format_netinfo(peers, network, chain, netinfo_opts(args)?, now)
+}
+
+fn netinfo_detail(args: &[&str]) -> Result<String, String> {
+    netinfo_report(
+        &serde_json::from_str(NETINFO_PEERS).unwrap(),
+        &serde_json::from_str(NETINFO_NETWORK).unwrap(),
+        Network::Regtest,
+        args,
+        NETINFO_NOW,
+    )
+}
+
+/// The detail header, `Peers` lines in order, then the counts every level
+/// prints (no `Local services` line once peers are listed).
+fn netinfo_detail_page(peers: &[&str]) -> String {
+    let mut page = format!(
+        "rbitcoin client v{} regtest - server 70016/rbitcoin:0.10.99/ - services nwl2\n\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    page.extend(peers.iter().copied());
+    page.push_str(concat!(
+        "         ipv4    ipv6   onion     npr   total   block  manual\n",
+        "in          1       0       0       1       2\n",
+        "out         1       1       1       0       3       1       1\n",
+        "total       2       1       1       1       5\n\n",
+        "Local addresses: n/a\n",
+    ));
+    page
+}
+
+/// Inbound first, then lowest minimum ping. A missing `addr_relay_enabled`
+/// leaves `addrp` blank; only an explicit `false` prints Core's `.`.
+#[test]
+fn netinfo_level_1_lists_peers_inbound_first() {
+    assert_eq!(
+        netinfo_detail(&["1"]).unwrap(),
+        netinfo_detail_page(&[
+            "<->   type   net   serv  v  mping   ping send recv  txn  blk  hb addrp addrl  age  asmap id \n",
+            " in          npr      n  1      1      2    3    4             *                1         4 \n",
+            " in         ipv4   nwl2  2     12     46    5    7                             10         0 \n",
+            "out manual onion                                                                0         3 \n",
+            "out  block  ipv6    nwl  1     80                     *              .                   12 \n",
+            "out   full  ipv4     nw  1    200    250    1    2    3    1  .*  1234    12  120  64496  1 \n",
+            "                               ms     ms  sec  sec  min  min                  min\n",
+            "\n",
+        ])
+    );
+}
+
+#[test]
+fn netinfo_level_4_adds_address_and_version() {
+    let page = netinfo_detail_page(&[
+            "<->   type   net   serv  v  mping   ping send recv  txn  blk  hb addrp addrl  age  asmap id address                     version\n",
+            " in          npr      n  1      1      2    3    4             *                1         4 127.0.0.1:40000             70016/Satoshi:27.0.0/\n",
+            " in         ipv4   nwl2  2     12     46    5    7                             10         0 203.0.113.5:51234           70016/Satoshi:27.0.0/\n",
+            "out manual onion                                                                0         3 abcdefghijklmnop.onion:8333 \n",
+            "out  block  ipv6    nwl  1     80                     *              .                   12 [2001:db8::2]:8333          70016/Satoshi:26.0.0/\n",
+            "out   full  ipv4     nw  1    200    250    1    2    3    1  .*  1234    12  120  64496  1 198.51.100.7:8333           70016/Satoshi:28.1.0/\n",
+            "                               ms     ms  sec  sec  min  min                  min\n",
+            "\n",
+    ]);
+    assert_eq!(netinfo_detail(&["4"]).unwrap(), page);
+    assert_eq!(
+        netinfo_detail(&["9"]).unwrap(),
+        page,
+        "a level above 4 reads as 4"
+    );
+}
+
+#[test]
+fn netinfo_outonly_lists_outbound_peers_but_counts_all() {
+    let page = netinfo_detail_page(&[
+            "<->   type   net   serv  v  mping   ping send recv  txn  blk  hb addrp addrl  age  asmap id address                     version\n",
+            "out manual onion                                                                0         3 abcdefghijklmnop.onion:8333 \n",
+            "out  block  ipv6    nwl  1     80                     *              .                   12 [2001:db8::2]:8333          70016/Satoshi:26.0.0/\n",
+            "out   full  ipv4     nw  1    200    250    1    2    3    1  .*  1234    12  120  64496  1 198.51.100.7:8333           70016/Satoshi:28.1.0/\n",
+            "                               ms     ms  sec  sec  min  min                  min\n",
+            "\n",
+    ]);
+    assert_eq!(netinfo_detail(&["4", "outonly"]).unwrap(), page);
+    assert_eq!(netinfo_detail(&["4", "o"]).unwrap(), page);
+}
+
+#[test]
+fn netinfo_details_skip_an_empty_peer_list() {
+    let out = netinfo_report(
+        &serde_json::json!([]),
+        &serde_json::from_str(NETINFO_NETWORK).unwrap(),
+        Network::Mainnet,
+        &["1"],
+        NETINFO_NOW,
+    )
+    .unwrap();
+    assert!(
+        out.starts_with(&format!(
+            "rbitcoin client v{} - server 70016/rbitcoin:0.10.99/ - services nwl2\n\n     ",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{out}"
+    );
+}
+
+/// A missing or mistyped reply key is a client error that names the key.
+#[test]
+fn netinfo_names_a_reply_field_it_cannot_read() {
+    let peers = serde_json::json!([{
+        "id": 0, "network": "ipv4", "inbound": true, "connection_type": "inbound"
+    }]);
+    let network: serde_json::Value = serde_json::from_str(NETINFO_NETWORK).unwrap();
+    let err = netinfo_report(&peers, &network, Network::Regtest, &["1"], NETINFO_NOW);
+    assert_eq!(err.unwrap_err(), "netinfo: missing addr");
+    assert!(
+        netinfo_report(&peers, &network, Network::Regtest, &[], NETINFO_NOW).is_ok(),
+        "level 0 reads only the keys it counts"
+    );
+
+    let mut bad_version = network.clone();
+    bad_version["protocolversion"] = serde_json::json!("70016");
+    let mut bad_port = network.clone();
+    bad_port["localaddresses"] =
+        serde_json::json!([{"address": "1.2.3.4", "port": "x", "score": 1}]);
+    for (net, err) in [
+        (bad_version, "netinfo: protocolversion not an integer"),
+        (bad_port, "netinfo: port not an integer"),
+    ] {
+        let got = netinfo_report(
+            &serde_json::json!([]),
+            &net,
+            Network::Regtest,
+            &[],
+            NETINFO_NOW,
+        );
+        assert_eq!(got.unwrap_err(), err);
+    }
+}
+
+/// A peer picks its own user agent: control bytes print escaped, not raw
+/// to the operator's terminal. An absurd timestamp does not panic.
+#[test]
+fn netinfo_details_survive_hostile_peer_fields() {
+    let peers = serde_json::json!([{
+        "id": 7, "network": "ipv4", "inbound": false, "connection_type": "outbound-full-relay",
+        "addr": "1.2.3.4:8333", "subver": "/evil\u{1b}[2J\n:1/", "version": 70016,
+        "conntime": i64::MIN, "lastsend": i64::MIN, "lastrecv": 0,
+        "last_transaction": 0, "last_block": 0,
+        "bip152_hb_to": false, "bip152_hb_from": false
+    }]);
+    let network = serde_json::from_str(NETINFO_NETWORK).unwrap();
+    let out = netinfo_report(&peers, &network, Network::Regtest, &["3"], NETINFO_NOW).unwrap();
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    assert!(out.contains(r"70016/evil\u{1b}[2J\n:1/"), "{out:?}");
+}
+
+/// `help` needs no node: the RPC URL points at a port nothing listens on.
+#[test]
+fn netinfo_help_prints_without_a_node() {
+    for word in ["help", "h"] {
+        let cfg = call_cfg(&["rbitcoin-cli", "-rpc-url=127.0.0.1:1", "-netinfo", word]);
+        let out = dispatch_call(&cfg).unwrap();
+        assert!(
+            out.starts_with("-netinfo (level [outonly]) | help\n\n"),
+            "{word}: {out}"
+        );
+        for needle in [
+            "\n                                  1 - Like 0 but preceded by a peers listing",
+            "\n  <->      Direction\n           \"in\"  - inbound",
+            "addrp    Total number of addresses processed",
+            "> rbitcoin-cli -netinfo 4 outonly",
+            "> rbitcoin-cli -netinfo help",
+        ] {
+            assert!(out.contains(needle), "{word}: help must contain {needle}");
+        }
+        assert!(
+            !out.contains(" bitcoin-cli"),
+            "examples name this client: {out}"
+        );
+    }
 }

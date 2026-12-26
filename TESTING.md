@@ -961,6 +961,7 @@ Esplora `POST /tx` parent and mempool child appear in `getrawmempool` and Electr
 Electrum `listunspent` of that child is `height=-1` and the parent UTXO drops.
 
 Process `gettxout` / `getchaintips`.
+`rbitcoin-cli --netinfo 4` and `--addrinfo` over the `--rpc-socket` read the node's real reply shapes (no Core server-version floor).
 Esplora `POST /txs/package` 1p1c (including parent-alone below min-relay + paying child), 25-tx accept, 26-tx and over-weight `package too large`.
 Serving-only `submitpackage` refuses (relay off).
 
