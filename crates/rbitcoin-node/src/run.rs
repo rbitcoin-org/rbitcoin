@@ -21,6 +21,7 @@ use rbitcoin_net::{
 };
 use rbitcoin_primitives::Network;
 use rbitcoin_query::connect::ShWritebehind;
+use rbitcoin_query::sh_spend_index::{ShSpendPhase, SH_SPEND_RETRY};
 use rbitcoin_query::{spawn_sh_writebehind, Query, SpendSync};
 use rbitcoin_rpc::{gbt_template_from_hub, run_rpc, HubRegtest, RpcConfig, RpcHandle, RpcRegtest};
 use rbitcoin_store::durability::Durable as _;
@@ -1298,6 +1299,8 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     // tip_follow_ready ≠ sh_tip_ready: follow/relay do not wait on SH materialize.
     let mut tip_follow_ready = false;
     let mut sh_tip_ready = false;
+    // The background threads of the scripthash spend index and what is kept from it.
+    let mut sh_background = Vec::new();
     let mut index_writebehind = None;
     if catch_up.is_complete() && !shutdown.requested() {
         status.enter(Phase::Indexing);
@@ -1370,14 +1373,19 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
                 Err(e) => Err(e),
             };
             match live {
-                Ok(mp_live) => info!(
-                    "node: catch-up complete tip={:?} — tip tracking + block/tx relay \
-                     (mempool live={}, shindex={}, sh_tip_ready={})",
-                    node.tip_height(),
-                    mp_live,
-                    config.shindex,
-                    sh_tip_ready
-                ),
+                Ok(mp_live) => {
+                    info!(
+                        "node: catch-up complete tip={:?} — tip tracking + block/tx relay \
+                         (mempool live={}, shindex={}, sh_tip_ready={})",
+                        node.tip_height(),
+                        mp_live,
+                        config.shindex,
+                        sh_tip_ready
+                    );
+                    let (query, stop) = (&node.hub.query, &shutdown.flag);
+                    sh_background.extend(spawn_sh_spend_scan(query, &config, stop));
+                    sh_background.extend(spawn_sh_totals_seeder(query, &config, stop));
+                }
                 Err(e) => shutdown.fail(e),
             }
         } else if shutdown.requested() {
@@ -2033,6 +2041,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         let _ = h.join();
     }
     if let Some(h) = sh_rebuild {
+        let _ = h.join();
+    }
+    for h in sh_background {
         let _ = h.join();
     }
     if let Some(h) = index_writebehind {
@@ -2817,6 +2828,12 @@ pub fn apply_startup_index_mode(
     query.set_genesis_coinbase_txid(config.chain_params()?.genesis_coinbase_txid);
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
+    query.set_sh_totals(config.sh_totals);
+    // The query turns the index off with the error, and reads above the cap
+    // are refused as without the flag.
+    if let Err(e) = query.set_sh_spend_index(config.sh_spend_index) {
+        warn!("sh-spend-index: {e}; the node runs without the index");
+    }
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
     startup_seqsigwit_keep(query, config, taproot_height)?;
     if config.prune_seqsigwit {
@@ -3039,6 +3056,178 @@ fn save_peer_book(shared_peers: &std::sync::Mutex<AddrMan>, path: &Path) -> Addr
         Err(e) => warn!("peers: save {}: {e}", path.display()),
     }
     book
+}
+
+/// `--sh-spend-index`: the index's background steps
+/// ([`Query::sh_spend_step`]) at the backfill's read budget, on a thread of
+/// its own, until `stop` or an error turns the index off: closing a gap to
+/// the scripthash index, the scan for scripts above the threshold, and a
+/// history backfill round every
+/// [`rbitcoin_query::sh_spend_index::SH_SPEND_BACKFILL_EVERY`] for scripts
+/// tracked since. A step stopped by the shutdown resumes at the next start.
+/// Between rounds the progress line keeps its
+/// [`rbitcoin_query::sh_spend_index::SH_SPEND_PROGRESS_EVERY`] beat. No
+/// thread without the flag.
+pub fn spawn_sh_spend_scan(
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !config.sh_spend_index || !query.sh_spend_index_enabled() {
+        return None;
+    }
+    let (query, stop) = (Arc::clone(query), Arc::clone(stop));
+    let throttle = config.sh_spend_backfill_throttle;
+    let spawned = std::thread::Builder::new()
+        .name("sh-spend-scan".into())
+        .spawn(move || {
+            while query.sh_spend_index_enabled() && !stop.load(Ordering::Relaxed) {
+                let wait = query.sh_spend_step(throttle, &stop);
+                let round_done = wait > SH_SPEND_RETRY;
+                let until = Instant::now() + wait;
+                while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                    if round_done {
+                        if query.sh_spend_behind() {
+                            break;
+                        }
+                        query.sh_spend_progress_now(ShSpendPhase::Wait, None);
+                    }
+                    std::thread::sleep(SH_SPEND_RETRY);
+                }
+            }
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            warn!("sh-spend-index: scan spawn: {e}");
+            None
+        }
+    }
+}
+
+/// `--sh-totals`: the one thread that seeds kept totals, at the
+/// backfill's read budget, one script at a time until `stop`: the scripts
+/// reads queue ([`rbitcoin_query::sh_totals::ShTotals::queue_seed`]) first,
+/// then every tracked script without kept totals ([`Query::sh_totals_wait`]),
+/// so each is seeded without being asked for. No thread without the flag.
+/// A failed seed is logged and the thread goes on with the next script.
+pub fn spawn_sh_totals_seeder(
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    if !config.sh_totals {
+        return None;
+    }
+    spawn_seeder(
+        Seeder {
+            name: "sh-totals",
+            wait: Query::sh_totals_wait,
+            next: |q, t, p| q.sh_totals_seed_next(t, p),
+            retry: SEED_RETRY,
+        },
+        query,
+        config,
+        stop,
+    )
+}
+
+#[doc(hidden)]
+pub type SeedNext = fn(
+    &Query,
+    rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
+    &mut dyn rbitcoin_query::sh_spend_backfill::ShSpendPacer,
+) -> Result<Option<[u8; 32]>, rbitcoin_query::QueryError>;
+
+/// One background seeder: its log name, how it waits for a queued script
+/// and how it seeds the next one.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct Seeder {
+    pub name: &'static str,
+    pub wait: fn(&Query, Duration) -> bool,
+    pub next: SeedNext,
+    /// The wait after a first error; each further one doubles it, up to
+    /// [`SEED_RETRY_MAX`].
+    pub retry: Duration,
+}
+
+fn spawn_seeder(
+    seeder: Seeder,
+    query: &Arc<Query>,
+    config: &NodeConfig,
+    stop: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let (query, stop) = (Arc::clone(query), Arc::clone(stop));
+    let throttle = config.sh_spend_backfill_throttle;
+    let spawned = std::thread::Builder::new()
+        .name(format!("{}-seed", seeder.name))
+        .spawn(move || seed_loop(seeder, &query, throttle, &stop));
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            warn!("{}: seeder spawn: {e}", seeder.name);
+            None
+        }
+    }
+}
+
+/// The wait after a seeder's first error, doubled by each further one up to
+/// [`SEED_RETRY_MAX`].
+const SEED_RETRY: Duration = Duration::from_millis(500);
+
+/// The longest wait of a seeder whose errors go on.
+const SEED_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Seed queued scripts until `stop`, waking at least every 500 ms to see
+/// it. After an error the thread waits ([`Seeder::retry`]) before it tries
+/// again, so an error that lasts neither keeps it busy nor fills the log. A
+/// [`StoreError::Stale`] is a chain or index that moved under the seed: it
+/// waits the same way, without a warning.
+///
+/// [`StoreError::Stale`]: rbitcoin_store::StoreError::Stale
+#[doc(hidden)]
+pub fn seed_loop(
+    seeder: Seeder,
+    query: &Query,
+    throttle: rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle,
+    stop: &AtomicBool,
+) {
+    let mut retry = seeder.retry;
+    while !stop.load(Ordering::Relaxed) {
+        if !(seeder.wait)(query, Duration::from_millis(500)) {
+            continue;
+        }
+        let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(stop);
+        let t0 = Instant::now();
+        match (seeder.next)(query, throttle, &mut pacer) {
+            Ok(done) => {
+                retry = seeder.retry;
+                if let Some(sh) = done {
+                    info!(
+                        "{}: seed pass done scripthash={} elapsed_ms={}",
+                        seeder.name,
+                        rbitcoin_primitives::hex_encode(sh),
+                        t0.elapsed().as_millis()
+                    );
+                }
+            }
+            Err(e) => {
+                if !matches!(e, rbitcoin_query::QueryError::Stale(_)) {
+                    warn!(
+                        "{}: seed failed, next try in {} ms ({e})",
+                        seeder.name,
+                        retry.as_millis()
+                    );
+                }
+                let until = Instant::now() + retry;
+                while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(seeder.retry);
+                }
+                retry = (retry * 2).min(SEED_RETRY_MAX);
+            }
+        }
+    }
 }
 
 #[doc(hidden)]
