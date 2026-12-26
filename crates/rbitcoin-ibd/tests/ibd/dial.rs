@@ -2380,6 +2380,76 @@ fn drop_banned_slots_removes_only_banned() {
     assert_eq!(st.slots.len(), 1);
 }
 
+/// The block-stall kick, the slow-peer kick and the finished-task sweep only
+/// mark a slot dead, and no `PeerDead` follows an aborted task. Removing the
+/// slot also drops what the header walk and the address intake kept for it,
+/// so the walk moves on to a live peer.
+#[test]
+fn a_dead_slot_leaves_nothing_behind() {
+    use rbitcoin_ibd::ibd::header_walk::ensure_reserved;
+    let mut st = rbitcoin_ibd::ibd::state::IbdWorkState::new(
+        vec![dummy_slot(1, addr(1), true), dummy_slot(2, addr(2), true)],
+        None,
+        None,
+    );
+    st.header_walk.walk.peer = Some(1);
+    st.header_walk.walk.at = Some(Instant::now());
+    st.header_walk.reserved = Some(1);
+    st.header_walk.challenge_open = Some(1);
+    st.header_walk.challenge_external = true;
+    st.header_walk
+        .off_path
+        .insert(1, HashSet::from([hash_byte(9)]));
+    st.addr_buckets
+        .insert(1, rbitcoin_net::peer::AddrTokenBucket::new(0));
+
+    let freed = release_peer_block_work(&mut st.slots, &mut st.inflight, &mut st.body, 1);
+    assert!(freed.is_empty());
+    ensure_reserved(&mut st, 0, None);
+    assert_ne!(
+        st.header_walk.reserved,
+        Some(1),
+        "an unjudged challenge does not keep a dead peer reserved"
+    );
+    drop_dead_slots(&mut st);
+    assert_eq!(st.slots.len(), 1);
+    assert_eq!(st.header_walk.walk.peer, None);
+    assert_eq!(st.header_walk.challenge_open, None);
+    assert!(st.header_walk.off_path.is_empty());
+    assert!(st.addr_buckets.is_empty());
+}
+
+/// The slow-peer kick spares a `--connect` peer, however far behind it is.
+#[test]
+fn a_slow_manual_peer_is_not_disconnected() {
+    let mut pack = relative_slow_pack(hash_byte(0x72));
+    pack[0].conn_type = PeerConnType::Manual;
+    let mut book = AddrMan::new();
+    book.add(addr(80));
+    let (mut inflight, mut body) = (HashMap::new(), rbitcoin_ibd::ibd::body::BodyPresence::new());
+    let (mut cooldown, mut strikes) = (HashMap::new(), HashMap::new());
+    let (mut suspect, mut last_kick_ms) = (None, 0u64);
+    let warm = 1_000 + RELATIVE_SLOW_GLOBAL_WARMUP_MS;
+    for now_ms in [warm, warm + RELATIVE_SLOW_HYSTERESIS_MS] {
+        disconnect_relative_slow_block_peers_at(
+            &mut pack,
+            &mut inflight,
+            &mut body,
+            &mut cooldown,
+            &mut strikes,
+            Instant::now(),
+            &book,
+            &HashSet::new(),
+            None,
+            &mut suspect,
+            &mut last_kick_ms,
+            now_ms,
+        );
+    }
+    assert!(pack.iter().all(|s| s.alive));
+    assert!(cooldown.is_empty());
+}
+
 /// The check the sync loop runs before installing a dial result: a
 /// ban that landed while the dial was in flight keeps the slot out.
 /// It matches the ban list the same way the sweep does, and an expired

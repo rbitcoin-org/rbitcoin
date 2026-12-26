@@ -835,6 +835,7 @@ pub fn forget_walk_peer(st: &mut IbdWorkState, peer: usize) {
     st.header_walk.header_misses.remove(&peer);
     st.header_walk.asked_tips.remove(&peer);
     st.header_walk.emptied.remove(&peer);
+    st.header_walk.off_path.remove(&peer);
     st.empty_header_peers.remove(&peer);
     if st.header_walk.reserved == Some(peer) {
         st.header_walk.reserved = None;
@@ -3098,6 +3099,8 @@ pub fn publish_work(st: &mut IbdWorkState, hub: &ChainHub) {
     }
     let opened = publish_just_opened(st.header_walk.proven);
     st.header_walk.proven = true;
+    // The off-path budget is only counted below the floor.
+    clear_off_path(st);
     let Some(anchor) = hub.milestone.anchor else {
         return;
     };
@@ -3800,8 +3803,9 @@ pub fn ensure_reserved(st: &mut IbdWorkState, above: u32, skip: Option<usize>) {
         // An empty reply asks again before that challenge is judged. Moving
         // the reservation here would drop the header peer for an inv that
         // did not come from them.
-        let unjudged_external =
-            st.header_walk.challenge_open == Some(id) && st.header_walk.challenge_external;
+        let unjudged_external = st.header_walk.challenge_open == Some(id)
+            && st.header_walk.challenge_external
+            && st.slots.iter().any(|s| s.id == id && s.alive);
         // A peer that answered empty at this tip cannot head it. Give the ask
         // to another taller peer that has not answered empty here.
         let tip = st.header_walk.tip_height();
@@ -3966,8 +3970,20 @@ fn warn_hash_at_height(y: u32, hh: u32) -> bool {
     y == hh
 }
 
+/// Whether `headers` follow the context rules on their own chain. `diff` is
+/// the snapshot at their parent. Header times are judged by the node clock.
 #[doc(hidden)]
 pub fn batch_context_ok(
+    st: &IbdWorkState,
+    hub: &ChainHub,
+    headers: &[Header],
+    diff: &DiffSnap,
+) -> bool {
+    hub.clock
+        .with_frozen(|| batch_context_ok_now(st, hub, headers, diff))
+}
+
+fn batch_context_ok_now(
     st: &IbdWorkState,
     hub: &ChainHub,
     headers: &[Header],
@@ -3980,7 +3996,7 @@ pub fn batch_context_ok(
     // The recursive call already holds the cell, so it does not opt in again.
     if hub.query.trust_peer() && !rbitcoin_query::confirm_run::confirm_waive(hub.query.as_ref()) {
         return rbitcoin_query::confirm_run::waive_batch(true, || {
-            batch_context_ok(st, hub, headers, diff)
+            batch_context_ok_now(st, hub, headers, diff)
         });
     }
     let Some(mut parent) = parent_header(st, hub, headers[0].prev_blockhash) else {
@@ -4122,6 +4138,11 @@ pub fn period_first(
         .map(|h| rbitcoin_consensus::PeriodFirst::of(&h))
 }
 
+/// `nBits` at `height` on the batch's chain, for the min-difficulty walk-back.
+/// Every header of a period that is not at the limit has the same bits, so the
+/// stored chain answers for a batch that left it inside the period. A snapshot
+/// that noted its own period opening answers itself: the stored chain may have
+/// opened that period at other bits.
 #[doc(hidden)]
 pub fn lookahead_bits_at(
     diff: &DiffSnap,
@@ -4143,6 +4164,10 @@ pub fn lookahead_bits_at(
         {
             return Some(limit);
         }
+    }
+    let own_opening = diff.period_header.is_some() && height >= diff.period_height;
+    if own_opening && diff.full_diff_bits.is_none() {
+        return Some(limit);
     }
     if let Some(hdr) = header_on_store(st, hub, height) {
         return Some(hdr.bits);

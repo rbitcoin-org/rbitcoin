@@ -72,7 +72,7 @@ use cadence::IbdLoopCadence;
 use dial::{
     admit_cooldown_fallback, alive_dial_addrs, apply_dial_result, dial_blocked_addrs,
     dial_result_banned, disconnect_relative_slow_block_peers, disconnect_stalled_block_peers,
-    drop_banned_slots, expire_addr_cooldown, redial_want, release_peer_block_work,
+    drop_banned_slots, drop_dead_slots, expire_addr_cooldown, redial_want, release_peer_block_work,
 };
 pub use events::drain_ready_peer_and_body_events;
 #[cfg(debug_assertions)]
@@ -1479,7 +1479,7 @@ pub async fn ibd_outcome_cancellable(
                 );
                 cadence.mark_peer_slow(now);
             }
-            st.slots.retain(|s| s.alive);
+            drop_dead_slots(st);
             drop_banned_slots(st);
             let added = take_dialed(st, &mut dials, &mut peer_sess, hub.tip_height());
             let settled = dials.settle();

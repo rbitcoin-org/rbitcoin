@@ -2373,6 +2373,51 @@ fn assign_timeout_rotate_cursor_and_cover_rules() {
         );
     }
 
+    // 4. A block every peer answered `notfound` for does not hold up the ones behind it.
+    {
+        let (_dir, hub) = assign_hub();
+        let (slots, _wire) = wired_slots(2);
+        let mut st = hub_state(slots, &hub);
+        let (cfg, stats) = (assign_cfg(64, 16), LoopStats::default());
+        plant_work_path(&mut st, 1, 90);
+        mark_heights_ready(&mut st, &hub, 1, 32);
+        let now = rbitcoin_ibd::ibd::peer_io::ibd_mono_ms();
+        for slot in &mut st.slots {
+            slot.chain.note_notfound(h(33), now);
+        }
+        assign_work_ordered(&mut st, &hub, &cfg, &stats, AssignDepth::Full, Some(5.0));
+        assert!(!st.inflight.contains_key(&h(33)));
+        assert!(
+            st.inflight.contains_key(&h(34)),
+            "the next height is asked for"
+        );
+    }
+    // 5. The re-ask of a retired owner keeps the same eligibility as a first ask.
+    {
+        let (_dir, hub) = assign_hub();
+        let (slots, mut wire) = wired_slots(2);
+        let mut st = hub_state(slots, &hub);
+        let cfg = IbdConfig::for_test();
+        let hole = h(1);
+        plant_tip_hole(&mut st, hole, 1);
+        let mut req = state::InflightReq::new(0);
+        req.add_peer(1);
+        for (pid, age) in [(0, 60), (1, 31)] {
+            req.retire_peer(pid);
+            req.set_asked_at(pid, Instant::now() - Duration::from_secs(age));
+            st.slots[pid].in_flight.insert(hole);
+        }
+        st.inflight.insert(hole, req);
+        let now = rbitcoin_ibd::ibd::peer_io::ibd_mono_ms();
+        st.slots[0].chain.note_notfound(hole, now);
+        cover_tip_holes(&mut st, &hub, &cfg, &[0, 1], &[hole], 1);
+        assert_eq!(
+            getdata_asks(&mut wire, hole),
+            [0, 1],
+            "the peer without the block is passed over for the next one"
+        );
+    }
+
     assert_height_band_and_owner_guards();
 }
 
