@@ -35,6 +35,10 @@ fn sum_work_and_work_better() {
     assert!(header_work_checked(&zero_bits).is_err());
     zero_bits.bits = bitcoin::CompactTarget::from_consensus(0x207f_ffff);
     assert!(header_work_checked(&zero_bits).is_ok());
+    for no_target in [0x2300_0001, 0x0280_0100] {
+        zero_bits.bits = bitcoin::CompactTarget::from_consensus(no_target);
+        assert!(header_work_checked(&zero_bits).is_err());
+    }
     assert!(work_better(w(2), w(1)));
     assert!(!work_better(w(1), w(2)));
     assert!(!work_better(w(1), w(1)));

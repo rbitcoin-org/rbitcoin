@@ -335,7 +335,7 @@ fn regtest_pow_bits_names_overflow_separately_from_the_pow_limit() {
         p.apply_regtest_pow_bits(bits).unwrap_err().to_string()
     };
     let not_harder = "regtest_pow_bits is not harder than the regtest pow limit";
-    let overflows = "regtest_pow_bits is negative or overflows";
+    let overflows = "regtest_pow_bits is zero, negative or overflows";
     let ok = |bits: u32| {
         let mut p = ChainParams::regtest();
         p.apply_regtest_pow_bits(bits)
@@ -354,7 +354,7 @@ fn regtest_pow_bits_names_overflow_separately_from_the_pow_limit() {
     assert_eq!(err(0x2200_00ff), not_harder);
     assert_eq!(err(0x2101_0000), overflows);
     assert_eq!(err(0x2200_0100), overflows);
-    assert_eq!(err(0x2080_0000), "regtest_pow_bits target is zero");
+    assert_eq!(err(0x2080_0000), overflows);
 }
 
 #[test]

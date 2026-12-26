@@ -7649,6 +7649,10 @@ fn getmininginfo_names_the_tip_and_the_next_block_work() {
     assert_ne!(next["bits"], info["bits"], "block 4 retargets: {info}");
     let mut b = block_at(4);
     let bits = u32::from_str_radix(next["bits"].as_str().unwrap(), 16).unwrap();
+    b.header.bits = bitcoin::CompactTarget::from_consensus(0x407f_ffff);
+    rbitcoin_consensus::grind_regtest_pow(&mut b.header);
+    let r = rpc_ok(&ctx, "submitblock", vec![json!(block_hex(&b))]);
+    assert_eq!(r, "high-hash", "bits wider than 256 bits encode no target");
     b.header.bits = bitcoin::CompactTarget::from_consensus(bits);
     rbitcoin_consensus::grind_regtest_pow(&mut b.header);
     let r = rpc_ok(&ctx, "submitblock", vec![json!(block_hex(&b))]);

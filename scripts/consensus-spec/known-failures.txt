@@ -99,21 +99,6 @@ pow proof-of-work.jsonl line 154
 pow proof-of-work.jsonl line 158
 pow proof-of-work.jsonl line 159
 
-# pow_hash_meets_target from the same decode: a negative or zero target, and
-# on regtest an overflowing one, accept a hash at or below the decoded value
-# where Core rejects the nBits. Unreachable for the same reason (#1774).
-pow proof-of-work.jsonl line 171
-pow proof-of-work.jsonl line 172
-pow proof-of-work.jsonl line 184
-pow proof-of-work.jsonl line 185
-pow proof-of-work.jsonl line 197
-pow proof-of-work.jsonl line 198
-pow proof-of-work.jsonl line 210
-pow proof-of-work.jsonl line 211
-pow proof-of-work.jsonl line 223
-pow proof-of-work.jsonl line 224
-pow proof-of-work.jsonl line 225
-
 # validate_signet_block_solution skips every block whose previous hash is
 # zero; Core skips only the genesis hash. Block processing never gets such a
 # block that far: it is the genesis block or has no parent (#1776).

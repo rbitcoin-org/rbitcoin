@@ -79,6 +79,30 @@ fn pow_hash_meets_target_meet_miss_and_limit() {
         matches!(err, ConsensusError::BadHeader(s) if s.contains("pow limit")),
         "{err:?}"
     );
+    // Core `DeriveTarget`: a zero, negative or overflowing encoding has no
+    // target, so not even the lowest hash meets it.
+    for bits in [
+        0,
+        0x2000_0000,
+        0x0100_ffff,
+        0x0480_0001,
+        0x2080_0001,
+        0x2300_0001,
+        0x2200_0100,
+        0x2101_0000,
+    ] {
+        let bits = CompactTarget::from_consensus(bits);
+        let err = pow_hash_meets_target([0u8; 32], bits, rt.pow_limit).unwrap_err();
+        assert!(
+            matches!(err, ConsensusError::InvalidPow),
+            "{bits:?}: {err:?}"
+        );
+    }
+    // The widest shift each mantissa length allows.
+    for bits in [0x2200_007f, 0x2100_7fff, 0x207f_ffff] {
+        pow_hash_meets_target([0u8; 32], CompactTarget::from_consensus(bits), rt.pow_limit)
+            .unwrap();
+    }
 }
 
 /// Mainnet block 32256 (`000000004f2886a170adb7204cb0c7a824217dd24d11a74423d564c4e0904967`).

@@ -40,6 +40,17 @@ fn mine(prev: BlockHash, n: u32) -> Header {
     h
 }
 
+/// Bits wider than 256 bits. A decode that wraps the shift reads the regtest
+/// limit, and the hash meets that.
+fn wrapped_target(prev: Header) -> Header {
+    let mut h = Header {
+        bits: CompactTarget::from_consensus(0x407f_ffff),
+        ..mine(prev.block_hash(), 9)
+    };
+    rbitcoin_consensus::grind_regtest_pow(&mut h);
+    h
+}
+
 fn single_slot_state(gen: BlockHash) -> (IbdWorkState, mpsc::UnboundedReceiver<PeerCmd>) {
     let (s0, rx0) = slot(0);
     (IbdWorkState::new(vec![s0], Some(gen), Some(0)), rx0)
@@ -79,48 +90,49 @@ fn failed_target_header_drops_sender_and_pow_linked_rejects_bad_chains() {
         bits: CompactTarget::from_consensus(0),
         nonce: 1,
     };
+    for bad_target in [&zero_target as &dyn Fn(Header) -> Header, &wrapped_target] {
+        // 1. Short zero-target batch is neither stored nor treated as low-work quiet.
+        let (_dir, hub, mut st, gen) = opened("unproven-zero-bits", true);
+        let before = hub.query.store().header_count();
+        let (_mark, plan) = plan_header_batch(&mut st, &hub, 0, vec![bad_target(gen)]);
+        assert_eq!(hub.query.store().header_count(), before);
+        assert!(!matches!(plan, HeaderPlan::Store { .. }));
+        assert!(!st.header_walk.walk_quiet.contains(&0));
 
-    // 1. Short zero-target batch is neither stored nor treated as low-work quiet.
-    let (_dir, hub, mut st, gen) = opened("unproven-zero-bits", true);
-    let before = hub.query.store().header_count();
-    let (_mark, plan) = plan_header_batch(&mut st, &hub, 0, vec![zero_target(gen)]);
-    assert_eq!(hub.query.store().header_count(), before);
-    assert!(!matches!(plan, HeaderPlan::Store { .. }));
-    assert!(!st.header_walk.walk_quiet.contains(&0));
+        // 2. Active walk peer sending a failed-target header is dropped; peer 1 takes the walk.
+        let (_dir, hub, mut st, gen) = opened("unproven-bad-pow-next-peer", true);
+        assert!(send_getheaders(&mut st, &hub).unwrap());
+        assert_eq!(st.header_walk.reserved, Some(0));
+        let before = hub.query.store().header_count();
+        apply(&mut st, &hub, 0, vec![bad_target(gen)]);
+        assert_eq!(hub.query.store().header_count(), before);
+        assert!(!st.header_walk.walk_quiet.contains(&0));
+        assert!(!st.slots[0].alive);
+        assert!(send_getheaders(&mut st, &hub).unwrap());
+        assert_eq!(
+            (st.header_walk.reserved, st.header_walk.walk.peer),
+            (Some(1), Some(1))
+        );
 
-    // 2. Active walk peer sending a failed-target header is dropped; peer 1 takes the walk.
-    let (_dir, hub, mut st, gen) = opened("unproven-bad-pow-next-peer", true);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    assert_eq!(st.header_walk.reserved, Some(0));
-    let before = hub.query.store().header_count();
-    apply(&mut st, &hub, 0, vec![zero_target(gen)]);
-    assert_eq!(hub.query.store().header_count(), before);
-    assert!(!st.header_walk.walk_quiet.contains(&0));
-    assert!(!st.slots[0].alive);
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    assert_eq!(
-        (st.header_walk.reserved, st.header_walk.walk.peer),
-        (Some(1), Some(1))
-    );
-
-    // 3. Probed peer sending a failed-target header is dropped; peer 0 stays reserved.
-    let (_dir, hub, mut st, gen) = opened("unproven-bad-pow-probe", true);
-    st.header_walk.reserved = Some(0);
-    st.header_walk.probe_open = Some(1);
-    st.header_walk.probe_after = Some((0, gen.block_hash()));
-    note_lane(&mut st, 1);
-    let before = hub.query.store().header_count();
-    apply(&mut st, &hub, 1, vec![zero_target(gen)]);
-    assert_eq!(hub.query.store().header_count(), before);
-    assert!(!st.slots[1].alive && st.slots[0].alive);
-    assert_ne!(st.header_walk.challenge, Some(1));
-    assert!(st.header_walk.probe_open.is_none());
-    assert!(!st.header_walk.walk_quiet.contains(&1));
-    assert!(send_getheaders(&mut st, &hub).unwrap());
-    assert_eq!(
-        (st.header_walk.reserved, st.header_walk.walk.peer),
-        (Some(0), Some(0))
-    );
+        // 3. Probed peer sending a failed-target header is dropped; peer 0 stays reserved.
+        let (_dir, hub, mut st, gen) = opened("unproven-bad-pow-probe", true);
+        st.header_walk.reserved = Some(0);
+        st.header_walk.probe_open = Some(1);
+        st.header_walk.probe_after = Some((0, gen.block_hash()));
+        note_lane(&mut st, 1);
+        let before = hub.query.store().header_count();
+        apply(&mut st, &hub, 1, vec![bad_target(gen)]);
+        assert_eq!(hub.query.store().header_count(), before);
+        assert!(!st.slots[1].alive && st.slots[0].alive);
+        assert_ne!(st.header_walk.challenge, Some(1));
+        assert!(st.header_walk.probe_open.is_none());
+        assert!(!st.header_walk.walk_quiet.contains(&1));
+        assert!(send_getheaders(&mut st, &hub).unwrap());
+        assert_eq!(
+            (st.header_walk.reserved, st.header_walk.walk.peer),
+            (Some(0), Some(0))
+        );
+    }
 
     // 4. `pow_linked` accepts valid chains and rejects broken links or bad PoW.
     let a = mine(BlockHash::from_byte_array([0; 32]), 1);
@@ -131,6 +143,7 @@ fn failed_target_header_drops_sender_and_pow_linked_rejects_bad_chains() {
     let mut bad_pow = c;
     bad_pow.bits = CompactTarget::from_consensus(0x1d00ffff);
     assert!(!pow_linked(&[a, b, bad_pow]));
+    assert!(!pow_linked(&[a, b, wrapped_target(b)]));
 }
 
 /// A confirmed header whose `bits` decode to a zero target leaves
@@ -6179,7 +6192,7 @@ fn full_reply_with_easy_second(parent: Header, salt: u32) -> Vec<Header> {
     let n = rbitcoin_net::codec::MAX_HEADERS_RESULTS as u32;
     let mut batch = headers_after(parent, n, salt);
     let mut easy = batch[1];
-    easy.bits = CompactTarget::from_consensus(0x210fffff);
+    easy.bits = CompactTarget::from_consensus(0x2100ffff);
     easy.nonce = 0;
     rbitcoin_consensus::grind_regtest_pow(&mut easy);
     batch[1] = easy;
@@ -7282,6 +7295,15 @@ fn witness_divergent_and_wrong_checkpoint_replies_do_not_move_lead() {
     assert!(st.header_walk.witness_lead.tried.contains(&2));
     queue_witness_extension(&mut st, three_quarters(), false);
     assert!(st.header_walk.witness_lead.owed.is_none());
+
+    // 3. A reply whose bits encode no target drops the peer.
+    let (_dir, hub, mut st, mut rx2, _second, _locator) = two_batches("unproven-witness-no-target");
+    let gen = hub.header_of(&hub.tip_hash().unwrap()).unwrap();
+    queue_witness_extension(&mut st, three_quarters(), false);
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    let _ = rx2.try_recv();
+    apply(&mut st, &hub, 2, vec![wrapped_target(gen)]);
+    assert!(!st.slots[1].alive);
 }
 
 /// The stored queue has no checkpoint under the cap. The next one the walk

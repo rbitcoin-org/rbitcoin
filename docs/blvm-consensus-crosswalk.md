@@ -156,7 +156,7 @@ Paths are under `crates/`. Tests are `#[test]` functions unless noted.
 | HDR-003 | Timestamp ≠ 0 | `check_header`: time > median | `header_and_spending_boundaries` (time == mtp rejects) | implied |
 | HDR-004 | Time ≤ network + 7,200s | `check_header_version_and_future_time` | `h8_rejects_timestamp_too_far_in_future`; `h8_timestamp_exactly_two_hours_accepts_plus_one_rejects` | match |
 | HDR-005 | Time strictly after median | `check_header`, `median_time_past_times` | `header_and_spending_boundaries` | match |
-| HDR-006 | Compact bits ≠ 0 | Bits must equal next work. A zero target is rejected by `ChainParams::apply_regtest_pow_bits` | `header_and_spending_boundaries`; `regtest_pow_bits_overlay_is_regtest_only_and_bounded` | implied |
+| HDR-006 | Compact bits ≠ 0 | Bits must equal next work. `target_from_compact` refuses a zero target | `header_and_spending_boundaries`; `pow_hash_meets_target_meet_miss_and_limit` | match |
 | HDR-007 | Hash ≤ expanded **claimed** target | `pow_hash_meets_target`. We also require bits = next work (not in their sentence) | `h7_rejects_header_hash_above_target` | differs |
 | HDR-008 | `prev` hash links | `check_header` | `header_and_spending_boundaries`; `validate_header_genesis_and_bad_prev` | match |
 
@@ -339,8 +339,8 @@ match `is_bip30_repeat` and `BIP34_IMPLIES_BIP30_LIMIT`. Test:
 
 | ID | Their rule | Production | Test | Result |
 |----|------------|------------|------|---|
-| POW-001 | Compact bits > 0 to expand | rust-bitcoin `Target::from_compact`. A zero header target fails the next-work compare | HDR-006 | implied |
-| POW-002 | Exponent in 3..=32; zero mantissa expands to 0 | `Target::from_compact` | no direct exponent-range test | implied |
+| POW-001 | Compact bits > 0 to expand | `target_from_compact` refuses a zero target | `pow_hash_meets_target_meet_miss_and_limit` | match |
+| POW-002 | Exponent in 3..=32; zero mantissa expands to 0 | `target_from_compact` refuses a zero, negative or overflowing encoding. Exponents outside 3..=32 stand while the value is not zero and fits 256 bits, as in Core, and `pow_limit` caps them | `pow_hash_meets_target_meet_miss_and_limit` | differs |
 | POW-003 | Next work is in `(0, MAX_TARGET]` | `retarget_bits` caps at `pow_limit` | `retarget_clamps_timespan_and_caps_at_pow_limit` | match |
 | POW-004 | Compress and expand invert | rust-bitcoin compact target. We do not ship a separate inverse test | — | property |
 | POW-005 | Proof-of-work check is deterministic | `pow_hash_meets_target` | `h7_rejects_header_hash_above_target` | property |
