@@ -146,8 +146,16 @@ fn pin_stale_sh_job_after_replace(q: &Query, h1b: &HeaderRecord) {
         "retrying confirm_block at the pending tip must replay annotations and clear the marker"
     );
 
-    q.apply_sh_job(stolen).unwrap();
-    q.finish_sh_job(Height(2));
+    // A second drainer has the replacement's job when the first one finishes
+    // with the old one. That one leaves the new job and its rows alone.
+    q.release_index_writebehind(Height(2));
+    let live = q.take_sh_job_for_apply().expect("replacement job");
+    q.apply_sh_job(&stolen).unwrap();
+    q.finish_sh_job(&stolen);
+    assert_eq!(q.sh_pending_max_height(), Some(2), "the new job is still being applied");
+    assert_eq!(q.pending_sh_create_fks(&script_hash(&[0xab])).len(), 1);
+    q.apply_sh_job(&live).unwrap();
+    q.finish_sh_job(&live);
     q.apply_sh_pending().unwrap();
     assert!(
         q.scripthash_history(&script_hash(&[0xaa])).unwrap().is_empty(),

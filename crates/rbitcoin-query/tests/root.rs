@@ -159,8 +159,9 @@ fn published_tip_height_index_and_seed_neighborhood() {
         "a published tip with no stored header is served from the height index"
     );
     let stale = [0x22; 32];
+    let gen = || q1.disconnect_gen.load(std::sync::atomic::Ordering::Acquire);
     assert!(
-        !q1.extend_height_index(&[(stale, 1)], 1, Some(0), false),
+        !q1.extend_height_index(&[(stale, 1)], 1, Some(0), false, gen()),
         "a reader must not index a height the store has already left"
     );
     assert_eq!(q1.height_of_hash(&stale).unwrap(), None);
@@ -169,7 +170,13 @@ fn published_tip_height_index_and_seed_neighborhood() {
         .arr
         .set(&rbitcoin_store::ClassCWrite::new(), 1, 2)
         .unwrap();
-    assert!(q1.extend_height_index(&[(stale, 1)], 1, Some(0), false));
+    // The block at height 1 is replaced after a reader read its header. The
+    // tip is at that height again, so the height alone does not show it.
+    let read_at = gen();
+    q1.note_disconnect_height(1);
+    assert!(!q1.extend_height_index(&[(stale, 1)], 1, Some(0), false, read_at));
+    assert_eq!(q1.height_of_hash(&stale).unwrap(), None);
+    assert!(q1.extend_height_index(&[(stale, 1)], 1, Some(0), false, gen()));
     assert_eq!(q1.height_of_hash(&stale).unwrap(), Some(Height(1)));
 
     // `seed_published_tip` refuses a confirmed tip whose header row is missing.
@@ -730,6 +737,18 @@ fn check_sh_wb_ram_head_apply_and_halt() {
     assert_eq!((fa.len(), fb.len()), (1, 1));
     assert_eq!(fa, fb);
     assert!(q.pending_sh_create_fks(&[0u8; 32]).is_empty());
+    // The worker takes the job of a block that has just left the chain. It
+    // appends nothing, and the disconnect then finds no job to drop.
+    q.release_index_writebehind(Height(0));
+    let gone = q.take_sh_job_for_apply().unwrap();
+    let commit = q.lock_tip_commit().unwrap();
+    q.disconnect_tip_keep_pending_in_commit().unwrap();
+    drop(commit);
+    q.apply_sh_job(&gone).unwrap();
+    q.finish_sh_job(&gone);
+    assert!(q.pending_sh_create_fks(&sha).is_empty(), "RAM rows leaked");
+    q.confirm_block(Height(0), &h0.hash).unwrap();
+    assert_eq!(q.pending_sh_create_fks(&sha), fa);
     q.apply_sh_pending().unwrap();
     assert!(q.pending_sh_create_fks(&sha).is_empty());
     assert_eq!(q.scripthash_history(&sha).unwrap().len(), 1);
@@ -881,12 +900,11 @@ fn apply_sh_pending_waits_for_in_flight_job() {
     q.release_index_writebehind(Height(0));
 
     let stolen = q.take_sh_job_for_apply().expect("enqueued genesis");
-    let height = Height(0);
     let q_apply = Arc::clone(&q);
     let done = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        q_apply.apply_sh_job(stolen).unwrap();
-        q_apply.finish_sh_job(height);
+        q_apply.apply_sh_job(&stolen).unwrap();
+        q_apply.finish_sh_job(&stolen);
     });
     q.apply_sh_pending().unwrap();
     assert_eq!(
@@ -988,8 +1006,8 @@ fn check_sh_wb_recover_requeue_and_holes() {
     q3.commit_class_a_only(&h1, &[t1]).unwrap();
     let hfk1 = q3.confirm_block(Height(1), &h1.hash).unwrap();
     q3.release_index_writebehind(Height(1));
-    let _stolen = q3.take_sh_job_for_apply().expect("height-1 job");
-    q3.finish_sh_job(Height(1));
+    let stolen = q3.take_sh_job_for_apply().expect("height-1 job");
+    q3.finish_sh_job(&stolen);
     assert_eq!(q3.tip_height(), Some(Height(1)));
     assert!(q3
         .store()
@@ -1202,8 +1220,8 @@ fn sh_pending_records_join_live_tip_and_in_flight() {
         q.pin_sh_chain_view().unwrap().map(|v| v.height),
         Some(Height(1))
     );
-    q.apply_sh_job(stolen).unwrap();
-    q.finish_sh_job(Height(1));
+    q.apply_sh_job(&stolen).unwrap();
+    q.finish_sh_job(&stolen);
     assert_eq!(q.sh_indexed_through_height(), Some(1));
     assert!(q.scripthash_listunspent(&sh).unwrap().is_empty());
 }
@@ -2848,8 +2866,8 @@ fn sh_disconnect_and_recovery_handle_out_of_order_archived_blocks() {
         .take_sh_job_for_apply()
         .expect("height 1 (P) must be queued");
     assert_eq!(job_p.height, Height(1));
-    q.apply_sh_job(job_p).unwrap();
-    q.finish_sh_job(Height(1));
+    q.apply_sh_job(&job_p).unwrap();
+    q.finish_sh_job(&job_p);
     assert!(
         q.store().scripthash.include_hwm() < fk_a.0,
         "include_hwm must not jump past queued lower-fk A (fk_a={}) while A is still pending (got {})",

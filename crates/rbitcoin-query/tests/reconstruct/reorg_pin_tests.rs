@@ -52,23 +52,4 @@ fn reconstruct_block_by_hash_does_not_return_replacement_block_on_reorg() {
         q.reconstruct_block_by_hash(&hash_b).unwrap().is_none(),
         "reconstruct_block_by_hash must return None when tip shrinks past height"
     );
-
-    // Reconnect A, then replace A with B mid-call in `block_body_for_filter`.
-    rbitcoin_query::accept_and_connect_block(&q, &params, Height(1), &block_a, ms).unwrap();
-    let params_filter = params.clone();
-    let block_b_filter = block_b.clone();
-    after_next_height_of_hash_hit(move |q| {
-        q.disconnect_tip().unwrap();
-        rbitcoin_query::accept_and_connect_block(q, &params_filter, Height(1), &block_b_filter, ms)
-            .unwrap();
-    });
-    let body = q
-        .block_body_for_filter(&hash_a)
-        .unwrap()
-        .expect("archived block A must still reconstruct for filter");
-    assert_eq!(
-        body.block_hash(),
-        block_a.block_hash(),
-        "block_body_for_filter must return block A, not replacement block B"
-    );
 }

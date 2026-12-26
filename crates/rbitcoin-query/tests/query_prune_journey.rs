@@ -297,6 +297,18 @@ fn pruned_from_genesis_does_not_grow_seqsigwit_body() {
     }
     let err = q.reconstruct_block_at_height(Height(ph)).unwrap_err();
     assert!(matches!(err, StoreError::Pruned { height } if height == ph), "{err:?}");
+    // A torn filter body is rebuilt without the pruned witnesses.
+    q.set_block_filter_index(true).unwrap();
+    rbitcoin_query::prepare_live_indexes(&q).unwrap();
+    let good = q.basic_filter_at(ph).unwrap().unwrap().0;
+    let filters =
+        rbitcoin_store::BlockFilterTable::seg_dirs(q.store().cold_files_dir()).body_path(0);
+    let mut raw = std::fs::read(&filters).unwrap();
+    for b in raw.iter_mut().skip(rbitcoin_store::file::FILE_HEADER_LEN) {
+        *b ^= 0xff;
+    }
+    std::fs::write(&filters, &raw).unwrap();
+    assert_eq!(q.basic_filter_at(ph).unwrap().unwrap().0, good);
     q.store().sync_spend_durable(tip).unwrap();
     drop(q);
     let q = Query::open_or_create_tiny(dir.path()).unwrap();

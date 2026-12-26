@@ -604,10 +604,12 @@ pub struct ShWriteBehind {
     /// Last height whose SH creates were applied after tip commit.
     /// `u64::MAX` = none.
     pub indexed_through: AtomicU64,
-    pub pending: Mutex<VecDeque<connect::ShPendingJob>>,
+    pub pending: Mutex<VecDeque<Arc<connect::ShPendingJob>>>,
     pub pending_cv: Condvar,
-    /// Job popped for apply but not yet watermarked.
-    pub applying: Mutex<Option<connect::ShPendingJob>>,
+    /// Job popped for apply but not yet watermarked. The drainer that popped
+    /// it clears it by pointer: a reorg can have put another job for the same
+    /// height, even the same block, in its place.
+    pub applying: Mutex<Option<Arc<connect::ShPendingJob>>>,
     /// Pending + in-flight SH creates keyed by scripthash.
     pub ram_head: Mutex<HashMap<[u8; 32], Vec<Fk>>>,
     /// Serializes Class B `put_create_batch_append`: write-behind, the

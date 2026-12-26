@@ -884,6 +884,28 @@ fn writebehind_replans_when_a_disconnect_lands_in_the_window_read() {
         (Some(2), Some(2))
     );
 
+    // The tip is replaced while the builder waits, caught up, for the next one.
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-wb-reorg-idle");
+    q.set_block_filter_index(true).unwrap();
+    coinbase_chain(&q, 1);
+    let (stop, caught_up) = (AtomicBool::new(false), AtomicBool::new(false));
+    let reached = std::thread::scope(|s| {
+        s.spawn(|| run_writebehind(&q, &stop, || caught_up.store(true, Ordering::SeqCst)));
+        let until = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        let idle = until(&|| caught_up.load(Ordering::SeqCst));
+        replace_tip(&q);
+        let followed = idle && until(&|| q.filter_index_next() == Some(2));
+        stop.store(true, Ordering::Relaxed);
+        followed
+    });
+    assert!(reached, "the replacement block has no filter");
+
     let (_dir, q, built) = build(remove_keep_file);
     let err = built.expect_err("missing keep file");
     assert!(err.to_string().contains("window miss"), "{err}");

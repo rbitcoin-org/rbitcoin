@@ -391,14 +391,14 @@ fn visible_height_is_covered_while_a_job_or_the_tip_moves() {
     q.commit_class_a_only(&h2, &[coinbase(2)]).unwrap();
     q.confirm_block(Height(2), &h2.hash).unwrap();
     q.release_index_writebehind(Height(2));
-    q.take_sh_job_for_apply().expect("height 2 is queued");
+    let taken = q.take_sh_job_for_apply().expect("height 2 is queued");
     let seen = std::thread::scope(|s| {
         let queue = q.sh.pending.lock().unwrap();
         let read = s.spawn(|| q.sh_visible_through_height());
         std::thread::sleep(std::time::Duration::from_millis(100));
         // The worker's last two steps for a job.
         q.set_sh_indexed_through_height(Some(2));
-        q.finish_sh_job(Height(2));
+        q.finish_sh_job(&taken);
         drop(queue);
         read.join().unwrap()
     });

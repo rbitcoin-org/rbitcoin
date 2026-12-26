@@ -803,14 +803,17 @@ pub fn io_loop(
 ) -> Result<(), ConfirmError> {
     let mut on_filters_caught_up = Some(hooks.on_filters_caught_up);
     let mut cursor: Option<u32> = None;
+    let mut cursor_gen = 0;
     let mut pass: Option<Pass> = None;
     let mut live = IndexStages::default();
     let mut trim = CatchUpTrim::default();
     while !stop.load(Ordering::Relaxed) {
-        if resync.swap(false, Ordering::AcqRel) {
-            cursor = None;
-        }
         let gen = query.disconnect_gen.load(Ordering::Acquire);
+        // A disconnect rewinds the watermarks below the cursor.
+        if resync.swap(false, Ordering::AcqRel) || gen != cursor_gen {
+            cursor = None;
+            cursor_gen = gen;
+        }
         let target = query.index_target();
         live.observe(query, target, true, true);
         if let Some(t) = target {
@@ -879,10 +882,7 @@ pub fn io_loop(
         });
         let (end, window, read_took) = match read {
             Ok(read) => read,
-            Err(_) if query.disconnected_since(gen) => {
-                cursor = None;
-                continue;
-            }
+            Err(_) if query.disconnected_since(gen) => continue,
             Err(e) => return Err(e),
         };
         let read_ns = read_took.as_nanos() as u64;

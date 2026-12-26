@@ -4,7 +4,6 @@ use super::*;
 use std::sync::atomic::Ordering;
 
 /// One height of SH creates waiting for the Class B appender.
-#[derive(Clone)]
 pub struct ShPendingJob {
     pub height: Height,
     pub header_fk: Fk,
@@ -340,11 +339,12 @@ impl Query {
         self.assert_tip_move_reads_held("tip publish");
         self.published_tip
             .store(Some(std::sync::Arc::new(PublishedTip { height, hash })));
+        let gen = self.disconnect_gen.load(Ordering::Acquire);
         let expected = self.read_height_index(|index| index.tip);
         let start = match expected {
             None => {
                 if rows.len() == 1 && height == 0 {
-                    let _ = self.extend_height_index(rows, 0, None, false);
+                    let _ = self.extend_height_index(rows, 0, None, false, gen);
                 }
                 return;
             }
@@ -360,7 +360,7 @@ impl Query {
             };
             seq.push(*row);
         }
-        if self.extend_height_index(&seq, height, expected, false) {
+        if self.extend_height_index(&seq, height, expected, false, gen) {
             // Same counter the catch-up walk records, so a span publish is
             // still an incremental extend and not a silent index update.
             crate::note_confirm(&self.confirm_stats().height_index_delta_n, seq.len() as u64);
@@ -1192,12 +1192,12 @@ impl Query {
                 &self.confirm_stats().sh_collect_ns,
                 t_collect.elapsed().as_nanos() as u64,
             );
-            jobs.push(ShPendingJob {
+            jobs.push(Arc::new(ShPendingJob {
                 height: item.height,
                 header_fk: item.header_fk,
                 min_create_fk,
                 records,
-            });
+            }));
         }
         if jobs.is_empty() {
             return Ok(());
@@ -1332,12 +1332,11 @@ impl Query {
         self.release_queued_sh_writebehind();
         loop {
             if let Some(job) = self.take_sh_job_for_apply() {
-                let height = job.height;
-                let result = self.apply_sh_job(job.clone());
+                let result = self.apply_sh_job(&job);
                 if result.is_err() {
-                    self.requeue_sh_job_front(job);
+                    self.requeue_sh_job_front(Arc::clone(&job));
                 }
-                self.finish_sh_job(height);
+                self.finish_sh_job(&job);
                 result?;
                 continue;
             }
@@ -1356,7 +1355,7 @@ impl Query {
     }
 
     /// Pop queue → `sh.applying` so readers still join pending at live tip.
-    pub fn take_sh_job_for_apply(&self) -> Option<ShPendingJob> {
+    pub fn take_sh_job_for_apply(&self) -> Option<Arc<ShPendingJob>> {
         let mut pending = self.sh.pending.lock().unwrap();
         let mut applying = self.sh.applying.lock().unwrap();
         if applying.is_some() {
@@ -1367,27 +1366,26 @@ impl Query {
             return None;
         }
         let job = pending.pop_front()?;
-        *applying = Some(job.clone());
+        *applying = Some(Arc::clone(&job));
         Some(job)
     }
 
     #[doc(hidden)]
-    pub fn requeue_sh_job_front(&self, job: ShPendingJob) {
+    pub fn requeue_sh_job_front(&self, job: Arc<ShPendingJob>) {
         self.sh.pending.lock().unwrap().push_front(job);
         self.sh.pending_cv.notify_one();
     }
 
-    pub fn finish_sh_job(&self, height: Height) {
+    pub fn finish_sh_job(&self, job: &Arc<ShPendingJob>) {
         let mut applying = self.sh.applying.lock().unwrap();
-        if applying.as_ref().is_some_and(|j| j.height == height) {
-            *applying = None;
-        }
+        applying.take_if(|j| Arc::ptr_eq(j, job));
         self.sh.pending_cv.notify_all();
     }
 
-    pub fn apply_sh_job(&self, job: ShPendingJob) -> Result<(), QueryError> {
-        match self.apply_sh_job_inner(&job) {
-            Ok(_) => {}
+    pub fn apply_sh_job(&self, job: &Arc<ShPendingJob>) -> Result<(), QueryError> {
+        match self.apply_sh_job_inner(job) {
+            Ok(true) => {}
+            Ok(false) => self.drop_unapplied_sh_job(job),
             // The single appender read a torn slab: it is on disk, not a
             // reader racing an append. The next start rebuilds the index.
             Err(e @ StoreError::Corrupt(_)) => {
@@ -1401,6 +1399,15 @@ impl Query {
             Err(e) => return Err(e),
         }
         Ok(())
+    }
+
+    /// Forget the RAM rows of a job that appended nothing. A disconnect that
+    /// took the job out of `applying` first has already forgotten them.
+    fn drop_unapplied_sh_job(&self, job: &Arc<ShPendingJob>) {
+        let mut applying = self.sh.applying.lock().unwrap();
+        if applying.take_if(|j| Arc::ptr_eq(j, job)).is_some() {
+            unindex_sh_ram_head(&mut self.sh.ram_head.lock().unwrap(), job);
+        }
     }
 
     /// A scripthash `Corrupt` or I/O error from the append does not stop the
@@ -1518,7 +1525,7 @@ impl Query {
 
     pub fn drop_sh_pending_from(&self, height: Height) {
         let mut pending = self.sh.pending.lock().unwrap();
-        let dropped: Vec<ShPendingJob> = pending
+        let dropped: Vec<Arc<ShPendingJob>> = pending
             .iter()
             .filter(|job| sh_pending_height_dropped(job.height.0, height.0))
             .cloned()
@@ -2203,18 +2210,16 @@ pub fn spawn_sh_writebehind(
                 };
                 let t0 = std::time::Instant::now();
                 let h = job.height.0;
-                let height = job.height;
-                let apply_err = query.apply_sh_job(job.clone()).err();
-                if let Some(e) = apply_err {
-                    query.requeue_sh_job_front(job);
-                    query.finish_sh_job(height);
+                if let Err(e) = query.apply_sh_job(&job) {
+                    query.requeue_sh_job_front(Arc::clone(&job));
+                    query.finish_sh_job(&job);
                     request_sh_writebehind_halt(&stop, h, &e);
                     if let Some(f) = on_fatal.take() {
                         f();
                     }
                     return;
                 }
-                query.finish_sh_job(height);
+                query.finish_sh_job(&job);
                 let wall_ms = t0.elapsed().as_millis();
                 let lag = query.sh_lag_heights();
                 rbitcoin_log::info!("sh: apply h={h} wall={wall_ms}ms lag={lag}");
