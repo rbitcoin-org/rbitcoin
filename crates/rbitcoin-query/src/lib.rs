@@ -32,10 +32,19 @@ pub mod resolved_wire;
 pub mod run_builder_core;
 #[doc(hidden)]
 pub mod scripthash;
+pub(crate) mod sh_block;
 #[doc(hidden)]
 pub mod sh_builder;
 #[doc(hidden)]
 pub mod sh_degraded;
+pub mod sh_spend_backfill;
+#[doc(hidden)]
+pub mod sh_spend_history;
+pub mod sh_spend_index;
+pub mod sh_spend_reader;
+#[doc(hidden)]
+pub mod sh_totals;
+pub mod sh_unspent;
 #[doc(hidden)]
 pub mod soft_densify;
 #[doc(hidden)]
@@ -245,6 +254,11 @@ pub use sh_degraded::{
 
 /// Default unpaged scripthash join cap. `0` stays unlimited.
 pub const DEFAULT_MAX_SH_CREATES: u32 = 10_000;
+
+/// Default `--utxos-limit`: the most unspent outputs a `/utxo` answered
+/// from the spend index returns. Blockstream electrs' `--utxos-limit`
+/// default (`src/config.rs`, `default_value("500")`).
+pub const DEFAULT_UTXOS_LIMIT: u32 = 500;
 
 /// Default create count above which an unpaged scripthash join waits for
 /// every other such join. It matters once `--max-sh-creates` is raised past
@@ -697,6 +711,15 @@ pub struct Query {
     pub sh_force_rebuild: std::sync::atomic::AtomicBool,
     /// SH index fault state. See [`sh_degraded`].
     pub sh_degraded: sh_degraded::ShDegraded,
+    /// Kept chain stats of large scripts (`--sh-totals`). See [`sh_totals`].
+    pub sh_totals: sh_totals::ShTotals,
+    /// Kept unspent sets of large scripts (`--sh-unspent`). See [`sh_unspent`].
+    pub sh_unspent: sh_unspent::ShUnspent,
+    /// Whether each script a background seed met is one electrs does not
+    /// index ([`scripthash::electrs_skips_script`]). A scripthash names one
+    /// script, so an entry never changes.
+    pub sh_seed_skipped: Mutex<HashMap<[u8; 32], bool>>,
+    pub sh_spend: sh_spend_index::ShSpendIndex,
     pub block_filter_enabled: std::sync::atomic::AtomicBool,
     /// Confirm appends filter and tweak rows. Set by `prepare_live_indexes`
     /// when every enabled index is contiguous with the tip. Load reads it;
@@ -748,8 +771,14 @@ pub struct Query {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_script_probes: AtomicU64,
-    /// Most outputs one scripthash create decode held at once
-    /// ([`Self::expand_create_fks_wave`]). Debug builds only.
+    /// Spend-index reader loads of a script's whole history and live
+    /// lists. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub sh_spend_list_loads: AtomicU64,
+    /// Most outputs one scripthash create decode held at once: the join
+    /// expansion ([`Self::expand_create_fks_wave`]) and the body decode of a
+    /// newest-first page. Debug builds only.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_decode_wave_peak: AtomicU64,
@@ -765,6 +794,9 @@ pub struct Query {
     /// 0 = off. An unpaged SH join above this create count holds
     /// [`Self::heavy_sh_join`] for its whole walk.
     pub heavy_sh_creates: AtomicU32,
+    /// `--utxos-limit`: the most unspent outputs a `/utxo` above
+    /// `--max-sh-creates` returns.
+    pub utxos_limit: AtomicU32,
     /// Shared API store-read slots ([`ApiReadBudget`]). Tests leave this at
     /// `tokio::sync::Semaphore::MAX_PERMITS`. The node replaces it once
     /// before listen from `--store-read-budget` and the surfaces it serves.
@@ -1241,6 +1273,10 @@ impl Query {
             sh_index_enabled: std::sync::atomic::AtomicBool::new(true),
             sh_force_rebuild: std::sync::atomic::AtomicBool::new(false),
             sh_degraded: sh_degraded::ShDegraded::default(),
+            sh_totals: sh_totals::ShTotals::default(),
+            sh_unspent: sh_unspent::ShUnspent::default(),
+            sh_seed_skipped: Mutex::new(HashMap::new()),
+            sh_spend: sh_spend_index::ShSpendIndex::default(),
             block_filter_enabled: std::sync::atomic::AtomicBool::new(false),
             index_live: std::sync::atomic::AtomicBool::new(false),
             tweak_follow: std::sync::atomic::AtomicBool::new(false),
@@ -1267,12 +1303,15 @@ impl Query {
             #[cfg(debug_assertions)]
             sh_script_probes: AtomicU64::new(0),
             #[cfg(debug_assertions)]
+            sh_spend_list_loads: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
             sh_decode_wave_peak: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             block_touch_builds: AtomicU64::new(0),
             genesis_coinbase_txid: std::sync::OnceLock::new(),
             genesis_coinbase_fk: std::sync::OnceLock::new(),
             max_sh_creates: AtomicU32::new(DEFAULT_MAX_SH_CREATES),
+            utxos_limit: AtomicU32::new(DEFAULT_UTXOS_LIMIT),
             heavy_sh_creates: AtomicU32::new(DEFAULT_HEAVY_SH_CREATES),
             api_read_budget: std::sync::Mutex::new(ApiReadBudget::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
@@ -3605,6 +3644,14 @@ impl Query {
         self.heavy_sh_creates.load(AtomicOrdering::Relaxed)
     }
 
+    pub fn set_utxos_limit(&self, n: u32) {
+        self.utxos_limit.store(n, AtomicOrdering::Relaxed);
+    }
+
+    pub fn utxos_limit(&self) -> u32 {
+        self.utxos_limit.load(AtomicOrdering::Relaxed)
+    }
+
     /// The process API store-read budget. Callers take a permit on the
     /// async task and move it into the blocking read.
     pub fn api_read_budget(&self) -> Arc<ApiReadBudget> {
@@ -3890,6 +3937,16 @@ impl Query {
         items: &[(Fk, Vec<u32>)],
     ) -> Result<Vec<Vec<u32>>, QueryError> {
         self.store.unspent_create_vouts_batch(items)
+    }
+
+    /// [`Self::unspent_create_vouts_batch`] as of a confirmed height: a
+    /// spender above `tip` leaves its output unspent.
+    pub fn unspent_create_vouts_batch_at(
+        &self,
+        items: &[(Fk, Vec<u32>)],
+        tip: Option<u32>,
+    ) -> Result<Vec<Vec<u32>>, QueryError> {
+        self.store.unspent_create_vouts_batch_at(items, tip)
     }
 
     /// Enable/disable txid hash-head inserts on archive (default on). Off under

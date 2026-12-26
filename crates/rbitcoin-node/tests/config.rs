@@ -382,6 +382,21 @@ fn sv2_tp_authority_secret_file_base58check_and_redaction() {
 }
 
 #[test]
+fn sh_totals_applies_and_needs_the_spend_index() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_totals, "sh_totals defaults off");
+    assert_eq!(c.apply_kv("sh_totals", "1").unwrap(), ConfApply::Applied);
+    assert!(c.sh_totals);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-totals needs --sh-spend-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.apply_kv("sh_spend_index", "1").unwrap();
+    c.validate().expect("kept totals with the spend index");
+    assert_eq!(c.apply_kv("sh_totals", "0").unwrap(), ConfApply::Applied);
+    assert!(!c.sh_totals);
+}
+
+#[test]
 fn max_sh_creates_and_esplora_block_template_apply_kv() {
     let mut c = NodeConfig::default();
     assert_eq!(c.max_sh_creates, rbitcoin_query::DEFAULT_MAX_SH_CREATES);
@@ -1462,4 +1477,88 @@ fn version_bits_params_set_a_deployment() {
         err.contains("--version-bits-params may not be used on mainnet"),
         "{err}"
     );
+}
+
+#[test]
+fn sh_spend_backfill_flags_apply() {
+    use rbitcoin_query::sh_spend_backfill::DEFAULT_SH_SPEND_BACKFILL_READ_KIB_S;
+    let mut c = NodeConfig::default();
+    assert_eq!(
+        c.sh_spend_backfill_throttle.read_kib_s,
+        DEFAULT_SH_SPEND_BACKFILL_READ_KIB_S
+    );
+    assert_eq!(c.sh_spend_backfill_throttle.pause, Duration::ZERO);
+    c.apply_kv("sh_spend_backfill_read_kib_s", "4096").unwrap();
+    assert_eq!(c.sh_spend_backfill_throttle.read_kib_s, 4096);
+    assert!(c.apply_kv("sh_spend_backfill_read_kib_s", "0").is_err());
+    c.apply_kv("sh_spend_backfill_pause_ms", "25").unwrap();
+    assert_eq!(
+        c.sh_spend_backfill_throttle.pause,
+        Duration::from_millis(25)
+    );
+}
+
+/// `sh_unspent` and `sh_unspent_max_bytes` apply from the conf file; the
+/// kept sets need the spend index.
+#[test]
+fn sh_unspent_applies_and_needs_the_spend_index() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_unspent, "sh_unspent defaults off");
+    assert_eq!(
+        c.sh_unspent_max_bytes,
+        rbitcoin_query::sh_unspent::DEFAULT_SH_UNSPENT_MAX_BYTES
+    );
+    assert_eq!(c.apply_kv("sh_unspent", "1").unwrap(), ConfApply::Applied);
+    assert!(c.sh_unspent);
+    assert_eq!(
+        c.apply_kv("sh_unspent_max_bytes", "4096").unwrap(),
+        ConfApply::Applied
+    );
+    assert_eq!(c.sh_unspent_max_bytes, 4096);
+    assert!(c.apply_kv("sh_unspent_max_bytes", "-1").is_err());
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-unspent needs --sh-spend-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.apply_kv("sh_spend_index", "1").unwrap();
+    let least = rbitcoin_query::sh_unspent::sh_unspent_largest_set(c.utxos_limit);
+    assert!(least > 4096);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("--sh-unspent-max-bytes 4096 is below"),
+        "{err}"
+    );
+    c.sh_unspent_max_bytes = least - 1;
+    assert!(c.validate().is_err());
+    c.sh_unspent_max_bytes = least;
+    c.validate().expect("kept sets with the spend index");
+}
+
+#[test]
+fn sh_spend_index_needs_the_scripthash_index_and_a_cap() {
+    let mut c = NodeConfig::default().with_datadir(tmp());
+    assert!(!c.sh_spend_index);
+    c.apply_kv("sh_spend_index", "1").unwrap();
+    assert!(c.sh_spend_index);
+    let err = c.validate().unwrap_err().to_string();
+    assert!(err.contains("--sh-spend-index needs --sh-index"), "{err}");
+    c.apply_kv("sh_index", "1").unwrap();
+    c.validate().expect("spend index with --sh-index");
+    c.apply_kv("max_sh_creates", "0").unwrap();
+    let err = c.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("--sh-spend-index needs --max-sh-creates above 0"),
+        "{err}"
+    );
+    c.apply_kv("sh_spend_index", "0").unwrap();
+    c.validate().expect("off");
+}
+
+/// `utxos_limit=` in the conf file sets `--utxos-limit`.
+#[test]
+fn utxos_limit_apply_kv() {
+    let mut c = NodeConfig::default();
+    assert_eq!(c.apply_kv("utxos_limit", "9").unwrap(), ConfApply::Applied);
+    assert_eq!(c.utxos_limit, 9);
+    let bad = c.apply_kv("utxos_limit", "-1").unwrap_err();
+    assert!(format!("{bad}").contains("utxos_limit"), "{bad}");
 }

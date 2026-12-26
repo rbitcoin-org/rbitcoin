@@ -230,6 +230,83 @@ fn progress_body_shapes() {
     assert_eq!(body["eta_secs"], serde_json::Value::Null);
 }
 
+/// `/progress` carries `sh_spend_index`: `null` without the index, else its
+/// state.
+#[test]
+fn progress_body_carries_the_spend_index_state() {
+    let mut off = progress_body(Phase::Following, None, None);
+    with_sh_spend_index(&mut off, None);
+    assert_eq!(
+        off,
+        serde_json::json!({ "phase": "following", "stage": null, "finished": null, "sh_spend_index": null })
+    );
+    let mut on = progress_body(Phase::Following, None, None);
+    with_sh_spend_index(
+        &mut on,
+        Some(rbitcoin_query::sh_spend_index::ShSpendStatus {
+            ready: false,
+            phase: Some("pass"),
+            scan_done: true,
+            tracked: 4,
+            history_done: 1,
+            history_pending: 3,
+            done: Some(1),
+            total: Some(3),
+            disabled_reason: None,
+            unspent_sets: None,
+            totals: None,
+        }),
+    );
+    assert_eq!(
+        on["sh_spend_index"],
+        serde_json::json!({
+            "ready": false,
+            "phase": "pass",
+            "scan_done": true,
+            "tracked": 4,
+            "history_done": 1,
+            "history_pending": 3,
+            "done": 1,
+            "total": 3,
+            "percent": 33.33,
+            "disabled_reason": null,
+            "unspent_sets": null,
+            "totals": null,
+        })
+    );
+}
+
+/// `/progress` carries the kept totals under `sh_spend_index.totals`: the
+/// scripts kept and the tracked scripts electrs does not index.
+#[test]
+fn progress_body_carries_the_totals() {
+    use rbitcoin_query::sh_totals::ShTotalsProgress;
+    let mut on = progress_body(Phase::Following, None, None);
+    with_sh_spend_index(
+        &mut on,
+        Some(rbitcoin_query::sh_spend_index::ShSpendStatus {
+            ready: true,
+            phase: None,
+            scan_done: true,
+            tracked: 4,
+            history_done: 4,
+            history_pending: 0,
+            done: None,
+            total: None,
+            disabled_reason: None,
+            unspent_sets: None,
+            totals: Some(ShTotalsProgress {
+                kept: 1,
+                skipped: 2,
+            }),
+        }),
+    );
+    assert_eq!(
+        on["sh_spend_index"]["totals"],
+        serde_json::json!({ "kept": 1, "skipped": 2 })
+    );
+}
+
 /// A running stage shows on `/progress` and as `/metrics` gauges served by
 /// the health router. `/readyz` keeps its reason text as is.
 #[tokio::test(flavor = "multi_thread")]

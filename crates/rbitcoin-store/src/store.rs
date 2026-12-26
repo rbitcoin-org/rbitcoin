@@ -4,7 +4,7 @@ use crate::hashhead::{HeadOpenOpts, HeadScale};
 use crate::header_table::{HeaderRecord, HeaderTable};
 use crate::height_fence::{FenceRun, HeightFence, MtpRing};
 use crate::point_table::{self, PointRecord};
-use crate::scripthash::ScriptHashTable;
+use crate::scripthash::{ScriptHashTable, ShFiles};
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
 use rbitcoin_primitives::{
@@ -734,7 +734,11 @@ impl Store {
             headers: HeaderTable::create_with_scale(&path, layout.head_scale)?,
             txs,
             spenders: SpenderTable::create(&path)?,
-            scripthash: ScriptHashTable::create_with_scale(&path, layout.head_scale)?,
+            scripthash: ScriptHashTable::create_with_scale(
+                &path,
+                ShFiles::CREATES,
+                layout.head_scale,
+            )?,
             confirmed: ConfirmedTable::create(&path)?,
             strong_tx: StrongTxTable::create_with_scale(&path, layout.head_scale)?,
             header_txs: HeaderTxsTable::create(&path)?,
@@ -1317,7 +1321,9 @@ impl Store {
         self.strong_confirmed(&fks, tip)
     }
 
-    fn strong_confirmed(&self, fks: &[Fk], tip: Option<u32>) -> Result<Vec<bool>, StoreError> {
+    /// [`Self::is_confirmed_strong_at`] of each of `fks`, `false` for all
+    /// without a `tip`.
+    pub fn strong_confirmed(&self, fks: &[Fk], tip: Option<u32>) -> Result<Vec<bool>, StoreError> {
         let Some(limit) = tip else {
             return Ok(vec![false; fks.len()]);
         };
@@ -2034,10 +2040,22 @@ impl Store {
         vouts: &[u32],
         body_range: Option<(u64, u64)>,
     ) -> Result<Vec<u32>, StoreError> {
+        let tip = self.confirmed.tip_height().map(|t| t.0);
+        self.unspent_create_vouts_at(create_tx_fk, vouts, body_range, tip)
+    }
+
+    /// [`Self::unspent_create_vouts`] as of a confirmed height: a spender
+    /// above `tip` leaves its output unspent (`None` = empty chain).
+    pub fn unspent_create_vouts_at(
+        &self,
+        create_tx_fk: Fk,
+        vouts: &[u32],
+        body_range: Option<(u64, u64)>,
+        tip: Option<u32>,
+    ) -> Result<Vec<u32>, StoreError> {
         if vouts.is_empty() {
             return Ok(Vec::new());
         }
-        let tip = self.confirmed.tip_height().map(|t| t.0);
         let metas: Vec<(u32, bool, Fk, u32)> = match body_range {
             // `body_range` here is the create's **spent.body** span (schema 15).
             Some((off, len)) => self.txs.get_output_spender_metas_at(off, len, vouts)?,
@@ -2058,7 +2076,7 @@ impl Store {
                 }
                 continue;
             }
-            if !self.has_confirmed_strong_spender_create(create_tx_fk, v, body_range)? {
+            if !self.has_confirmed_strong_spender_create_at(create_tx_fk, v, body_range, tip)? {
                 unspent.push(v);
             }
         }
@@ -2072,6 +2090,16 @@ impl Store {
         &self,
         items: &[(Fk, Vec<u32>)],
     ) -> Result<Vec<Vec<u32>>, StoreError> {
+        let tip = self.confirmed.tip_height().map(|t| t.0);
+        self.unspent_create_vouts_batch_at(items, tip)
+    }
+
+    /// [`Self::unspent_create_vouts_batch`] as of a confirmed height.
+    pub fn unspent_create_vouts_batch_at(
+        &self,
+        items: &[(Fk, Vec<u32>)],
+        tip: Option<u32>,
+    ) -> Result<Vec<Vec<u32>>, StoreError> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -2082,7 +2110,7 @@ impl Store {
         }
         let mut out = Vec::with_capacity(items.len());
         for ((fk, vouts), range) in items.iter().zip(ranges) {
-            out.push(self.unspent_create_vouts(*fk, vouts, range)?);
+            out.push(self.unspent_create_vouts_at(*fk, vouts, range, tip)?);
         }
         Ok(out)
     }
@@ -3379,10 +3407,10 @@ fn restore_hot_marks(path: &Path) -> Result<(), StoreError> {
 /// failing the store open. An I/O error still stops open.
 fn open_scripthash(path: &Path, scale: HeadScale) -> Result<ScriptHashTable, StoreError> {
     crate::scripthash::discard_index_for_rebuild(path)?;
-    if !path.join("scripthash.body").exists() {
-        return ScriptHashTable::create_with_scale(path, scale);
+    if !ShFiles::CREATES.body_dir(path).exists() {
+        return ScriptHashTable::create_with_scale(path, ShFiles::CREATES, scale);
     }
-    match ScriptHashTable::open_with_scale(path, scale) {
+    match ScriptHashTable::open_with_scale(path, ShFiles::CREATES, scale) {
         Err(e @ (StoreError::Corrupt(_) | StoreError::BadMagic))
             if crate::scripthash::sh_dirty_marked(path) =>
         {
@@ -3391,7 +3419,7 @@ fn open_scripthash(path: &Path, scale: HeadScale) -> Result<ScriptHashTable, Sto
             );
             crate::scripthash::mark_sh_rebuild(path)?;
             crate::scripthash::discard_index_for_rebuild(path)?;
-            ScriptHashTable::create_with_scale(path, scale)
+            ScriptHashTable::create_with_scale(path, ShFiles::CREATES, scale)
         }
         other => other,
     }

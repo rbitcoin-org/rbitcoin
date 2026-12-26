@@ -51,10 +51,69 @@ pub enum StoreError {
         outputs: u32,
         cap: u32,
     },
+    /// The chain stats of a script above `--max-sh-creates` are not kept
+    /// yet: the script is queued for the background seed, or the queue is
+    /// full. The text is [`SH_TOTALS_SEEDING`].
+    ShTotalsSeeding,
     /// Class A seqsigwit dropped at/below the prune watermark. Not corruption.
     Pruned {
         height: u32,
     },
+    /// More unspent outputs than `--utxos-limit` in a `/utxo` answered from
+    /// the spend index. The text is the display of Blockstream electrs'
+    /// `TooManyUtxos` (`src/errors.rs`).
+    TooManyUtxos {
+        utxos: usize,
+        limit: u32,
+    },
+    /// A read above `--max-sh-creates` the spend index cannot answer now.
+    ShSpendUnavailable(ShSpendRefusal),
+}
+
+/// Why the spend index cannot answer a read above `--max-sh-creates`. The
+/// display of each starts with [`SH_SPEND_REFUSAL_PREFIX`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShSpendRefusal {
+    /// The script is not tracked yet, or its history is not complete: the
+    /// scan or the backfill is still running.
+    Building,
+    /// The page would read more than the per-page read budget.
+    PageBudget,
+    /// The view is farther above the index's applied height than the blocks
+    /// a read fills in.
+    ViewAhead,
+}
+
+/// The text of [`StoreError::ShTotalsSeeding`]. Clients match on it, so
+/// it stays as it is.
+pub const SH_TOTALS_SEEDING: &str = "scripthash totals not yet kept, seeding";
+
+/// Seconds after which a read refused with [`StoreError::ShTotalsSeeding`]
+/// is worth asking again: the cadence of [`ShSpendRefusal::Building`].
+pub const SH_TOTALS_SEEDING_RETRY_SECS: u32 = 60;
+
+/// The start of every [`ShSpendRefusal`] text.
+pub const SH_SPEND_REFUSAL_PREFIX: &str = "scripthash spend index: ";
+
+impl ShSpendRefusal {
+    /// The cause after [`SH_SPEND_REFUSAL_PREFIX`].
+    pub fn cause(self) -> &'static str {
+        match self {
+            Self::Building => "building",
+            Self::PageBudget => "page read budget exceeded",
+            Self::ViewAhead => "view too far ahead",
+        }
+    }
+
+    /// Seconds after which the same read can succeed; `None` where asking
+    /// again gives the same answer.
+    pub fn retry_after_secs(self) -> Option<u32> {
+        match self {
+            Self::Building => Some(60),
+            Self::PageBudget => None,
+            Self::ViewAhead => Some(10),
+        }
+    }
 }
 
 impl StoreError {
@@ -127,7 +186,15 @@ impl fmt::Display for StoreError {
                 f,
                 "scripthash join exceeds --max-sh-creates (a transaction paying the script has {outputs} outputs, cap {cap})"
             ),
+            StoreError::ShTotalsSeeding => f.write_str(SH_TOTALS_SEEDING),
             StoreError::Pruned { height } => write!(f, "pruned data at height {height}"),
+            StoreError::TooManyUtxos { limit, .. } => write!(
+                f,
+                "Too many unspent transaction outputs (>{limit}). Contact support to raise limits."
+            ),
+            StoreError::ShSpendUnavailable(r) => {
+                write!(f, "{SH_SPEND_REFUSAL_PREFIX}{}", r.cause())
+            }
         }
     }
 }

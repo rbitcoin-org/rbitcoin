@@ -1043,3 +1043,1279 @@ async fn transaction_past_the_output_cap_is_503() {
     );
     handle.shutdown().await;
 }
+
+/// A pacer without a clock or read counters that never sleeps.
+struct NoPace;
+
+impl rbitcoin_query::sh_spend_backfill::ShSpendPacer for NoPace {
+    fn io(&mut self) -> Option<rbitcoin_query::sh_spend_backfill::ProcIo> {
+        None
+    }
+    fn elapsed(&mut self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+    fn sleep(&mut self, _: std::time::Duration) {}
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// What [`tracked_address`] built.
+struct Tracked {
+    dir: rbitcoin_query::testutil::TempDir,
+    q: Query,
+    /// The last block's fk and hash, and its height.
+    tip: (Fk, [u8; 32], u32),
+}
+
+/// The path of the page after a txid, ending in `?` or `&`.
+type AfterPath = Box<dyn Fn(&str) -> String>;
+
+/// A chain paying `spk` once in each of blocks 1..=`pays`, the spend
+/// index on with `cap` as `--max-sh-creates`, then one block spending two
+/// of those outputs in one tx and one spending a third (both live), and
+/// the history filled.
+fn tracked_address(label: &str, spk: &bitcoin::ScriptBuf, pays: u32, cap: u32) -> Tracked {
+    let (dir, q) = temp_query(label);
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let mut parent = h0.hash;
+    let mut txids = Vec::new();
+    for h in 1u32..=pays {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        let pay = pay_height(h, spk.clone());
+        txids.push(pay.tx.txid);
+        prev = q.connect_block(Height(h), &header, &[cb, pay]).unwrap();
+        parent = header.hash;
+    }
+    q.set_max_sh_creates(cap);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    let mut tip = pays;
+    for spent in [vec![0usize, 1], vec![2]] {
+        tip += 1;
+        let (header, cb) = coinbase(tip, prev, Some(parent));
+        let mut spend = pay_height(tip + 1000, bitcoin::ScriptBuf::from_bytes(vec![0x00]));
+        spend.inputs = spent
+            .iter()
+            .map(|i| {
+                let fk = q.tx_fk_by_txid(&txids[*i]).unwrap().unwrap();
+                InputRecord {
+                    prev_txid: txids[*i],
+                    parent: rbitcoin_store::InputParent::Prevout { create_fk: fk, vout: 0 },
+                    sequence: u32::MAX,
+                    script_sig: vec![],
+                    witness: vec![],
+                }
+            })
+            .collect();
+        spend.tx.input_count = spend.inputs.len() as u32;
+        prev = q.connect_block(Height(tip), &header, &[cb, spend]).unwrap();
+        parent = header.hash;
+    }
+    let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop);
+    q.sh_spend_backfill_round(Default::default(), &mut pacer);
+    assert!(
+        q.sh_spend_history(&script_hash(spk.as_bytes())).unwrap().unwrap().2,
+        "history done"
+    );
+    Tracked {
+        dir,
+        q,
+        tip: (prev, parent, tip),
+    }
+}
+
+/// The txids of a page body: full transactions or summary rows.
+fn page_txids(body: &str) -> Vec<String> {
+    let rows: Vec<Value> = serde_json::from_str(body).unwrap_or_else(|_| panic!("{body}"));
+    rows.iter()
+        .map(|r| r["txid"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Above `--max-sh-creates` with a complete spend history, the paged
+/// address and scripthash routes answer from the spend index with the body
+/// the uncapped node gives, page after page. Without the index the same
+/// page is refused.
+#[tokio::test]
+async fn paged_routes_above_the_cap_answer_from_the_spend_index() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let (dir, q) = temp_query("esplora-sh-spend-reader");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let mut parent = h0.hash;
+    let mut pays = Vec::new();
+    for h in 1u32..=30 {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        let pay = pay_height(h, spk.clone());
+        pays.push(pay.tx.txid);
+        prev = q.connect_block(Height(h), &header, &[cb, pay]).unwrap();
+        parent = header.hash;
+    }
+    // 30 creates and the 2 spenders below: above the cap of 14 and at the
+    // reader's bound for it, 32 entries.
+    q.set_max_sh_creates(14);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    // Spends after the scan: two inputs of the script in one tx at 31, one
+    // at 32.
+    for (h, spent) in [(31u32, vec![0usize, 1]), (32, vec![2])] {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        let mut spend = pay_height(h + 1000, bitcoin::ScriptBuf::from_bytes(vec![0x00]));
+        spend.inputs = spent
+            .iter()
+            .map(|i| {
+                let fk = q.tx_fk_by_txid(&pays[*i]).unwrap().unwrap();
+                InputRecord {
+                    prev_txid: pays[*i],
+                    parent: rbitcoin_store::InputParent::Prevout { create_fk: fk, vout: 0 },
+                    sequence: u32::MAX,
+                    script_sig: vec![],
+                    witness: vec![],
+                }
+            })
+            .collect();
+        spend.tx.input_count = spend.inputs.len() as u32;
+        prev = q.connect_block(Height(h), &header, &[cb, spend]).unwrap();
+        parent = header.hash;
+    }
+    let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop);
+    q.sh_spend_backfill_round(Default::default(), &mut pacer);
+    assert!(
+        q.sh_spend_history(&script_hash(spk.as_bytes())).unwrap().unwrap().2,
+        "history done"
+    );
+
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let paths = |last: Option<&str>| -> Vec<String> {
+        match last {
+            None => vec![
+                format!("/address/{addr}/txs"),
+                format!("/address/{addr}/txs/chain"),
+                format!("/address/{addr}/txs/summary"),
+                format!("/scripthash/{sh}/txs"),
+                format!("/scripthash/{sh}/txs/chain"),
+                format!("/scripthash/{sh}/txs/summary"),
+            ],
+            Some(t) => vec![
+                format!("/address/{addr}/txs/chain/{t}"),
+                format!("/address/{addr}/txs?after_txid={t}"),
+                format!("/scripthash/{sh}/txs/chain/{t}"),
+                format!("/scripthash/{sh}/txs/summary?after_txid={t}"),
+            ],
+        }
+    };
+    let get_all = |cap: u32, last: Option<String>| {
+        let q = Arc::clone(&q);
+        let paths = paths(last.as_deref());
+        let addr = handle.local_addr;
+        async move {
+            q.set_max_sh_creates(cap);
+            let mut out = Vec::new();
+            for p in paths {
+                let (st, body) = http_get(addr, &p).await;
+                out.push((p, st, body));
+            }
+            out
+        }
+    };
+    let mut last: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let read = get_all(14, last.clone()).await;
+        let joined = get_all(0, last.clone()).await;
+        for ((p, st, body), (_, jst, jbody)) in read.iter().zip(&joined) {
+            assert_eq!(*st, 200, "{p}: {body}");
+            assert_eq!(*jst, 200, "{p}: {jbody}");
+            assert_eq!(body, jbody, "{p}");
+        }
+        let rows: Vec<Value> = serde_json::from_str(&read[0].2).unwrap();
+        pages += 1;
+        let Some(tail) = rows.last() else {
+            break;
+        };
+        last = Some(tail["txid"].as_str().unwrap().to_string());
+    }
+    assert_eq!(pages, 3, "25 rows, then 7, then none");
+
+    q.set_max_sh_creates(14);
+    // The multi-script routes do not read the index.
+    for path in ["/scripthashes/txs", "/scripthashes/txs/summary"] {
+        let (st, body) = http_post(handle.local_addr, path, format!("[\"{sh}\"]").as_bytes()).await;
+        assert_eq!(st, 503, "{path}: {body}");
+        assert!(body.contains("scripthash join exceeds --max-sh-creates"), "{path}: {body}");
+    }
+    q.set_sh_spend_index(false).unwrap();
+    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}/txs")).await;
+    assert_eq!(st, 503, "{body}");
+    assert!(body.contains("scripthash join exceeds --max-sh-creates"), "{body}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `limit` out of range, not a decimal integer, or an `order` other than
+/// `asc` and `desc` is 400 with the reason, on every paged route. Without
+/// the parameters, and with `order=desc` or `limit=25`, the body is the default page.
+#[tokio::test]
+async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked { dir, q, .. } = tracked_address("esplora-page-params", &spk, 28, 14);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let last = block_hash_hex(&pay_height(21, spk.clone()).tx.txid);
+    let txs_routes = [
+        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs/chain"),
+        format!("/address/{addr}/txs/chain/{last}"),
+        format!("/scripthash/{sh}/txs"),
+        format!("/scripthash/{sh}/txs/chain"),
+        format!("/scripthash/{sh}/txs/chain/{last}"),
+    ];
+    let summary_routes = [
+        format!("/address/{addr}/txs/summary"),
+        format!("/address/{addr}/txs/summary/{last}"),
+        format!("/scripthash/{sh}/txs/summary"),
+        format!("/scripthash/{sh}/txs/summary/{last}"),
+    ];
+    for (routes, max) in [(&txs_routes[..], 1000usize), (&summary_routes[..], 5000)] {
+        let range = format!("limit must be an integer from 1 to {max}");
+        for r in routes {
+            for bad in ["0", "-1", "%2B5", "abc", "", "2.5", &(max + 1).to_string()] {
+                let (st, body) = http_get(handle.local_addr, &format!("{r}?limit={bad}")).await;
+                assert_eq!((st, body.as_str()), (400, range.as_str()), "{r}?limit={bad}");
+            }
+            for bad in ["up", "", "ASC", "descending"] {
+                let (st, body) = http_get(handle.local_addr, &format!("{r}?order={bad}")).await;
+                assert_eq!(
+                    (st, body.as_str()),
+                    (400, "order must be asc or desc"),
+                    "{r}?order={bad}"
+                );
+            }
+            let (st, plain) = http_get(handle.local_addr, r).await;
+            assert_eq!(st, 200, "{r}: {plain}");
+            for same in ["order=desc", "limit=25", "limit=25&order=desc"] {
+                let (st, body) = http_get(handle.local_addr, &format!("{r}?{same}")).await;
+                assert_eq!(st, 200, "{r}?{same}: {body}");
+                assert_eq!(body, plain, "{r}?{same}");
+            }
+            let (st, body) = http_get(handle.local_addr, &format!("{r}?limit={max}")).await;
+            assert_eq!(st, 200, "{r}?limit={max}: {body}");
+        }
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every paged route walked with `limit` in both orders, below the cap
+/// (the join) and above it (the spend index): each page above the cap is
+/// the page below it, the oldest-first walk is the newest-first walk
+/// reversed, and each walk is the whole history once, across the history
+/// and the live list. A block paying the address between two requests
+/// adds its row to the end of an oldest-first walk and leaves a
+/// newest-first walk without it, with no row twice and none missing.
+#[tokio::test]
+async fn limit_and_order_walk_the_whole_history_in_both_directions() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    // 28 creates and 2 spenders: above the cap of 14, under the reader's
+    // bound of 32 entries with one more create.
+    let Tracked {
+        dir,
+        q,
+        tip: (mut prev, mut parent, mut tip),
+    } = tracked_address("esplora-page-walk", &spk, 28, 14);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    // (first page, page after a txid, extra query) per route.
+    let routes: Vec<(String, AfterPath)> = vec![
+        (format!("/address/{addr}/txs"), {
+            let a = addr.to_string();
+            Box::new(move |t: &str| format!("/address/{a}/txs?after_txid={t}&"))
+        }),
+        (format!("/address/{addr}/txs/chain"), {
+            let a = addr.to_string();
+            Box::new(move |t: &str| format!("/address/{a}/txs/chain/{t}?"))
+        }),
+        (format!("/address/{addr}/txs/summary"), {
+            let a = addr.to_string();
+            Box::new(move |t: &str| format!("/address/{a}/txs/summary/{t}?"))
+        }),
+        (format!("/scripthash/{sh}/txs"), {
+            let h = sh.clone();
+            Box::new(move |t: &str| format!("/scripthash/{h}/txs?after_txid={t}&"))
+        }),
+        (format!("/scripthash/{sh}/txs/chain"), {
+            let h = sh.clone();
+            Box::new(move |t: &str| format!("/scripthash/{h}/txs/chain/{t}?"))
+        }),
+        (format!("/scripthash/{sh}/txs/summary"), {
+            let h = sh.clone();
+            Box::new(move |t: &str| format!("/scripthash/{h}/txs/summary?after_txid={t}&"))
+        }),
+    ];
+    let get = |path: String, cap: u32| {
+        let q = Arc::clone(&q);
+        let a = handle.local_addr;
+        async move {
+            q.set_max_sh_creates(cap);
+            let (st, body) = http_get(a, &path).await;
+            assert_eq!(st, 200, "{path} cap {cap}: {body}");
+            body
+        }
+    };
+    let (_, all) = http_get(
+        handle.local_addr,
+        &format!("/scripthash/{sh}/txs/summary?limit=5000"),
+    )
+    .await;
+    let newest_first = page_txids(&all);
+    assert_eq!(newest_first.len(), 28 + 2);
+    let mut oldest_first = newest_first.clone();
+    oldest_first.reverse();
+    for (first, after) in &routes {
+        for k in [4usize, 30] {
+            for (order, want) in [("desc", &newest_first), ("asc", &oldest_first)] {
+                let mut walked: Vec<String> = Vec::new();
+                let mut path = format!("{first}?limit={k}&order={order}");
+                loop {
+                    let read = get(path.clone(), 14).await;
+                    let joined = get(path.clone(), 0).await;
+                    assert_eq!(read, joined, "{path}");
+                    let page = page_txids(&read);
+                    assert!(page.len() <= k, "{path}");
+                    let Some(last) = page.last().cloned() else {
+                        break;
+                    };
+                    walked.extend(page);
+                    path = format!("{}limit={k}&order={order}", after(&last));
+                }
+                assert_eq!(&walked, want, "{first} k={k} order={order}");
+            }
+        }
+    }
+
+    // A block paying the address between the second and third request of
+    // each walk: 30 creates and 2 spenders at the end, the reader's bound.
+    let mut new_rows = Vec::new();
+    let mut walks = Vec::new();
+    for order in ["asc", "desc"] {
+        let (first, after) = &routes[1];
+        let mut walked: Vec<String> = Vec::new();
+        let mut path = format!("{first}?limit=4&order={order}");
+        let mut requests = 0;
+        loop {
+            if requests == 2 {
+                tip += 1;
+                let (header, cb) = coinbase(tip, prev, Some(parent));
+                let pay = pay_height(tip, spk.clone());
+                new_rows.push(block_hash_hex(&pay.tx.txid));
+                prev = q.connect_block(Height(tip), &header, &[cb, pay]).unwrap();
+                parent = header.hash;
+            }
+            let body = get(path.clone(), 14).await;
+            requests += 1;
+            let page = page_txids(&body);
+            let Some(last) = page.last().cloned() else {
+                break;
+            };
+            walked.extend(page);
+            path = format!("{}limit=4&order={order}", after(&last));
+        }
+        walks.push(walked);
+    }
+    let mut want_asc = oldest_first.clone();
+    want_asc.push(new_rows[0].clone());
+    assert_eq!(walks[0], want_asc, "asc ends on the new row");
+    let mut want_desc = vec![new_rows[0].clone()];
+    want_desc.extend(newest_first.iter().cloned());
+    assert_eq!(
+        walks[1], want_desc,
+        "desc keeps the rows older than its cursor, without the newer block"
+    );
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tx for the pool: it spends the coinbase of block 1 and pays `spk`.
+fn spend_first_coinbase(spk: &bitcoin::ScriptBuf) -> bitcoin::Transaction {
+    use bitcoin::hashes::Hash;
+    let mut cb1 = [0u8; 32];
+    cb1[0..4].copy_from_slice(&1u32.to_le_bytes());
+    cb1[31] = 0xcb;
+    bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_byte_array(cb1),
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_0000_0000 - 1_000),
+            script_pubkey: spk.clone(),
+        }],
+    }
+}
+
+/// `offset` on `/txs/chain` of an address and a scripthash, in both
+/// orders: above the cap (the spend index) and below it (the join) every
+/// page is the `limit` rows after `offset` of the whole history, and past
+/// the end it is empty. An `offset` that is not a decimal integer from 0
+/// to the bound at the node's `--max-sh-creates` is 400 naming the bound,
+/// and one beside a path cursor is 400, with `--sh-unspent` as without.
+#[tokio::test]
+async fn offset_pages_are_the_slices_of_the_whole_history_in_both_orders() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked { dir, q, .. } = tracked_address("esplora-page-offset", &spk, 28, 14);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let a = handle.local_addr;
+    let (_, all) = http_get(a, &format!("/scripthash/{sh}/txs/summary?limit=5000")).await;
+    let newest_first = page_txids(&all);
+    assert_eq!(newest_first.len(), 28 + 2);
+    let mut oldest_first = newest_first.clone();
+    oldest_first.reverse();
+    let routes = [
+        format!("/address/{addr}/txs/chain"),
+        format!("/scripthash/{sh}/txs/chain"),
+    ];
+    for r in &routes {
+        for k in [1usize, 7] {
+            for (order, want) in [("desc", &newest_first), ("asc", &oldest_first)] {
+                for offset in 0..=want.len() + 1 {
+                    let path = format!("{r}?limit={k}&order={order}&offset={offset}");
+                    let mut bodies = Vec::new();
+                    for cap in [14, 0] {
+                        q.set_max_sh_creates(cap);
+                        let (st, body) = http_get(a, &path).await;
+                        assert_eq!(st, 200, "{path} cap {cap}: {body}");
+                        bodies.push(body);
+                    }
+                    assert_eq!(bodies[0], bodies[1], "{path}: index and join");
+                    let rows: Vec<String> = want.iter().skip(offset).take(k).cloned().collect();
+                    assert_eq!(page_txids(&bodies[0]), rows, "{path}");
+                }
+            }
+        }
+    }
+
+    q.set_max_sh_creates(14);
+    let max = rbitcoin_query::sh_spend_reader::sh_history_offset_max(14);
+    assert_eq!(max, 14 * 3 * 814);
+    let range = format!("offset must be an integer from 0 to {max}");
+    let last = &newest_first[3];
+    for unspent in [false, true] {
+        q.set_sh_unspent(unspent, u64::MAX);
+        for r in &routes {
+            for bad in ["-1", "%2B5", "abc", "", "2.5", &(max + 1).to_string()] {
+                let (st, body) = http_get(a, &format!("{r}?offset={bad}")).await;
+                assert_eq!((st, body.as_str()), (400, range.as_str()), "{r}?offset={bad}");
+            }
+            let (st, body) = http_get(a, &format!("{r}?offset={max}")).await;
+            assert_eq!((st, body.as_str()), (200, "[]"), "{r}?offset={max}");
+            let (st, body) = http_get(a, &format!("{r}/{last}?offset=1")).await;
+            assert_eq!(
+                (st, body.as_str()),
+                (400, "offset does not combine with a cursor"),
+                "{r}/{last}?offset=1"
+            );
+        }
+    }
+
+    // The other history routes have no offset and say so.
+    for r in ["txs", "txs/summary"] {
+        let path = format!("/scripthash/{sh}/{r}?offset=1");
+        let (st, body) = http_get(a, &path).await;
+        let want = "offset is supported on /txs/chain only";
+        assert_eq!((st, body.as_str()), (400, want), "{path}");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With a mempool tx paying the address, `/txs?order=asc` pages the
+/// confirmed history only, as `/txs/chain?order=asc` does, while the
+/// default `/txs` keeps the mempool row in front.
+#[tokio::test]
+async fn oldest_first_txs_leaves_the_mempool_rows_to_txs_mempool() {
+    use bitcoin::consensus::encode::serialize_hex;
+    let (addr, spk) = regtest_p2wpkh();
+    let Tracked {
+        dir,
+        q,
+        tip: (mut prev, mut parent, tip),
+    } = tracked_address("esplora-asc-mempool", &spk, 28, 14);
+    // Coinbase maturity for the spend of block 1's coinbase below.
+    for h in tip + 1..=tip + 100 {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        prev = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        parent = header.hash;
+    }
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let pay = spend_first_coinbase(&spk);
+    let (st, body) = http_post(handle.local_addr, "/tx", serialize_hex(&pay).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx: {body}");
+    let pending = body;
+    let (st, plain) = http_get(handle.local_addr, &format!("/address/{addr}/txs")).await;
+    assert_eq!(st, 200, "{plain}");
+    assert_eq!(page_txids(&plain)[0], pending, "the mempool row leads /txs");
+    for k in [4usize, 25] {
+        let (st, txs) =
+            http_get(handle.local_addr, &format!("/address/{addr}/txs?order=asc&limit={k}")).await;
+        assert_eq!(st, 200, "{txs}");
+        let (st, chain) = http_get(
+            handle.local_addr,
+            &format!("/address/{addr}/txs/chain?order=asc&limit={k}"),
+        )
+        .await;
+        assert_eq!(st, 200, "{chain}");
+        assert_eq!(txs, chain, "k={k}");
+        assert!(!page_txids(&txs).contains(&pending), "k={k}");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The byte limit of `/txs` counts the mempool rows in front: a page that
+/// fits alone is 400 once a mempool tx pays the address. A page of 25 is
+/// served either way.
+#[tokio::test]
+async fn the_byte_limit_of_txs_counts_its_mempool_rows() {
+    use bitcoin::consensus::encode::serialize_hex;
+    use rbitcoin_esplora::tx_json::HISTORY_TXS_MAX_BYTES;
+    use rbitcoin_query::testutil::fixture_pay;
+    let (addr, spk) = regtest_p2wpkh();
+    let Tracked {
+        dir,
+        q,
+        tip: (mut prev, mut parent, tip),
+    } = tracked_address("esplora-pool-bytes", &spk, 28, 14);
+    // Scripts this long are over the read budget of a page above the cap.
+    q.set_max_sh_creates(0);
+    // Coinbase maturity for the mempool tx.
+    for h in tip + 1..=tip + 100 {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        prev = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        parent = header.hash;
+    }
+    // The newest block holds the 26 confirmed rows of the page. An `OP_NOP`
+    // of a script is nine bytes of reply: 26 of these scripts are 3.8 MB.
+    // The mempool tx has 1,500 outputs of over 200 bytes each.
+    let (header, cb) = coinbase(tip + 101, prev, Some(parent));
+    let mut txs = vec![cb];
+    for i in 0..26u32 {
+        let mut tx = fixture_pay(i + 5_000, spk.as_bytes());
+        let mut long = tx.outputs[0].clone();
+        long.script = vec![0x61; 16_250];
+        tx.outputs.push(long);
+        tx.tx.output_count = 2;
+        txs.push(tx);
+    }
+    q.connect_block(Height(tip + 101), &header, &txs).unwrap();
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, q, Some(hub)).await.expect("listen");
+
+    let max = usize::try_from(HISTORY_TXS_MAX_BYTES).unwrap();
+    let page = format!("/address/{addr}/txs?limit=26");
+    let (st, alone) = http_get(handle.local_addr, &page).await;
+    assert_eq!((st, page_txids(&alone).len()), (200, 26));
+    let mut pay = spend_first_coinbase(&spk);
+    pay.output[0].value -= bitcoin::Amount::from_sat(2_000_000);
+    let small = bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(1_000),
+        script_pubkey: spk.clone(),
+    };
+    pay.output.extend(vec![small; 1_500]);
+    let raw = serialize_hex(&pay);
+    let (st, pending) = http_post(handle.local_addr, "/tx", raw.as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx: {pending}");
+    let (st, over) = http_get(handle.local_addr, &page).await;
+    assert!(alone.len() < max, "{} bytes alone", alone.len());
+    assert_eq!(st, 400, "{} bytes", over.len());
+    let (st, default) = http_get(handle.local_addr, &format!("/address/{addr}/txs")).await;
+    assert_eq!(st, 200, "a page of 25");
+    let ids = page_txids(&default);
+    assert_eq!((ids.len(), &ids[0]), (26, &pending));
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page of more than 25 full transactions is served up to a reply of
+/// exactly the byte limit, the brackets and commas of the array included.
+/// One byte more is 400.
+#[tokio::test]
+async fn a_long_page_is_served_up_to_the_last_byte_of_its_limit() {
+    use rbitcoin_esplora::tx_json::HISTORY_TXS_MAX_BYTES;
+    use rbitcoin_query::testutil::{fixture_header, fixture_pay, tiny_query_labeled};
+    let paid = [0x51u8];
+    // The page of 26 transactions whose last one has `script` as an output.
+    let page = |script: Vec<u8>| async move {
+        let (_dir, q) = tiny_query_labeled("esplora-page-last-byte");
+        let txs: Vec<_> = (0..26u32)
+            .map(|i| {
+                let mut tx = fixture_pay(i + 1, &paid);
+                let mut long = tx.outputs[0].clone();
+                long.script = if i == 25 { script.clone() } else { vec![0x61; 17_000] };
+                tx.outputs.push(long);
+                tx.tx.output_count = 2;
+                tx
+            })
+            .collect();
+        let header = fixture_header(0, 0, Fk::NULL, None, &txs);
+        q.connect_block(Height(0), &header, &txs).unwrap();
+        let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+        let handle = run_esplora(cfg, Arc::new(q), None).await.expect("listen");
+        let sh = hex_encode(script_hash(&paid));
+        let path = format!("/scripthash/{sh}/txs/chain?limit=26");
+        let reply = http_get(handle.local_addr, &path).await;
+        handle.shutdown().await;
+        reply
+    };
+    // In a script, `OP_NOP` is nine bytes of reply (two of hex, seven of
+    // assembly) and `OP_IF` eight, so the two add any number of bytes.
+    let longer_by = |bytes: usize| {
+        let nops = bytes.div_ceil(9);
+        let mut script = vec![0x61u8; 11_000 + nops];
+        script[..nops * 9 - bytes].fill(0x63);
+        script
+    };
+    let max = usize::try_from(HISTORY_TXS_MAX_BYTES).unwrap();
+    let (st, short) = page(longer_by(0)).await;
+    assert_eq!((st, page_txids(&short).len()), (200, 26));
+    let room = max - short.len();
+    let (st, full) = page(longer_by(room)).await;
+    assert_eq!((st, full.len()), (200, max), "exactly the limit");
+    let (st, over) = page(longer_by(room + 1)).await;
+    assert_eq!(st, 400, "one byte more: {} bytes", over.len());
+    assert_eq!(
+        over,
+        format!("the page's transactions are over {max} bytes, use a smaller limit")
+    );
+}
+
+/// Above `--max-sh-creates` with a complete spend history, `/utxo` and the
+/// stats of the address and the scripthash answer from the spend index
+/// with the body the uncapped node gives. `--utxos-limit` refuses a longer
+/// unspent list with 400 and electrs' `TooManyUtxos` text, before and
+/// after the mempool is laid over it, and only above the cap.
+#[tokio::test]
+async fn utxo_and_stats_above_the_cap_answer_from_the_spend_index() {
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked {
+        dir,
+        q,
+        tip: (mut prev, mut parent, tip),
+    } = tracked_address("esplora-utxo-reader", &spk, 28, 14);
+    // Coinbase maturity for the pooled spend of block 1's coinbase below.
+    for h in tip + 1..=tip + 100 {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        prev = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        parent = header.hash;
+    }
+    let q = Arc::new(q);
+    let mp_dir = dir.join("mp");
+    std::fs::create_dir_all(&mp_dir).unwrap();
+    let hub = rbitcoin_net::MempoolHub::open(&mp_dir, Arc::clone(&q)).unwrap();
+    hub.set_relay_enabled(true);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), Some(Arc::clone(&hub)))
+        .await
+        .expect("listen");
+    let at = handle.local_addr;
+    let utxo_routes = [format!("/address/{addr}/utxo"), format!("/scripthash/{sh}/utxo")];
+    let routes: Vec<String> = utxo_routes
+        .iter()
+        .cloned()
+        .chain([format!("/address/{addr}"), format!("/scripthash/{sh}")])
+        .collect();
+    let get_all = |cap: u32| {
+        let q = Arc::clone(&q);
+        let routes = routes.clone();
+        async move {
+            q.set_max_sh_creates(cap);
+            let mut out = Vec::new();
+            for p in routes {
+                out.push(http_get(at, &p).await);
+            }
+            q.set_max_sh_creates(14);
+            out
+        }
+    };
+    let read = get_all(14).await;
+    let joined = get_all(0).await;
+    for ((p, (st, body)), (jst, jbody)) in routes.iter().zip(&read).zip(&joined) {
+        assert_eq!(*st, 200, "{p}: {body}");
+        assert_eq!(*jst, 200, "{p}: {jbody}");
+        assert_eq!(body, jbody, "{p}");
+    }
+    // Chain and mempool stats of one request share one join: the create
+    // list is read once, above the cap the spend lists once as well.
+    let loads = || {
+        q.sample_reset_sh_posting_loads()
+            + q.sh_spend_list_loads.swap(0, std::sync::atomic::Ordering::Relaxed)
+    };
+    for (cap, want) in [(14, 2), (0, 1)] {
+        q.set_max_sh_creates(cap);
+        loads();
+        let (st, body) = http_get(at, &routes[2]).await;
+        assert_eq!((st, &body), (200, &read[2].1));
+        assert_eq!(loads(), want, "cap {cap}");
+    }
+    q.set_max_sh_creates(14);
+    let utxos: Vec<Value> = serde_json::from_str(&read[0].1).unwrap();
+    assert_eq!(utxos.len(), 28 - 3, "three of the 28 coins are spent");
+    let stats: Value = serde_json::from_str(&read[2].1).unwrap();
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 3, "{stats}");
+    assert_eq!(stats["chain_stats"]["tx_count"], 28 + 2, "{stats}");
+
+    let too_many = |limit: u32| {
+        format!("Too many unspent transaction outputs (>{limit}). Contact support to raise limits.")
+    };
+    let refused = |limit: u32, want: &'static str| {
+        let routes = utxo_routes.clone();
+        async move {
+            for p in routes {
+                let (st, body) = http_get(at, &p).await;
+                assert_eq!((st, body), (400, too_many(limit)), "{p} {want}");
+            }
+        }
+    };
+    q.set_utxos_limit(24);
+    refused(24, "25 confirmed coins, limit 24").await;
+    let asof = block_hash_hex(&parent);
+    for p in &utxo_routes {
+        let (st, body) = http_get(at, &format!("{p}?asof={asof}")).await;
+        assert_eq!((st, body), (400, too_many(24)), "{p} asof");
+    }
+    let (st, body) = http_get(at, &format!("/address/{addr}")).await;
+    assert_eq!(st, 200, "the stats take no limit: {body}");
+    q.set_max_sh_creates(0);
+    let (st, body) = http_get(at, &utxo_routes[0]).await;
+    assert_eq!(st, 200, "below the cap the limit does not apply: {body}");
+    q.set_max_sh_creates(14);
+    q.set_utxos_limit(25);
+    let (st, body) = http_get(at, &utxo_routes[0]).await;
+    assert_eq!(st, 200, "at the limit: {body}");
+
+    let mut cb1 = [0u8; 32];
+    cb1[0..4].copy_from_slice(&1u32.to_le_bytes());
+    cb1[31] = 0xcb;
+    let pay = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint {
+                txid: bitcoin::Txid::from_byte_array(cb1),
+                vout: 0,
+            },
+            script_sig: bitcoin::ScriptBuf::new(),
+            sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_0000_0000 - 1_000),
+            script_pubkey: spk.clone(),
+        }],
+    };
+    let (st, body) = http_post(at, "/tx", serialize_hex(&pay).as_bytes()).await;
+    assert_eq!(st, 200, "POST /tx: {body}");
+    refused(25, "25 confirmed coins and one pooled, limit 25").await;
+    q.set_utxos_limit(26);
+    let (st, body) = http_get(at, &utxo_routes[1]).await;
+    assert_eq!(st, 200, "{body}");
+    let utxos: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(utxos.len(), 26, "the pooled coin counts");
+    let read = get_all(14).await;
+    let joined = get_all(0).await;
+    for ((p, (st, body)), (jst, jbody)) in routes.iter().zip(&read).zip(&joined) {
+        assert_eq!((*st, body), (*jst, jbody), "{p} with a pooled pay");
+    }
+    let stats: Value = serde_json::from_str(&read[2].1).unwrap();
+    assert_eq!(stats["mempool_stats"]["funded_txo_count"], 1, "{stats}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One GET's status, `Content-Type`, `Retry-After` and body.
+async fn refusal_get(addr: SocketAddr, path: &str) -> (u16, Option<String>, Option<String>, String) {
+    let (st, text, body) = http_get_raw(addr, path).await;
+    (
+        st,
+        header_value(&text, "content-type"),
+        header_value(&text, "retry-after"),
+        body,
+    )
+}
+
+/// Above `--max-sh-creates`, a read the spend index cannot answer yet is
+/// 503 `text/plain` with `scripthash spend index: building` and
+/// `Retry-After: 60`, on the paged routes in both orders and on the
+/// unpaged ones. A cursor that is not this address's history is 422 before
+/// that, in both orders and on every cursor route. Once the history is
+/// filled the same reads are 200.
+#[tokio::test]
+async fn reads_above_the_cap_while_the_index_builds_are_503_building() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let (dir, q) = temp_query("esplora-sh-spend-building");
+    let (h0, cb0) = coinbase(0, Fk::NULL, None);
+    let mut prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
+    let mut parent = h0.hash;
+    let mut foreign = None;
+    // 30 creates: above the cap of 14 and longer than a page of 25.
+    for h in 1u32..=30 {
+        let (header, cb) = coinbase(h, prev, Some(parent));
+        foreign.get_or_insert(cb.tx.txid);
+        let pay = pay_height(h, spk.clone());
+        prev = q.connect_block(Height(h), &header, &[cb, pay]).unwrap();
+        parent = header.hash;
+    }
+    let foreign = block_hash_hex(&foreign.expect("a coinbase"));
+    let own = block_hash_hex(&pay_height(10, spk.clone()).tx.txid);
+    q.set_max_sh_creates(14);
+    q.set_sh_spend_index(true).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    q.sh_spend_activate(rbitcoin_query::sh_spend_backfill::ShSpendBackfillThrottle::default(), &stop)
+        .unwrap()
+        .expect("scan ran");
+    assert!(
+        !q.sh_spend_history(&script_hash(spk.as_bytes())).unwrap().unwrap().2,
+        "history pending"
+    );
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let reads = [
+        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs?order=asc"),
+        format!("/address/{addr}/txs/chain"),
+        format!("/address/{addr}/txs/chain/{own}"),
+        format!("/address/{addr}/txs/chain/{own}?order=asc"),
+        format!("/address/{addr}/txs/summary"),
+        format!("/scripthash/{sh}/txs/summary?order=asc"),
+        format!("/scripthash/{sh}/txs?after_txid={own}"),
+        format!("/address/{addr}/utxo"),
+        format!("/address/{addr}"),
+    ];
+    for r in &reads {
+        let (st, ct, retry, body) = refusal_get(handle.local_addr, r).await;
+        assert_eq!(
+            (st, body.as_str(), retry.as_deref()),
+            (503, "scripthash spend index: building", Some("60")),
+            "{r}"
+        );
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r}: {ct:?}");
+    }
+    let foreign_cursors = [
+        format!("/address/{addr}/txs/chain/{foreign}"),
+        format!("/address/{addr}/txs/chain/{foreign}?order=asc"),
+        format!("/address/{addr}/txs?after_txid={foreign}"),
+        format!("/address/{addr}/txs?after_txid={foreign}&order=asc"),
+        format!("/scripthash/{sh}/txs/summary/{foreign}"),
+        format!("/scripthash/{sh}/txs/summary?after_txid={foreign}&order=asc"),
+    ];
+    for r in &foreign_cursors {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!((st, body.as_str()), (422, "after_txid not found"), "{r}");
+    }
+    let mut pacer = rbitcoin_query::sh_spend_backfill::ProcPacer::new(&stop);
+    q.sh_spend_backfill_round(Default::default(), &mut pacer);
+    for r in &reads {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `--sh-unspent`, `/utxo` of a script above the reader's entry bound
+/// answers from its kept set: 503 `scripthash totals not yet kept,
+/// seeding` with `Retry-After: 60` until the background seed has run, then
+/// the body the uncapped join gives, on the address and the scripthash
+/// routes, on the live tip and on `asof` of the tip, with and without the
+/// heavy turn. A set kept as a marker without coins is the same 503 until
+/// the seed folds it again.
+#[tokio::test]
+async fn utxo_above_the_entry_bound_answers_from_the_kept_set() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    // 31 creates and 2 spenders: one entry above the bound of 32 for 14.
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-unspent", &spk, 31, 14);
+    let q = Arc::new(q);
+    q.set_sh_unspent(true, u64::MAX);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let at = handle.local_addr;
+    let tip_hash = {
+        let tip = q.tip_height().unwrap();
+        block_hash_hex(&q.header_at_height(tip).unwrap().unwrap().1.hash)
+    };
+    let routes = [
+        format!("/address/{addr}/utxo"),
+        format!("/scripthash/{sh}/utxo"),
+        format!("/address/{addr}/utxo?asof={tip_hash}"),
+    ];
+    let (st, ct, retry, body) = refusal_get(at, &routes[0]).await;
+    assert_eq!(
+        (st, body.as_str(), retry.as_deref()),
+        (503, rbitcoin_store::error::SH_TOTALS_SEEDING, Some("60"))
+    );
+    assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{ct:?}");
+    let seeded = q
+        .sh_unspent_seed_next(Default::default(), &mut NoPace)
+        .unwrap();
+    assert_eq!(seeded, Some(script_hash(spk.as_bytes())));
+    for r in &routes {
+        let (st, body) = http_get(at, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        q.set_max_sh_creates(0);
+        let (jst, joined) = http_get(at, r).await;
+        q.set_max_sh_creates(14);
+        assert_eq!((st, &body), (jst, &joined), "{r}");
+        let utxos: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(utxos.len(), 28, "31 coins, 3 spent: {r}");
+        // A set above `--heavy-sh-creates` is read holding the heavy turn:
+        // the request waits for it and answers the same body.
+        q.set_heavy_sh_creates(27);
+        let (hst, heavy) = http_get(at, r).await;
+        q.set_heavy_sh_creates(rbitcoin_query::DEFAULT_HEAVY_SH_CREATES);
+        assert_eq!((hst, &heavy), (st, &body), "{r} under the heavy turn");
+    }
+    // A marker without coins proves nothing at the view: 503 seeding at
+    // once, without the heavy turn, and the seed's fold answers again.
+    let shk = script_hash(spk.as_bytes());
+    let set = q.sh_unspent_load(&shk).unwrap().expect("kept");
+    let marker = rbitcoin_query::sh_unspent::ShUnspentSet {
+        anchor: set.anchor,
+        too_many: true,
+        coins: Vec::new(),
+    };
+    q.keep_sh_unspent(&shk, &marker).unwrap();
+    for r in &routes {
+        let (st, _, retry, body) = refusal_get(at, r).await;
+        assert_eq!(
+            (st, body.as_str(), retry.as_deref()),
+            (503, rbitcoin_store::error::SH_TOTALS_SEEDING, Some("60")),
+            "{r}"
+        );
+    }
+    assert_eq!(
+        q.sh_unspent_seed_next(Default::default(), &mut NoPace)
+            .unwrap(),
+        Some(shk)
+    );
+    for r in &routes {
+        let (st, body) = http_get(at, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        assert_eq!(serde_json::from_str::<Vec<Value>>(&body).unwrap().len(), 28, "{r}");
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `/utxo` of a script above the reader's entry bound is 503 `scripthash
+/// spend index: page read budget exceeded` without `Retry-After`, unless
+/// kept totals show more unspent outputs than `--utxos-limit`; the
+/// history pages of the same script read fewer pages than the budget of the
+/// cap and are 200 in both orders, the body the uncapped join gives. At a
+/// cap of 1 (a budget of 3 pages, fewer than the spend lists alone) the
+/// pages are 503 with the same text.
+#[tokio::test]
+async fn reads_above_the_entry_bound_are_503_page_read_budget_exceeded() {
+    let (addr, spk) = regtest_p2wpkh();
+    // 31 creates and 2 spenders: one entry above the bound of 32 for 14.
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-spend-budget", &spk, 31, 14);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let refused = |r: &str, st: u16, ct: Option<String>, retry: Option<String>, body: String| {
+        assert_eq!(
+            (st, body.as_str(), retry),
+            (503, "scripthash spend index: page read budget exceeded", None),
+            "{r}"
+        );
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r}: {ct:?}");
+    };
+    let utxo = format!("/address/{addr}/utxo");
+    let (st, ct, retry, body) = refusal_get(handle.local_addr, &utxo).await;
+    refused(&utxo, st, ct, retry, body);
+    // With kept totals the unspent count is known before the lists are
+    // read: above `--utxos-limit` the answer is electrs' 400, which no
+    // retry changes, on the live tip and on `asof`; at the limit the read
+    // budget still decides.
+    q.set_sh_totals(true);
+    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}")).await;
+    assert_eq!(
+        (st, body.as_str()),
+        (503, rbitcoin_store::error::SH_TOTALS_SEEDING)
+    );
+    let seeded = q
+        .sh_totals_seed_next(Default::default(), &mut NoPace)
+        .unwrap();
+    assert_eq!(seeded, Some(script_hash(spk.as_bytes())));
+    let (st, body) = http_get(handle.local_addr, &format!("/address/{addr}")).await;
+    assert_eq!(st, 200, "{body}");
+    let stats: Value = serde_json::from_str(&body).unwrap();
+    let unspent = stats["chain_stats"]["funded_txo_count"].as_u64().unwrap()
+        - stats["chain_stats"]["spent_txo_count"].as_u64().unwrap();
+    assert_eq!(unspent, 28, "31 coins, 3 spent by 2 spenders: {stats}");
+    q.set_utxos_limit(27);
+    let tip_hash = {
+        let tip = q.tip_height().unwrap();
+        block_hash_hex(&q.header_at_height(tip).unwrap().unwrap().1.hash)
+    };
+    for r in [utxo.clone(), format!("{utxo}?asof={tip_hash}")] {
+        let (st, body) = http_get(handle.local_addr, &r).await;
+        assert_eq!(
+            (st, body.as_str()),
+            (
+                400,
+                "Too many unspent transaction outputs (>27). Contact support to raise limits."
+            ),
+            "{r}"
+        );
+    }
+    q.set_utxos_limit(28);
+    let (st, ct, retry, body) = refusal_get(handle.local_addr, &utxo).await;
+    refused(&utxo, st, ct, retry, body);
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    let (st, body) = http_get(handle.local_addr, &utxo).await;
+    assert_eq!(st, 200, "{utxo} uncapped: {body}");
+    let pages = [
+        format!("/address/{addr}/txs"),
+        format!("/address/{addr}/txs/chain?order=asc"),
+    ];
+    for r in &pages {
+        q.set_max_sh_creates(0);
+        let uncapped = http_get(handle.local_addr, r).await;
+        assert_eq!(uncapped.0, 200, "{r} uncapped: {}", uncapped.1);
+        q.set_max_sh_creates(14);
+        assert_eq!(http_get(handle.local_addr, r).await, uncapped, "{r} within the budget");
+        q.set_max_sh_creates(1);
+        let (st, ct, retry, body) = refusal_get(handle.local_addr, r).await;
+        refused(r, st, ct, retry, body);
+    }
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every refusal's HTTP form: 503, its text, and `Retry-After` where asking
+/// again can succeed.
+#[tokio::test]
+async fn each_spend_index_refusal_has_its_text_and_retry_after() {
+    use rbitcoin_store::error::ShSpendRefusal;
+    for (r, text, retry) in [
+        (ShSpendRefusal::Building, "scripthash spend index: building", Some("60")),
+        (
+            ShSpendRefusal::PageBudget,
+            "scripthash spend index: page read budget exceeded",
+            None,
+        ),
+        (ShSpendRefusal::ViewAhead, "scripthash spend index: view too far ahead", Some("10")),
+    ] {
+        let resp = store_err(rbitcoin_store::StoreError::ShSpendUnavailable(r));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{r:?}");
+        let got_retry = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .map(|v| v.to_str().unwrap().to_string());
+        assert_eq!(got_retry.as_deref(), retry, "{r:?}");
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap().to_string());
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r:?}: {ct:?}");
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], text.as_bytes(), "{r:?}");
+    }
+}
+
+/// With `--sh-totals`, the stats of a script above `--max-sh-creates`
+/// without kept totals are 503 `text/plain` with exactly `scripthash totals
+/// not yet kept, seeding` and `Retry-After: 60` on `/address` and
+/// `/scripthash`. A full seed queue answers the same and queues nothing;
+/// with room, both reads queue the script once and no read seeds. After
+/// the background seed the same reads are 200 with the body the uncapped
+/// node gives.
+#[tokio::test]
+async fn stats_above_the_cap_without_kept_totals_are_503_seeding() {
+    use rbitcoin_query::sh_totals::SH_TOTALS_SEED_QUEUE;
+    use rbitcoin_store::error::SH_TOTALS_SEEDING;
+    let (addr, spk) = regtest_p2wpkh();
+    let script = script_hash(spk.as_bytes());
+    let sh = hex_encode(script);
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-seeding", &spk, 31, 14);
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];
+    let seeding = |r: &str, (st, ct, retry, body): (u16, Option<String>, Option<String>, String)| {
+        assert_eq!(
+            (st, body.as_str(), retry.as_deref()),
+            (503, "scripthash totals not yet kept, seeding", Some("60")),
+            "{r}"
+        );
+        assert!(ct.as_deref().is_some_and(|c| c.starts_with("text/plain")), "{r}: {ct:?}");
+    };
+    assert_eq!(SH_TOTALS_SEEDING, "scripthash totals not yet kept, seeding");
+
+    // A queue full of other scripts.
+    for i in 0..SH_TOTALS_SEED_QUEUE {
+        assert!(q.sh_totals.queue_seed(&[i as u8; 32]), "room for {i}");
+    }
+    for r in &reads {
+        seeding(r, refusal_get(handle.local_addr, r).await);
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), SH_TOTALS_SEED_QUEUE, "not queued");
+    // Untracked scripts leave the queue without a seed.
+    for _ in 0..SH_TOTALS_SEED_QUEUE {
+        assert!(q.sh_totals_seed_next(Default::default(), &mut NoPace).unwrap().is_some());
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), 0);
+    assert!(q.sh_totals.snapshot().records.is_empty());
+
+    for r in &reads {
+        seeding(r, refusal_get(handle.local_addr, r).await);
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), 1, "queued once");
+    assert!(q.sh_totals.snapshot().records.is_empty(), "no read seeds");
+    let seeded = q
+        .sh_totals_seed_next(Default::default(), &mut NoPace)
+        .unwrap();
+    assert_eq!(seeded, Some(script));
+    assert_eq!(q.sh_totals.seeds_pending(), 0);
+    let mut bodies = Vec::new();
+    for r in &reads {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        bodies.push(body);
+    }
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    for (r, kept) in reads.iter().zip(&bodies) {
+        let (st, joined) = http_get(handle.local_addr, r).await;
+        assert_eq!((st, &joined), (200, kept), "{r}: same body as the uncapped join");
+    }
+    let stats: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(stats["chain_stats"]["funded_txo_count"], 31, "{stats}");
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 3, "{stats}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `--sh-totals`, the background seed keeps the totals of a tracked
+/// script above `--max-sh-creates` before any read asks for them: the first
+/// `/address` and `/scripthash` reads are 200 with the body the uncapped
+/// node gives.
+#[tokio::test]
+async fn tracked_stats_above_the_cap_answer_without_an_earlier_read() {
+    let (addr, spk) = regtest_p2wpkh();
+    let script = script_hash(spk.as_bytes());
+    let sh = hex_encode(script);
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-pass", &spk, 31, 14);
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    while q.sh_totals_seed_next(Default::default(), &mut NoPace).unwrap().is_some() {}
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];
+    let mut bodies = Vec::new();
+    for r in &reads {
+        let (st, body) = http_get(handle.local_addr, r).await;
+        assert_eq!(st, 200, "{r}: {body}");
+        bodies.push(body);
+    }
+    assert_eq!(q.sh_totals.seeds_pending(), 0, "no read queued a seed");
+    q.set_sh_totals(false);
+    q.set_max_sh_creates(0);
+    for (r, kept) in reads.iter().zip(&bodies) {
+        let (st, joined) = http_get(handle.local_addr, r).await;
+        assert_eq!((st, &joined), (200, kept), "{r}: same body as the uncapped join");
+    }
+    let stats: Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(stats["chain_stats"]["funded_txo_count"], 31, "{stats}");
+    assert_eq!(stats["chain_stats"]["spent_txo_count"], 3, "{stats}");
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `--sh-totals`, stats reads of a script above `--max-sh-creates`
+/// that the client abandons after 50 ms, and one more it waits for, decode
+/// no transaction, so they start no scripthash join: no work keeps running
+/// for a client that has gone, and abandoned reads cannot pile joins up side by side.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_stats_reads_start_no_join() {
+    let (addr, spk) = regtest_p2wpkh();
+    let sh = hex_encode(script_hash(spk.as_bytes()));
+    let Tracked { dir, q, .. } = tracked_address("esplora-sh-totals-abandoned", &spk, 31, 14);
+    q.set_sh_totals(true);
+    let q = Arc::new(q);
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let handle = run_esplora(cfg, Arc::clone(&q), None).await.expect("listen");
+    let _ = q.sample_reset_sh_decode_wave_peak();
+    let reads = [format!("/address/{addr}"), format!("/scripthash/{sh}")];
+    for _ in 0..4 {
+        for r in &reads {
+            let abandoned = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                http_get(handle.local_addr, r),
+            )
+            .await;
+            drop(abandoned);
+        }
+    }
+    let (st, body) = http_get(handle.local_addr, &reads[0]).await;
+    assert_eq!(q.sample_reset_sh_decode_wave_peak(), 0, "decoded");
+    assert_eq!(
+        (st, body.as_str()),
+        (503, rbitcoin_store::error::SH_TOTALS_SEEDING)
+    );
+    q.set_max_sh_creates(0);
+    let (st, body) = http_get(handle.local_addr, &reads[0]).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(
+        q.sample_reset_sh_decode_wave_peak() > 0,
+        "a join decodes its transactions"
+    );
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
