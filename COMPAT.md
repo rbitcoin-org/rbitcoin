@@ -716,8 +716,8 @@ If the pin dies mid-request: **503** `chain view moved`.
 This row covers `/block/:hash` JSON, `/raw`, `/status`, `/header`, `/txids`, `/txid/:i`, `/txs[/:start]` and `/txs/summary` (dialect; row below the `/txs/summary` row).
 Stale blocks disconnected during the current process are readable by hash.
 Restart forgets that membership, so reopened stale blocks return **404** until reconnected and disconnected again.
-Header-only and never-connected bodies are **404** on all block routes before any ancestry walk.
-`/status` reports their original height, `in_best_chain: false`, and `next_best: null`.
+Header-only and never-connected bodies are **404** on all of these routes but `/status`, before any ancestry walk.
+`/status` answers from the stored header, so also after a restart and without a body: the original height, `in_best_chain: false`, and `next_best: null`. A header that extends the tip and has not connected yet is **404**: LDK takes `in_best_chain: false` for a reorg.
 Height resolution walks at most 10,000 headers to an active ancestor or genesis.
 Beyond that, summary and status return **404**.
 Stale median time uses up to 11 headers on that branch.

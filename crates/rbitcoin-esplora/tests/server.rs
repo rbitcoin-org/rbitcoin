@@ -1623,6 +1623,31 @@ async fn block_txs_summary_rows_and_misses() {
         assert_eq!(st, want, "{path}: {body}");
     }
 
+    // A header beside the chain is off it, wherever this node learned that.
+    let (fork_fk, fork) = q.header_at_height(Height(1)).unwrap().unwrap();
+    let mut beside = coinbase(2, fork_fk, Some(fork.hash)).0;
+    beside.nonce += 1;
+    beside.hash = rbitcoin_store::block_header_hash(
+        beside.version,
+        &fork.hash,
+        &beside.merkle_root,
+        beside.timestamp,
+        beside.bits,
+        beside.nonce,
+    );
+    q.put_header(&beside).unwrap();
+    let beside_hex = block_hash_hex(&beside.hash);
+    let (st, body) = http_get(addr, &format!("/block/{beside_hex}/status")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"in_best_chain": false, "height": 2, "next_best": null})
+    );
+    let (st, _) = http_get(addr, &format!("/block/{beside_hex}")).await;
+    assert_eq!(st, 404, "no body, no summary");
+
+    // The next blocks of this chain are not off it: a client told so would
+    // take their transactions for reorged out.
     let parent_fk = q.header_at_height(Height(3)).unwrap().unwrap().0;
     let (header_only, header_only_cb) = coinbase(4, parent_fk, Some(h3.hash));
     q.put_header(&header_only).unwrap();

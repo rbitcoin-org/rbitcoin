@@ -45,19 +45,20 @@ pub const MEMPOOL_TX_PAGE: usize = 50;
 #[doc(hidden)]
 pub type JoinBag = HashMap<[u8; 32], Arc<ShJoinSlot>>;
 
-/// Original height of a stored header. O(stale branch depth), capped at
-/// 10,000 headers. Callers refresh the active height index once before this walk.
-fn stored_header_height(
+/// Height of a stored header's last active ancestor, and its own.
+/// O(stale branch depth), capped at 10,000 headers. Callers refresh the
+/// active height index once before this walk.
+fn stored_header_heights(
     query: &Query,
     rec: &rbitcoin_store::HeaderRecord,
-) -> Result<Height, StoreError> {
+) -> Result<(Height, Height), StoreError> {
     let mut rec = rec.clone();
     for depth in 0..10_000u32 {
         if let Some(height) = query.published_height_of_hash(&rec.hash) {
-            return Ok(Height(height.0 + depth));
+            return Ok((height, Height(height.0 + depth)));
         }
         if rec.prev_fk.is_null() {
-            return Ok(Height(depth));
+            return Ok((Height(0), Height(depth)));
         }
         rec = query.get_header(rec.prev_fk)?;
     }
@@ -108,7 +109,7 @@ pub fn block_summary_json(
     let best_height = query.published_height_of_hash(hash);
     let height = match best_height {
         Some(h) => h,
-        None => stored_header_height(query, &rec)?,
+        None => stored_header_heights(query, &rec)?.1,
     };
     let prev_hash = if rec.prev_fk.is_null() {
         [0u8; 32]
@@ -239,14 +240,27 @@ pub async fn block_status(State(st): State<AppState>, Path(hash_hex): Path<Strin
     };
     let q = std::sync::Arc::clone(&st.query);
     spawn_join(move || {
-        let (_, rec) = match q.connected_block_header(&hash) {
-            Ok(Some(header)) => header,
+        let rec = match q.get_header_by_hash(&hash) {
+            Ok(Some((_, rec))) => rec,
             Ok(None) => return block_not_found(),
             Err(e) => return block_store_err(e),
         };
+        // Read before the index refresh and the walk: a block that connects
+        // meanwhile then sits above this tip, never beside the chain.
+        let tip = q.tip_height();
+        if let Err(e) = q.confirmed_height_of_hash(&hash) {
+            return block_store_err(e);
+        }
         match q.published_height_of_hash(&hash) {
-            None => match stored_header_height(&q, &rec) {
-                Ok(h) => json_reply_here(json!({
+            None => match stored_header_heights(&q, &rec) {
+                // The next blocks of this chain, not connected yet. "Not in
+                // the best chain" would tell a client that a reorg took them.
+                Ok((fork, _))
+                    if tip.is_none_or(|tip| fork >= tip) && !q.was_disconnected(&hash) =>
+                {
+                    block_not_found()
+                }
+                Ok((_, h)) => json_reply_here(json!({
                     "in_best_chain": false,
                     "height": h.0,
                     "next_best": null,
