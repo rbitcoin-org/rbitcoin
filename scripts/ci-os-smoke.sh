@@ -8,7 +8,8 @@
 # `cargo test --no-run --message-format=json`. The smoke then runs those
 # binaries directly. Without it, the script builds the platform targets once
 # (or `--workspace` to reuse a warm `cargo test --workspace` build) into a
-# temporary JSON file and runs the same direct execution path.
+# temporary JSON file and runs the same direct execution path. Requires
+# Python 3 (`python3` or `python`) to parse Cargo's build JSON.
 set -euo pipefail
 
 WORKSPACE_BUILD=0

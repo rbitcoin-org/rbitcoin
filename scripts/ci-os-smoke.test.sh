@@ -235,6 +235,19 @@ assert_ok "standalone Windows builds rbitcoin-net --test listen without suite" \
 assert_ok "standalone Windows runs net listen filter" \
   grep -q "reuseaddr_specific_bind_cannot_take_a_wildcard_listen_port" "$WORK/rbitcoin-net.ran"
 
+# Darwin standalone builds all five platform suite crates together and node+cli once.
+sed -n 's/^filters=//p' <<<"$dry" | tr ' ' '\n' | sed 's/$/x: test/' >"$WORK/rbitcoin-store.list"
+: >"$WORK/cargo-log"
+rm -f "$WORK"/*.ran "$WORK/node-args"
+assert_ok "standalone Darwin smoke builds all five suite crates and node" \
+  run_smoke Darwin
+assert_ok "standalone Darwin runs exactly 2 cargo commands" \
+  test "$(wc -l <"$WORK/cargo-log")" -eq 2
+assert_ok "standalone Darwin builds store, query, primitives, rpc, and esplora suites together" \
+  grep -qx "test --no-run --message-format=json-render-diagnostics -p rbitcoin-store -p rbitcoin-query -p rbitcoin-primitives -p rbitcoin-rpc -p rbitcoin-esplora --test suite" "$WORK/cargo-log"
+# Restore Windows store filter list for the Windows backslash fixture below.
+sed -n 's/^filters=//p' <<<"$win_dry" | tr ' ' '\n' | sed 's/$/x: test/' >"$WORK/rbitcoin-store.list"
+
 # On Windows, backslash paths are normalized to POSIX slashes, and non-ASCII
 # UTF-8 bytes (U+201D) in compiler messages parse cleanly through built_exe.
 win_json="$WORK/win-paths.json"
