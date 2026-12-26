@@ -289,6 +289,11 @@ impl<T> CappedSet<T> {
     }
 }
 
+/// Failed compact blocks remembered per peer, oldest out first. A forgotten
+/// one costs a second compact attempt.
+#[doc(hidden)]
+pub const FAILED_CMPCT_CAP: usize = 256;
+
 /// How we classified the session (`getpeerinfo.connection_type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerConnType {
@@ -663,7 +668,7 @@ pub struct LivePeer {
     /// Shared with the TCP reader so split-header bytes count (`p2p_invalid_messages`).
     socket_counters: Mutex<Option<Arc<SocketCounters>>>,
     /// Compact hashes whose first `blocktxn` reconstruct already failed.
-    pub failed_cmpct: Mutex<HashSet<BlockHash>>,
+    pub failed_cmpct: Mutex<CappedSet<BlockHash>>,
     /// Heights of blocks we have requested from this peer and not yet received
     /// (`getpeerinfo.inflight`).
     pub inflight: Mutex<Vec<u32>>,
@@ -1206,7 +1211,7 @@ impl LivePeer {
         self.failed_cmpct
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(hash);
+            .insert(hash, FAILED_CMPCT_CAP);
     }
 
     pub fn has_failed_cmpct(&self, hash: &BlockHash) -> bool {
@@ -4617,11 +4622,14 @@ impl PeerHub {
     /// counters, and is complete before it is in the table, so no reader
     /// sees it half set.
     ///
-    /// `None` when a manual ban names the endpoint: the ban check and
-    /// the row swap are one step under the ban lock, and `ban_add`
-    /// scans the live table under the same lock, so a ban added at any
-    /// moment either refuses this publication or sees the published
-    /// row and disconnects it. The caller drops the connecting row.
+    /// Refused as `Protocol("banned")` when a manual ban names the endpoint:
+    /// the ban check and the row swap are one step under the ban lock, and
+    /// `ban_add` scans the live table under the same lock, so a ban added at
+    /// any moment either refuses this publication or sees the published
+    /// row and disconnects it. Refused as `Disconnected` when `from` was
+    /// stopped: [`Self::disconnect_id`] stops a row under the live-table
+    /// lock, so it too either refuses this or finds the published row.
+    /// The caller drops the connecting row.
     pub fn register_handshaken_net(
         self: &Arc<Self>,
         from: &LivePeer,
@@ -4629,14 +4637,14 @@ impl PeerHub {
         ver: &VersionMessage,
         conn_type: PeerConnType,
         counters: Arc<SocketCounters>,
-    ) -> Option<Arc<LivePeer>> {
+    ) -> Result<Arc<LivePeer>, NetError> {
         let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
         // The clock is read under the lock, as in the ban checks: a
         // sample taken before waiting on a ban update could refuse a
         // ban that has since expired.
         let now = self.now_secs();
         if bans.is_banned_net(endpoint.net, now) {
-            return None;
+            return Err(NetError::Protocol("banned"));
         }
         // A session dialed by a hostname the node resolved itself
         // carries the resolved address in `endpoint.addr`: an IP ban
@@ -4646,7 +4654,7 @@ impl PeerHub {
             && !endpoint.addr.ip().is_unspecified()
             && bans.is_banned_ip(endpoint.addr.ip(), now)
         {
-            return None;
+            return Err(NetError::Protocol("banned"));
         }
         let peer = self.new_live(from.id, endpoint, ver, from.inbound, conn_type);
         peer.conntime
@@ -4671,8 +4679,17 @@ impl PeerHub {
         }
         peer.attach_counters(counters);
         peer.mark_handshake_complete();
-        self.drop_live(from.id);
-        Some(self.insert_live(peer))
+        {
+            let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+            if from.disconnect_requested() {
+                return Err(NetError::Disconnected);
+            }
+            // Not `unregister` first: `from` never relayed a tx, and an orphan
+            // erase queued for its id would hit the row put here.
+            live.insert(from.id, Arc::clone(&peer));
+        }
+        rbitcoin_log::debug!(P2p, "Added connection peer={}", from.id);
+        Ok(peer)
     }
 
     fn new_live(
@@ -4736,7 +4753,7 @@ impl PeerHub {
             sent_feefilter_sat_kvb: AtomicI64::new(-1),
             mempool_sync: crate::mempool_sync::PeerMempoolSync::default(),
             socket_counters: Mutex::new(None),
-            failed_cmpct: Mutex::new(HashSet::new()),
+            failed_cmpct: Mutex::new(CappedSet::new()),
             inflight: Mutex::new(Vec::new()),
             block_download: Mutex::new(BlockDownload::default()),
             out_tx: Mutex::new(None),
@@ -4811,13 +4828,6 @@ impl PeerHub {
         {
             mp.erase_orphans_for_peer(id);
         }
-        self.drop_live(id);
-    }
-
-    /// Remove `id`'s row. The handshake swap calls this alone: the
-    /// provisional row never relayed a tx, and the handshaken peer keeps
-    /// the id, so an orphan erase queued here would hit the live peer.
-    fn drop_live(&self, id: u64) {
         let removed = self
             .live
             .write()
@@ -4927,7 +4937,7 @@ impl PeerHub {
     }
 
     pub fn addnode(&self, addr: SocketAddr, cmd: &str) -> Result<(), String> {
-        self.addnode_net(crate::NetAddr::Ip(addr), cmd)
+        self.addnode_net(crate::NetAddr::from_socket(addr), cmd)
     }
 
     /// Core `AlreadyConnectedToHost` / `AlreadyConnectedToAddressPort`:
@@ -5108,14 +5118,15 @@ impl PeerHub {
         {
             return true;
         }
+        let net = crate::NetAddr::from_socket(addr);
         let pinned = *self.trust_addr.lock().unwrap_or_else(|e| e.into_inner());
-        if pinned.is_some_and(|a| a == crate::NetAddr::Ip(addr)) {
+        if pinned == Some(net) {
             return true;
         }
         self.connect_addrs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&crate::NetAddr::Ip(addr))
+            .contains(&net)
     }
 
     fn trust_current_socket(&self) -> Option<SocketAddr> {
@@ -5578,8 +5589,8 @@ impl PeerHub {
     }
 
     /// Queue a dial, counted in flight from now on. A feeler is not counted:
-    /// it registers no session, and its probe has no connect deadline, so a
-    /// stuck one would block the redial pass for that endpoint.
+    /// it registers no session, so a probe under way must not keep the redial
+    /// pass from that endpoint.
     #[doc(hidden)]
     pub fn queue_dial(&self, target: DialTarget, typ: PeerConnType) -> Result<(), String> {
         self.trust_allows_target(&target)?;
@@ -5885,12 +5896,18 @@ impl PeerHub {
     }
 
     pub fn disconnect_id(&self, id: u64) -> bool {
-        let Some(p) = self.get(id) else {
-            return false;
+        let p = {
+            // Held over the stop: `register_handshaken_net` replaces a row
+            // under this lock, and must not replace one being stopped.
+            let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = live.get(&id) else {
+                return false;
+            };
+            // Do not abort the session. It still has to apply frames already
+            // read; aborting it forgets those getdata asks.
+            p.wake_for_disconnect();
+            Arc::clone(p)
         };
-        // Do not abort the session. It still has to apply frames already
-        // read; aborting it forgets those getdata asks.
-        p.wake_for_disconnect();
         // Handshake never finished: nothing will drain, so drop the row now.
         // A handshaken session unregisters when it returns. Doing it here
         // releases headers-sync and download slots that the drain takes again.
@@ -5974,7 +5991,7 @@ impl PeerHub {
     }
 
     pub fn disconnect_addr(&self, addr: SocketAddr) -> bool {
-        self.disconnect_net(crate::NetAddr::Ip(addr))
+        self.disconnect_net(crate::NetAddr::from_socket(addr))
     }
 
     pub fn disconnect_net(&self, addr: crate::NetAddr) -> bool {
@@ -5992,7 +6009,7 @@ impl PeerHub {
     }
 
     pub fn dial(&self, addr: SocketAddr, typ: PeerConnType) -> Result<(), String> {
-        self.dial_net(crate::NetAddr::Ip(addr), typ)
+        self.dial_net(crate::NetAddr::from_socket(addr), typ)
     }
 
     pub fn dial_domain(

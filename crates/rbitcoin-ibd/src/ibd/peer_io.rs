@@ -1538,24 +1538,19 @@ pub async fn spawn_peer(
     .await?;
     let (registration, session) = match reporting {
         Some((mut guard, endpoint, provisional)) => {
-            if provisional.stop.load(Ordering::SeqCst) {
-                return Err(NetError::Disconnected);
-            }
-            // Publication refuses a peer banned while it handshook:
-            // the registration guard unregisters the provisional row
-            // on the way out.
-            let Some(session) = guard.peers.register_handshaken_net(
+            // Publication refuses a peer banned or stopped while it
+            // handshook: the registration guard unregisters the
+            // provisional row on the way out.
+            let session = guard.peers.register_handshaken_net(
                 &provisional,
                 endpoint,
                 &ver,
                 conn_type,
                 counters,
-            ) else {
-                return Err(NetError::Protocol("banned"));
-            };
+            )?;
             guard.peer = Arc::downgrade(&session);
             session.attach_tcp_shutdown(tcp_shutdown);
-            if provisional.stop.load(Ordering::SeqCst) || session.stop.load(Ordering::SeqCst) {
+            if session.stop.load(Ordering::SeqCst) {
                 return Err(NetError::Disconnected);
             }
             (Some(guard), Some(session))

@@ -1367,16 +1367,41 @@ fn hub_with_dialer() -> (Arc<PeerHub>, mpsc::UnboundedReceiver<DialRequest>) {
     (hub, rx)
 }
 
-fn check_resolve_replaces_socket() {
+fn check_resolve_replaces_socket([first, second, literal]: [SocketAddr; 3]) {
+    use rbitcoin_net::NetAddr;
+    // A socket a host moved off stays up while `--connect` or `--trust-peer`
+    // names it. `addnode` remove and a disconnect by address find the session.
+    for pinned in [false, true] {
+        let (hub, mut rx) = hub_with_dialer();
+        let kept = NetAddr::from_socket(first);
+        if pinned {
+            hub.set_trust_peer(Some(kept), None);
+        } else {
+            hub.set_connect_addrs(vec![kept]);
+        }
+        hub.set_connect_hosts(vec!["a.example:8333".into()], 8333);
+        let live = hold_session(&hub, first);
+        for at in [first, second] {
+            hub.redial_remembered_with(|_| Ok(DialTarget::Socket(at)));
+        }
+        assert!(!hub.get(live.id).unwrap().disconnect_requested());
+        take_dials(&mut rx);
+    }
+    let (hub, mut rx) = hub_with_dialer();
+    hub.addnode(literal, "add").unwrap();
+    assert_eq!(dial_socket(&take_dials(&mut rx)[0]), literal);
+    let live = hold_session(&hub, literal);
+    hub.addnode(literal, "remove").unwrap();
+    assert!(live.disconnect_requested(), "remove drops the session");
+    hub.unregister(live.id);
+    let live = hold_session(&hub, literal);
+    assert!(hub.disconnect_target(&DialTarget::Socket(literal)));
+    assert!(live.disconnect_requested());
+
     // `--trust-peer` hostname replaces its single socket.
     let (hub, mut rx) = hub_with_dialer();
     hub.set_trust_peer(None, Some("seed.example:8333".into()));
     hub.set_connect_hosts(vec!["seed.example:8333".into()], 8333);
-    let (first, second): (SocketAddr, SocketAddr) = (
-        "1.2.3.4:8333".parse().unwrap(),
-        "5.6.7.8:8333".parse().unwrap(),
-    );
-    assert!(!rbitcoin_net::netaddr::clearnet_unroutable(second.ip()));
     let generation = std::cell::Cell::new(0u8);
     let resolve = |host: &str| {
         assert!(host.contains("seed.example"), "resolver saw {host}");
@@ -1408,8 +1433,7 @@ fn check_resolve_replaces_socket() {
     // `--connect` hostnames keep shared sockets and skip IP literals.
     let (hub, mut rx) = hub_with_dialer();
     hub.set_connect_hosts(vec!["a.example:8333".into(), "b.example:8333".into()], 8333);
-    let literal: SocketAddr = "8.8.8.8:8333".parse().unwrap();
-    hub.set_connect_addrs(vec![rbitcoin_net::NetAddr::Ip(literal)]);
+    hub.set_connect_addrs(vec![NetAddr::from_socket(literal)]);
     let (shared, moved): (SocketAddr, SocketAddr) = (first, second);
     let phase = std::cell::Cell::new(0u8);
     let asked = std::cell::RefCell::new(Vec::new());
@@ -1433,7 +1457,7 @@ fn check_resolve_replaces_socket() {
         Ok(DialTarget::Socket(addr))
     };
     hub.redial_remembered_with(resolve);
-    assert!(asked.borrow().iter().all(|h| !h.contains("8.8.8.8")));
+    assert!(asked.borrow().iter().all(|h| h.contains(".example")));
     let ips: Vec<SocketAddr> = take_dials(&mut rx).iter().map(dial_socket).collect();
     assert!(ips.contains(&shared) && ips.contains(&literal));
     let (shared_peer, literal_peer) = (hold_session(&hub, shared), hold_session(&hub, literal));
@@ -1670,7 +1694,13 @@ fn check_redial_dedup_and_addconnection() {
 
 #[test]
 fn dial_resolve_addnode_and_addconnection_contracts() {
-    check_resolve_replaces_socket();
+    let socks = |all: [&str; 3]| all.map(|a| a.parse::<SocketAddr>().unwrap());
+    check_resolve_replaces_socket(socks(["1.2.3.4:8333", "5.6.7.8:8333", "8.8.8.8:8333"]));
+    check_resolve_replaces_socket(socks([
+        "[fc00::1]:8333",
+        "[fc00::2]:8333",
+        "[fc00::3]:8333",
+    ]));
     check_bare_i2p_default_ports();
     check_addnode_dedup_and_addconnection();
 }

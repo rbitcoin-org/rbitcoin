@@ -3528,17 +3528,19 @@ fn diversity_capacity_survives_concurrent_registration() {
                     );
                     extra_id.store(extra.id, Ordering::Relaxed);
                     let held = if completed {
-                        peers.register_handshaken_net(
-                            &extra,
-                            rbitcoin_net::peers::PeerEndpoint {
-                                addr: sock,
-                                net: i2p,
-                                addrbind: NetAddr::Ip(sock),
-                            },
-                            &version_msg(sock, false),
-                            PeerConnType::OutboundFullRelay,
-                            Arc::default(),
-                        );
+                        peers
+                            .register_handshaken_net(
+                                &extra,
+                                rbitcoin_net::peers::PeerEndpoint {
+                                    addr: sock,
+                                    net: i2p,
+                                    addrbind: NetAddr::Ip(sock),
+                                },
+                                &version_msg(sock, false),
+                                PeerConnType::OutboundFullRelay,
+                                Arc::default(),
+                            )
+                            .unwrap();
                         drop(request);
                         None
                     } else {
