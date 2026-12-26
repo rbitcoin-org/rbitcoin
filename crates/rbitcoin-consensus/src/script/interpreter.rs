@@ -1451,7 +1451,7 @@ pub fn tapscript_init_weight(tx: &Transaction, input_index: usize, sig_version: 
     let size = tx
         .input
         .get(input_index)
-        .map(|inp| bitcoin::consensus::encode::serialize(&inp.witness).len() as i64)
+        .map(|inp| inp.witness.size() as i64)
         .unwrap_or(0);
     TAPSCRIPT_VALIDATION_WEIGHT_OFFSET + size
 }
