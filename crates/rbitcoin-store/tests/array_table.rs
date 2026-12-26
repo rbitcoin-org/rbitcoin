@@ -95,6 +95,10 @@ fn fd_only_append_zero_gap_and_truncate_absence() {
     t.set(&write, 1, 22).unwrap();
     t.truncate(&write, 1).unwrap();
     assert_eq!(t.get_sample(1).unwrap(), (0, 1));
+    // The table keeps its slots when the file refuses the cut.
+    t.file.poison();
+    assert!(t.truncate(&write, 0).is_err());
+    assert_eq!(t.get_sample(0).unwrap(), (0, 1));
     drop(t);
     let _ = std::fs::remove_dir_all(&dir2);
 }

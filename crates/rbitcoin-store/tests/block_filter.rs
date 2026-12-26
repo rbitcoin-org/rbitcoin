@@ -248,6 +248,17 @@ fn segment_roll_u32_max_boundary_and_mid_batch() {
     t.truncate_through(Some(Height(0))).unwrap();
     assert!(!dirs.body_path(1).exists());
     assert_eq!(t.next_height(), Height(1));
+    // A cut that fails in segment 0 has already dropped segment 1.
+    #[cfg(debug_assertions)]
+    {
+        put_range(&t, 1, 2);
+        let first = t.inner.read().unwrap().segs[0].idx.io_handle();
+        rbitcoin_store::io_handle::arm_fail_flush(first, 1);
+        assert!(t.truncate_through(None).is_err());
+        drop(t);
+        let t = BlockFilterTable::open_or_create(&dir).unwrap();
+        assert_eq!(t.next_height(), Height(0));
+    }
 
     // 3. Record ending 3 bytes before u32::MAX rolls mid-batch after height 1.
     let dir = tmp_dir();

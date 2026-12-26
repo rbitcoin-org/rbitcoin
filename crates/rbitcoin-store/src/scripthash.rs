@@ -33,7 +33,7 @@ use bitcoin_hashes::{sha256, Hash};
 use rbitcoin_primitives::{le_u64, uleb128_len, Fk, TableKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 #[path = "scripthash_unlink.rs"]
@@ -350,6 +350,19 @@ struct StagedCommitPauseState {
 #[cfg(debug_assertions)]
 thread_local! {
     static PAUSE_BEFORE_STAGED_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AFTER_STAGED_PART: std::cell::Cell<Option<AfterStagedPart>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+type AfterStagedPart = Box<dyn FnOnce(&ScriptHashTable)>;
+
+/// Run `then` once on this thread, after the next append commits a part of its
+/// batch and lets go of the dirty scope.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_after_staged_part(then: impl FnOnce(&ScriptHashTable) + 'static) {
+    AFTER_STAGED_PART.set(Some(Box::new(then)));
 }
 
 #[cfg(debug_assertions)]
@@ -752,6 +765,9 @@ pub struct ScriptHashTable {
     pub sorted_main_on: std::sync::atomic::AtomicBool,
     /// Pack commit per shard. True only after `scripthash.head/NN.packed` is durable.
     pub pack_marked: Box<[AtomicBool]>,
+    /// Moves when a shard publish ends, before it lets go of the write side of
+    /// `dirty`. A batch that read any head before that reads them again.
+    covered_drops: AtomicU64,
     /// One alloc per `bodies` entry (Shared: len 1).
     pub allocs: Vec<Mutex<AllocState>>,
     /// Dir-variant ovf alloc. Shared: `None` (ovf uses `allocs[0]`).
@@ -1510,6 +1526,7 @@ impl ScriptHashTable {
             ovf_l1: Mutex::new(None),
             l1_frozen_warned: AtomicBool::new(false),
             sorted_main_on: std::sync::atomic::AtomicBool::new(false),
+            covered_drops: AtomicU64::new(0),
             pack_marked: std::iter::repeat_with(|| AtomicBool::new(false))
                 .take(n_shards)
                 .collect::<Vec<_>>()
@@ -1596,6 +1613,7 @@ impl ScriptHashTable {
             l1_frozen_warned: AtomicBool::new(false),
             sorted_main_on: std::sync::atomic::AtomicBool::new(sorted_on),
             pack_marked,
+            covered_drops: AtomicU64::new(0),
             allocs,
             ovf_alloc,
             pending_empty: Mutex::new(Vec::new()),
@@ -2035,9 +2053,14 @@ impl ScriptHashTable {
             }
         }
         let hk = head_key_from_full(scripthash);
+        // An empty sealed row hides nothing below it: its key's chain moved to
+        // main. With no other home it is still where the key's next word goes.
+        let mut emptied = None;
         for h in self.sealed_ovf.lock().unwrap().iter().rev() {
-            if let Some(v) = h.get(&hk)? {
-                return Ok(Some((v, LocatedHome::SealedOvf)));
+            match h.get(&hk)? {
+                Some(v) if v.is_empty() => emptied = Some((v, LocatedHome::SealedOvf)),
+                Some(v) => return Ok(Some((v, LocatedHome::SealedOvf))),
+                None => {}
             }
         }
         if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
@@ -2058,7 +2081,7 @@ impl ScriptHashTable {
                 }
             }
         }
-        Ok(None)
+        Ok(emptied)
     }
 
     #[doc(hidden)]
@@ -2285,6 +2308,7 @@ impl ScriptHashTable {
         timing.sort_ns = t_sort.elapsed().as_nanos() as u64;
 
         let t_seed = std::time::Instant::now();
+        let mut drops_seen = self.covered_drops.load(Ordering::Acquire);
         let mut heads = self.seed_batch_heads(recs, &order)?;
         timing.seed_ns = t_seed.elapsed().as_nanos() as u64;
 
@@ -2308,6 +2332,11 @@ impl ScriptHashTable {
             // write side too, and runs after this guard drops.
             let published = {
                 let _scope = self.dirty.lock_read();
+                let drops = self.covered_drops.load(Ordering::Acquire);
+                if drops != drops_seen {
+                    heads = self.seed_batch_heads(recs, &order[i..])?;
+                    drops_seen = drops;
+                }
                 while i < order.len() && staged < room {
                     let key = recs[order[i]].scripthash;
                     let mut fk_vals: Vec<u64> = Vec::new();
@@ -2360,6 +2389,10 @@ impl ScriptHashTable {
                 retarget_ingest_after_seal(&mut heads);
             }
             written = written.saturating_add(n);
+            #[cfg(debug_assertions)]
+            if let Some(then) = AFTER_STAGED_PART.take() {
+                then(self);
+            }
         }
         Ok((written, timing))
     }
@@ -2957,6 +2990,15 @@ impl ScriptHashTable {
             if n >= Self::SEALED_OVF_COMPACT_FILES {
                 self.warn_l1_frozen();
             }
+            return Ok(());
+        }
+        // The merged file keeps no keys, so a shard packed later could not
+        // clear its rows there. The sealed files wait for the cold pack.
+        let cold = self
+            .store_dir
+            .join(crate::scripthash_materialize::UNSORTED_SHARD_DIR);
+        let packing = cold.try_exists().map_err(|e| StoreError::io(&cold, e))?;
+        if packing && !self.unsealed_main_shards().is_empty() {
             return Ok(());
         }
         let n = self.sealed_ovf.lock().unwrap().len();
@@ -3733,11 +3775,8 @@ impl ScriptHashTable {
 
     /// Seal the already-written shard body and install `scripthash.head/NN`.
     pub fn publish_packed_shard(&self, shard: usize, pack: ShShardPack) -> Result<u64, StoreError> {
-        let (live, free_head) = {
-            let a = self.shard_alloc(shard).lock().unwrap();
-            (a.live_count, a.free_head)
-        };
-        let bump = pack.bump;
+        let state = pack.alloc;
+        let bump = state.bump;
         let n_shards = self.n_shards;
         let path = sorted_main_shard_path(&self.store_dir, shard, n_shards);
         if let Some(parent) = path.parent() {
@@ -3752,78 +3791,115 @@ impl ScriptHashTable {
         } else {
             MphfHead::write_pack8(&path, &pack.recs)?
         };
-        self.install_sorted_main(shard, sealed);
+        // `.packed` makes open trust these chains. Body bytes, length, and
+        // alloc header reach the device before it. The bytes go first, outside
+        // the scope that appends wait on.
         let body = self.shard_body(shard);
         if bump > body.logical_len() {
             body.set_logical_len(bump)?;
         }
-        let state = AllocState {
-            live_count: live,
-            bump,
-            free_head,
-        };
-        write_alloc_header(body, &state)?;
-        // `.packed` makes open trust these chains. Body bytes, length, and
-        // alloc header reach the device before it.
         body.flush()?;
-        *self.shard_alloc(shard).lock().unwrap() = state;
+        {
+            // An append sees the shard as it was, or served with no row left
+            // to hide it.
+            let _quiet = self.dirty.lock_write();
+            let served = self.serve_packed_shard(shard, sealed, state);
+            self.covered_drops.fetch_add(1, Ordering::AcqRel);
+            served?;
+        }
         self.note_shard_packed(shard)?;
-        self.drop_ingest_covered_by_packed_main(shard)?;
         Ok(bump)
     }
 
-    /// A tip append while this shard is unsealed lands on ingest (main MPHF is
-    /// not loaded). Lookup reads ingest first, so that row would hide the
-    /// packed chain. Clear ingest keys this shard's main now owns. Ingest body
-    /// bytes stay; only the head slot is soft-cleared.
-    #[doc(hidden)]
-    pub fn drop_ingest_covered_by_packed_main(&self, shard: usize) -> Result<(), StoreError> {
-        // Mainnet ingest is 2^25 slots. Known-empty has no row that can hide
-        // the packed chain. Walking it once per shard holds tip entry past
-        // the RPC cookie window.
-        {
-            let g = self.ingest.lock().unwrap();
-            match g.as_ref() {
-                None => return Ok(()),
-                Some(h) if h.is_known_empty() => return Ok(()),
-                Some(_) => {}
+    /// The caller holds the write side of `dirty`. The allocator moves last, on
+    /// disk and in memory. An error leaves the shard unserved and its allocator
+    /// where it was, so the pack can run again, also after a restart.
+    fn serve_packed_shard(
+        &self,
+        shard: usize,
+        sealed: MphfHead,
+        state: AllocState,
+    ) -> Result<(), StoreError> {
+        self.install_sorted_main(shard, sealed);
+        let served = self
+            .drop_overflow_covered_by_packed_main(shard)
+            .and_then(|()| self.move_shard_alloc(shard, state));
+        if served.is_err() {
+            if let Some(slot) = self.sorted_main.get(shard) {
+                *slot.write().unwrap() = None;
             }
         }
+        served
+    }
+
+    fn move_shard_alloc(&self, shard: usize, state: AllocState) -> Result<(), StoreError> {
+        let body = self.shard_body(shard);
+        let mut alloc = self.shard_alloc(shard).lock().unwrap();
+        if let Err(e) = write_alloc_header(body, &state).and_then(|()| body.flush()) {
+            let _ = write_alloc_header(body, &alloc);
+            return Err(e);
+        }
+        *alloc = state;
+        Ok(())
+    }
+
+    /// A tip append while this shard is unsealed lands on ingest (main MPHF is
+    /// not loaded), and a full ingest seals into an overflow file. Lookup reads
+    /// both before main, so those rows would hide the packed chain. Clear the
+    /// keys this shard's main now owns. Their body bytes stay; only the head
+    /// slot is soft-cleared.
+    ///
+    /// The caller holds the write side of `dirty`, which waits out a publish and
+    /// keeps the next one away, so no row moves from ingest to an overflow file
+    /// during the scan.
+    #[doc(hidden)]
+    pub fn drop_overflow_covered_by_packed_main(&self, shard: usize) -> Result<(), StoreError> {
         let Some(slot) = self.sorted_main.get(shard) else {
             return Ok(());
         };
         let main = slot.read().unwrap();
-        let Some(head) = main.as_ref() else {
+        let Some(main) = main.as_ref() else {
             return Ok(());
         };
-        let mut covered = Vec::new();
-        self.ingest
-            .lock()
-            .unwrap()
-            .as_ref()
-            .ok_or(StoreError::Corrupt("scripthash: ingest missing"))?
-            .for_each_occupied(|key, _val| {
-                if self.shard_index(&key) != shard {
-                    return Ok(());
-                }
-                let hk = head_key_from_full(&key);
-                if head.get(&hk)?.is_some() {
+        self.drop_ingest_covered(shard, main)?;
+        for sealed in self.sealed_ovf.lock().unwrap().iter() {
+            let mut covered = Vec::new();
+            sealed.for_each_occupied(|key, _val| {
+                let mut full = [0u8; 32];
+                full[..key.len()].copy_from_slice(&key);
+                if self.shard_index(&full) == shard && main.get(&key)?.is_some() {
                     covered.push(key);
                 }
                 Ok(())
             })?;
-        drop(main);
-        if covered.is_empty() {
+            for key in &covered {
+                sealed.update_value(key, &ShHeadValue::Empty)?;
+            }
+            if !covered.is_empty() {
+                sealed.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_ingest_covered(&self, shard: usize, main: &MphfHead) -> Result<(), StoreError> {
+        let ingest = self.ingest.lock().unwrap();
+        // Mainnet ingest is 2^25 slots. Known-empty has no row that can hide
+        // the packed chain. Walking it once per shard holds tip entry past
+        // the RPC cookie window.
+        let Some(ingest) = ingest.as_ref().filter(|h| !h.is_known_empty()) else {
+            return Ok(());
+        };
+        let mut rows: Vec<([u8; 32], ShHeadValue)> = Vec::new();
+        ingest.for_each_occupied(|key, _val| {
+            if self.shard_index(&key) == shard && main.get(&head_key_from_full(&key))?.is_some() {
+                rows.push((key, ShHeadValue::Empty));
+            }
+            Ok(())
+        })?;
+        if rows.is_empty() {
             return Ok(());
         }
-        let ingest = self.ingest.lock().unwrap();
-        let Some(ingest) = ingest.as_ref() else {
-            return Err(StoreError::Corrupt("scripthash: ingest missing"));
-        };
-        let rows: Vec<([u8; 32], ShHeadValue)> = covered
-            .iter()
-            .map(|key| (*key, ShHeadValue::Empty))
-            .collect();
         ingest.stage_rewrites(&rows)?;
         ingest.sync_and_drop_ahead()
     }
@@ -3881,9 +3957,10 @@ pub struct ShShardPack {
     pub recs: Vec<(crate::scripthash_layout::ShHeadKey, u64)>,
     pub slot_words: Vec<(u32, u64)>,
     pub creates: u64,
+    /// The shard body's allocator once this pack is published.
+    pub alloc: AllocState,
     pub max_fk: u64,
     pub keys: u64,
-    pub bump: u64,
     pub body_flush_ns: u64,
     pub pack_ns: u64,
     /// Fuse-hit postings with one unique create_fk (left inline; no body).
@@ -3963,38 +4040,23 @@ impl<'a> ScriptHashBulkSession<'a> {
         (body, &mut self.free_head)
     }
 
-    #[doc(hidden)]
-    pub fn persist_session_alloc(&self, live_count: u64, bump: u64) -> Result<(), StoreError> {
-        let body = self.body();
-        if bump > body.logical_len() {
-            body.set_logical_len(bump)?;
-        }
-        let state = AllocState {
-            live_count,
-            bump,
-            free_head: self.free_head,
-        };
-        write_alloc_header(body, &state)?;
-        match self.active_shard {
-            Some(si) => *self.table.shard_alloc(si).lock().unwrap() = state,
-            None => *self.table.allocs[0].lock().unwrap() = state,
-        }
-        Ok(())
-    }
-
-    /// Seal the session into a remappable blob (no live head write).
+    /// Seal the session into a remappable blob (no live head write). The
+    /// allocator moves in [`ScriptHashTable::publish_packed_shard`], after the
+    /// head: a crash before that packs the shard again from the same bump.
     pub fn finish_pack(mut self) -> Result<ShShardPack, StoreError> {
         self.finish_key()?;
         self.flush_body()?;
-        let persist_live = self.committed_live_count.saturating_add(self.live_count);
-        self.persist_session_alloc(persist_live, self.bump)?;
         let pack = ShShardPack {
             recs: std::mem::take(&mut self.recs),
             slot_words: std::mem::take(&mut self.slot_words),
             creates: self.live_count,
+            alloc: AllocState {
+                live_count: self.committed_live_count.saturating_add(self.live_count),
+                bump: self.bump,
+                free_head: self.free_head,
+            },
             max_fk: self.max_fk,
             keys: self.keys_written,
-            bump: self.bump,
             body_flush_ns: self.body_flush_ns,
             pack_ns: self.pack_ns,
             fp_singles: 0,

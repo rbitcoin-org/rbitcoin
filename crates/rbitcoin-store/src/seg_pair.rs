@@ -247,15 +247,45 @@ impl SegDirs {
         first_err.map_or(Ok(()), Err)
     }
 
-    /// Keep the first `keep` pairs and unlink the rest.
-    pub fn drop_after(&self, segs: &mut Vec<SegPair>, keep: usize) {
-        let ids: Vec<u32> = segs.iter().skip(keep).map(|s| s.file_id).collect();
-        // Close before unlink: Windows refuses to remove an open file.
-        segs.truncate(keep);
-        for id in ids {
-            let _ = std::fs::remove_file(self.idx_path(id));
-            let _ = std::fs::remove_file(self.body_path(id));
+    /// Keep the first `keep` pairs and remove the rest, newest first. Call it
+    /// before the last kept pair is cut: open counts slots across the pairs,
+    /// so a later pair left with rows would move onto the cut heights.
+    ///
+    /// Each pair is emptied before its files are unlinked, and its names are
+    /// gone from the disk before the next pair's go. A crash or an error
+    /// leaves whole pairs, then at most one that holds no row. After an error
+    /// that pair stays last and poisoned: every write refuses until open has
+    /// looked at what is left of it.
+    pub fn drop_after(&self, segs: &mut Vec<SegPair>, keep: usize) -> Result<(), StoreError> {
+        while segs.len() > keep {
+            let last = segs.len() - 1;
+            let pair = &mut segs[last];
+            pair.cut_to(0, 0, FILE_HEADER_LEN as u64)?;
+            if let Err(e) = self.unlink(pair.file_id) {
+                pair.idx.poison();
+                pair.body.poison();
+                return Err(e);
+            }
+            segs.pop();
         }
+        Ok(())
+    }
+
+    /// Unlink both files of pair `file_id`, each durable before the next.
+    fn unlink(&self, file_id: u32) -> Result<(), StoreError> {
+        for (dir, path) in [
+            (&self.idx, self.idx_path(file_id)),
+            (&self.body, self.body_path(file_id)),
+        ] {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(StoreError::io(&path, e));
+                }
+                _ => {}
+            }
+            crate::file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e))?;
+        }
+        Ok(())
     }
 }
 

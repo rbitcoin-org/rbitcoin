@@ -38,10 +38,11 @@ impl SpendDurable {
 
     pub fn load(dir: &Path) -> Result<Option<Self>, StoreError> {
         let path = dir.join(SPEND_DURABLE_NAME);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let buf = std::fs::read(&path).map_err(|e| StoreError::io(&path, e))?;
+        let buf = match std::fs::read(&path) {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StoreError::io(&path, e)),
+        };
         let Ok(raw) = <[u8; 16]>::try_from(buf.as_slice()) else {
             return Err(StoreError::Corrupt("spend_durable short"));
         };

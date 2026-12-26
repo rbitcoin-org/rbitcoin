@@ -828,6 +828,107 @@ fn open_filter_checks_pages_sealed_above_the_tip_once() {
         .unwrap();
 }
 
+/// A disconnect lowers the ring between the filter and the checkpoint. The
+/// generation that sealed the disconnected spend does not fold once the chain
+/// is as high again, and one filter settles the ring.
+#[test]
+fn a_disconnect_between_filter_and_checkpoint_keeps_its_spends_out_of_the_body() {
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
+    let log = SpendPageLog::create(&d).unwrap();
+    let dense: Vec<_> = (0..400u64).map(|i| (4096 + i * 8, [3u8; 8])).collect();
+    log.note_slots(&dense).unwrap();
+    folding_commit(&log, 10, |_| Ok(true), &mut body, None).unwrap();
+    log.drop_spends_above(10, |_| panic!("nothing is above the tip"))
+        .unwrap();
+    log.lower_sealed_tip(8).unwrap();
+    for (tip, slot) in [(10, 410), (11, 411)] {
+        log.note_slots(&[(4096 + slot * 8, [4u8; 8])]).unwrap();
+        folding_commit(&log, tip, |_| Ok(true), &mut body, Some(11)).unwrap();
+        assert_eq!(body.slot(4096), [0u8; 8], "folded at {tip}");
+    }
+
+    let mut checked = 0;
+    log.drop_spends_above(11, |_| {
+        checked += 1;
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(checked, 402);
+    log.drop_spends_above(11, |_| panic!("a filtered ring is not checked again"))
+        .unwrap();
+    // The filter did not hide the height a generation reaches.
+    let mut checked = 0;
+    log.drop_spends_above(9, |_| {
+        checked += 1;
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(checked, 402);
+}
+
+/// Blocks 9 and 10 are disconnected and 9 comes back. The filter keeps the
+/// spends of 9 while open would replay from 8, so the generation holding them
+/// neither folds at 8 nor hides from a filter at 8.
+#[test]
+fn a_kept_spend_above_the_replay_cursor_does_not_fold_and_is_checked_again() {
+    for refilter in [true, false] {
+        let (d, mut body) = sd_body((PAGES * 4096) as usize);
+        let log = SpendPageLog::create(&d).unwrap();
+        let block_9: Vec<_> = (0..400u64).map(|i| (4096 + i * 8, [3u8; 8])).collect();
+        log.note_slots(&block_9).unwrap();
+        folding_commit(&log, 10, |_| Ok(true), &mut body, None).unwrap();
+        log.lower_sealed_tip(8).unwrap();
+        log.drop_spends_above(9, |_| Ok(true)).unwrap();
+        if refilter {
+            let mut checked = 0;
+            log.drop_spends_above(8, |_| {
+                checked += 1;
+                Ok(false)
+            })
+            .unwrap();
+            assert_eq!(checked, 400);
+            continue;
+        }
+        log.note_slots(&[(4096 + 410 * 8, [4u8; 8])]).unwrap();
+        folding_commit(&log, 9, |_| Ok(true), &mut body, Some(8)).unwrap();
+        assert_eq!(body.slot(4096), [0u8; 8], "folded a height open replays");
+        // Once the cursor is there too, one filter settles the ring.
+        log.drop_spends_above(9, |_| Ok(true)).unwrap();
+        log.drop_spends_above(9, |_| panic!("a settled ring is not checked again"))
+            .unwrap();
+        log.note_slots(&[(4096 + 411 * 8, [5u8; 8])]).unwrap();
+        folding_commit(&log, 10, |_| Ok(true), &mut body, Some(9)).unwrap();
+        assert_eq!(body.slot(4096), [3u8; 8], "a durable height folds");
+    }
+}
+
+/// A commit names a new segment only after the segment's name is on disk.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_roll_syncs_the_directory_before_the_commit() {
+    let d = dir();
+    let policy = Policy {
+        segment_cap: 48,
+        ..SMALL
+    };
+    let log = SpendPageLog::create_with(&d, policy).unwrap();
+    for page in 0..4u64 {
+        let before = std::fs::read(commit_path(&d)).unwrap();
+        log.note_slots(&[(page * 4096 + 16, [9u8; 8])]).unwrap();
+        let mut body = MemBody::new(4 * 4096);
+        rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
+        let failed = folding_commit(&log, page as u32 + 1, |_| Ok(true), &mut body, None);
+        rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(0);
+        assert!(failed.is_err());
+        let rolled = delta_dir(&d).join(segment_name(page as u32 + 1)).exists() && page > 0;
+        if rolled {
+            assert_eq!(std::fs::read(commit_path(&d)).unwrap(), before);
+        }
+        folding_commit(&log, page as u32 + 1, |_| Ok(true), &mut body, None).unwrap();
+    }
+    assert!(delta_dir(&d).join(segment_name(3)).exists());
+}
+
 /// Checkpoint `keep` runs only over the newly sealed slots, and merging two
 /// prior records across generations issues one batched completion read.
 #[cfg(debug_assertions)]

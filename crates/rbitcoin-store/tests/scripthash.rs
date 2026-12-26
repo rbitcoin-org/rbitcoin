@@ -1567,6 +1567,46 @@ fn ingest_absent_at_create_seal_and_empty_shard_publish() {
         .expect("absent ingest is not scanned");
 }
 
+/// Tip creates fill ingest while the cold pack runs. The rows it sealed must
+/// not hide the chain the pack then installs, and a merge that forgets their
+/// keys waits for the pack.
+#[test]
+fn a_packed_shard_shows_through_rows_sealed_during_the_cold_pack() {
+    let (dir, t) = sh_tiny();
+    std::fs::create_dir(dir.join(UNSORTED_SHARD_DIR)).unwrap();
+    let (old, new) = (script_hash(&[0x41]), script_hash(&[0x42]));
+    let n = ScriptHashTable::SEALED_OVF_COMPACT_FILES;
+    put_create(&t, rec(old, 3, 0));
+    put_create(&t, rec(new, 50, 0));
+    t.seal_ingest().unwrap();
+    for i in 0..n as u8 {
+        put_create(&t, rec(script_hash(&[0x43, i]), 60 + u64::from(i), 0));
+        t.seal_ingest().unwrap();
+    }
+    assert_eq!(t.sealed_ovf.lock().unwrap().len(), n + 1);
+
+    let mut session = t.pack_shard_session(0).unwrap();
+    push_chain(&mut session, old, &[Fk(1), Fk(2), Fk(3)]);
+    seal_session(&t, 0, session);
+    let check = |t: &ScriptHashTable, old_fks: &[u64]| {
+        let fks = |sh| -> Vec<u64> { t.entries(sh).unwrap().iter().map(|e| e.0 .0).collect() };
+        assert_eq!(fks(&old), old_fks);
+        assert_eq!(fks(&new), [50]);
+    };
+    check(&t, &[1, 2, 3]);
+    put_create(&t, rec(old, 70, 0));
+    check(&t, &[1, 2, 3, 70]);
+
+    std::fs::remove_dir(dir.join(UNSORTED_SHARD_DIR)).unwrap();
+    put_create(&t, rec(script_hash(&[0x44]), 80, 0));
+    t.seal_ingest().unwrap();
+    assert!(t.ovf_l1.lock().unwrap().is_some());
+    check(&t, &[1, 2, 3, 70]);
+    t.flush().unwrap();
+    drop(t);
+    check(&ScriptHashTable::open_tiny(&dir).unwrap(), &[1, 2, 3, 70]);
+}
+
 /// `open_sorted_main_shards` trusts any shard whose `.packed` mark exists.
 /// The seal must make the body bytes, length, and alloc header durable first:
 /// a failed body flush leaves no mark, so a crash cannot seal unsynced chains.
@@ -1575,12 +1615,20 @@ fn ingest_absent_at_create_seal_and_empty_shard_publish() {
 fn pack_mark_waits_for_the_shard_body_flush() {
     let dir = tmp();
     let t = four_shard_table(&dir);
-    let mut session = t.pack_shard_session(0).unwrap();
-    for i in 0..8u8 {
+    let chain = |i: u8| {
         let base = u64::from(i) * 10 + 1;
-        push_chain(&mut session, shard0_key(i), &[Fk(base), Fk(base + 1)]);
-    }
-    let pack = session.finish_pack().unwrap();
+        let late = (i == 0).then_some(Fk(500));
+        [Fk(base), Fk(base + 1)].into_iter().chain(late)
+    };
+    let pack_first = |n_fks: usize| {
+        let mut session = t.pack_shard_session(0).unwrap();
+        for i in 0..8u8 {
+            let fks: Vec<Fk> = chain(i).take(n_fks).collect();
+            push_chain(&mut session, shard0_key(i), &fks);
+        }
+        session.finish_pack().unwrap()
+    };
+    let pack = pack_first(2);
     let base = sorted_main_shard_path(dir.path(), 0, t.head_shard_count());
     rbitcoin_store::io_handle::arm_fail_flush(t.shard_body(0).io_handle(), 1);
     assert!(
@@ -1591,6 +1639,41 @@ fn pack_mark_waits_for_the_shard_body_flush() {
         !shard_pack_mark_path(&base).exists(),
         "the pack mark landed before the shard body was durable"
     );
+
+    // The shard is not served yet: an append would allocate over its slabs.
+    assert_eq!(put_create_batch(&t, [rec(shard0_key(0), 500, 0)]), 1);
+    assert_eq!(create_fks(&t, &shard0_key(0)), [500]);
+    // A cold pack writes slot words into the head it left. This session has
+    // whole records, which go into a new one.
+    std::fs::remove_file(rbitcoin_store::scripthash_mphf::mphf_path(&base)).unwrap();
+
+    // Open serves a marked shard and never looks for the rows that hide it, so
+    // the covered append must be off ingest before the mark.
+    let (ingest, _) = ingest_handle_and_ahead(&t);
+    let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(ingest);
+    rbitcoin_store::io_handle::arm_fail_sync(ingest, 1);
+    let creates = t.entry_count();
+    let on_disk = || {
+        let (alloc, _) = read_alloc_header(t.shard_body(0)).unwrap();
+        (alloc.live_count, alloc.bump)
+    };
+    let before = on_disk();
+    assert!(t.publish_packed_shard(0, pack_first(3)).is_err());
+    assert_eq!(on_disk(), before, "a restart would count the pack twice");
+    assert_eq!(t.entry_count(), creates, "a refused publish counts nothing");
+    assert!(t.sorted_main[0].read().unwrap().is_none());
+    assert!(
+        !shard_pack_mark_path(&base).exists(),
+        "the pack mark landed before the covered rows were cleared"
+    );
+    std::fs::remove_file(rbitcoin_store::scripthash_mphf::mphf_path(&base)).unwrap();
+    t.publish_packed_shard(0, pack_first(3)).unwrap();
+    assert!(shard_pack_mark_path(&base).exists());
+    assert_eq!(t.entry_count(), creates + 17, "each create counts once");
+    for i in 0..8 {
+        let want: Vec<u64> = chain(i).map(|fk| fk.0).collect();
+        assert_eq!(create_fks(&t, &shard0_key(i)), want, "key {i}");
+    }
 }
 
 fn shard0_key(i: u8) -> [u8; 32] {
@@ -1608,7 +1691,10 @@ fn pack_shard_session_inline_and_slab_flush_roundtrip() {
     let mut s1 = t1.pack_shard_session(0).unwrap();
     s1.push_sorted_fk(shard0_key(1), Fk(7)).unwrap();
     let pack1 = s1.finish_pack().unwrap();
-    assert_eq!((pack1.keys, pack1.creates, pack1.bump), (1, 1, payload0));
+    assert_eq!(
+        (pack1.keys, pack1.creates, pack1.alloc.bump),
+        (1, 1, payload0)
+    );
     t1.publish_packed_shard(0, pack1).unwrap();
     assert!(matches!(
         t1.head_value(&shard0_key(1)).unwrap().unwrap(),
@@ -1631,6 +1717,10 @@ fn pack_shard_session_inline_and_slab_flush_roundtrip() {
         (pack2.keys, pack2.creates),
         (u64::from(N), u64::from(N) * 2)
     );
+    // A crash here packs the shard again. Nothing of this pack may count yet.
+    let alloc = read_alloc_header(t2.shard_body(0)).unwrap().0;
+    assert_eq!((alloc.live_count, alloc.bump), (0, payload0));
+    assert_eq!(t2.entry_count(), 0);
     t2.publish_packed_shard(0, pack2).unwrap();
     for i in 0..N {
         let ents = t2.entries(&shard0_key(i)).unwrap();
@@ -1803,7 +1893,7 @@ fn bulk_reuses_page_align_gap_for_later_slab() {
             session.push_sorted_fk(small_b, Fk(fk)).unwrap();
         }
         let pack = session.finish_pack().unwrap();
-        let bump = pack.bump;
+        let bump = pack.alloc.bump;
         t.publish_packed_shard(0, pack).unwrap();
         let page = SH_PAGE_SIZE as u64;
         let aligned_after_first_slab = (payload0 + 32 + page - 1) & !(page - 1);
@@ -2715,7 +2805,7 @@ fn unlink_batch_publish_merge_and_single_sync_barriers() {
 
 /// Covered ingest rows share one head barrier. A second sync is the per-key clear.
 #[test]
-fn drop_ingest_covered_by_packed_main_syncs_the_head_once() {
+fn drop_overflow_covered_by_packed_main_syncs_the_head_once() {
     let (_dir, t) = sh_tiny();
     let (a, b) = (script_hash(&[0x21]), script_hash(&[0x22]));
     let mut session = t.pack_shard_session(0).unwrap();
@@ -2732,7 +2822,7 @@ fn drop_ingest_covered_by_packed_main_syncs_the_head_once() {
     let (handle, ahead) = ingest_handle_and_ahead(&t);
     let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
     rbitcoin_store::io_handle::arm_fail_sync_after(handle, 1, 1);
-    t.drop_ingest_covered_by_packed_main(0).unwrap();
+    t.drop_overflow_covered_by_packed_main(0).unwrap();
     let g = t.ingest.lock().unwrap();
     let head = g.as_ref().unwrap();
     assert!(head.get(&a).unwrap().is_none() && head.get(&b).unwrap().is_none());
@@ -4219,6 +4309,34 @@ fn a_flush_during_stage_waits_for_the_commit() {
         .0;
     assert_eq!(after.live_count, before.live_count + 1);
     assert_eq!(create_fks(&t, &key), vec![2]);
+}
+
+/// A batch reads its heads once and commits in parts. A shard published
+/// between two parts clears the overflow row the batch read, so the next part
+/// must append to the packed chain and not put that row back.
+#[cfg(debug_assertions)]
+#[test]
+fn a_batch_split_by_a_shard_publish_appends_to_the_packed_chain() {
+    let (_dir, t) = sh_tiny();
+    let key = [0xff; 32];
+    put_create(&t, rec(key, 3, 0));
+    let mut session = t.pack_shard_session(0).unwrap();
+    push_chain(&mut session, key, &[Fk(1), Fk(2), Fk(3)]);
+    let pack = session.finish_pack().unwrap();
+    // More new keys than ingest holds, and `key` sorts after them.
+    let mut batch: Vec<_> = (0..400u16)
+        .map(|i| {
+            let mut k = [0u8; 32];
+            k[1..3].copy_from_slice(&i.to_be_bytes());
+            rec(k, 10, 0)
+        })
+        .collect();
+    batch.push(rec(key, 70, 0));
+    rbitcoin_store::scripthash::arm_after_staged_part(move |t| {
+        t.publish_packed_shard(0, pack).unwrap();
+    });
+    t.put_create_batch_append(&batch).unwrap();
+    assert_eq!(create_fks(&t, &key), [1, 2, 3, 70]);
 }
 
 #[cfg(debug_assertions)]

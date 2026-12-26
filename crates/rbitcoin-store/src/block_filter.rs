@@ -560,7 +560,7 @@ impl BlockFilterTable {
                     match pair {
                         Ok(pair) => rolled.push(pair),
                         Err(e) => {
-                            self.dirs.drop_after(&mut rolled, 0);
+                            let _ = self.dirs.drop_after(&mut rolled, 0);
                             return Err(e);
                         }
                     }
@@ -584,7 +584,7 @@ impl BlockFilterTable {
                     i += 1;
                 }
                 if i == start_i {
-                    self.dirs.drop_after(&mut rolled, 0);
+                    let _ = self.dirs.drop_after(&mut rolled, 0);
                     return Err(StoreError::Corrupt("blockfilter body exceeds u32 off"));
                 }
                 let n = (i - start_i) as u64;
@@ -676,13 +676,13 @@ impl BlockFilterTable {
                 .position(|s| last >= s.first_slot && last < s.first_slot + s.n_slots)
                 .ok_or(StoreError::Corrupt("blockfilter truncate locate"))?,
         };
-        let seg = &mut inner.segs[si];
+        let seg = &inner.segs[si];
         let local_keep = keep - seg.first_slot;
         let kept_end = match local_keep.checked_sub(1) {
             None => HDR,
             Some(last) => read_rows(seg, last, 1)?[0].end(),
         };
-        if local_keep < seg.n_slots {
+        let cut = if local_keep < seg.n_slots {
             // In a healthy index the kept slot's end is the cut slot's start.
             // When they agree, cut there. When they differ one of those two
             // slots is damaged: the cut stays above the record before the
@@ -696,13 +696,20 @@ impl BlockFilterTable {
                 }
                 _ => HDR,
             };
-            let body_end = seg.cut_inside_body(floor, &[kept_end, cut], "blockfilter");
-            seg.cut_to(local_keep, SLOT, body_end)?;
+            Some(seg.cut_inside_body(floor, &[kept_end, cut], "blockfilter"))
+        } else {
+            None
+        };
+        let mut done = self.dirs.drop_after(&mut inner.segs, si + 1);
+        if let (Ok(()), Some(body_end)) = (&done, cut) {
+            done = inner.segs[si].cut_to(local_keep, SLOT, body_end);
         }
-        // Appends start at the body end: an append below it is refused.
-        inner.tail_end = inner.segs[si].body.logical_len();
-        self.dirs.drop_after(&mut inner.segs, si + 1);
-        Ok(())
+        // Appends start at the last pair's body end, also when a later pair
+        // could not be removed: an append below it is refused.
+        if let Some(end) = inner.segs.last().map(|s| s.body.logical_len()) {
+            inner.tail_end = end;
+        }
+        done
     }
 }
 

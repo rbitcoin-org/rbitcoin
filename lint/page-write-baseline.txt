@@ -31,7 +31,6 @@ crates/rbitcoin-store/src/scripthash_mphf.rs	handle_pwrite_all	1
 crates/rbitcoin-store/src/scripthash_mphf.rs	write_all	1
 crates/rbitcoin-store/src/scripthash_sorted_head.rs	handle_pwrite_all	1
 crates/rbitcoin-store/src/scripthash_sorted_head.rs	write_all	3
-crates/rbitcoin-store/src/seg_pair.rs	truncate	1
 crates/rbitcoin-store/src/spend_delta.rs	truncate	2
 crates/rbitcoin-store/src/store.rs	fs_write	1
 crates/rbitcoin-store/src/store_secret.rs	write_all	1

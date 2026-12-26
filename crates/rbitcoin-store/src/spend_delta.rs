@@ -1070,8 +1070,9 @@ struct Commit {
 enum Seal {
     /// Spends up to this confirmed tip were sealed.
     Raise(u32),
-    /// Every committed slot above this tip was dropped.
-    Filtered(u32),
+    /// Every committed slot above `tip` was dropped. Open replays from
+    /// `cursor`, which is at or below it.
+    Filtered { tip: u32, cursor: u32 },
 }
 
 /// What one publish adds to the lifetime counters.
@@ -1105,14 +1106,14 @@ impl Commit {
     }
 
     /// Newest generation whose own tip, and every older ring tip, is at or
-    /// below `durable`. A disconnect can lower the newest tip and leave the
-    /// previous one above it; that older generation has not been filtered,
-    /// so it does not fold. Zero when the ring cannot vouch for any
-    /// generation.
+    /// below `durable`. A disconnect lowers the newest tip and leaves an
+    /// older one above it, also after later raises. From that older entry on
+    /// no generation has been filtered, so none folds. Zero when the ring
+    /// cannot vouch for any generation.
     fn folds_through(&self, durable: u32) -> u32 {
         let mut through = 0;
-        for &(generation, tip) in &self.ring {
-            if tip > durable {
+        for (i, &(generation, tip)) in self.ring.iter().enumerate() {
+            if tip > durable || self.ring[i + 1..].iter().any(|&(_, later)| later < tip) {
                 break;
             }
             through = generation;
@@ -1120,9 +1121,21 @@ impl Commit {
         through
     }
 
+    /// The ring after a filter at `tip`: no tip above it, and none below an
+    /// older one. A generation under an older tip can hold spends up to that
+    /// tip, so it takes that height.
+    fn filtered_ring(&self, tip: u32) -> Vec<(u32, u32)> {
+        let mut high = 0;
+        let row = |&(generation, have): &(u32, u32)| {
+            high = high.max(have.min(tip));
+            (generation, high)
+        };
+        self.ring.iter().map(row).collect()
+    }
+
     /// The next commit. A `Raise` never lowers the ring tip: a record
     /// rewritten at this generation still carries every older slot on its
-    /// page. `Seal::Filtered` lowers every ring tip to the filter's tip.
+    /// page. `Seal::Filtered` starts from [`Self::filtered_ring`].
     /// A disconnect, and a filter that rewrites no page, lower tips in
     /// place and do not go through this function.
     #[allow(clippy::too_many_arguments)]
@@ -1141,10 +1154,7 @@ impl Commit {
                 self.ring.clone(),
                 self.sealed_tip().map_or(tip, |prev| prev.max(tip)),
             ),
-            Seal::Filtered(tip) => (
-                self.ring.iter().map(|&(g, t)| (g, t.min(tip))).collect(),
-                tip,
-            ),
+            Seal::Filtered { tip, cursor } => (self.filtered_ring(tip), cursor),
         };
         ring.push((generation, tip));
         if ring.len() > RING {
@@ -2425,13 +2435,16 @@ impl SpendPageLog {
             // The scan found nothing above `tip`. Drop parked heights in
             // place. A new generation would fill the ring and make the next
             // disconnect read every page.
-            self.lower_all_ring_tips(&mut w, seal_tip)?;
+            self.lower_all_ring_tips(&mut w, tip, seal_tip)?;
             return Ok(());
         }
         let plan = Plan {
             pages,
             dir_pages,
-            seal: Seal::Filtered(seal_tip),
+            seal: Seal::Filtered {
+                tip,
+                cursor: seal_tip,
+            },
             ..Plan::default()
         };
         self.publish(&mut w, plan, &mut CheckpointReport::default())
@@ -3147,8 +3160,8 @@ impl SpendPageLog {
             // The filter is the only publish that lowers the ring. The
             // in-process tip has to follow, or the next raise publishes the
             // old one again.
-            if let Seal::Filtered(tip) = plan.seal {
-                g.sealed_tip = Some(tip);
+            if let Seal::Filtered { cursor, .. } = plan.seal {
+                g.sealed_tip = Some(cursor);
             }
             if let Some(r) = &plan.retire {
                 if g.sealed.as_ref().is_some_and(|s| Arc::ptr_eq(s, r)) {
@@ -3187,7 +3200,8 @@ impl SpendPageLog {
     /// second entry with the same generation. A longer ring parks that
     /// height on the previous entry and then lowers the newest. Calling
     /// again only moves the newest tip.
-    pub(crate) fn lower_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
+    #[doc(hidden)]
+    pub fn lower_sealed_tip(&self, tip: u32) -> Result<(), StoreError> {
         let mut w = self.writer();
         self.settle(&mut w)?;
         let commit = {
@@ -3222,28 +3236,27 @@ impl SpendPageLog {
         self.commit_ring_tips(&mut w, commit, tip)
     }
 
-    /// The filter rewrote nothing. Every ring tip above `tip` falls to it.
-    /// A tip already behind `tip` stays: that is the replay cursor.
-    fn lower_all_ring_tips(&self, w: &mut Writer, tip: u32) -> Result<(), StoreError> {
+    /// The filter at `tip` rewrote nothing. The ring becomes
+    /// [`Commit::filtered_ring`] with the newest tip at `cursor`, where open
+    /// replays from. While `cursor` is behind the chain the older entries stay
+    /// above it, because `keep` kept their spends up to `tip`.
+    fn lower_all_ring_tips(&self, w: &mut Writer, tip: u32, cursor: u32) -> Result<(), StoreError> {
         self.settle(w)?;
         let commit = {
             let g = self.lock();
             let mut commit = g.commit.clone();
-            let mut changed = false;
-            for entry in &mut commit.ring {
-                if entry.1 > tip {
-                    entry.1 = tip;
-                    changed = true;
-                }
+            commit.ring = g.commit.filtered_ring(tip);
+            if let Some(newest) = commit.ring.last_mut() {
+                newest.1 = cursor;
             }
-            if !changed {
+            if commit.ring == g.commit.ring {
                 drop(g);
-                self.cap_sealed_tip(tip);
+                self.cap_sealed_tip(cursor);
                 return Ok(());
             }
             commit
         };
-        self.commit_ring_tips(w, commit, tip)
+        self.commit_ring_tips(w, commit, cursor)
     }
 
     /// Install `commit` as the ring on disk. Caps the in-process tip at
@@ -3474,6 +3487,8 @@ impl SpendPageLog {
             self.dir.join(segment_name(id)),
             TableKind::SpendDelta,
         )?);
+        // The next commit names this segment, so its name lands first.
+        sync_dir(&self.dir)?;
         let done = std::mem::replace(
             &mut w.active,
             Active {
