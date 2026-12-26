@@ -147,7 +147,7 @@ fn orphan_parks_then_promotes(life: &mut Life) {
                 waive: false,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             },
         )
         .unwrap_err();
@@ -218,7 +218,7 @@ fn full_rbf_and_staged_commit(life: &mut Life) -> (OutPoint, Txid) {
                 waive: false,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             },
         )
         .unwrap_err();
@@ -240,7 +240,7 @@ fn full_rbf_and_staged_commit(life: &mut Life) -> (OutPoint, Txid) {
                 waive: false,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             },
         )
         .expect("prevout free at prepare");

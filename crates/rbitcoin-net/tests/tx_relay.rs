@@ -63,7 +63,7 @@ fn accept_with_custom_utxo(
         min_relay: None,
         waive: matches!(origin, TxOrigin::Relay(Some(_))),
         sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
-        allow_replacement: true,
+        replacement: rbitcoin_mempool::Replacement::Priced,
     };
     let prep = hub.prepare_admit_only(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
     let t_script = Instant::now();
@@ -6857,7 +6857,7 @@ fn contains_wtxid_during_slow_utxo_prepare() {
             min_relay: None,
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
-            allow_replacement: true,
+            replacement: rbitcoin_mempool::Replacement::Priced,
         };
         h.prepare_admit_only(&tx, &stall, spec, None, &mut stages, &mut lock_us)
     });

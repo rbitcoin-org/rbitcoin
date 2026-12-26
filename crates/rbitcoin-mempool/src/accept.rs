@@ -255,6 +255,9 @@ pub enum AcceptError {
     /// As [`Self::RbfInsufficient`], where the replaced set includes a TRUC
     /// sibling (Core `insufficient fee (including sibling eviction)`).
     RbfInsufficientSibling,
+    /// A package's members conflict with the pool and the package does not
+    /// replace them (Core `PackageRBFChecks`).
+    PackageRbf(PackageRbfFailure),
     Coinbase,
     /// Duplicate previous_output within the same transaction (011).
     InputsDuplicate,
@@ -273,6 +276,37 @@ pub enum AcceptError {
     TooManySigops {
         cost: u64,
     },
+}
+
+/// The rule a package replacement failed, in the order Core checks them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageRbfFailure {
+    NotOneParentOneChild,
+    MempoolAncestors,
+    TooManyReplacements,
+    AntiDosFees,
+    FeerateNotAboveParent,
+    DiagramNotImproved,
+}
+
+impl PackageRbfFailure {
+    /// Core's `package_msg` reason, without its detail.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotOneParentOneChild => "package RBF failed: package must be 1-parent-1-child",
+            Self::MempoolAncestors => {
+                "package RBF failed: new transaction cannot have mempool ancestors"
+            }
+            Self::TooManyReplacements => "package RBF failed: too many potential replacements",
+            Self::AntiDosFees => "package RBF failed: insufficient anti-DoS fees",
+            Self::FeerateNotAboveParent => {
+                "package RBF failed: package feerate is less than or equal to parent feerate"
+            }
+            Self::DiagramNotImproved => {
+                "package RBF failed: insufficient feerate: does not improve feerate diagram"
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for AcceptError {
@@ -294,6 +328,7 @@ impl std::fmt::Display for AcceptError {
             AcceptError::RbfInsufficientSibling => {
                 f.write_str("rbf insufficient fee (including sibling eviction)")
             }
+            AcceptError::PackageRbf(failure) => f.write_str(failure.reason()),
             AcceptError::Coinbase => f.write_str("coinbase"),
             AcceptError::InputsDuplicate => f.write_str("inputs-duplicate"),
             AcceptError::ImmatureCoinbase => f.write_str("coinbase immature"),
@@ -671,6 +706,21 @@ impl IncomingDelta {
     }
 }
 
+/// Whether, and on what fee, an admit may replace conflicting pool
+/// transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replacement {
+    /// A conflict refuses the admit (Core `m_allow_replacement` off), as in
+    /// a `testmempoolaccept` dry run.
+    Refused,
+    /// The admit pays for what it replaces on its own.
+    Priced,
+    /// A member of a package evaluation. The package pays for what its
+    /// members replace, judged once by
+    /// [`ActiveMempool::check_package_replacement`] (Core `PackageRBFChecks`).
+    ByPackage,
+}
+
 /// Knobs for [`ActiveMempool::prepare_admit`]. One argument so the admit
 /// helper stays within the argument cap.
 #[doc(hidden)]
@@ -684,9 +734,7 @@ pub struct PrepareOpts {
     pub sibling_eviction: SiblingEviction,
     /// Earlier members of a multi-tx staging walk (dry-run or real batch).
     pub tested: Option<Arc<TestedMembers>>,
-    /// Whether this admit may replace conflicting live transactions.
-    /// `false` for `testmempoolaccept` dry runs; `true` for real admits.
-    pub allow_replacement: bool,
+    pub replacement: Replacement,
 }
 
 /// Snapshot of a conflict unlinked during a batch commit so the caller can
@@ -754,8 +802,8 @@ pub struct PreparedAdmit {
     pub sibling_eviction: SiblingEviction,
     /// From [`PrepareOpts::tested`]. The plan after script sees them too.
     pub tested: Option<Arc<TestedMembers>>,
-    /// From [`PrepareOpts::allow_replacement`].
-    allow_replacement: bool,
+    /// From [`PrepareOpts::replacement`].
+    replacement: Replacement,
     /// Pool txids that this staged member would replace during staging, so
     /// later staged members in the same batch do not pay RBF for them again.
     /// Commit-time `plan_after_script` recomputes against the live graph.
@@ -1714,7 +1762,7 @@ impl ActiveMempool {
             waive,
             sibling_eviction,
             tested: None,
-            allow_replacement: true,
+            replacement: Replacement::Priced,
         };
         let in_package = package.is_some();
         let mut prep = match package {
@@ -1890,7 +1938,7 @@ impl ActiveMempool {
             waive,
             sibling_eviction,
             tested,
-            allow_replacement,
+            replacement,
         } = opts;
         let rules = self.rules;
         check_transaction(tx, waive)?;
@@ -1929,7 +1977,7 @@ impl ActiveMempool {
         }
         // A package dry run may not replace (Core `m_allow_replacement`). Every
         // input is asked before any resolves, as Core asks before the coins.
-        if !allow_replacement
+        if replacement == Replacement::Refused
             && tx
                 .input
                 .iter()
@@ -2007,7 +2055,7 @@ impl ActiveMempool {
             min_relay,
             sibling_eviction,
             tested,
-            allow_replacement,
+            replacement,
             staged_replaced: BTreeSet::new(),
             package,
             entry_height: tip.height,
@@ -2815,7 +2863,7 @@ impl ActiveMempool {
         tested.filter_scan(&mut scan, prep.package.is_some())?;
         // A package dry run may not replace. Prepare asks before the coins;
         // this asks again after scripts, when a conflict may have arrived.
-        if !prep.allow_replacement && !scan.direct_conflicts.is_empty() {
+        if prep.replacement == Replacement::Refused && !scan.direct_conflicts.is_empty() {
             return Err(AcceptError::Policy("bip125-replacement-disallowed"));
         }
 
@@ -2857,7 +2905,7 @@ impl ActiveMempool {
         // scripts and asks before scripts and `maxfeerate`, as Core does. It
         // replaces nothing. A package being submitted asks here too, without
         // the pool txs its earlier members replace.
-        if prep.tested.is_none() || prep.allow_replacement {
+        if prep.tested.is_none() || prep.replacement != Replacement::Refused {
             let gone = &conflict_set | &tested.replaced;
             let (n_members, base_w) = self.graph.connected_weight_except(parent_txids, &gone);
             let combined_w = base_w.saturating_add(prep.weight);
@@ -2878,17 +2926,21 @@ impl ActiveMempool {
         if parent_txids.len() < self.graph.cluster_count_limit() {
             self.check_ephemeral_spends(tx, &scan, tested)?;
         }
-        self.check_replacement_pays(
-            (admit_fee, weight),
-            parent_txids,
-            &ReplacedTxs {
-                direct: &direct_conflicts,
-                all: &conflict_set,
-                earlier: &tested.replaced,
-                sibling: sibling.is_some(),
-            },
-            deltas,
-        )?;
+        // The package check prices only the conflicts of the members' inputs,
+        // so a TRUC sibling stays priced here.
+        if prep.replacement != Replacement::ByPackage || sibling.is_some() {
+            self.check_replacement_pays(
+                (admit_fee, weight),
+                parent_txids,
+                &ReplacedTxs {
+                    direct: &direct_conflicts,
+                    all: &conflict_set,
+                    earlier: &tested.replaced,
+                    sibling: sibling.is_some(),
+                },
+                deltas,
+            )?;
+        }
 
         Ok((conflict_set, fee_sat, admit_fee, weight))
     }
@@ -2956,6 +3008,89 @@ impl ActiveMempool {
         (pays_by_feerate() || pays_core())
             .then_some(())
             .ok_or(AcceptError::RbfInsufficient)
+    }
+
+    /// Core `PackageRBFChecks`: when the members of a package evaluation
+    /// conflict with the pool, the package replaces as one parent and its
+    /// child, priced by their summed modified fees and adjusted weights.
+    ///
+    /// `members` are staged as [`Replacement::ByPackage`], in package order.
+    /// Run under the write lock that commits them, before the first.
+    pub fn check_package_replacement(
+        &self,
+        members: &[(&Transaction, &PreparedAdmit)],
+        deltas: &std::collections::HashMap<Txid, i64>,
+    ) -> Result<(), AcceptError> {
+        let direct: Vec<Txid> = members
+            .iter()
+            .flat_map(|(tx, _)| &tx.input)
+            .filter_map(|i| self.graph.conflict_txid(&i.previous_output))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if direct.is_empty() {
+            return Ok(());
+        }
+        let fail = |f| Err(AcceptError::PackageRbf(f));
+        let [(_, parent), (child_tx, _)] = members else {
+            return fail(PackageRbfFailure::NotOneParentOneChild);
+        };
+        if !child_tx
+            .input
+            .iter()
+            .any(|i| i.previous_output.txid == parent.txid)
+        {
+            return fail(PackageRbfFailure::NotOneParentOneChild);
+        }
+        let in_pool = |tx: &Transaction| {
+            tx.input
+                .iter()
+                .any(|i| self.graph.contains(&i.previous_output.txid))
+        };
+        if members.iter().any(|(tx, _)| in_pool(tx)) {
+            return fail(PackageRbfFailure::MempoolAncestors);
+        }
+        if self
+            .graph
+            .clusters_exceed(&direct, MAX_REPLACEMENT_CANDIDATES)
+        {
+            return fail(PackageRbfFailure::TooManyReplacements);
+        }
+        let replaced = self.graph.conflict_set(&direct);
+        let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
+        let bytes_per_sigop = self.graph.bytes_per_sigop();
+        // Core sums each member's vsize, rounded up on its own.
+        let own = |prep: &PreparedAdmit| {
+            let fee_delta = prep.incoming_delta.resolve(prep.txid, deltas);
+            let weight = sigops_adjusted_weight(prep.weight, prep.sigop_cost, bytes_per_sigop);
+            (
+                policy::modified_fee_sat(prep.fee_sat, fee_delta),
+                policy::vbytes_ceil(weight).saturating_mul(4),
+            )
+        };
+        let (fee, weight) = members.iter().fold((0u64, 0u64), |(f, w), (_, prep)| {
+            let (pf, pw) = own(prep);
+            (f.saturating_add(pf), w.saturating_add(pw))
+        });
+        let replaced_fee = self.graph.set_modified_fee_sat(&replaced, &delta);
+        if !rbf_pays_for_replacement(fee, weight, replaced_fee) {
+            return fail(PackageRbfFailure::AntiDosFees);
+        }
+        if !higher_feerate((fee, weight), own(parent)) {
+            return fail(PackageRbfFailure::FeerateNotAboveParent);
+        }
+        let package = FeeFrac {
+            fee: i128::from(fee),
+            size: weight,
+        };
+        let none = BTreeSet::new();
+        if !self
+            .graph
+            .replacement_improves_diagram(package, &none, &replaced, &none, &delta)
+        {
+            return fail(PackageRbfFailure::DiagramNotImproved);
+        }
+        Ok(())
     }
 
     /// Fee and weight of the last chunk of the ancestors with `own` after
@@ -3658,7 +3793,7 @@ impl ActiveMempool {
                 waive,
                 sibling_eviction: SiblingEviction::Off,
                 tested: None,
-                allow_replacement: true,
+                replacement: Replacement::Priced,
             },
         )?;
         prep.keep_mark = waive;
