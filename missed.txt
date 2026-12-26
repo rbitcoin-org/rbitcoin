@@ -6934,3 +6934,32 @@ MISSED   crates/rbitcoin-store/src/chain.rs:518:37: replace - with / in StrongTx
 MISSED   crates/rbitcoin-store/src/chain.rs:519:61: replace + with * in StrongTxTable::read_bit_bytes in 13s build + 80s test
 MISSED   crates/rbitcoin-store/src/chain.rs:519:57: replace / with % in StrongTxTable::read_bit_bytes in 13s build + 79s test
 MISSED   crates/rbitcoin-store/src/chain.rs:519:57: replace / with * in StrongTxTable::read_bit_bytes in 3s build + 6s test
+# 51911171416 2 3157121cee42f42e3593053d95d07854f7cab6b1
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:1338:5: replace take_lookup_wave_faults -> u64 with 0 in 61s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:1338:5: replace take_lookup_wave_faults -> u64 with 1 in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:1682:13: replace < with <= in split_wave_into_load_batches_kind in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:116:57: replace < with <= in relative_slow_pick in 61s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:193:36: replace < with <= in global_first_block_ms in 2s build + 19s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:1169:29: replace == with != in disconnect_relative_slow_block_peers_at in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:1174:27: replace > with == in disconnect_relative_slow_block_peers_at in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:132:30: replace >= with < in drain_ready_peer_and_body_events in 61s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:154:18: replace < with <= in drain_ready_peer_and_body_events in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:154:65: replace < with <= in drain_ready_peer_and_body_events in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:162:24: replace += with *= in drain_ready_peer_and_body_events in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:230:33: replace == with != in try_enqueue_ordered_header in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:231:27: replace == with != in try_enqueue_ordered_header in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:232:50: delete ! in try_enqueue_ordered_header in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:242:69: replace > with < in try_enqueue_ordered_header in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:1471:14: replace > with == in log_learned_addrs in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:1887:12: delete ! in evict_off_path_suffix in 2s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:2268:39: replace == with != in apply_consensus_invalid_reject in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:272:9: replace HeaderWalk::has_checkpoints -> bool with false in 61s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:754:13: delete field matched from struct Self expression in WitnessLead::retire in 2s build + 12s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:772:56: replace < with <= in probe_unprobed_peer in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:780:37: replace > with >= in probe_unprobed_peer in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:845:29: replace == with != in forget_walk_peer in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:954:12: delete ! in apply_split_confirms in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1174:32: replace == with != in refuse_invalid_linked in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1811:9: delete field header from struct WalkTip expression in note_challenger in 1s build + 11s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:754:13: delete field matched from struct Self expression in WitnessLead::retire in 2s build + 12s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1811:9: delete field header from struct WalkTip expression in note_challenger in 1s build + 12s test
