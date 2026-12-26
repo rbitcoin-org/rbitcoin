@@ -1426,6 +1426,61 @@ pub fn collect_extent_then_tail(body: &TableFile, last_page: u64) -> Result<Vec<
     Ok(out)
 }
 
+/// The end of an extent key's list, from a page that starts at or below `min`
+/// (or from the first page). `None` when the pages do not link in a row, which
+/// only [`collect_extent_then_tail`] can read.
+fn collect_extent_from(
+    body: &TableFile,
+    last_page: u64,
+    min: u64,
+) -> Result<Option<Vec<Fk>>, StoreError> {
+    let page_fks = |off: u64| -> Result<([u8; SH_PAGE_SIZE], Vec<Fk>), StoreError> {
+        let mut page = [0u8; SH_PAGE_SIZE];
+        read_sh_page_bytes(body, off, &mut page)?;
+        let mut fks = Vec::new();
+        sh_page_entries_into(&page, &mut fks)?;
+        Ok((page, fks))
+    };
+    let starts_by_min = |fks: &[Fk]| fks.first().is_some_and(|fk| fk.0 <= min);
+    let (last, fks) = page_fks(last_page)?;
+    if starts_by_min(&fks) {
+        return Ok(Some(fks));
+    }
+    let Some((base, n)) = sh_page_extent(&last)? else {
+        return Ok(None);
+    };
+    let page_at = |i: u32| base.saturating_add(u64::from(i).saturating_mul(SH_PAGE_SIZE as u64));
+    if page_at(n) > body.logical_len() {
+        return Ok(None);
+    }
+    // Step back twice as far each time: a replay is near the end. Without a
+    // linked tail the last page was just read.
+    let mut back = if last_page == page_at(n - 1) { 2 } else { 1 };
+    let start = loop {
+        let i = n.saturating_sub(back);
+        if i == 0 || starts_by_min(&page_fks(page_at(i))?.1) {
+            break i;
+        }
+        back = back.saturating_mul(2);
+    };
+    let pages = (n - start) as usize;
+    if pages.saturating_mul(SH_PAGE_SIZE) as u64 > SH_PAGE_SPAN_MAX {
+        return Ok(None);
+    }
+    // The span read checks that each page links to the next one.
+    let Some((mut out, tail)) = collect_page_chain_span(body, page_at(start), pages)? else {
+        return Ok(None);
+    };
+    if last_page != page_at(n - 1) {
+        if tail == 0 {
+            return Ok(None);
+        }
+        let mut prev_last = out.last().map(|fk| fk.0);
+        collect_linked_pages(body, tail, &mut out, &mut prev_last, SH_PAGE_CHAIN_MAX)?;
+    }
+    Ok(Some(out))
+}
+
 /// Where a scripthash key lives for head upsert routing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -2469,7 +2524,7 @@ impl ScriptHashTable {
         let max_u = max.map(|f| f.0).unwrap_or(0);
         if let Some(max_fk) = max {
             if fk_vals[0] < max_fk.0 {
-                let existing = self.collect_entries_from(body, cur)?;
+                let existing = self.entries_reaching(body, cur, fk_vals[0])?;
                 let mut missing_below = Vec::new();
                 let mut above = Vec::new();
                 for fk in fk_vals {
@@ -2483,6 +2538,7 @@ impl ScriptHashTable {
                 if missing_below.is_empty() {
                     return Ok((!above.is_empty()).then_some(KeyCreateWork::Append(above)));
                 }
+                let existing = self.collect_entries_from(body, cur)?;
                 let added = missing_below.len() + above.len();
                 let mut merged = Vec::with_capacity(existing.len() + added);
                 merged.extend_from_slice(&existing);
@@ -3057,6 +3113,26 @@ impl ScriptHashTable {
             }
             ShHeadValue::Extent { last_page } => collect_extent_then_tail(body, *last_page),
         }
+    }
+
+    /// Every entry of `val` at or above `min`, and maybe some below it. An
+    /// extent reads only the pages that takes, so replaying a block costs the
+    /// same for a key with a million creates. Pages that do not read that way
+    /// go to [`Self::collect_entries_from`], whose error is the one to report.
+    fn entries_reaching(
+        &self,
+        body: &TableFile,
+        val: &ShHeadValue,
+        min: u64,
+    ) -> Result<Vec<Fk>, StoreError> {
+        if let ShHeadValue::Extent { last_page } = val {
+            match collect_extent_from(body, *last_page, min) {
+                Ok(Some(fks)) => return Ok(fks),
+                Ok(None) | Err(StoreError::Corrupt(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.collect_entries_from(body, val)
     }
 
     /// Pack `live` into a new inline, slab, or extent. Does not free `old`
