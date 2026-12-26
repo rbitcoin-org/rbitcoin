@@ -1,14 +1,14 @@
 {
   "new_base": "8e62e4ce4d60c30abc851cb0893e4b80149ac9e4",
-  "new_skip": 15621,
-  "old_index": 2421,
-  "old_name": "crates/rbitcoin-ibd/src/ibd/archive.rs:16:5: replace header_parent -> Option<BlockHash> with None",
+  "new_skip": 16155,
+  "old_index": 2668,
+  "old_name": "crates/rbitcoin-ibd/src/ibd/assign.rs:1540:26: replace + with * in tip_hole_drain_cmp",
   "new_cap_used": true,
-  "run_id": "51744368533",
-  "new_len": 20441,
-  "new_remaining": 4820,
-  "old_len": 22619,
-  "old_remaining": 20338,
-  "completed_new": 0,
-  "completed_old": 2281
+  "run_id": "51911171416",
+  "new_len": 20645,
+  "new_remaining": 4490,
+  "old_len": 22549,
+  "old_remaining": 22302,
+  "completed_new": 534,
+  "completed_old": 247
 }
