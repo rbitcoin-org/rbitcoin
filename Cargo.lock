@@ -1106,6 +1106,7 @@ dependencies = [
  "rbitcoin-log",
  "rbitcoin-primitives",
  "rbitcoin-store",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

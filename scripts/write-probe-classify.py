@@ -63,6 +63,12 @@ RULES = [
      "legacy unlink undo replay at open, or its test hook"),
     (r"MULTI_SECTOR", r"blockfilter\.body", r"repair_body|repaired_filter_body",
      "filter repair: every read checks the filter hash, and a torn body is rebuilt"),
+    # The --assumehot re-key XORs a copied stem in place, one chunk at a
+    # time. Each chunk's re-keyed bytes are synced to store/assumehot.ahead
+    # (tmp, then rename) before the stem write, and the next start writes
+    # that image again before it reads the stem.
+    (r"MULTI_SECTOR", r"/(txout|seqsigwit)\.body$", r"rbitcoin_store::assumehot::",
+     "assumehot re-key: each chunk is synced to assumehot.ahead first and replayed at the next start"),
     (r".*", r".*", r"testutil::tear_|flush_observing|test_tear_",
      "test hook"),
     (r".*", r".*", r"^PROBE \S+ \S+ test-body:",

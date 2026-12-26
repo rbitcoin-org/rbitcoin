@@ -1158,6 +1158,27 @@ fn check_sh_caps_overlay_and_read_budget() {
     );
 }
 
+/// `--assumehot` takes a block hash as RPCs print it and keeps it in
+/// internal byte order, the order the store's headers hold.
+#[test]
+fn assumehot_takes_a_display_order_hash() {
+    assert_eq!(ready_config(["rbitcoin-node"]).assumehot, None);
+    let shown = "00000000000000000000000000000000000000000000000000000000000102ff";
+    let mut internal = [0u8; 32];
+    internal[..3].copy_from_slice(&[0xff, 0x02, 0x01]);
+    let cfg = ready_config(["rbitcoin-node", "--assumehot", shown]);
+    assert_eq!(cfg.assumehot, Some(internal));
+    let cfg = ready_config(["rbitcoin-node", &format!("--assumehot={shown}")]);
+    assert_eq!(cfg.assumehot, Some(internal));
+
+    for bad in ["", "xyz", &shown[2..]] {
+        let mut c = NodeConfig::default();
+        let err = c.apply_kv("assumehot", bad).unwrap_err().to_string();
+        assert!(err.contains("assumehot"), "{bad:?}: {err}");
+        assert_eq!(c.assumehot, None, "{bad:?}");
+    }
+}
+
 /// Each wallet overlay switch needs its overlay, its listener, and a TCP
 /// bind that `127.0.0.1:<port>` reaches, since Tor and SAM forward there.
 #[test]

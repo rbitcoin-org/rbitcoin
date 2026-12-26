@@ -1,5 +1,6 @@
 rbitcoin_store::skip_flushes_before_main!();
 
+mod assumehot;
 mod cli;
 mod config;
 mod error;

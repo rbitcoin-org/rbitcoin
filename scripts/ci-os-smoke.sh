@@ -44,6 +44,11 @@ PRIMITIVES_PLATFORM_FILTERS=()
 RPC_PLATFORM_FILTERS=()
 ESPLORA_PLATFORM_FILTERS=()
 NET_PLATFORM_FILTERS=()
+# The hard-link check reads the link count from the OS (nlink, or the
+# Windows file handle).
+NODE_PLATFORM_FILTERS=(
+  assumehot::refuses_a_store_that_shares_files_with_another
+)
 # Windows OVERLAPPED + concurrent grow can `pread short` and abort the
 # process (STATUS_STACK_BUFFER_OVERRUN). Same-thread fuse roundtrip, seal
 # roll, and query confirm still run. CI_OS_SMOKE_UNAME overrides uname
@@ -77,6 +82,7 @@ if [[ "${CI_OS_SMOKE_DRY_RUN:-}" == "1" ]]; then
   echo "rpc=${RPC_PLATFORM_FILTERS[*]:-}"
   echo "esplora=${ESPLORA_PLATFORM_FILTERS[*]:-}"
   echo "net=${NET_PLATFORM_FILTERS[*]:-}"
+  echo "node=${NODE_PLATFORM_FILTERS[*]}"
   echo "skip=${STORE_PLATFORM_SKIPS[*]:-}"
   exit 0
 fi
@@ -166,6 +172,7 @@ run_filtered_bin rbitcoin-primitives suite ${PRIMITIVES_PLATFORM_FILTERS[@]+"${P
 run_filtered_bin rbitcoin-rpc suite ${RPC_PLATFORM_FILTERS[@]+"${RPC_PLATFORM_FILTERS[@]}"}
 run_filtered_bin rbitcoin-esplora suite ${ESPLORA_PLATFORM_FILTERS[@]+"${ESPLORA_PLATFORM_FILTERS[@]}"}
 run_filtered_bin rbitcoin-net listen ${NET_PLATFORM_FILTERS[@]+"${NET_PLATFORM_FILTERS[@]}"}
+run_filtered_bin rbitcoin-node suite "${NODE_PLATFORM_FILTERS[@]}"
 
 if [[ -n "${CI_OS_SMOKE_BUILD_JSON:-}" ]]; then
   node="$(built_exe rbitcoin-node bin rbitcoin-node)"
