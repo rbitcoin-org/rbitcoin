@@ -394,6 +394,41 @@ pub fn persist_txid_file(
     rbitcoin_store::file::write_synced_tmp_rename(&dir.join(name), &buf)
 }
 
+/// `prioritisetransaction` deltas in the mempool dir: a 32-byte txid and an
+/// `i64` LE for each, then an 8-byte sha256d prefix of those rows. No file is
+/// no deltas.
+#[doc(hidden)]
+pub const FEE_DELTAS_FILE: &str = "fee_deltas";
+
+fn load_fee_deltas(dir: &Path) -> HashMap<Txid, i64> {
+    let bytes = match std::fs::read(dir.join(FEE_DELTAS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            rbitcoin_log::warn!("mempool: prioritised fees not read: {e}");
+            return HashMap::new();
+        }
+    };
+    let rows = bytes
+        .split_last_chunk::<8>()
+        .filter(|(rows, sum)| crate::fee_history_file::check(rows)[..8] == sum[..])
+        .and_then(|(rows, _)| match rows.as_chunks::<40>() {
+            (rows, []) => Some(rows),
+            _ => None,
+        });
+    let Some(rows) = rows else {
+        rbitcoin_log::warn!("mempool: prioritised fees dropped: {FEE_DELTAS_FILE} is damaged");
+        return HashMap::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let (txid, delta) = row.split_first_chunk::<32>()?;
+            let delta = i64::from_le_bytes(delta.try_into().ok()?);
+            Some((Txid::from_byte_array(*txid), delta))
+        })
+        .collect()
+}
+
 /// Depths the refresh evaluates. Every other confirm target is
 /// [`fee_at_target_sat_kvb`] on this table (after target 0 → default map).
 #[doc(hidden)]
@@ -2029,6 +2064,9 @@ pub struct MempoolHub {
     /// `prioritisetransaction` fee deltas (sat), keyed by txid even if not live.
     /// Copy-on-write so an admission snapshot is an `Arc` clone, not a map copy.
     pub fee_deltas: Mutex<Arc<HashMap<Txid, i64>>>,
+    /// Held over a write of [`FEE_DELTAS_FILE`], so the last one has the
+    /// newest map. Taken before `fee_deltas`.
+    fee_deltas_file: Mutex<()>,
     /// Monotonic template generation (admit / remove / prioritise). GBT longpoll.
     template_updates: AtomicU64,
     /// Same generation as [`Self::template_updates`]. Long-poll subscribes.
@@ -2752,6 +2790,13 @@ impl MempoolHub {
             true => load_txid_file(&dir_buf, name),
             false => HashSet::new(),
         };
+        let fee_deltas = match persist {
+            true => load_fee_deltas(&dir_buf),
+            false => HashMap::new(),
+        };
+        for (txid, delta) in &fee_deltas {
+            mp.graph.set_fee_delta(*txid, *delta);
+        }
         let unbroadcast = load(UNBROADCAST_FILE);
         let private_saved = load(PRIVATE_BROADCAST_FILE);
         let mut local_origin = LocalOrigin::default();
@@ -2848,7 +2893,8 @@ impl MempoolHub {
             fee_floor_sat_kvb: AtomicU64::new(
                 rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             ),
-            fee_deltas: Mutex::new(Arc::new(HashMap::new())),
+            fee_deltas: Mutex::new(Arc::new(fee_deltas)),
+            fee_deltas_file: Mutex::new(()),
             template_updates: AtomicU64::new(0),
             template_watch: tokio::sync::watch::channel(0).0,
             template_prev: Mutex::new(None),
@@ -5779,6 +5825,28 @@ impl MempoolHub {
                 g.graph.set_fee_delta(*tid, 0);
             }
         }
+        drop(g);
+        drop(deltas);
+        self.persist_fee_deltas();
+    }
+
+    /// Write the deltas as they are now. The write is synced to disk, so no
+    /// caller holds the pool or the map.
+    fn persist_fee_deltas(&self) {
+        let _file = self.fee_deltas_file.lock().unwrap();
+        let deltas = self.snapshot_fee_deltas();
+        let mut buf = Vec::with_capacity(deltas.len() * 40 + 8);
+        for (txid, delta) in deltas.iter() {
+            buf.extend_from_slice(&txid.to_byte_array());
+            buf.extend_from_slice(&delta.to_le_bytes());
+        }
+        let sum = crate::fee_history_file::check(&buf);
+        buf.extend_from_slice(&sum[..8]);
+        // Replaced whole: a crash keeps the previous deltas.
+        let path = self.dir.join(FEE_DELTAS_FILE);
+        if let Err(e) = rbitcoin_store::file::write_synced_tmp_rename(&path, &buf) {
+            rbitcoin_log::warn!("mempool: prioritised fees not saved: {e}");
+        }
     }
 
     #[doc(hidden)]
@@ -8552,8 +8620,14 @@ impl MempoolHub {
 
     /// Additive `prioritisetransaction` delta (sat). Zero total drops the entry.
     /// The pool ranks its evictions on the same total, set under this lock so
-    /// that two calls cannot leave the older one there.
+    /// that two calls cannot leave the older one there. Saved before this
+    /// returns.
     pub fn prioritise_tx(&self, txid: Txid, fee_delta: i64) {
+        self.add_fee_delta(txid, fee_delta);
+        self.persist_fee_deltas();
+    }
+
+    fn add_fee_delta(&self, txid: Txid, fee_delta: i64) {
         let mut m = self.fee_deltas.lock().unwrap();
         let map = Arc::make_mut(&mut *m);
         let e = map.entry(txid).or_insert(0);
@@ -10539,7 +10613,7 @@ impl MempoolHub {
             let txid = e.tx.compute_txid();
             let time = if opts.use_current_time { now } else { e.time };
             if e.fee_delta != 0 && opts.apply_fee_delta_priority {
-                self.prioritise_tx(txid, e.fee_delta);
+                self.add_fee_delta(txid, e.fee_delta);
             }
             if time <= oldest {
                 done.expired += 1;
@@ -10563,8 +10637,9 @@ impl MempoolHub {
         }
         if opts.apply_fee_delta_priority {
             for (txid, delta) in dat.deltas {
-                self.prioritise_tx(txid, delta);
+                self.add_fee_delta(txid, delta);
             }
+            self.persist_fee_deltas();
         }
         if opts.apply_unbroadcast_set {
             done.unbroadcast = dat.unbroadcast.len() as u64;

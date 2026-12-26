@@ -2929,9 +2929,69 @@ fn failed_1p1c_trim_restores_the_conflict() {
     assert!(!hub.contains(&victim_id));
 }
 
+/// Deltas for a pool tx and for a txid not seen yet come back after a restart,
+/// and the pool ranks its evictions on them again. A block that has the tx
+/// forgets its delta on disk too. A damaged file is no deltas.
+fn prioritised_fees_survive_a_restart(q: &Arc<Query>, cbs: &[Txid]) {
+    let dir = tmp();
+    let spk = op_true_script();
+    let low = spend_true(cbs[0], 1_000, spk.clone());
+    let high = spend_true(cbs[1], 50_000, spk);
+    let (low_id, unseen) = (low.compute_txid(), Txid::from_byte_array([7; 32]));
+    let open = |persist| {
+        let one = low.weight().to_wu();
+        let hub = MempoolHub::open_with_weight_persist(&dir, Arc::clone(q), one, persist).unwrap();
+        hub.set_relay_enabled(true);
+        hub
+    };
+    let hub = open(true);
+    hub.admit(&low).unwrap();
+    let file = dir.join(rbitcoin_net::tx_relay::FEE_DELTAS_FILE);
+    hub.prioritise_tx(low_id, 100_000);
+    assert!(file.exists(), "saved before the call returns");
+    hub.flush().unwrap();
+    hub.load_core_mempool_dat(
+        rbitcoin_mempool::CoreMempoolDat {
+            txs: Vec::new(),
+            deltas: [(unseen, -9)].into(),
+            unbroadcast: Default::default(),
+        },
+        CoreDatImport {
+            use_current_time: false,
+            apply_fee_delta_priority: true,
+            apply_unbroadcast_set: false,
+        },
+    );
+    drop(hub);
+
+    let hub = open(true);
+    let both = std::collections::HashMap::from([(low_id, 100_000), (unseen, -9)]);
+    assert_eq!(hub.prioritised_txs(), both);
+    let _ = hub.admit(&high);
+    assert!(
+        hub.contains(&low_id),
+        "a lifted tx is not evicted for its base fee"
+    );
+    hub.remove_for_block(&[low_id]);
+    drop(hub);
+
+    let hub = open(true);
+    assert_eq!(hub.prioritised_txs(), [(unseen, -9)].into());
+    drop(hub);
+    assert!(
+        open(false).prioritised_txs().is_empty(),
+        "no persisted pool"
+    );
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[33] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    assert!(open(true).prioritised_txs().is_empty());
+}
+
 /// Failed restore drops stale trust marks; weight-budget trim and slot-table
 /// eviction both unindex evicted txs from `sh_index` and `relay_index` while
-/// preserving prioritisation deltas until mined (and duplicates don't replay).
+/// preserving prioritisation deltas until mined, also across a restart (and
+/// duplicates don't replay).
 #[test]
 fn eviction_priority_and_relay_map_unindexing() {
     let (_store, q, cbs) = pad_cbs(3);
@@ -2979,6 +3039,8 @@ fn eviction_priority_and_relay_map_unindexing() {
     assert_eq!((hub.fee_delta(&high_id), hub.fee_delta(&low_id)), (0, 9));
     assert_eq!(hub.remove_for_block(&[low_id]), 0);
     assert_eq!(hub.fee_delta(&low_id), 0);
+
+    prioritised_fees_survive_a_restart(&q, &cbs);
 
     // 3. An eviction at the live limit unindexes the evicted tx from sh_index & relay_index.
     let (_dir3, hub) = open_relay_hub(q);
