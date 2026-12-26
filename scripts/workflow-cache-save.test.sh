@@ -11,6 +11,8 @@
 # saves. The version lives once, in the workflow env LLVM_COV_TOOL. The
 # install-action tool reads it, and that rust-cache step names it in
 # env-vars (with shared-key set, rust-cache ignores `key`).
+#
+# No release job whose output ships restores any cache.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -112,6 +114,30 @@ PY
 bad="$(scan_cov "$ROOT/.github/workflows")"
 [[ -n "$bad" ]] && printf '%s\n' "$bad"
 assert_ok "the coverage cache key carries the cargo-llvm-cov version" test -z "$bad"
+
+# Print one line per cache step in release.yml under $1 whose job is not
+# nixos-module-runtime. Every other job there builds, checks or publishes
+# what ships, and any code in a master workflow can write the cache a tag
+# run restores.
+scan_release() {
+  python3 - "$1" <<'PY'
+import pathlib, re, sys
+job = None
+bad = []
+path = pathlib.Path(sys.argv[1]) / "release.yml"
+for i, line in enumerate(path.read_text().splitlines()):
+    m = re.match(r"  ([\w-]+):\s*(?:#.*)?$", line)
+    if m:
+        job = m.group(1)
+    if re.match(r"\s*(?:-\s+)?uses:\s+\S*cache\S*@", line) and job != "nixos-module-runtime":
+        bad.append(f"{path.name}:{i + 1} job {job} restores a cache")
+print("\n".join(bad))
+PY
+}
+
+bad="$(scan_release "$ROOT/.github/workflows")"
+[[ -n "$bad" ]] && printf '%s\n' "$bad"
+assert_ok "no release job that ships restores a cache" test -z "$bad"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/rbtc-cache-save-test.XXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -218,6 +244,23 @@ jobs:
           key: ${{ env.LLVM_COV_TOOL }}
 YML
 assert_ok "key beside shared-key (ignored by rust-cache) fails" test -n "$(scan_cov "$WORK")"
+
+rm -f "$WORK"/*.yml
+cat >"$WORK/release.yml" <<'YML'
+jobs:
+  nixos-module-runtime:
+    steps:
+      - uses: nix-community/cache-nix-action@pin
+YML
+assert_ok "a cache in the job that ships nothing passes" test -z "$(scan_release "$WORK")"
+
+cat >>"$WORK/release.yml" <<'YML'
+  musl:
+    steps:
+      - name: Cache
+        uses: actions/cache@pin
+YML
+assert_ok "a cache in a release build job fails" test -n "$(scan_release "$WORK")"
 
 echo "workflow-cache-save: $PASS passed, $FAIL failed"
 ((FAIL == 0))
