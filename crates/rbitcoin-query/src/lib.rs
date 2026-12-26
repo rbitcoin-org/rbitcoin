@@ -32,10 +32,16 @@ pub mod resolved_wire;
 pub mod run_builder_core;
 #[doc(hidden)]
 pub mod scripthash;
+pub(crate) mod sh_block;
 #[doc(hidden)]
 pub mod sh_builder;
 #[doc(hidden)]
 pub mod sh_degraded;
+pub mod sh_spend_backfill;
+#[doc(hidden)]
+pub mod sh_spend_history;
+pub mod sh_spend_index;
+pub mod sh_spend_reader;
 #[doc(hidden)]
 pub mod soft_densify;
 #[doc(hidden)]
@@ -697,6 +703,7 @@ pub struct Query {
     pub sh_force_rebuild: std::sync::atomic::AtomicBool,
     /// SH index fault state. See [`sh_degraded`].
     pub sh_degraded: sh_degraded::ShDegraded,
+    pub sh_spend: sh_spend_index::ShSpendIndex,
     pub block_filter_enabled: std::sync::atomic::AtomicBool,
     /// Confirm appends filter and tweak rows. Set by `prepare_live_indexes`
     /// when every enabled index is contiguous with the tip. Load reads it;
@@ -748,8 +755,14 @@ pub struct Query {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_script_probes: AtomicU64,
-    /// Most outputs one scripthash create decode held at once
-    /// ([`Self::expand_create_fks_wave`]). Debug builds only.
+    /// Spend-index reader loads of a script's whole history and live
+    /// lists. Debug builds only.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub sh_spend_list_loads: AtomicU64,
+    /// Most outputs one scripthash create decode held at once: the join
+    /// expansion ([`Self::expand_create_fks_wave`]) and the body decode of a
+    /// newest-first page. Debug builds only.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub sh_decode_wave_peak: AtomicU64,
@@ -1241,6 +1254,7 @@ impl Query {
             sh_index_enabled: std::sync::atomic::AtomicBool::new(true),
             sh_force_rebuild: std::sync::atomic::AtomicBool::new(false),
             sh_degraded: sh_degraded::ShDegraded::default(),
+            sh_spend: sh_spend_index::ShSpendIndex::default(),
             block_filter_enabled: std::sync::atomic::AtomicBool::new(false),
             index_live: std::sync::atomic::AtomicBool::new(false),
             tweak_follow: std::sync::atomic::AtomicBool::new(false),
@@ -1266,6 +1280,8 @@ impl Query {
             sh_posting_loads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             sh_script_probes: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            sh_spend_list_loads: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             sh_decode_wave_peak: AtomicU64::new(0),
             #[cfg(debug_assertions)]
