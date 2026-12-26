@@ -137,18 +137,21 @@ Not needed to compile or `--smoke`. CI installs prebuilts; locally:
 
 | Tool | Local | Job |
 |------|-------|-----|
-| **cargo-deny** | `cargo install cargo-deny --locked` then `cargo deny check` | `qc` |
+| **cargo-deny** | `cargo install cargo-deny --locked` (or Nix dev shell, pinned via `flake.lock`; `qc` pins its own prebuilt version) then `cargo deny check` | `qc` |
 | **ast-grep** | [ast-grep.github.io](https://ast-grep.github.io) (or Nix) then `./scripts/ast-grep.sh` | `qc` |
 | **cargo-llvm-cov** | `cargo install cargo-llvm-cov --locked` + `rustup component add llvm-tools-preview` then `./scripts/coverage.sh` | `coverage` |
 
 ### Optional Nix (Linux / macOS)
 
 [`flake.nix`](./flake.nix) `devShells` cover `x86_64-linux`, `aarch64-linux`, and
-`aarch64-darwin`. They pin rustc to the same `flake.lock` as musl release builds
-and set `CARGO_TARGET_DIR=target/dev` plus `RUSTFLAGS=-Dwarnings`:
+`aarch64-darwin`. They pin rustc, `cargo-deny`, `ast-grep`, and `cargo-llvm-cov`
+to the same `flake.lock` as musl release builds, set `CARGO_TARGET_DIR=target/dev`
+and `RUSTFLAGS=-Dwarnings`, and on Linux link with `lld` (`-C link-arg=-fuse-ld=lld`)
+and export `CARGO_TARGET_<TRIPLE>_RUNNER=$PWD/scripts/tmpfs-test-runner.sh` when unset
+(covering `cargo test`, `cargo run`, and `cargo bench`; see [`TESTING.md`](./TESTING.md) to opt out or lift the address-space cap):
 
 ```bash
-nix develop   # or nix-shell — both read flake.lock, not floating <nixpkgs>
+nix develop   # faster than nix-shell; both read flake.lock, not floating <nixpkgs>
 ```
 
 That is **not** the operator binary (`nix build .#rbitcoin-musl`). Details:

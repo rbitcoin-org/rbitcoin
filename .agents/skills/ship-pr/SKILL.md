@@ -40,7 +40,9 @@ the session ends. Do not delete a branch that still has an open PR. Do not
 
 ## Local tests
 
-From `nix-shell` (CI pins rustc 1.99.1). `CARGO_TARGET_DIR` as in Session
+From `nix develop` (prefer `nix develop` over `nix-shell`: same `flake.lock`
+pin for rustc 1.99.1 + `cargo-deny`, with `lld` and `tmpfs-test-runner.sh`
+wired on Linux, and ~10x faster shell startup). `CARGO_TARGET_DIR` as in Session
 worktree. Same **commands** as the required jobs, not the GitHub Actions
 `env:` (leave `CARGO_INCREMENTAL` unset; that is
 [`ci.yml`](../../../.github/workflows/ci.yml) only).

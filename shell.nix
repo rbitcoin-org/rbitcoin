@@ -13,6 +13,11 @@ let
       sha256 = nixpkgsEntry.narHash;
     }
   ) { };
+  rustTarget =
+    pkgs.stdenv.hostPlatform.rust.rustcTarget
+      or pkgs.stdenv.hostPlatform.rust.cargoShortTarget
+      or pkgs.stdenv.hostPlatform.config;
+  rustTargetEnv = pkgs.lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] rustTarget);
 in
 pkgs.mkShell {
   packages = with pkgs; [
@@ -24,6 +29,7 @@ pkgs.mkShell {
     llvmPackages.bintools
     llvmPackages_23.llvm
     cargo-llvm-cov
+    cargo-deny
     ast-grep
     pkg-config
     # used in coverage.sh
@@ -32,7 +38,10 @@ pkgs.mkShell {
 
   RUST_BACKTRACE = "1";
   # Deny rustc warnings for first-party crates (also via workspace.lints).
-  RUSTFLAGS = "-Dwarnings";
+  # On Linux, link with lld (already in llvmPackages.bintools) instead of ld.bfd.
+  RUSTFLAGS =
+    "-Dwarnings"
+    + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux " -C link-arg=-fuse-ld=lld";
   shellHook = ''
     export LLVM_COV="${pkgs.llvmPackages_23.llvm}/bin/llvm-cov"
     export LLVM_PROFDATA="${pkgs.llvmPackages_23.llvm}/bin/llvm-profdata"
@@ -43,6 +52,20 @@ pkgs.mkShell {
     if [ -z "''${CARGO_TARGET_DIR:-}" ]; then
       export CARGO_TARGET_DIR="$PWD/target/dev"
     fi
+    ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+      if [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER+x}" ]; then
+        case "$PWD" in
+          *[[:space:]]*) ;;
+          *)
+            if [ -x "$PWD/scripts/tmpfs-test-runner.sh" ]; then
+              export CARGO_TARGET_${rustTargetEnv}_RUNNER="$PWD/scripts/tmpfs-test-runner.sh"
+            fi
+            ;;
+        esac
+      elif [ -z "''${CARGO_TARGET_${rustTargetEnv}_RUNNER}" ]; then
+        unset CARGO_TARGET_${rustTargetEnv}_RUNNER
+      fi
+    ''}
     echo "rbitcoin shell.nix: rustc=$(rustc --version) (pinned via flake.lock) CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
   '';
 }
