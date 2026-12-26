@@ -680,7 +680,7 @@ pub fn getnetworkinfo(ctx: &RpcContext) -> Value {
         "protocolversion": 70016,
         "localservices": format!("{svc_bits:016x}"),
         "localservicesnames": services_names(svc_bits),
-        "localrelay": ctx.mempool.relay_enabled(),
+        "localrelay": !ctx.blocksonly,
         "timeoffset": timeoffset,
         "networkactive": true,
         "connections": cin + cout,

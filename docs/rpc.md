@@ -276,7 +276,7 @@ BIP324 v2, plus v1 on a `v1@` listener (`transport_protocol_type` is `v1` or `v2
 
 `getnetworkinfo.timeoffset` is the median of outbound handshake-complete offsets (`0` if none). `mapped_as` is present when `--asmap` / `{datadir}/ip_asn.dat` mapped the peer (Core field; omitted without a map or ASN 0). `getnetworkinfo.version` defaults to `190000` (Core 0.19 client version; `--rpc-client-version` sets it; see [getnetworkinfo.version](#getnetworkinfoversion)).
 
-`localservices` matches advertised `NETWORK|WITNESS|P2P_V2`, or `NETWORK_LIMITED|WITNESS|P2P_V2` under `--prune-seqsigwit`. `localaddresses` reports resolved `--external-ip` hosts and ports (`score` = Core `LOCAL_MANUAL`). External IP rows require discovery and a P2P listen port.
+`localservices` matches advertised `NETWORK|WITNESS|P2P_V2`, or `NETWORK_LIMITED|WITNESS|P2P_V2` under `--prune-seqsigwit`. `localrelay` is `false` only under `--blocks-only`, matching Core; the initial-sync relay gate stays internal (`getmempoolinfo.relay_enabled`). `localaddresses` reports resolved `--external-ip` hosts and ports (`score` = Core `LOCAL_MANUAL`). External IP rows require discovery and a P2P listen port.
 
 External onion rows appear regardless of discovery. An advertised onion does not mark onion reachable. `networks` has one row each for ipv4, ipv6, onion, i2p, and cjdns: `reachable` follows `--only-net`, a SOCKS proxy for onion, `--i2p-sam`, and `--cjdns-reachable`.
 

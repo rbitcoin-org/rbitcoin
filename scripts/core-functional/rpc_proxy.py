@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import re
 import threading
@@ -609,7 +610,7 @@ class RpcProxy:
         return self.forward_raw(raw)
 
     def _node_rpc(self, method: str) -> tuple[str, dict[str, Any] | None]:
-        """One call to the node. 'dict', 'bare' (test echo), or 'down'."""
+        """One call to the node. 'dict', 'bare' (test echo), 'downloading', or 'down'."""
         raw = json.dumps(
             {"jsonrpc": "1.0", "id": "probe", "method": method, "params": []}
         ).encode()
@@ -626,6 +627,16 @@ class RpcProxy:
         try:
             with urllib.request.urlopen(req, timeout=5) as resp:
                 parsed = json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            try:
+                parsed = json.loads((e.read() if e.fp else b"").decode())
+            except (
+                http.client.HTTPException,
+                OSError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ):
+                return "down", None
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -634,7 +645,12 @@ class RpcProxy:
             UnicodeDecodeError,
         ):
             return "down", None
-        if not isinstance(parsed, dict) or parsed.get("error"):
+        if not isinstance(parsed, dict):
+            return "down", None
+        err = parsed.get("error")
+        if err:
+            if isinstance(err, dict) and err.get("code") == -10:
+                return "downloading", None
             return "down", None
         result = parsed.get("result")
         if isinstance(result, dict):
@@ -656,17 +672,26 @@ class RpcProxy:
             self._test_started = True
             return "open"
         chain_kind, chain = self._node_rpc("getblockchaininfo")
-        net_kind, net = self._node_rpc("getnetworkinfo")
-        if chain_kind == "down" or net_kind == "down":
+        if chain_kind == "down":
             return "down"
-        if chain_kind == "bare" or net_kind == "bare":
+        if chain_kind == "bare":
             self._test_started = True
             return "open"
-        if chain is None or net is None:
+        if chain_kind != "dict" or chain is None:
             return "down"
         if chain.get("initialblockdownload"):
             return "open"
-        if net.get("localrelay"):
+        mem_kind, mem = self._node_rpc("getmempoolinfo")
+        if mem_kind == "downloading":
+            return "hold"
+        if mem_kind == "down":
+            return "down"
+        if mem_kind == "bare":
+            self._test_started = True
+            return "open"
+        if mem is None:
+            return "down"
+        if mem.get("relay_enabled"):
             self._test_started = True
             return "open"
         return "hold"

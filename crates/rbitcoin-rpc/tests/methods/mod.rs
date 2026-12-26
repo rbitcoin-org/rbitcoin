@@ -1225,15 +1225,16 @@ fn getnetworkinfo_networks_version_and_localrelay() {
         ])
     );
 
-    // `version` follows `client_version`, and `localrelay` tracks `mempool.relay_enabled()`
-    // without blocking decode.
+    // `version` follows `client_version`, and `localrelay` follows `!blocksonly`
+    // rather than `mempool.relay_enabled()`, without blocking decode.
     let (mut ctx, _dir2) = ctx_empty();
     let def = rpc_ok0(&ctx, "getnetworkinfo");
     assert_eq!(def["version"], 190_000, "{def}");
     ctx.client_version = 310_000;
     assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["version"], 310_000);
     ctx.mempool.set_relay_enabled(false);
-    assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], false);
+    assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], true);
+    assert_eq!(rpc_ok0(&ctx, "getmempoolinfo")["relay_enabled"], false);
     assert_eq!(rpc_ok0(&ctx, "getrawmempool"), json!([]));
     let e = rpc_err(&ctx, "sendrawtransaction", vec![json!("00")]);
     assert!(
@@ -1243,7 +1244,11 @@ fn getnetworkinfo_networks_version_and_localrelay() {
             .contains("relay disabled"),
         "decode of 00 is not serving-only refuse, got {e}"
     );
+    ctx.blocksonly = true;
+    assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], false);
     ctx.mempool.set_relay_enabled(true);
+    assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], false);
+    ctx.blocksonly = false;
     assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], true);
 }
 
@@ -1335,12 +1340,14 @@ fn a_catch_up_pool_does_not_report_a_mined_tx_as_pooled() {
 /// Relay-off and `-blocksonly` mempool admission, listing, template, and
 /// `generate` lifecycle (both unmaintained and paused-after-maintenance pools).
 #[test]
+#[allow(clippy::cognitive_complexity)] // one lifecycle, unmaintained and paused pools
 fn relay_off_and_blocksonly_pool_lifecycle() {
     // Unmaintained pool (relay started off): empty serves template, non-empty
     // refuses listing/template and mines coinbase-only; blocksonly mines and
     // removes via `commit_generated_txids`.
     let (mut ctx, _dir, _hub) = ctx_from_mature_pad_relay(300_000_000, false);
-    assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], false);
+    assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], true);
+    assert_eq!(rpc_ok0(&ctx, "getmempoolinfo")["relay_enabled"], false);
     assert!(
         rpc_ok(&ctx, "getblocktemplate", vec![json!({"rules": ["segwit"]})])
             .get("height")
@@ -1360,6 +1367,7 @@ fn relay_off_and_blocksonly_pool_lifecycle() {
     assert_eq!(rpc_err(&ctx, "getrawmempool", vec![])["code"], -10);
 
     ctx.blocksonly = true;
+    assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], false);
     assert!(
         !ctx.mempool.pool_maintained(),
         "strip is on, so this no longer pins commit_generated_txids"
@@ -1399,6 +1407,7 @@ fn relay_off_and_blocksonly_pool_lifecycle() {
 
     ctx.blocksonly = true;
     ctx.mempool.set_relay_enabled(true);
+    assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], false);
     let (hex2, spend2) = spend_generated_coinbase(&ctx, 2, 50_0000_0000 - 1_000, op_true_script());
     let txid2 = spend2.compute_txid();
     assert_eq!(send_raw_ok(&ctx, &hex2), json!(txid2.to_string()));

@@ -658,7 +658,7 @@ from rpc_proxy import RpcProxy
 rpc_proxy.RPC_WARMUP_S = 0
 
 COOKIE = "__cookie__:secret"
-STATE = {"ibd": True, "relay": False}
+STATE = {"ibd": True, "relay": False, "downloading": False, "truncated": False}
 
 
 class RelayNode(BaseHTTPRequestHandler):
@@ -669,16 +669,32 @@ class RelayNode(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         item = json.loads(self.rfile.read(n).decode())
         method = item.get("method")
+        status = 200
+        error = None
+        result = None
         if method == "getblockchaininfo":
             result = {"initialblockdownload": STATE["ibd"]}
-        elif method == "getnetworkinfo":
-            result = {"localrelay": STATE["relay"]}
+        elif method == "getmempoolinfo":
+            if STATE["truncated"]:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"error":')
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            if STATE["downloading"]:
+                status = 500
+                error = {"code": -10, "message": "Bitcoin is downloading blocks..."}
+            else:
+                result = {"relay_enabled": STATE["relay"]}
         else:
             result = method
         body = json.dumps(
-            {"result": result, "error": None, "id": item.get("id")}
+            {"result": result, "error": error, "id": item.get("id")}
         ).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -766,6 +782,47 @@ waited = time.monotonic() - started
 assert body["error"] is None and body["result"] == "getblockcount", body
 assert waited >= 0.3, waited
 proxy.shutdown()
-node.shutdown()
 print("ok - rpc waits out the tx-relay gap instead of failing")
+
+# HTTP 500 with RPC error -10 from getmempoolinfo must hold warmup, not fail.
+STATE["ibd"] = False
+STATE["downloading"] = True
+STATE["relay"] = False
+proxy = start()
+port = proxy._httpd.server_address[1]
+
+
+def clear_downloading():
+    time.sleep(0.4)
+    STATE["downloading"] = False
+    STATE["relay"] = True
+
+
+threading.Thread(target=clear_downloading, daemon=True).start()
+started = time.monotonic()
+body = call(port, "getblockcount")
+waited = time.monotonic() - started
+assert body["error"] is None and body["result"] == "getblockcount", body
+assert waited >= 0.3, waited
+proxy.shutdown()
+print("ok - rpc holds warmup on getmempoolinfo -10 until relay is on")
+
+# A truncated HTTP 500 body from getmempoolinfo must return -28 immediately,
+# not drop the connection on IncompleteRead.
+STATE["ibd"] = False
+STATE["downloading"] = False
+STATE["truncated"] = True
+STATE["relay"] = False
+proxy = start()
+port = proxy._httpd.server_address[1]
+started = time.monotonic()
+body = call(port, "getblockcount")
+waited = time.monotonic() - started
+assert body["result"] is None, body
+assert body["error"]["code"] == -28, body
+assert "Loading" in body["error"]["message"], body
+assert waited < 1.0, waited
+proxy.shutdown()
+node.shutdown()
+print("ok - rpc returns -28 on truncated upstream error body")
 PY

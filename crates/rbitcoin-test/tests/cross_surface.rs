@@ -1842,6 +1842,8 @@ async fn esplora_broadcast_visible_in_rpc_and_electrum() {
     );
     let mpinfo = jsonrpc(rpc_addr, "getmempoolinfo", json!([])).await;
     assert_eq!(mpinfo["result"]["relay_enabled"], false, "{mpinfo}");
+    let netinfo = jsonrpc(rpc_addr, "getnetworkinfo", json!([])).await;
+    assert_eq!(netinfo["result"]["localrelay"], true, "{netinfo}");
     let tips = jsonrpc(rpc_addr, "getchaintips", json!([])).await;
     assert_eq!(tips["result"][0]["height"], 106, "{tips}");
     assert_eq!(tips["result"][0]["status"], "active", "{tips}");
