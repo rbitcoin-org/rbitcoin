@@ -523,13 +523,6 @@ impl ConfirmFeed {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// True when a claimed plan's lookup epoch is behind a later [`Self::clear`].
-    pub fn plan_epoch_stale(&self, first_h: u32) -> bool {
-        let live = self.epoch();
-        let g = self.inner.lock().unwrap();
-        g.claimed_epoch.get(&first_h).is_some_and(|&e| e != live)
-    }
-
     pub fn request_single_block(&self, until: u32) {
         self.force_single_until.store(until, Ordering::Release);
     }
@@ -607,6 +600,7 @@ impl ConfirmFeed {
         heights: impl IntoIterator<Item = u32>,
         release_stale: bool,
         explicit_epoch: Option<u64>,
+        load_claimed: bool,
     ) {
         let mut g = self.inner.lock().unwrap();
         let mut released = false;
@@ -633,9 +627,10 @@ impl ConfirmFeed {
                     released = true;
                 }
             }
-            let owns_load = explicit_epoch.is_none()
-                || stored_claim.is_none()
-                || stored_claim == explicit_epoch;
+            let owns_load = load_claimed
+                && (explicit_epoch.is_none()
+                    || stored_claim.is_none()
+                    || stored_claim == explicit_epoch);
             if owns_load {
                 g.inflight.remove(&h);
                 g.claimed_epoch.remove(&h);
@@ -655,13 +650,13 @@ impl ConfirmFeed {
     /// it. A stale plan that drops before writing uses
     /// [`Self::finish_stale_plan`], which returns the reservation.
     pub fn finish(&self, heights: impl IntoIterator<Item = u32>) {
-        self.finish_inner(heights, false, None);
+        self.finish_inner(heights, false, None, true);
     }
 
     /// Finish a batch that carries its own claim epoch. A newer load that
     /// replaced the height's ownership is left in flight.
     pub fn finish_claim(&self, heights: impl IntoIterator<Item = u32>, claim_epoch: u64) {
-        self.finish_inner(heights, false, Some(claim_epoch));
+        self.finish_inner(heights, false, Some(claim_epoch), true);
     }
 
     /// A stale plan batch will not write and sends no `Accepted`. Drop the
@@ -672,7 +667,14 @@ impl ConfirmFeed {
         heights: impl IntoIterator<Item = u32>,
         claim_epoch: Option<u64>,
     ) {
-        self.finish_inner(heights, true, claim_epoch);
+        self.finish_inner(heights, true, claim_epoch, true);
+    }
+
+    /// A lookup wave load did not claim. Return its lead reservation like
+    /// [`Self::finish_stale_plan`]. A load claim on the same height belongs
+    /// to another batch, possibly of the same epoch, and stays.
+    fn release_unclaimed(&self, heights: impl IntoIterator<Item = u32>, claim_epoch: u64) {
+        self.finish_inner(heights, true, Some(claim_epoch), false);
     }
 
     /// Drop ready and inflight and bump the epoch. The lead stays reserved.
@@ -681,19 +683,18 @@ impl ConfirmFeed {
     /// still commits. A stale in-channel batch that drops before writing
     /// returns its reservation in [`Self::finish_stale_plan`].
     pub fn drop_plan(&self) {
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.ready.clear();
-            g.inflight.clear();
-        }
-        self.publish_cleared_plan();
+        let mut g = self.inner.lock().unwrap();
+        g.ready.clear();
+        g.inflight.clear();
+        self.publish_cleared_plan(g);
     }
 
     /// Drop ready + inflight so a rewind cannot commit a stale plan.
     ///
     /// Bumps [`Self::epoch`] so load/scripts/write still holding a pre-rewind
-    /// batch (not in `ready`/`inflight`) will drop it. `claimed_epoch` is kept
-    /// so those in-channel batches can see they are stale.
+    /// batch (not in `ready`/`inflight`) will drop it. `claimed_epoch` is kept:
+    /// it names the load claim whose lead share a finish without an epoch
+    /// returns.
     ///
     /// Reservations above `confirmed_tip` go back to the byte remainder. A
     /// height at or below that tip stays reserved: its Accepted event may
@@ -732,13 +733,15 @@ impl ConfirmFeed {
             g.lead_bytes_left = Some(next);
         }
         self.lead_byte_short.store(false, Ordering::Release);
-        drop(g);
         self.lead_bounds_dirty.store(true, Ordering::Release);
-        self.publish_cleared_plan();
+        self.publish_cleared_plan(g);
     }
 
-    fn publish_cleared_plan(&self) {
+    /// The epoch moves under the lock that emptied `inflight`, so a load
+    /// claim made after that sees the new one.
+    fn publish_cleared_plan(&self, cleared: std::sync::MutexGuard<'_, ConfirmFeedInner>) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
+        drop(cleared);
         self.force_single_until.store(u32::MAX, Ordering::Release);
         self.cv.notify_all();
     }
@@ -1030,14 +1033,6 @@ pub fn offer_back(hub: &ChainHub, prepared: Vec<PreparedOffer>) {
             .query
             .block_queue_offer_vec(p.height, p.hash, p.header_fk, p.payload, p.sender);
     }
-}
-
-#[doc(hidden)]
-pub fn reoffer_blocks_to_body_queue<'a>(
-    hub: &ChainHub,
-    items: impl IntoIterator<Item = OfferBack<'a>>,
-) {
-    offer_back(hub, prepare_offer_back(hub, items));
 }
 
 /// The script wave that goes back on the body queue. A one-block verdict
@@ -2461,8 +2456,16 @@ pub fn write_batch_is_stale(hub: &ChainHub, first_h: u32) -> bool {
 
 /// Height-stale **or** claimed before a later [`ConfirmFeed::clear`] (sibling
 /// at the new tip+1 would still pass the height check).
-pub fn write_batch_is_stale_plan(hub: &ChainHub, feed: &ConfirmFeed, first_h: u32) -> bool {
-    write_batch_is_stale(hub, first_h) || feed.plan_epoch_stale(first_h)
+///
+/// The epoch is the batch's own. Load may have claimed the height again for
+/// a newer batch, so the feed's record for the height is not this batch's.
+pub fn write_batch_is_stale_plan(
+    hub: &ChainHub,
+    feed: &ConfirmFeed,
+    first_h: u32,
+    batch_epoch: u64,
+) -> bool {
+    write_batch_is_stale(hub, first_h) || batch_epoch != feed.epoch()
 }
 
 /// A failed write can have connected part of its batch. Send `Accepted` for a
@@ -2532,6 +2535,92 @@ pub fn finish_pre_write_stale(
     }
     feed.finish_claim(connected, claim_epoch);
     feed.finish_stale_plan(unconnected, Some(claim_epoch));
+}
+
+/// The confirmed tip moved down: drop the plan above it, then let lookup take
+/// those heights again. In that order, since a wave lookup takes in between
+/// goes stale too.
+#[doc(hidden)]
+pub fn clear_plan_to_tip(hub: &ChainHub, feed: &ConfirmFeed) {
+    let tip = hub.tip_height().unwrap_or(0);
+    feed.clear(tip);
+    hub.query.lower_lookup_taken_hi(tip);
+}
+
+/// Claim a lookup wave for load, less the blocks already connected. `None`:
+/// the plan went stale, and its bodies are back on the body queue.
+///
+/// Stale is an epoch behind a rewind, or a generation behind a lookup
+/// re-arm: the re-arm put the mark back at the tip, so lookup may have taken
+/// this wave past a parent that was just rejected. Both are read under the
+/// claim lock. A height some earlier batch still holds also gives the whole
+/// wave back. Unless a re-arm already moved the generation on, lookup is
+/// re-armed here so it takes the wave again.
+#[doc(hidden)]
+pub fn claim_load_wave(
+    hub: &ChainHub,
+    feed: &ConfirmFeed,
+    items: Vec<(u32, [u8; 32], rbitcoin_query::ResolvedWire)>,
+    claim_epoch: u64,
+    wave_gen: u32,
+) -> Option<Vec<(u32, BlockHash, rbitcoin_query::ResolvedWire)>> {
+    let connected: Vec<bool> = items
+        .iter()
+        .map(|(_, raw, _)| hub.has_block(&BlockHash::from_byte_array(*raw)))
+        .collect();
+    let mut g = feed.inner.lock().unwrap();
+    let stale = claim_epoch != feed.epoch() || wave_gen != hub.query.lookup_taken_gen();
+    let held = items
+        .iter()
+        .zip(&connected)
+        .any(|((h, _, _), &connected)| !connected && g.inflight.contains(h));
+    if !stale && !held {
+        let mut run = Vec::with_capacity(items.len());
+        for ((h, raw, wire), connected) in items.into_iter().zip(connected) {
+            g.ready.remove(&h);
+            if !connected {
+                g.inflight.insert(h);
+                g.claimed_epoch.insert(h, claim_epoch);
+                run.push((h, BlockHash::from_byte_array(raw), wire));
+            }
+        }
+        return Some(run);
+    }
+    drop(g);
+    debug!(Ibd,
+        "confirm load drop stale plan epoch={claim_epoch} live_epoch={} gen={wave_gen} live_gen={} held={held}",
+        feed.epoch(),
+        hub.query.lookup_taken_gen()
+    );
+    // Clear the stale claim and its reservation before the bodies are
+    // selectable again. A reoffered height must charge the lead when lookup
+    // takes it anew.
+    let prepared = prepare_offer_back(
+        hub,
+        items.iter().map(|(h, raw, w)| {
+            let hash = BlockHash::from_byte_array(*raw);
+            (*h, hash, w.block.as_ref(), w.sender)
+        }),
+    );
+    let _handoff = feed.retry_handoff();
+    feed.release_unclaimed(items.iter().map(|(h, _, _)| *h), claim_epoch);
+    if held {
+        // Lookup skips a height in flight, and what is above it would reach
+        // load without its parent. One block at a time waits for it.
+        if let Some((last, _, _)) = items.last() {
+            feed.request_single_block(*last);
+        }
+    }
+    let tip = hub.tip_height();
+    if let Some(gen) = hub
+        .query
+        .lower_lookup_taken_since(wave_gen, tip.unwrap_or(0))
+    {
+        hub.query.set_lookup_started_hi(gen, tip);
+    }
+    offer_back(hub, prepared);
+    feed.notify();
+    None
 }
 
 /// Spawn confirm **lookup** + **load** + **scripts** + **write** OS threads.
@@ -2686,7 +2775,7 @@ pub fn spawn_confirm_engine(
                     .map(|b| b.total_size() as u64)
                     .collect();
                 let batch_epoch = batch.epoch;
-                if write_batch_is_stale_plan(&hub_wb, &feed_wb, first_h) {
+                if write_batch_is_stale_plan(&hub_wb, &feed_wb, first_h, batch_epoch) {
                     debug!(Ibd,
                         "confirm write drop stale batch first={first_h} (tip moved)"
                     );
@@ -2883,7 +2972,7 @@ pub fn spawn_confirm_engine(
                         let msg = err.to_string();
                         if drop_stale_write(
                             skip_stale,
-                            write_batch_is_stale_plan(&hub_wb, &feed_wb, height),
+                            write_batch_is_stale_plan(&hub_wb, &feed_wb, height, batch_epoch),
                         ) {
                             debug!(Ibd,
                                 "confirm write drop stale batch first={height} ({msg})"
@@ -3143,47 +3232,10 @@ pub fn spawn_confirm_engine(
                 let parent_ids = lb.parent_ids;
                 let claim_epoch = lb.epoch;
                 let wave_gen = lb.gen;
-                if claim_epoch != feed_load.epoch() {
-                    debug!(Ibd,
-                        "confirm load drop stale plan epoch={claim_epoch} live={}",
-                        feed_load.epoch()
-                    );
-                    // Clear the stale claim and its reservation before the
-                    // bodies are selectable again. A reoffered height must
-                    // charge the lead when lookup takes it anew.
-                    let _handoff = feed_load.retry_handoff();
-                    feed_load.finish_stale_plan(
-                        lb.items.iter().map(|(h, _, _)| *h),
-                        Some(claim_epoch),
-                    );
-                    reoffer_blocks_to_body_queue(
-                        &hub_load,
-                        lb.items.iter().map(|(h, raw, w)| {
-                            let hash = BlockHash::from_byte_array(*raw);
-                            (*h, hash, w.block.as_ref(), w.sender)
-                        }),
-                    );
-                    feed_load.notify();
+                let Some(batch) =
+                    claim_load_wave(&hub_load, &feed_load, lb.items, claim_epoch, wave_gen)
+                else {
                     continue;
-                }
-                let batch: Vec<(u32, BlockHash, rbitcoin_query::ResolvedWire)> = {
-                    let mut g = feed_load.inner.lock().unwrap();
-                    let mut run = Vec::with_capacity(lb.items.len());
-                    for (h, raw, wire) in lb.items {
-                        let hash = BlockHash::from_byte_array(raw);
-                        if hub_load.has_block(&hash) {
-                            g.ready.remove(&h);
-                            continue;
-                        }
-                        if g.inflight.contains(&h) {
-                            continue;
-                        }
-                        g.ready.remove(&h);
-                        g.inflight.insert(h);
-                        g.claimed_epoch.insert(h, claim_epoch);
-                        run.push((h, hash, wire));
-                    }
-                    run
                 };
                 // After the recv: a rejected wave's bodies are offered back
                 // and retaken at once, so a reset seen only before the recv
@@ -3637,7 +3689,7 @@ pub fn spawn_confirm_engine(
                 };
                 confirm_thr_stats::add_lookup_other(&stats, t_sel.elapsed());
                 if hub.query.lookup_taken_gen() != taken_gen {
-                    feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                    feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                     continue;
                 }
                 let mut did = false;
@@ -3658,7 +3710,7 @@ pub fn spawn_confirm_engine(
                     match wave {
                         Ok(wave) if wave.items.is_empty() && wave.undecodable.is_none() => {
                             lookup_faults.on_success();
-                            feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                            feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                         }
                         Ok(wave) => {
                             lookup_faults.on_success();
@@ -3681,10 +3733,10 @@ pub fn spawn_confirm_engine(
                                 )
                                 .is_err()
                                 {
-                                    feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                                    feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                                     break;
                                 }
-                                feed.finish_stale_plan([h], Some(claim_epoch));
+                                feed.release_unclaimed([h], claim_epoch);
                             }
                             let counts: Vec<u32> = wave
                                 .items
@@ -3703,9 +3755,9 @@ pub fn spawn_confirm_engine(
                                     warn!("ibd: load-batch has_body probe: {e}");
                                     confirm_thr_stats::add_lookup_other(&stats, t_kind.elapsed());
                                     let undecoded = wave.undecodable.map(|(h, _)| h);
-                                    feed.finish_stale_plan(
+                                    feed.release_unclaimed(
                                         wave_h.iter().copied().filter(|&h| Some(h) != undecoded),
-                                        Some(claim_epoch),
+                                        claim_epoch,
                                     );
                                     continue;
                                 }
@@ -3764,14 +3816,14 @@ pub fn spawn_confirm_engine(
                                     ),
                                     Ok(true)
                                 ) {
-                                    feed.finish_stale_plan(
+                                    feed.release_unclaimed(
                                         claim_heights,
-                                        Some(claim_epoch),
+                                        claim_epoch,
                                     );
                                     for rest in batches {
-                                        feed.finish_stale_plan(
+                                        feed.release_unclaimed(
                                             rest.items.iter().map(|(h, _, _)| *h),
-                                            Some(claim_epoch),
+                                            claim_epoch,
                                         );
                                     }
                                     break;
@@ -3780,14 +3832,14 @@ pub fn spawn_confirm_engine(
                                     .send_load(n, wire, || load_tx.send(batch).map_err(drop))
                                     .is_err()
                                 {
-                                    feed.finish_stale_plan(
+                                    feed.release_unclaimed(
                                         claim_heights,
-                                        Some(claim_epoch),
+                                        claim_epoch,
                                     );
                                     for rest in batches {
-                                        feed.finish_stale_plan(
+                                        feed.release_unclaimed(
                                             rest.items.iter().map(|(h, _, _)| *h),
-                                            Some(claim_epoch),
+                                            claim_epoch,
                                         );
                                     }
                                     break;
@@ -3805,7 +3857,7 @@ pub fn spawn_confirm_engine(
                                 match lookup_faults.on_err(&e) {
                                     LookupFaultAction::Stop => {
                                         info!("ibd: confirm lookup cancelled mid-wave");
-                                        feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                                        feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                                         break;
                                     }
                                     LookupFaultAction::Ignore => {
@@ -3842,7 +3894,7 @@ pub fn spawn_confirm_engine(
                                     }
                                 }
                             }
-                            feed.finish_stale_plan(wave_h.iter().copied(), Some(claim_epoch));
+                            feed.release_unclaimed(wave_h.iter().copied(), claim_epoch);
                         }
                     }
                     confirm_thr_stats::add_lookup_stamp(&stats, t_wave.elapsed());

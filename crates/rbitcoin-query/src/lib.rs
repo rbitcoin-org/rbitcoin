@@ -3857,6 +3857,15 @@ pub fn lookup_taken_word(gen: u32, hi: u32) -> u64 {
     DisjointBits::place_above(u64::from(hi), u64::from(gen), 32)
 }
 
+/// `cur` at the next generation, its mark no higher than `hi`.
+fn lookup_taken_lowered(cur: u64, hi: u32) -> u64 {
+    let lo = match cur as u32 {
+        u32::MAX => u32::MAX,
+        cur_lo => cur_lo.min(hi),
+    };
+    lookup_taken_word(((cur >> 32) as u32).wrapping_add(1), lo)
+}
+
 /// `gen` was read before re-arm `other`. The generation wraps, so this
 /// compares the wrapping distance.
 fn rearm_gen_before(gen: u32, other: u32) -> bool {
@@ -4030,13 +4039,19 @@ impl Query {
         let _ =
             self.lookup_taken
                 .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
-                    let gen = ((cur >> 32) as u32).wrapping_add(1);
-                    let lo = match cur as u32 {
-                        u32::MAX => u32::MAX,
-                        cur_lo => cur_lo.min(hi),
-                    };
-                    Some((u64::from(gen) << 32) | u64::from(lo))
+                    Some(lookup_taken_lowered(cur, hi))
                 });
+    }
+
+    /// [`Self::lower_lookup_taken_hi`], unless a re-arm came since generation
+    /// `gen`: that one read a later tip. Returns the generation it stored.
+    pub fn lower_lookup_taken_since(&self, gen: u32, hi: u32) -> Option<u32> {
+        self.lookup_taken
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |cur| {
+                ((cur >> 32) as u32 == gen).then(|| lookup_taken_lowered(cur, hi))
+            })
+            .ok()
+            .map(|_| gen.wrapping_add(1))
     }
 
     /// Lookup took `hi` off the BQ in a wave selected at generation `gen`.

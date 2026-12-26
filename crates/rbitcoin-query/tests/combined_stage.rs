@@ -296,6 +296,16 @@ fn check_lookup_mark_rearm_and_take_raw() {
     q4.lower_lookup_taken_hi(200);
     assert_eq!(q4.lookup_taken_hi(), None);
     assert_ne!(q4.lookup_taken_gen(), gen);
+    q4.set_lookup_taken_hi(Some(300));
+    let old = q4.lookup_taken_gen();
+    let gen = q4.lower_lookup_taken_since(old, 200).unwrap();
+    assert_eq!(
+        (q4.lookup_taken_hi(), q4.lookup_taken_gen()),
+        (Some(200), gen)
+    );
+    q4.set_lookup_taken_hi(Some(50));
+    assert_eq!(q4.lower_lookup_taken_since(gen, 100), None);
+    assert_eq!(q4.lookup_taken_hi(), Some(50), "a later rewind stands");
 
     let (_d5, q5) = temp_query();
     q5.block_queue_enqueue(3, [3u8; 32], 1, b"xyz").unwrap();
