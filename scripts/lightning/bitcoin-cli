@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Core bitcoin-cli argv → rbitcoin-cli --datadir (unix {datadir}/rpc.sock).
-# CLN stock bcli shells out here. Ignores -rpcconnect/-rpcport/-rpcuser/-rpcpassword.
+# CLN stock bcli shells out here. Ignores -rpcconnect/-rpcport/-rpcuser/-rpcpassword
+# and the network switches: the datadir's socket is one node on one network.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -27,17 +28,16 @@ while [[ $# -gt 0 ]]; do
       datadir="$2"
       shift 2
       ;;
-    -rpcconnect=*|-rpcport=*|-rpcuser=*|-rpcpassword=*|-rpcwaittimeout=*|-rpcclienttimeout=*)
+    -rpcconnect=*|-rpcport=*|-rpcuser=*|-rpcpassword=*|-chain=*)
       shift
       ;;
-    -rpcconnect|-rpcport|-rpcuser|-rpcpassword|-rpcwaittimeout|-rpcclienttimeout)
+    -rpcconnect|-rpcport|-rpcuser|-rpcpassword)
       shift 2
       ;;
-    -rpcwait|-named|-stdinrpcpass)
+    -stdinrpcpass|-regtest|-signet|-testnet|-testnet4)
       shift
       ;;
     --)
-      shift
       forward+=("$@")
       break
       ;;
@@ -50,6 +50,8 @@ done
 
 args=()
 if [[ -n "$datadir" ]]; then
-  args+=(--datadir "$datadir")
+  # Named, so a socket the node has not made yet is waited for. Otherwise
+  # rbitcoin-cli tries the default TCP port.
+  args+=(--datadir "$datadir" --rpc-socket "${datadir%/}/rpc.sock")
 fi
 exec "$CLI" "${args[@]}" "${forward[@]}"
