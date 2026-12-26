@@ -2309,10 +2309,9 @@ impl ActiveMempool {
             {
                 self.undone_accept_secs.insert(*c, at);
             }
+            // The unlink below keeps the body for BIP152 extra fill.
             if let Some(old) = self.bodies.get(c) {
-                let old_tx = (**old).clone();
-                self.note_extra(&old_tx);
-                replaced_txs.push(old_tx);
+                replaced_txs.push((**old).clone());
             }
             if !sync_deaths {
                 if let (Some(e), Some(old_body), Some(aux)) =
@@ -2350,9 +2349,12 @@ impl ActiveMempool {
             .collect();
         self.undone_replacements = replaced_txs;
         let replaced = Removal::Committed(RemovalReason::Replaced { by: txid });
+        // One re-index per surviving cluster, after every conflict is out.
+        let mut batch = RemovalBatch::default();
         for c in conflict_set.iter().rev() {
-            let _ = self.unlink_txid(c, replaced);
+            let _ = self.unlink_deferred(c, replaced, &mut batch);
         }
+        self.graph.finish_removals(batch);
         if sync_deaths {
             // A failed sync leaves `deaths_unsynced` set for `persist_due`.
             let _ = self.store.sync_deaths();
@@ -3198,16 +3200,20 @@ impl ActiveMempool {
     }
 
     /// Drop `chunk` and every descendant of its txs. `pwrite`s DEAD without
-    /// a sync.
+    /// a sync. What is left of each touched cluster is re-indexed once, after
+    /// the whole chunk is out.
     fn evict_chunk(&mut self, chunk: &Chunk) -> Vec<Txid> {
         let evicted_rate = chunk.fee_rate_sat_per_kvb();
         self.note_evicted_feerate(evicted_rate);
+        let removal = Removal::Committed(RemovalReason::SizeLimit);
+        let mut batch = RemovalBatch::default();
         let mut gone = Vec::new();
         for t in &chunk.txids {
             if self.graph.contains(t) {
-                gone.extend(self.unlink_tree(t, Removal::Committed(RemovalReason::SizeLimit)));
+                gone.extend(self.unlink_tree_in(t, removal, &mut batch));
             }
         }
+        self.graph.finish_removals(batch);
         gone
     }
 
@@ -3729,15 +3735,31 @@ impl ActiveMempool {
     /// The spenders leave with the same `removal`.
     #[doc(hidden)]
     pub fn unlink_tree(&mut self, txid: &Txid, removal: Removal) -> Vec<Txid> {
-        let n_out = self
-            .get_tx(txid)
-            .map(|tx| tx.output.len() as u32)
-            .unwrap_or(0);
-        let spent: Vec<OutPoint> = (0..n_out)
-            .map(|vout| OutPoint { txid: *txid, vout })
-            .collect();
-        let mut gone = self.unlink_conflicts(&spent, removal);
-        if self.unlink_txid(txid, removal).is_ok() {
+        let mut batch = RemovalBatch::default();
+        let gone = self.unlink_tree_in(txid, removal, &mut batch);
+        self.graph.finish_removals(batch);
+        gone
+    }
+
+    /// [`Self::unlink_tree`] that leaves the cluster re-index to `batch`.
+    /// The spenders go first, in txid order, then `txid`. A tx's children
+    /// are the live txs that spend its outputs, so the walk needs no outpoint
+    /// lookups.
+    fn unlink_tree_in(
+        &mut self,
+        txid: &Txid,
+        removal: Removal,
+        batch: &mut RemovalBatch,
+    ) -> Vec<Txid> {
+        let mut spenders = self.graph.conflict_set(std::slice::from_ref(txid));
+        spenders.remove(txid);
+        let mut gone = Vec::new();
+        for id in spenders {
+            if self.unlink_deferred(&id, removal, batch).is_ok() {
+                gone.push(id);
+            }
+        }
+        if self.unlink_deferred(txid, removal, batch).is_ok() {
             gone.push(*txid);
         }
         gone

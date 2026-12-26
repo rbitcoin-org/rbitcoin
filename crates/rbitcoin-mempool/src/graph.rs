@@ -229,6 +229,39 @@ pub struct RemovalBatch {
     removed: Vec<Txid>,
 }
 
+/// Count the clusters [`TxGraph::finish_removals`] re-indexes on this thread.
+///
+/// Debug tests use this to check that a set of removals re-indexes each
+/// surviving cluster once. An insert's own index is not counted. A release
+/// build does not record.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_removal_reindex_trace() {
+    REINDEX_TRACE.with(|on| on.set(true));
+    REINDEXES.with(|n| n.set(0));
+}
+
+/// Stop counting and return the re-indexes since [`arm_removal_reindex_trace`].
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_removal_reindexes() -> usize {
+    REINDEX_TRACE.with(|on| on.set(false));
+    REINDEXES.with(|n| n.replace(0))
+}
+
+#[cfg(debug_assertions)]
+fn note_removal_reindex() {
+    if REINDEX_TRACE.with(|on| on.get()) {
+        REINDEXES.with(|n| n.set(n.get() + 1));
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static REINDEX_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REINDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Live-set graph. Proportional to mempool size, not file size.
 #[derive(Debug)]
 pub struct TxGraph {
@@ -916,6 +949,8 @@ impl TxGraph {
                 continue;
             }
             self.index_component(n, &mut seen);
+            #[cfg(debug_assertions)]
+            note_removal_reindex();
         }
         #[cfg(debug_assertions)]
         self.assert_removals_indexed(&batch);
