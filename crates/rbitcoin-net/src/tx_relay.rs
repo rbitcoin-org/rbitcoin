@@ -788,7 +788,7 @@ impl QueryUtxoProvider<'_> {
                 m.fetch_add(1, Ordering::Relaxed);
             }
             rbitcoin_query::median_time_past(self.query, Height(create_height.saturating_sub(1)))
-                .unwrap_or(0)
+                .map_err(|_| PrevoutError::Read)?
         };
         Ok(ChainPrevout::Unspent(Coin {
             txout: TxOut {
@@ -2116,6 +2116,9 @@ pub struct SubmitPackageRow {
     /// Remainder whose modified fees make up this tx's effective feerate.
     /// `None` when the tx was admitted on its own.
     pub fee_with: Option<Vec<Txid>>,
+    /// The txid is live under this other witness, and `result` describes that
+    /// tx (Core `DIFFERENT_WITNESS`).
+    pub other_wtxid: Option<bitcoin::Wtxid>,
 }
 
 /// `submitpackage` rows, in package order, and the package-level reason.
@@ -10349,9 +10352,11 @@ impl MempoolHub {
                 } else {
                     None
                 };
-                let kept = |txid: &Txid| g.graph.contains(txid);
-                let package_kept =
-                    rest_txs.len() >= 2 && rest_txs.iter().all(|tx| kept(&tx.compute_txid()));
+                let live_wtxid = |txid: &Txid| g.graph.get(txid).map(|e| e.wtxid);
+                let package_kept = rest_txs.len() >= 2
+                    && rest_txs
+                        .iter()
+                        .all(|tx| live_wtxid(&tx.compute_txid()) == Some(tx.compute_wtxid()));
                 let fee_with =
                     package_kept.then(|| rest_txs.iter().map(|tx| tx.compute_txid()).collect());
                 let mut rows = Vec::with_capacity(txs_c.len());
@@ -10360,7 +10365,8 @@ impl MempoolHub {
                     let in_package = fee_with
                         .as_ref()
                         .is_some_and(|ids: &Vec<Txid>| ids.contains(&id));
-                    if kept(&id) {
+                    let live = live_wtxid(&id);
+                    if live.is_some() {
                         if slot.is_err() {
                             if let Some(ok) = hub.live_accept_result_in(&g, &id) {
                                 slot = Ok(ok);
@@ -10373,6 +10379,7 @@ impl MempoolHub {
                     rows.push(SubmitPackageRow {
                         result: slot,
                         fee_with: in_package.then(|| fee_with.clone().unwrap_or_default()),
+                        other_wtxid: live.filter(|w| *w != tx.compute_wtxid()),
                     });
                 }
                 (SubmitPackage { rows, reason }, dirty, chunk_fees, live_ids)
@@ -11065,41 +11072,60 @@ impl MempoolHub {
         if kept.is_empty() {
             return Ok(0);
         }
-        let g = self.lock_read();
+        /// A pool tx as this delta needs it.
+        struct Row {
+            awaiting: bool,
+            unspent_here: i64,
+            /// Each spent output, and whether its creator is in the pool.
+            spends: Vec<(OutPoint, bool)>,
+        }
+        // Taken from the pool first. The chain reads below run without its lock.
+        let rows: Vec<Row> = {
+            let g = self.lock_read();
+            let unspent_here = |tx: &Transaction, txid: Txid| -> i64 {
+                (0u32..)
+                    .zip(&tx.output)
+                    .filter(|(vout, o)| {
+                        script_hash(o.script_pubkey.as_bytes()) == *scripthash
+                            && g.graph.mempool_utxo(&OutPoint { txid, vout: *vout })
+                            && !rbitcoin_consensus::policy::is_unspendable(
+                                o.script_pubkey.as_bytes(),
+                            )
+                    })
+                    .fold(0, |sum, (_, o)| sum.saturating_add(o.value.to_sat() as i64))
+            };
+            kept.into_iter()
+                .filter_map(|(txid, awaiting)| {
+                    let tx = g.get_tx(&txid)?;
+                    let spends = tx.input.iter().map(|inp| {
+                        let op = inp.previous_output;
+                        (op, g.graph.creator(&op).is_some())
+                    });
+                    Some(Row {
+                        awaiting,
+                        unspent_here: unspent_here(tx, txid),
+                        spends: spends.collect(),
+                    })
+                })
+                .collect()
+        };
         let mut delta = 0i64;
         let provider = self.utxo_provider();
-        for (txid, awaiting) in kept {
-            let Some(tx) = g.get_tx(&txid) else { continue };
-            for (vout, o) in tx.output.iter().enumerate() {
-                if script_hash(o.script_pubkey.as_bytes()) != *scripthash {
-                    continue;
-                }
-                let op = OutPoint {
-                    txid,
-                    vout: vout as u32,
-                };
-                if g.graph.mempool_utxo(&op)
-                    && !rbitcoin_consensus::policy::is_unspendable(o.script_pubkey.as_bytes())
-                {
-                    delta = delta.saturating_add(o.value.to_sat() as i64);
-                }
-            }
-            for inp in &tx.input {
-                let op = inp.previous_output;
+        for row in rows {
+            delta = delta.saturating_add(row.unspent_here);
+            for (op, parent_in_pool) in row.spends {
                 // A parent still in the graph is this delta's own mempool
                 // entry, so its output is not confirmed value. The exception
                 // is a parent the view already covers: confirmed balance has
-                // that output, and an awaiting spend must subtract it. A
-                // same-block package is awaiting together and stays skipped.
-                if g.graph.creator(&op).is_some() {
-                    let parent_covered = awaiting
-                        && self
-                            .query
-                            .sh_visible_confirm(&op.txid.to_byte_array(), visible)?
-                            == rbitcoin_query::ShVisibleConfirm::Covered;
-                    if !parent_covered {
-                        continue;
-                    }
+                // that output, so its spend must subtract it. A same-block
+                // package is awaiting together and stays skipped.
+                if parent_in_pool
+                    && self
+                        .query
+                        .sh_visible_confirm(&op.txid.to_byte_array(), visible)?
+                        != rbitcoin_query::ShVisibleConfirm::Covered
+                {
+                    continue;
                 }
                 self.meter_delta_prevouts.fetch_add(1, Ordering::Relaxed);
                 if let Some(txout) = provider.get_txout(&op) {
@@ -11108,7 +11134,7 @@ impl MempoolHub {
                     }
                     continue;
                 }
-                if !awaiting {
+                if !row.awaiting {
                     continue;
                 }
                 let parent = op.txid.to_byte_array();
@@ -11351,10 +11377,11 @@ impl MempoolHub {
         restored.truncate_above(fork);
         let rows = restored.entries();
         let hashes: HashMap<u32, [u8; 32]> = restored.recent_hashes().into_iter().collect();
-        let mut live = self.block_p10_history.lock().unwrap();
-        for &(height, block) in rows.iter().rev() {
-            live.insert_if_absent(height, block, hashes.get(&height).copied());
-        }
+        self.insert_preloaded_fee_blocks(
+            rows.iter()
+                .rev()
+                .map(|&(height, block)| (height, block, hashes.get(&height).copied())),
+        );
         rows.len() as u64
     }
 
@@ -11369,16 +11396,16 @@ impl MempoolHub {
         match self.txstat_fee_block_from_chain(Height(height)) {
             Ok(Some((block, hash))) => {
                 Self::count_backfill_fee_block(&block, stats);
-                self.insert_backfill_fee_block(height, block, Some(hash));
+                self.insert_preloaded_fee_blocks([(height, block, Some(hash))]);
             }
             Ok(None) => {
                 stats.skipped_heights = stats.skipped_heights.saturating_add(1);
-                self.insert_backfill_fee_block(height, HistoricalFeeBlock::default(), None);
+                self.insert_preloaded_fee_blocks([(height, HistoricalFeeBlock::default(), None)]);
             }
             Err(error) => {
                 stats.failed_heights = stats.failed_heights.saturating_add(1);
                 stats.first_error.get_or_insert(error);
-                self.insert_backfill_fee_block(height, HistoricalFeeBlock::default(), None);
+                self.insert_preloaded_fee_blocks([(height, HistoricalFeeBlock::default(), None)]);
             }
         }
     }
@@ -11396,17 +11423,30 @@ impl MempoolHub {
         }
     }
 
+    /// Store blocks the preload read from the file or the chain.
     #[doc(hidden)]
-    pub fn insert_backfill_fee_block(
+    pub fn insert_preloaded_fee_blocks(
         &self,
-        height: u32,
-        block: HistoricalFeeBlock,
-        hash: Option<[u8; 32]>,
+        blocks: impl IntoIterator<Item = (u32, HistoricalFeeBlock, Option<[u8; 32]>)>,
     ) {
-        self.block_p10_history
-            .lock()
-            .unwrap()
-            .insert_if_absent(height, block, hash);
+        let mut history = self.block_p10_history.lock().unwrap();
+        // The preload reads a block before it takes this lock. A disconnect
+        // lowers the tip before it truncates, so a height that went away
+        // meanwhile is refused here or dropped there.
+        let Some(tip) = self.query.tip_height() else {
+            return;
+        };
+        for (height, block, hash) in blocks {
+            if height <= tip.0 {
+                history.insert_if_absent(height, block, hash);
+            }
+        }
+    }
+
+    /// Forget the fee history above `tip`, the height a disconnect left.
+    pub(crate) fn truncate_fee_history(&self, tip: u32) {
+        self.block_p10_history.lock().unwrap().truncate_above(tip);
+        self.mark_fee_dirty();
     }
 
     /// Log when the flow-fullness decile changes or a target's history becomes ready.

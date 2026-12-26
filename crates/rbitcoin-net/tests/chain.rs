@@ -3603,8 +3603,17 @@ fn invalidate_evicts_bip68_and_immature_spends() {
     );
     let seq1_id = seq1.compute_txid();
     mp.admit(&seq1).expect("parent one block deep");
+    let fee_history_at = |h: u32| mp.block_p10_history.lock().unwrap().get(h);
+    let stale = fee_history_at(104).expect("the connect records its block");
     run_on_tip_accept(|| hub.invalidate_block_inner(confirmed)).expect("invalidate parent block");
     assert_eq!(hub.tip_height(), Some(103));
+    assert_eq!(fee_history_at(104), None, "its fees left with the block");
+    // The preload read the block before the disconnect and stores it after.
+    mp.insert_preloaded_fee_blocks([(104, stale, None)]);
+    assert_eq!(fee_history_at(104), None);
+    mp.block_p10_history.lock().unwrap().truncate_above(102);
+    mp.insert_preloaded_fee_blocks([(103, stale, None)]);
+    assert!(fee_history_at(103).is_some());
     assert!(mp.contains(&parent_id), "the parent is back in the pool");
     assert!(!mp.contains(&seq1_id), "the seq=1 child stayed");
     let reasons: Vec<_> = mp
@@ -7571,18 +7580,77 @@ fn valid_heavier_branch_wins_before_the_tip_child() {
     let q1 = mine(fork.block_hash(), t.saturating_add(101), 101);
     let q2 = mine(q1.block_hash(), t.saturating_add(102), 102);
     let q3 = mine(q2.block_hash(), t.saturating_add(103), 103);
-    hub.hold_unconnected_body(q1.clone());
-    hub.hold_unconnected_body(q2);
-    hub.hold_unconnected_body(q3.clone());
+    let q4 = mine(q3.block_hash(), t.saturating_add(104), 104);
+    // Longer from its own fork point, yet one block short of the first.
+    let mut low = hub.block_at_height(97).unwrap().unwrap().block_hash();
+    for h in 98..=103u32 {
+        let b = mine(low, t.saturating_add(h + 1), h);
+        low = b.block_hash();
+        hub.hold_unconnected_body(b);
+    }
+    for b in [&q1, &q2, &q3, &q4] {
+        hub.hold_unconnected_body(b.clone());
+    }
     // A non-coinbase child so the preemption runs.
     let out2 = hub.block_at_height(2).unwrap().expect("height 2");
     let child = spend_block(prev, t.saturating_add(102), 102, coinbase_out(&out2));
     let out = hub.accept_received_block(child.clone()).unwrap();
     assert!(matches!(out, AcceptOutcome::IgnoredWeaker), "{out:?}");
-    assert_eq!(hub.tip_hash(), Some(q3.block_hash()));
-    assert_eq!(hub.tip_height(), Some(103));
+    assert_eq!(hub.tip_hash(), Some(q4.block_hash()));
+    assert_eq!(hub.tip_height(), Some(104));
     assert!(!hub.is_connected(&child.block_hash()));
     assert!(hub.held_body(&child.block_hash()).is_some());
+}
+
+/// `invalidateblock` while a block connects. It waits for that connect without
+/// the template lock, which the connect takes next, and then marks the block
+/// that connected too.
+#[test]
+fn invalidate_waits_for_a_connect_and_marks_its_block() {
+    let (dir, hub) = tmp_genesis_hub();
+    let hashes = hub.confirm_empty_regtest(3).unwrap();
+    let mp =
+        rbitcoin_net::tx_relay::MempoolHub::open(dir.join("mp"), Arc::clone(&hub.query)).unwrap();
+    assert!(hub.attach_mempool(mp.clone()).is_ok());
+    let next = mine(hashes[2], hub.tip_header().unwrap().time + 600, 4);
+    let next_hash = next.block_hash();
+
+    let connecting = hub.connect_lock.lock().unwrap();
+    std::thread::scope(|s| {
+        let invalidate = s.spawn(|| hub.invalidate_block_inner(hashes[1]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while hub.connect_lock_waiters_for_tests() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no wait for the connect"
+            );
+            std::thread::yield_now();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let template = Arc::clone(&mp);
+        std::thread::spawn(move || {
+            drop(template.template_hold());
+            let _ = tx.send(());
+        });
+        let template_free = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+        rbitcoin_query::accept_and_connect_block(
+            &hub.query,
+            &hub.params,
+            Height(4),
+            &next,
+            Milestone::NONE,
+        )
+        .unwrap();
+        hub.cache.push_best(4, next.clone());
+        drop(connecting);
+        invalidate.join().unwrap().unwrap();
+        assert!(template_free, "the waiting call holds the template lock");
+    });
+    assert_eq!(hub.tip_hash(), Some(hashes[0]));
+    assert!(hub.is_block_invalid(&next_hash));
+    assert!(hub.invalidated.set.read().unwrap().contains(&next_hash));
+    run_on_tip_accept(|| hub.reconsider_block_inner(hashes[1])).unwrap();
+    assert_eq!(hub.tip_hash(), Some(next_hash));
 }
 
 /// The pair winner can fail its write with no index wave. The loser was

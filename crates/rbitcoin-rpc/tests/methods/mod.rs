@@ -2354,7 +2354,8 @@ fn btc_amounts_print_eight_decimals() {
             p10_sat_kvb: Some(1_050),
             txstat_bytes: 8,
         };
-        mp.insert_backfill_fee_block(height, block, None);
+        let mut history = mp.block_p10_history.lock().unwrap();
+        history.insert_if_absent(height, block, None);
     }
     mp.mark_fee_dirty();
     let smart = rpc_ok(&ctx, "estimatesmartfee", vec![json!(2)]);
@@ -4489,23 +4490,30 @@ fn submitpackage_witness_variant_other_wtxid_and_trimmed_full() {
     assert_eq!(one.compute_txid(), two.compute_txid());
     assert_ne!(one.compute_wtxid(), two.compute_wtxid());
     let two_hex = serialize_hex(&two);
-    rpc_ok(&ctx, "sendrawtransaction", vec![json!(serialize_hex(&one))]);
 
-    // 1. Live witness variant reports only other-wtxid.
-    let pkg = rpc_ok(&ctx, "submitpackage", vec![json!([two_hex.clone()])]);
-    assert_eq!(
-        pkg,
-        json!({
-            "package_msg": "success",
-            "tx-results": {
-                hash_hex_display(&two.compute_wtxid().to_byte_array()): {
-                    "txid": hash_hex_display(&two.compute_txid().to_byte_array()),
-                    "other-wtxid": hash_hex_display(&one.compute_wtxid().to_byte_array()),
+    // 1. Live witness variant reports only other-wtxid, also when it enters
+    // while the package is being checked.
+    let (hub, variant) = (Arc::clone(&ctx.mempool), one.clone());
+    ctx.mempool.set_before_scripts(two.compute_txid(), move || {
+        hub.admit(&variant).expect("the other witness enters first");
+    });
+    for when in ["during the check", "before the call"] {
+        let pkg = rpc_ok(&ctx, "submitpackage", vec![json!([two_hex.clone()])]);
+        assert_eq!(
+            pkg,
+            json!({
+                "package_msg": "success",
+                "tx-results": {
+                    hash_hex_display(&two.compute_wtxid().to_byte_array()): {
+                        "txid": hash_hex_display(&two.compute_txid().to_byte_array()),
+                        "other-wtxid": hash_hex_display(&one.compute_wtxid().to_byte_array()),
+                    },
                 },
-            },
-            "replaced-transactions": [],
-        })
-    );
+                "replaced-transactions": [],
+            }),
+            "{when}"
+        );
+    }
 
     // 2. When a higher-feerate member triggers trim that evicts `one`, `two` is `mempool full`.
     let (rich_hex, rich) =

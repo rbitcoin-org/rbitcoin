@@ -2318,6 +2318,20 @@ fn resolved_prevout_rereads_the_older_spent_copy_after_a_disconnect() {
     );
 }
 
+/// A relative time lock is measured from the coin's median time. A failed read
+/// of it is no coin, not a coin from time zero whose lock is long over.
+fn a_time_locked_coin_needs_its_median_time(q: &Query, timed: &Transaction) {
+    let coins = rbitcoin_net::tx_relay::QueryUtxoProvider::new(q);
+    coins.note_spender(timed);
+    let spent = timed.input[0].previous_output;
+    let coin = coins.get_coin(&spent).unwrap();
+    assert!(coin.create_mtp > 0);
+    Query::fail_header_reads_at_height(Some(coin.create_height - 1));
+    let unread = coins.get_coin(&spent);
+    Query::fail_header_reads_at_height(None);
+    assert!(unread.is_none(), "{unread:?}");
+}
+
 /// Non-coinbase, no BIP68 time-lock: one packed body decode per coin
 /// lookup and no create MTP. The parent has two outputs with distinct
 /// values and the child spends vout 1, so the fee pins the vout index.
@@ -2462,6 +2476,7 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
         vec![tx_in(cbs[1], 0, Sequence::from_consensus((1 << 22) | 1))],
         vec![tx_out(49_9999_0000, spk)],
     );
+    a_time_locked_coin_needs_its_median_time(q, &timed);
     hub.admit(&timed).expect("bip68 time-lock spend");
     let s = hub.sample_reset_perf();
     assert!(
@@ -3144,8 +3159,8 @@ fn purge_confirmed_drops_relay_maps() {
     );
     assert_eq!(
         leftover_delta,
-        child.output[0].value.to_sat() as i64,
-        "an unconfirmed child of a leftover parent does not subtract the covered parent again"
+        child.output[0].value.to_sat() as i64 - parent.output[0].value.to_sat() as i64,
+        "confirmed balance has the covered parent's output, so its unconfirmed spend takes it off"
     );
     let watch = hub.subscribe_template();
     let before = *watch.borrow();
