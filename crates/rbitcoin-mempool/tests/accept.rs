@@ -265,8 +265,39 @@ fn bip68_time_lock_and_min_relay_floor() {
     assert_eq!(mp.mempool_min_fee_sat_kvb(), 5_000);
 }
 
+/// The time near full is also known after a reopen, and after a rollback put
+/// back the tx that filled the pool.
+fn near_full_time_survives_reopen_and_rollback() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(&[100_000]);
+    let mut large = spend_tx(ops[0], 90_000);
+    large.output.push(op_return_pad(5_000));
+    let limit = policy::MAX_STANDARD_TX_WEIGHT + 4_000;
+    ActiveMempool::open_or_create(&dir)
+        .and_then(|mut mp| {
+            mp.accept_tx(&large, &utxos, TIP_OK).unwrap();
+            mp.flush()
+        })
+        .unwrap();
+    let mut mp = ActiveMempool::open_or_create_with_limit(&dir, limit).unwrap();
+    assert!(mp.near_full_since_ms.is_some(), "loaded near full");
+
+    let small = spend_tx(ops[0], 50_000);
+    let prep = mp
+        .prepare_admit(&small, &utxos, TIP_OK, prepare_opts(false))
+        .unwrap();
+    let (accepted, victims) = mp
+        .commit_after_script_batch(Arc::new(small), prep, &HashMap::new())
+        .unwrap();
+    assert!(mp.near_full_since_ms.is_none(), "the replacement made room");
+    mp.rollback_batch(&[accepted], victims);
+    assert!(mp.graph.contains(&large.compute_txid()));
+    assert!(mp.near_full_since_ms.is_some(), "near full again");
+}
+
 #[test]
 fn mempool_under_pressure() {
+    near_full_time_survives_reopen_and_rollback();
     assert_eq!(decayed_relay_floor(5_000, 100, 0), 5_000);
     assert_eq!(
         decayed_relay_floor(5_000, 100, ROLLING_FEE_HALFLIFE_MS),
@@ -366,6 +397,31 @@ fn mempool_under_pressure() {
         mp.mempool_min_fee_sat_kvb(),
         100 + INCREMENTAL_RELAY_FEE_RATE_SAT_PER_KVB,
         "a near-full pool must not bring the decayed spike back"
+    );
+    // The floor does not decay while the pool is near full. When a tx leaves,
+    // the decay goes on from where it was, not over all that time.
+    mp.rolling_min_sat_kvb = 5_000;
+    mp.rolling_updated_ms = unix_ms() - 9 * ROLLING_FEE_HALFLIFE_MS / 2;
+    let since = mp.near_full_since_ms.expect("near full since the refill");
+    mp.near_full_since_ms = Some(since - 3 * ROLLING_FEE_HALFLIFE_MS);
+    let (updated, near_full) = (mp.rolling_updated_ms, mp.near_full_since_ms);
+    mp.note_evicted_feerate(0);
+    assert_eq!(
+        mp.mempool_min_fee_sat_kvb(),
+        100 + ((5_000 - 100) >> 1),
+        "nor does a cheap eviction count that time"
+    );
+    mp.rolling_min_sat_kvb = 5_000;
+    (mp.rolling_updated_ms, mp.near_full_since_ms) = (updated, near_full);
+    mp.remove_txid(
+        &spend_tx(refill, 99_900).compute_txid(),
+        Removal::Committed(RemovalReason::Block),
+    )
+    .unwrap();
+    assert_eq!(
+        mp.mempool_min_fee_sat_kvb(),
+        100 + ((5_000 - 100) >> 1),
+        "one half-life with room"
     );
 
     mp.max_weight = policy::MAX_STANDARD_TX_WEIGHT.saturating_mul(64);

@@ -571,6 +571,21 @@ fn empty_create_reopen_slot_stats_bad_magic_and_persist_cadence() {
         mp.persist_due().unwrap();
     }
     assert_eq!(Mempool::open_or_create(&dir).unwrap().live_count(), 1);
+    // The admit that grows the slot table is persisted like any other.
+    {
+        let mut mp = Mempool::open_or_create(&dir).unwrap();
+        mp.set_now_ms(0);
+        mp.testing_set_slot_cap(1);
+        put_live(&mut mp, &Txid::from_byte_array([0x44; 32]), 1, 400);
+        assert!(mp.meta().slot_cap > 1);
+        put_live(&mut mp, &Txid::from_byte_array([0x55; 32]), 1, 400);
+        mp.set_now_ms(PERSIST_INTERVAL_MS);
+        mp.persist_due().unwrap();
+    }
+    assert_eq!(
+        live_ids(&dir),
+        [0x33, 0x44, 0x55].map(|b| Txid::from_byte_array([b; 32]))
+    );
 
     // 3. Append, slot_stats, mark_slot_dead bounds, and BadMagic.
     let dir = tmp_dir();

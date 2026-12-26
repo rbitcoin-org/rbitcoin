@@ -1020,6 +1020,9 @@ pub struct ActiveMempool {
     pub rolling_min_sat_kvb: u64,
     /// Unix ms when `rolling_min_sat_kvb` was last raised or decayed.
     pub rolling_updated_ms: u64,
+    /// When the pool became near full, while it is. That time is not decay time.
+    #[doc(hidden)]
+    pub near_full_since_ms: Option<u64>,
     /// Txids recently rejected as invalid (not policy-reconsiderable).
     pub recent_invalid: HashSet<Txid>,
     /// Recent rejected or removed txs for BIP152 compact block fill.
@@ -1238,7 +1241,7 @@ impl ActiveMempool {
         let loaded = store.load_live_txs()?;
         let ingested = Self::ingest_loaded(loaded, |_, _| (0, 0, None), TxGraph::new());
         store.set_live_count(ingested.graph.len() as u32);
-        Ok(Self {
+        let mut mp = Self {
             store,
             graph: ingested.graph,
             bodies: ingested.bodies,
@@ -1249,6 +1252,7 @@ impl ActiveMempool {
             min_relay_sat_kvb: rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             rolling_min_sat_kvb: rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
             rolling_updated_ms: unix_ms(),
+            near_full_since_ms: None,
             recent_invalid: HashSet::new(),
             extra_compact: VecDeque::new(),
             extra_compact_bytes: 0,
@@ -1263,7 +1267,9 @@ impl ActiveMempool {
             rules: rbitcoin_consensus::TxRules::unconfirmed(true, false),
             sequence: PoolSequence::default(),
             compact_stats: CompactStats::default(),
-        })
+        };
+        mp.note_near_full();
+        Ok(mp)
     }
 
     /// Drop every LIVE trust slot and its descendants. A flag-off open uses
@@ -1380,13 +1386,32 @@ impl ActiveMempool {
         self.rolling_updated_ms += elapsed - elapsed % ROLLING_FEE_HALFLIFE_MS;
     }
 
+    /// Link `entry`, which can fill the pool.
+    fn insert_entry(&mut self, entry: TxEntry, tx: &Transaction) {
+        self.keep_floor_decay();
+        self.graph.insert(entry, tx);
+        self.note_near_full();
+    }
+
+    /// Leave the time the pool spent near full out of the decay.
+    fn note_near_full(&mut self) {
+        let now = unix_ms();
+        if self.near_full() {
+            self.near_full_since_ms.get_or_insert(now);
+        } else if let Some(since) = self.near_full_since_ms.take() {
+            self.rolling_updated_ms += now.saturating_sub(since);
+        }
+    }
+
     #[doc(hidden)]
     pub fn note_evicted_feerate(&mut self, rate_sat_kvb: u64) {
         let now = unix_ms();
         let decayed = decayed_relay_floor(
             self.rolling_min_sat_kvb,
             self.min_relay_sat_kvb,
-            now.saturating_sub(self.rolling_updated_ms),
+            self.near_full_since_ms
+                .unwrap_or(now)
+                .saturating_sub(self.rolling_updated_ms),
         );
         // One sat/kvB above the evicted chunk so that same-rate tx cannot re-enter.
         let raised = rate_sat_kvb.saturating_add(1);
@@ -1396,6 +1421,7 @@ impl ActiveMempool {
         }
         self.rolling_min_sat_kvb = next;
         self.rolling_updated_ms = now;
+        self.near_full_since_ms = self.near_full_since_ms.map(|_| now);
     }
 
     pub fn generation(&self) -> u64 {
@@ -1522,7 +1548,9 @@ impl ActiveMempool {
         // at a time. A compact between two restores cannot see that DEAD slot,
         // so keep the pending marks beside the ones rebuilt from LIVE rows.
         ingested.trust_kept.extend(self.trust_kept.iter().copied());
+        self.keep_floor_decay();
         self.graph = ingested.graph;
+        self.note_near_full();
         self.bodies = ingested.bodies;
         self.vin_aux = ingested.vin_aux;
         self.trust_kept = ingested.trust_kept;
@@ -2408,8 +2436,7 @@ impl ActiveMempool {
             parents: BTreeSet::new(),
             children: BTreeSet::new(),
         };
-        self.keep_floor_decay();
-        self.graph.insert(entry, tx);
+        self.insert_entry(entry, tx);
         let seq = self.sequence.advance();
         admitted = Some(seq);
         self.bodies.insert(txid, Arc::clone(body));
@@ -2552,7 +2579,7 @@ impl ActiveMempool {
                         parents: BTreeSet::new(),
                         children: BTreeSet::new(),
                     };
-                    self.graph.insert(entry, &v.body);
+                    self.insert_entry(entry, &v.body);
                     self.sequence.advance();
                     self.bodies.insert(v.txid, Arc::clone(&v.body));
                     self.vin_aux.insert(v.txid, v.aux.clone());
@@ -3708,6 +3735,7 @@ impl ActiveMempool {
         self.remember_extra_compact(&tx);
         self.store.mark_slot_dead(entry.slot)?;
         self.graph.remove_deferred(txid, &tx, batch);
+        self.note_near_full();
         self.sequence.note_removed(*txid, entry.seq, removal);
         self.bodies.remove(txid);
         self.vin_aux.remove(txid);

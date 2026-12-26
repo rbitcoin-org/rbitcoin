@@ -466,10 +466,13 @@ impl Mempool {
             return Err(MempoolError::Corrupt("tx body too large"));
         }
         let payload_len = payload.len();
+        // Before the body grows. A full table persists as it grows, and body
+        // bytes that no live slot names yet would count as persisted, so the
+        // later persists would skip this slot.
+        let slot = self.alloc_slot()?;
         let body_off = self.reserve_body(payload_len)?;
         let off = body_off as usize;
         self.body[off..off + payload_len].copy_from_slice(&payload);
-        let slot = self.alloc_slot()?;
         self.write_slot(slot, SLOT_LIVE, body_off, payload_len as u32, txid)?;
         self.live_count = self.live_count.saturating_add(1);
         self.live_body_bytes = self.live_body_bytes.saturating_add(payload_len as u64);
