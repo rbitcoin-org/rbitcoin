@@ -103,7 +103,7 @@ fn submitpackage_child_pays_for_its_parent_to_replace_a_conflict() {
 #[test]
 fn submitpackage_package_rbf_refusals_keep_the_conflict() {
     let (ctx, _dir, _hub) = mature_ctx();
-    let coins = confirmed_coins(&ctx, 7);
+    let coins = confirmed_coins(&ctx, 8);
     let refused = |txs: &[&Transaction], conflict: &Transaction, msg: &str| {
         let pkg = submit(&ctx, txs);
         assert_eq!(pkg["package_msg"], msg, "{pkg}");
@@ -138,6 +138,25 @@ fn submitpackage_package_rbf_refusals_keep_the_conflict() {
     let conflict = pooled(&ctx, coins[4], 30_000);
     let parent = spend(&[coins[4]], 1_000);
     let child = spend(&[Coin::of(&parent, 0)], 20_000);
+    refused(
+        &[&parent, &child],
+        &conflict,
+        "package RBF failed: insufficient anti-DoS fees",
+    );
+
+    // The parent's negative delta counts against the package.
+    let conflict = pooled(&ctx, coins[7], 10_000);
+    let parent = spend(&[coins[7]], 1_000);
+    let child = spend(&[Coin::of(&parent, 0)], 20_000);
+    rpc_ok(
+        &ctx,
+        "prioritisetransaction",
+        vec![
+            json!(parent.compute_txid().to_string()),
+            json!(0),
+            json!(-20_000),
+        ],
+    );
     refused(
         &[&parent, &child],
         &conflict,

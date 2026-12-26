@@ -3059,30 +3059,30 @@ impl ActiveMempool {
         let replaced = self.graph.conflict_set(&direct);
         let delta = |id: Txid| deltas.get(&id).copied().unwrap_or(0);
         let bytes_per_sigop = self.graph.bytes_per_sigop();
-        // Core sums each member's vsize, rounded up on its own.
+        // Core sums each member's signed modified fee, and its vsize rounded
+        // up on its own.
         let own = |prep: &PreparedAdmit| {
             let fee_delta = prep.incoming_delta.resolve(prep.txid, deltas);
             let weight = sigops_adjusted_weight(prep.weight, prep.sigop_cost, bytes_per_sigop);
             (
-                policy::modified_fee_sat(prep.fee_sat, fee_delta),
+                i128::from(prep.fee_sat) + i128::from(fee_delta),
                 policy::vbytes_ceil(weight).saturating_mul(4),
             )
         };
-        let (fee, weight) = members.iter().fold((0u64, 0u64), |(f, w), (_, prep)| {
+        let (fee, weight) = members.iter().fold((0i128, 0u64), |(f, w), (_, prep)| {
             let (pf, pw) = own(prep);
             (f.saturating_add(pf), w.saturating_add(pw))
         });
+        let sat = |fee: i128| fee.clamp(0, i128::from(u64::MAX)) as u64;
         let replaced_fee = self.graph.set_modified_fee_sat(&replaced, &delta);
-        if !rbf_pays_for_replacement(fee, weight, replaced_fee) {
+        if !rbf_pays_for_replacement(sat(fee), weight, replaced_fee) {
             return fail(PackageRbfFailure::AntiDosFees);
         }
-        if !higher_feerate((fee, weight), own(parent)) {
+        let (parent_fee, parent_weight) = own(parent);
+        if !higher_feerate((sat(fee), weight), (sat(parent_fee), parent_weight)) {
             return fail(PackageRbfFailure::FeerateNotAboveParent);
         }
-        let package = FeeFrac {
-            fee: i128::from(fee),
-            size: weight,
-        };
+        let package = FeeFrac { fee, size: weight };
         let none = BTreeSet::new();
         if !self
             .graph
