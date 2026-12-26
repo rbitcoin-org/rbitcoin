@@ -253,9 +253,9 @@ pub(crate) fn copy_bit_bytes(words: &[AtomicU64], start: usize, dst: &mut [u8]) 
 
 struct Buf {
     slots: Box<[AtomicU64]>,
-    /// Previous buffer. Growth publishes `slots` first; this box keeps the old
-    /// pointer until the table drops.
-    prev: Option<Box<Buf>>,
+    /// Previous buffer, or null. Readers can still borrow it, so it stays a
+    /// raw pointer that no box owns until the table drops.
+    prev: *mut Buf,
 }
 
 /// In-RAM `u64` slots. A slot table keeps the previous buffer on the new box.
@@ -278,13 +278,12 @@ impl Drop for RamSlots {
             release_reserve(reserve.base.load(Ordering::Relaxed), reserve.cap);
             return;
         }
-        let p = self.ptr.load(Ordering::Relaxed);
-        if p.is_null() {
-            return;
+        let mut p = self.ptr.load(Ordering::Relaxed);
+        while !p.is_null() {
+            // SAFETY: every published buffer came from `Box::into_raw` and is
+            // on this list once. `&mut self` means no reader is left.
+            p = unsafe { Box::from_raw(p) }.prev;
         }
-        // SAFETY: `p` came from `Box::into_raw`. Dropping `prev` frees every
-        // buffer this table published.
-        drop(unsafe { Box::from_raw(p) }.prev);
     }
 }
 
@@ -299,7 +298,7 @@ impl RamSlots {
     pub(crate) fn from_values(values: Vec<u64>) -> Self {
         let buf = Box::new(Buf {
             slots: values.into_iter().map(AtomicU64::new).collect(),
-            prev: None,
+            prev: std::ptr::null_mut(),
         });
         Self {
             ptr: AtomicPtr::new(Box::into_raw(buf)),
@@ -326,8 +325,8 @@ impl RamSlots {
             return reserve.commit_words(need);
         }
         let cur = self.ptr.load(Ordering::Relaxed);
-        // SAFETY: `cur` is null or a box this writer published. The copy finishes
-        // before `from_raw` moves that box onto the new buffer.
+        // SAFETY: `cur` is null or a buffer this writer published, which lives
+        // until the table drops.
         let old = unsafe { cur.as_ref().map(|buf| &buf.slots[..]) };
         let cap = old.map_or(0, |slots| slots.len());
         if old.is_some() && need <= cap {
@@ -346,11 +345,7 @@ impl RamSlots {
                 AtomicU64::new(v)
             })
             .collect();
-        let prev = (!cur.is_null()).then(|| {
-            // SAFETY: `cur` came from `Box::into_raw` on this writer.
-            unsafe { Box::from_raw(cur) }
-        });
-        let buf = Box::into_raw(Box::new(Buf { slots, prev }));
+        let buf = Box::into_raw(Box::new(Buf { slots, prev: cur }));
         self.ptr.store(buf, Ordering::Release);
         Ok(())
     }
@@ -370,11 +365,11 @@ impl RamSlots {
         if let Some(reserve) = &self.reserve {
             return reserve.committed.load(Ordering::Relaxed) as u64;
         }
-        let ptr = self.ptr.load(Ordering::Relaxed);
+        let ptr = self.ptr.load(Ordering::Acquire);
         if ptr.is_null() {
             return 0;
         }
-        // SAFETY: `ptr` is a box this table published.
+        // SAFETY: `ptr` is a buffer this table published.
         let slots = unsafe { &(*ptr).slots };
         slots.len() as u64 * 8
     }

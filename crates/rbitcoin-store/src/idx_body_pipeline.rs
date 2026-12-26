@@ -509,35 +509,39 @@ pub fn pread_grouped_peeks(
         bounce_need = end;
     }
     let mut bounce = take_bounce(bounce_need);
-    let bounce_base = bounce.as_mut_ptr();
-    // SAFETY: each SQE buffer is a distinct job.body slice (singleton) or a
-    // disjoint bounce range (merged), all derived from `bounce_base` taken
-    // once. Dest windows do not overlap jobs in one wave, and `bounce` is not
-    // touched until the reads are done.
+    // Merged groups take their ranges off the front, in `bounce_at` order.
+    let mut bounce_rest = bounce.as_mut_slice();
+    // A job has at most one direct window in a wave, which takes its body.
+    let mut bodies: Vec<Option<&mut [u8]>> = jobs
+        .iter_mut()
+        .map(|job| Some(job.body.as_mut_slice()))
+        .collect();
     let mut ops: Vec<ReadOp<'_>> = Vec::with_capacity(groups.len());
     for (g, (page_off, _, members)) in groups.iter().enumerate() {
         let (off, direct) = group_sqe(*page_off, members, dests);
         let slice = if let Some(wi) = direct {
             let d = &dests[wi];
-            let body = &mut jobs[d.job].body;
-            let ptr = body[d.dest..d.dest + d.len].as_mut_ptr();
-            // SAFETY: dest window is this job's body slice for this wave only.
-            unsafe { std::slice::from_raw_parts_mut(ptr, d.len) }
+            bodies[d.job]
+                .take()
+                .and_then(|body| body.get_mut(d.dest..d.dest.saturating_add(d.len)))
+                .ok_or(StoreError::Corrupt(
+                    "invariant: body peek window is not its job's own",
+                ))?
         } else {
             let Some(at) = bounce_at[g].clone() else {
                 return Err(StoreError::Corrupt(
                     "invariant: merged body peek missing bounce",
                 ));
             };
-            if at.end > bounce.len() {
+            let Some((slice, rest)) =
+                std::mem::take(&mut bounce_rest).split_at_mut_checked(at.len())
+            else {
                 return Err(StoreError::Corrupt(
                     "invariant: merged body peek past its bounce",
                 ));
-            }
-            // SAFETY: `at` lies inside `bounce` (checked), so the offset stays
-            // in the allocation, and the range is this merged group's alone
-            // until after pread.
-            unsafe { std::slice::from_raw_parts_mut(bounce_base.add(at.start), at.len()) }
+            };
+            bounce_rest = rest;
+            slice
         };
         ops.push(ReadOp {
             fd: body_fd,
@@ -552,14 +556,16 @@ pub fn pread_grouped_peeks(
         kept_bytes: dests.iter().map(|d| d.len as u64).sum(),
     };
     bulk_io::pread_batch_backend(&mut ops, backend);
-    for (g, ((page_off, _, members), ro)) in groups.iter().zip(ops.iter()).enumerate() {
-        if ro.result < 0 {
+    // The buffers are read and written below. Only the results outlive `ops`.
+    let results: Vec<i32> = ops.into_iter().map(|op| op.result).collect();
+    for (g, ((page_off, _, members), result)) in groups.iter().zip(results).enumerate() {
+        if result < 0 {
             return Err(StoreError::io(
                 body_path,
-                std::io::Error::from_raw_os_error(-ro.result),
+                std::io::Error::from_raw_os_error(-result),
             ));
         }
-        let got = ro.result as usize;
+        let got = result as usize;
         if let [wi] = members.as_slice() {
             let d = &dests[*wi];
             if got < d.len {

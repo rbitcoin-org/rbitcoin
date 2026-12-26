@@ -242,7 +242,12 @@ impl Query {
     /// (answer 503). The count goes up and the generation is read before the
     /// flags, and the rebuild sets the flag before it waits for the count, so
     /// a reader is either refused, waited for, or finds its guard stale.
+    /// A first look at the flags keeps the refusals of a long rebuild off the
+    /// count, whose last reader takes a lock and wakes the rebuild.
     pub fn sh_read_enter(&self) -> Option<ShReadGuard> {
+        if !self.sh_history_available() {
+            return None;
+        }
         let readers = Arc::clone(&self.sh_degraded.readers);
         readers.n.fetch_add(1, Ordering::SeqCst);
         let seen = readers.generation.load(Ordering::SeqCst);

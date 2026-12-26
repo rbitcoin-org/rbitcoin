@@ -789,6 +789,22 @@ fn grouped_peeks_pread_error_and_short_extend_handling() {
     assert_eq!((io.sqe_n, jobs[0].ok), (1, false));
     assert_eq!(&jobs[0].body[32..], &[0xA5; PEEK_LEN - 32]);
 
+    // Two windows read straight into one job would share its buffer.
+    let (_dir, t, base) = peek_body_file();
+    let mut jobs = vec![poison_peek(1)];
+    let dests: Vec<_> = [(base, 0), (base + 64 * 1024, PEEK_LEN / 2)]
+        .map(|(off, dest)| PeekDest {
+            job: 0,
+            off,
+            dest,
+            len: PEEK_LEN / 2,
+        })
+        .into();
+    let fd = t.body.body_read_fd();
+    let path = t.body.body_file_path();
+    pread_grouped_peeks(&mut jobs, &dests, fd, path, backend, true, false).unwrap_err();
+    assert_eq!(jobs[0].body, vec![0xA5; PEEK_LEN], "nothing was read");
+
     let (_dir, t, _) = peek_body_file();
     let file_len = std::fs::metadata(t.body.body_file_path()).unwrap().len();
     let offs = [file_len - 200, file_len - 32];
