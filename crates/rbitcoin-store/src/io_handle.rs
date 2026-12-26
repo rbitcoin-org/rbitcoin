@@ -61,6 +61,23 @@ impl IoHandle {
         }
     }
 
+    /// Positional read of all of `buf`, or up to the end of the file. Returns
+    /// bytes transferred or negated errno.
+    pub fn pread_full(self, offset: u64, buf: &mut [u8]) -> i32 {
+        let mut got = 0usize;
+        while got < buf.len() {
+            let n = self.pread(offset + got as u64, &mut buf[got..]);
+            if n < 0 {
+                return n;
+            }
+            if n == 0 {
+                break;
+            }
+            got += n as usize;
+        }
+        got as i32
+    }
+
     /// One-shot positional read. Returns bytes transferred or negated errno.
     pub fn pread(self, offset: u64, buf: &mut [u8]) -> i32 {
         if buf.is_empty() {
@@ -74,22 +91,26 @@ impl IoHandle {
         if take_fail_pread(self) || take_fail_pread_len(buf.len()) {
             return -disk_full_errno();
         }
+        #[cfg(debug_assertions)]
+        let buf = if buf.len() > 1 && SHORT_PREADS.load(std::sync::atomic::Ordering::Acquire) {
+            let half = buf.len() / 2;
+            &mut buf[..half]
+        } else {
+            buf
+        };
         #[cfg(unix)]
         {
-            // SAFETY: `buf` is the caller's mutable slice. `self.fd` is open.
-            let n = unsafe {
-                libc::pread(
-                    self.fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                    offset as libc::off_t,
-                )
-            };
-            if n < 0 {
-                -std::io::Error::last_os_error().raw_os_error().unwrap_or(5)
-            } else {
-                n as i32
-            }
+            self.retry_eintr(|| {
+                // SAFETY: `buf` is the caller's mutable slice. `self.fd` is open.
+                unsafe {
+                    libc::pread(
+                        self.fd,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                        offset as libc::off_t,
+                    )
+                }
+            })
         }
         #[cfg(windows)]
         {
@@ -163,23 +184,43 @@ impl IoHandle {
         self.pwrite_sys(offset, buf)
     }
 
+    /// Run a transfer until no signal interrupts it. Returns bytes
+    /// transferred or negated errno.
+    #[cfg(unix)]
+    fn retry_eintr(self, mut transfer: impl FnMut() -> isize) -> i32 {
+        let mut once = || {
+            #[cfg(debug_assertions)]
+            if take_fail(self, FaultOp::Eintr) {
+                return -libc::EINTR;
+            }
+            let n = transfer();
+            if n < 0 {
+                return -std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+            }
+            n as i32
+        };
+        loop {
+            let n = once();
+            if n != -libc::EINTR {
+                return n;
+            }
+        }
+    }
+
     fn pwrite_sys(self, offset: u64, buf: &[u8]) -> i32 {
         #[cfg(unix)]
         {
-            // SAFETY: `buf` is the caller's slice. `self.fd` is open.
-            let n = unsafe {
-                libc::pwrite(
-                    self.fd,
-                    buf.as_ptr() as *const libc::c_void,
-                    buf.len(),
-                    offset as libc::off_t,
-                )
-            };
-            if n < 0 {
-                -std::io::Error::last_os_error().raw_os_error().unwrap_or(5)
-            } else {
-                n as i32
-            }
+            self.retry_eintr(|| {
+                // SAFETY: `buf` is the caller's slice. `self.fd` is open.
+                unsafe {
+                    libc::pwrite(
+                        self.fd,
+                        buf.as_ptr() as *const libc::c_void,
+                        buf.len(),
+                        offset as libc::off_t,
+                    )
+                }
+            })
         }
         #[cfg(windows)]
         {
@@ -199,6 +240,8 @@ enum FaultOp {
     Pread,
     PreadDelay,
     Pwrite,
+    #[cfg(unix)]
+    Eintr,
     ShortPwrite,
     HwmPwrite,
     Sync,
@@ -519,6 +562,25 @@ pub(crate) fn take_fail_dir_sync_on_thread() -> bool {
         slot.set((0, n - 1));
         true
     })
+}
+
+/// Make the next `n` preads and pwrites on `handle` return EINTR.
+/// Re-arming replaces the prior count; `0` disarms.
+#[cfg(all(debug_assertions, unix))]
+#[doc(hidden)]
+pub fn arm_eintr(handle: IoHandle, n: u32) {
+    arm_fail(handle, FaultOp::Eintr, 0, n);
+}
+
+#[cfg(debug_assertions)]
+static SHORT_PREADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Every later pread of two bytes or more in this process returns half of
+/// what it asked for. For a test that runs alone in a child process.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_short_preads_in_process() {
+    SHORT_PREADS.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Let `skip` preads on `handle` succeed, then fail the next `n`.

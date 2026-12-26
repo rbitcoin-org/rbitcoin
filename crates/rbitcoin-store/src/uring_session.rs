@@ -616,15 +616,7 @@ impl UringSession {
                 };
                 wait_window_after_enter(enter, cq_ready)
             }
-            SessionBackend::Pool(pool) => {
-                if pool.wait_one_cqe_timeout(DRAIN_WINDOW) {
-                    WaitOneWindow::Ready
-                } else if pool.inflight() == 0 {
-                    WaitOneWindow::Idle
-                } else {
-                    WaitOneWindow::TimedOut
-                }
-            }
+            SessionBackend::Pool(pool) => pool.wait_one_cqe_timeout(DRAIN_WINDOW),
             #[cfg(windows)]
             SessionBackend::Iocp(eng) => {
                 if eng.wait_one_cqe_timeout(100) {

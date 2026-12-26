@@ -1096,13 +1096,21 @@ pub fn fold_posts_spill_bytes(map: &mut PostPackMap, bytes: &[u8]) -> Result<(),
         let (n, nread) = read_uleb128(&bytes[i..])
             .map_err(|_| StoreError::Corrupt("scripthash posts spill uleb"))?;
         i = i.saturating_add(nread);
+        // Each delta is a byte or more, so the bytes left bound the count.
+        if n > bytes.len().saturating_sub(i) as u64 {
+            return Err(StoreError::Corrupt("scripthash posts spill truncated"));
+        }
         let mut fks = Vec::with_capacity(n as usize);
         let mut prev = 0u64;
         for _ in 0..n {
             let (delta, nread) = read_uleb128(&bytes[i..])
                 .map_err(|_| StoreError::Corrupt("scripthash posts spill uleb"))?;
             i = i.saturating_add(nread);
-            let fk = prev.saturating_add(delta);
+            // Fks ascend from 1, so no delta is zero.
+            let fk = prev
+                .checked_add(delta)
+                .filter(|&fk| fk > prev)
+                .ok_or(StoreError::Corrupt("scripthash posts spill order"))?;
             fks.push(fk);
             prev = fk;
         }

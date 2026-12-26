@@ -584,6 +584,40 @@ fn gettxoutsetinfo_splits_a_dense_membership_batch() {
     assert!(got["txouts"].as_u64().unwrap() >= u64::from(N) * 3, "{got}");
 }
 
+/// A read may return less than it was asked for. The scan reads on, on the
+/// plain path and behind a session. The fault is process-wide, so each case
+/// runs this test alone in a child.
+#[cfg(debug_assertions)]
+#[test]
+fn gettxoutsetinfo_reads_on_after_a_short_read() {
+    const CHILD: &str = "RBITCOIN_TEST_SHORT_READS";
+    if std::env::var_os(CHILD).is_none() {
+        for io in ["pread", "pool"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["gettxoutsetinfo_reads_on_after_a_short_read", "--nocapture"])
+                .env(CHILD, "1")
+                .env("RBITCOIN_IO", io)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{io}: {log}");
+        }
+        return;
+    }
+    let (ctx, _dir, _hub) = super::ctx_regtest_hub();
+    dispatch(&ctx, "generate", vec![json!(5)]).unwrap();
+    let scan = || {
+        dispatch(
+            &ctx,
+            "gettxoutsetinfo",
+            named(json!({"hash_type": "muhash"})),
+        )
+    };
+    let whole = scan().unwrap();
+    rbitcoin_store::io_handle::arm_short_preads_in_process();
+    assert_eq!(scan().unwrap()["muhash"], whole["muhash"]);
+}
+
 /// A disconnected HTTP request sets the cancel flag; the blocking scan must
 /// stop and let its store permit go.
 #[test]

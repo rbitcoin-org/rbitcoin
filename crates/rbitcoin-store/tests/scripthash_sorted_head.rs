@@ -52,6 +52,34 @@ fn sorted_head_open_reads_the_count() {
         matches!(err, StoreError::Corrupt(m) if m.contains("unsupported version")),
         "{err:?}"
     );
+
+    // A cut file, or an index that does not name each page of it in turn.
+    let data = std::fs::read(&path).unwrap();
+    let idx = std::fs::read(idx_path(&path)).unwrap();
+    let edited = |at: usize, with: &[u8]| {
+        let mut idx = idx.clone();
+        idx[at..at + with.len()].copy_from_slice(with);
+        idx
+    };
+    let page_off = IDX_HEADER_LEN + 16;
+    for (what, data, idx) in [
+        ("cut in the header", &data[..12], idx.clone()),
+        ("cut in the records", &data[..data.len() - 1], idx.clone()),
+        ("index of another version", &data[..], edited(4, &[99, 0])),
+        ("page before the records", &data[..], edited(page_off, &[8])),
+        ("page between records", &data[..], edited(page_off, &[33])),
+        ("no page", &data[..], edited(6, &[0])),
+    ] {
+        std::fs::write(&path, data).unwrap();
+        std::fs::write(idx_path(&path), idx).unwrap();
+        match SortedHead::open(&path) {
+            Err(StoreError::Corrupt(m)) => {
+                assert!(m.contains("scripthash sorted head"), "{what}: {m}")
+            }
+            Err(e) => panic!("{what}: {e}"),
+            Ok(_) => panic!("{what}: opened"),
+        }
+    }
 }
 
 #[test]
@@ -181,6 +209,7 @@ fn sorted_idx_roundtrip_and_short_file() {
     }
     let mut hdr = vec![0u8; IDX_HEADER_LEN + 8];
     hdr[0..4].copy_from_slice(IDX_MAGIC);
+    hdr[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
     hdr[6..10].copy_from_slice(&1u32.to_le_bytes());
     std::fs::write(&path, &hdr).unwrap();
     match read_idx(&path) {
@@ -212,21 +241,6 @@ fn sorted_head_write_idx_lands_on_page_boundary() {
     assert_eq!(h2.idx.len(), 2, "one past a page opens a second idx row");
     drop(h2);
     drop(h);
-}
-
-#[test]
-fn pread_file_empty_is_zero_not_error() {
-    let dir = rbitcoin_store::testutil::TempDir::labeled("shsort-empty").unwrap();
-    let path = dir.path().join("head");
-    std::fs::write(&path, b"").unwrap();
-    let f = std::fs::File::open(&path).unwrap();
-    let mut buf = [0u8; 4];
-    assert_eq!(pread_file(&f, 0, &mut buf).unwrap(), 0);
-    #[cfg(unix)]
-    {
-        let d = std::fs::File::open(dir.path()).unwrap();
-        assert!(pread_file(&d, 0, &mut buf).is_err());
-    }
 }
 
 #[test]

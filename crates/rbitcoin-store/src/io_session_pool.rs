@@ -11,6 +11,7 @@
 
 use crate::error::StoreError;
 use crate::io_handle::IoHandle;
+use crate::uring_session::WaitOneWindow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -172,37 +173,27 @@ impl PoolEngine {
         q.drain(..).collect()
     }
 
-    /// Wait until a CQE is ready or `timeout`. Returns false on timeout with
-    /// nothing in the CQ (lost SQE / phantom pending).
-    pub fn wait_one_cqe_timeout(&self, timeout: std::time::Duration) -> bool {
-        let mut q = self.cq.cqes.lock().unwrap_or_else(|e| e.into_inner());
-        if !q.is_empty() {
-            return true;
-        }
-        if self.cq.inflight.load(Ordering::Acquire) == 0 {
-            return false;
-        }
+    /// Wait until a CQE is ready or `timeout`. `Idle` when nothing is in
+    /// flight and nothing in the CQ (lost SQE / phantom pending). All of it is
+    /// read under the CQ lock, where a worker posts its CQE and leaves flight.
+    pub fn wait_one_cqe_timeout(&self, timeout: std::time::Duration) -> WaitOneWindow {
         let deadline = std::time::Instant::now() + timeout;
-        while q.is_empty() {
-            if self.cq.inflight.load(Ordering::Acquire) != 0 {
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    return false;
-                }
-                let (qq, wr) = self
-                    .cq
-                    .cqe_cv
-                    .wait_timeout(q, deadline.saturating_duration_since(now))
-                    .unwrap_or_else(|e| e.into_inner());
-                q = qq;
-                if wr.timed_out() && q.is_empty() {
-                    return false;
-                }
-            } else {
-                break;
+        let mut q = self.cq.cqes.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !q.is_empty() {
+                return WaitOneWindow::Ready;
             }
+            if self.cq.inflight.load(Ordering::Acquire) == 0 {
+                return WaitOneWindow::Idle;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return WaitOneWindow::TimedOut;
+            }
+            let left = deadline.saturating_duration_since(now);
+            let woken = self.cq.cqe_cv.wait_timeout(q, left);
+            q = woken.unwrap_or_else(|e| e.into_inner()).0;
         }
-        !q.is_empty()
     }
 }
 

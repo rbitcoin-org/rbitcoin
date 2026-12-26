@@ -733,20 +733,7 @@ pub fn pread_one(op: &mut ReadOp<'_>) {
         op.result = 0;
         return;
     }
-    let mut got = 0usize;
-    while got < op.buf.len() {
-        let n = op.fd.pread(op.offset + got as u64, &mut op.buf[got..]);
-        if n < 0 {
-            op.result = n;
-            return;
-        }
-        if n == 0 {
-            op.result = got as i32;
-            return;
-        }
-        got += n as usize;
-    }
-    op.result = got as i32;
+    op.result = op.fd.pread_full(op.offset, op.buf);
 }
 
 #[doc(hidden)]

@@ -111,6 +111,8 @@ pub struct Overlapped {
 
 #[doc(hidden)]
 pub const ERROR_IO_PENDING: u32 = 997;
+/// A read that starts at or past the end of the file: 0 bytes.
+const ERROR_HANDLE_EOF: u32 = 38;
 #[doc(hidden)]
 pub const INVALID: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
 
@@ -244,12 +246,22 @@ impl IocpEngine {
                 unsafe {
                     drop(Box::from_raw(ov));
                 }
-                return Err(StoreError::io(
-                    Path::new("iocp"),
-                    std::io::Error::from_raw_os_error(err as i32),
-                ));
+                return self.refused(user_data, err);
             }
         }
+        Ok(())
+    }
+
+    /// An op the kernel did not take. Only a read fails at the end of the
+    /// file, and that read is done.
+    fn refused(&mut self, user_data: u64, err: u32) -> Result<(), StoreError> {
+        if err != ERROR_HANDLE_EOF {
+            return Err(StoreError::io(
+                Path::new("iocp"),
+                std::io::Error::from_raw_os_error(err as i32),
+            ));
+        }
+        self.ready.push_back((user_data, 0));
         Ok(())
     }
 
@@ -282,7 +294,7 @@ impl IocpEngine {
             let boxed = unsafe { Box::from_raw(ov) };
             let res = if ok == 0 {
                 // SAFETY: reads the Win32 last-error for this thread.
-                -(unsafe { GetLastError() } as i32)
+                failed_result(unsafe { GetLastError() })
             } else {
                 xfer as i32
             };
@@ -293,6 +305,16 @@ impl IocpEngine {
             }
             return;
         }
+    }
+}
+
+/// The result of an op that completed with `err`. Only a read fails at the end
+/// of the file, with 0 bytes.
+fn failed_result(err: u32) -> i32 {
+    if err == ERROR_HANDLE_EOF {
+        0
+    } else {
+        -(err as i32)
     }
 }
 

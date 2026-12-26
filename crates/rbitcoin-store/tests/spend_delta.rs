@@ -558,6 +558,27 @@ fn corrupt_delta_records_short_or_wrong_page_refuse_reads() {
         assert!(log.slot(abs).is_err(), "{:?}", log.slot(abs));
         assert!(log.slots_at(&[abs]).is_err());
     }
+
+    // 3. A slot past the end of its page, in a record dense enough that the
+    // next note on the page folds it.
+    {
+        let (d, mut body) = sd_body((PAGES * 4096) as usize);
+        let log = SpendPageLog::create(&d).unwrap();
+        let dense: Vec<_> = (0..400u64).map(|i| (4096 + i * 8, [3u8; 8])).collect();
+        log.note_slots(&dense).unwrap();
+        folding_commit(&log, 1, |_| Ok(true), &mut body, None).unwrap();
+        let seg = delta_dir(&d).join(segment_name(1));
+        let bytes = std::fs::read(&seg).unwrap();
+        let head = [&4096u64.to_le_bytes()[..], &400u16.to_le_bytes()].concat();
+        let at = bytes.windows(head.len()).position(|w| w == head).unwrap();
+        let mut f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        f.seek(SeekFrom::Start(at as u64 + 10 + 399 * 10)).unwrap();
+        f.write_all(&600u16.to_le_bytes()).unwrap();
+        log.note_slots(&[(4096 + 410 * 8, [4u8; 8])]).unwrap();
+        let folded = folding_commit(&log, 2, |_| Ok(true), &mut body, Some(1));
+        let err = folded.unwrap_err().to_string();
+        assert!(err.contains("spent.delta rel order"), "{err}");
+    }
 }
 
 /// A schema-29 datadir with one confirmed create, its single spend slot at
@@ -2837,6 +2858,10 @@ fn a_damaged_directory_refuses_open() {
         (
             "a flipped entry byte the checksum alone catches",
             Box::new(|d| write_at(d.join(&journal), 4096 + 16 + 8, &[0x01])),
+        ),
+        (
+            "a directory length no memory holds",
+            Box::new(|d| write_at(d.join(&journal), 2 * 4096 + 8, &u32::MAX.to_le_bytes())),
         ),
         (
             "a page past the directory",

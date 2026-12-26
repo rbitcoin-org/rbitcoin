@@ -157,6 +157,15 @@ fn positional_pread_on_associated_handle_skips_completion_port() {
         extra.is_empty(),
         "positional xfer must not post OVERLAPPED to IOCP (harvest would Box::from_raw a stack frame): {extra:?}"
     );
+    // At the end of the file a queued read has 0 bytes, as a positional one.
+    assert_eq!(h.pread(5, &mut buf), 0);
+    eng.push_pread(h, 5, &mut buf, 9).expect("read at the end");
+    let mut done = eng.harvest_ready();
+    if done.is_empty() {
+        assert!(eng.wait_one_cqe_timeout(2000));
+        done = eng.harvest_ready();
+    }
+    assert_eq!(done, [(9, 0)]);
     drop(f);
     let _ = std::fs::remove_file(&path);
 }

@@ -846,17 +846,30 @@ pub fn encode_create_ovf_row(fk: u64, strides: u32, n_out: u32) -> [u8; 16] {
     row
 }
 
+/// A transaction has at most 1,000,000 bytes without witnesses, and an output
+/// takes nine of them.
+const MAX_CREATE_OUTS: u32 = 1_000_000 / 9;
+
 pub fn load_create_ovf(
     ovf: &TableFile,
     keep_through: Option<u64>,
 ) -> Result<OvfLoad<(u64, u32, u32)>, StoreError> {
-    load_ovf::<{ CREATE_OVF_SLOT as usize }, _>(
+    let load = load_ovf::<{ CREATE_OVF_SLOT as usize }, _>(
         ovf,
         keep_through,
         "invariant: create.loc ovf size",
         "invariant: create.loc ovf order",
         |row| (le_u64!(row, 0), le_u32!(row, 8), le_u32!(row, 12)),
-    )
+    )?;
+    // Readers size buffers by these. The byte columns hold at most 255.
+    let max_strides = crate::var_table::VarTable::BODY_READ_MAX / IDX_STRIDE;
+    let sane = |&(_, strides, n_out): &(u64, u32, u32)| {
+        (1..=max_strides).contains(&u64::from(strides)) && (1..=MAX_CREATE_OUTS).contains(&n_out)
+    };
+    if !load.rows.iter().all(sane) {
+        return Err(StoreError::Corrupt("invariant: create.loc ovf row"));
+    }
+    Ok(load)
 }
 
 #[doc(hidden)]

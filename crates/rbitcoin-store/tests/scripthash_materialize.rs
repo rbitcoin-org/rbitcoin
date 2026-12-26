@@ -464,6 +464,22 @@ fn posts_spill_corrupt_padding_and_leftover_refuse() {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("uleb"), "{m}"),
         other => panic!("key16 without uleb must fail uleb, got {other:?}"),
     }
+    // Neither a count past the end of the file nor an fk repeated by a zero
+    // delta is a post list.
+    let list = |count: &[u8], deltas: &[u8]| {
+        let mut spill = bytes[..POSTS_SPILL_HDR + KEY16_LEN].to_vec();
+        spill.extend_from_slice(count);
+        spill.extend_from_slice(deltas);
+        fold_posts_spill_bytes(&mut PostPackMap::default(), &spill)
+    };
+    list(&[2], &[4, 5]).unwrap();
+    let huge = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+    for (count, deltas) in [(&huge[..], &[4u8, 5][..]), (&[2], &[4, 0]), (&[2], &[0, 4])] {
+        match list(count, deltas) {
+            Err(StoreError::Corrupt(m)) => assert!(m.contains("posts spill"), "{m}"),
+            other => panic!("{count:?} {deltas:?}: {other:?}"),
+        }
+    }
     match fold_posts_spill_bytes(&mut PostPackMap::default(), &bytes[..POSTS_SPILL_HDR - 1]) {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("wipe store/scripthash.unsorted"), "{m}"),
         other => panic!("short spill must refuse, got {other:?}"),

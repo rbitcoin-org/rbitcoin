@@ -588,7 +588,7 @@ fn read_exact_pread(
     buf: &mut [u8],
     path: &std::path::Path,
 ) -> Result<(), StoreError> {
-    let rc = fd.pread(off, buf);
+    let rc = fd.pread_full(off, buf);
     if rc < 0 {
         return Err(StoreError::io(path, std::io::Error::from_raw_os_error(-rc)));
     }
@@ -1124,7 +1124,7 @@ where
             return Err(self.short_read(slot_i, res));
         };
         let mut buf = std::mem::take(&mut self.pipe.slots[slot_i].buf);
-        let rc = fd.pread(off, &mut buf);
+        let rc = fd.pread_full(off, &mut buf);
         if rc < 0 || rc as usize != len {
             return Err(self.short_read(slot_i, if rc < 0 { rc } else { res }));
         }
