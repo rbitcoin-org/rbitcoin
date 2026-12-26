@@ -412,8 +412,15 @@ const NETWORK_MARKER_MAX: u64 = 64;
 /// Start the node: ensure datadir, exclusive-lock, refuse another network's
 /// datadir, open store.
 pub fn run_node(config: NodeConfig) -> Result<NodeHandle, NodeError> {
+    run_node_locked(config, || {})
+}
+
+/// [`run_node`], with `locked` run once the datadir is this process's and
+/// before the store opens, which can take minutes.
+fn run_node_locked(config: NodeConfig, locked: impl FnOnce()) -> Result<NodeHandle, NodeError> {
     config.ensure_datadir()?;
     let dir_locks = crate::lock::lock_node_dirs(&config)?;
+    locked();
     let params = config.chain_params()?;
     let marker = DatadirNetwork::check(config.datadir.path(), config.network, &params)?;
     request_forced_sh_rebuild(&config)?;
@@ -622,17 +629,20 @@ fn os_error_text(e: &std::io::Error) -> String {
 #[allow(clippy::cognitive_complexity)] // node bring-up / P2P follow loop
 pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     let status = NodeStatus::new(config.network, config.shindex);
-    let _health = match config.listen.health {
-        Some(addr) => {
-            let health = run_health(addr, Arc::clone(&status), config.metrics)
+    let health = match config.listen.health {
+        Some(addr) => Some(
+            run_health(addr, Arc::clone(&status), config.metrics)
                 .await
-                .map_err(|e| NodeError::Config(format!("health listen {addr}: {e}")))?;
-            publish_listener_addr(config.datadir.path(), "health", health.local_addr);
-            Some(health)
-        }
+                .map_err(|e| NodeError::Config(format!("health listen {addr}: {e}")))?,
+        ),
         None => None,
     };
-    let handle = run_node(config.clone())?;
+    // Not before the lock: the file may name a running node's listener.
+    let handle = run_node_locked(config.clone(), || {
+        if let Some(h) = &health {
+            publish_listener_addr(config.datadir.path(), "health", h.local_addr);
+        }
+    })?;
     status.enter(Phase::Starting);
     let params = config.chain_params()?;
     let milestone = config.milestone();
@@ -1554,10 +1564,12 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if let Some(h) = esplora_handles.first() {
         publish_listener_addr(config.datadir.path(), "esplora", h.local_addr);
     }
-    let sv2_tp = if shutdown.requested() {
-        None
-    } else {
+    // A capped run whose catch-up did not finish exits below. It has no
+    // template to offer and is not ready.
+    let sv2_tp = if tip_follow_ready && !shutdown.requested() {
         shutdown.or_fail(start_sv2_tp(&config, &node.hub).await)
+    } else {
+        None
     };
     let sv2_stats = sv2_tp.as_ref().map(Sv2TpHandle::stats);
     if let Some(s) = &sv2_stats {
@@ -1605,7 +1617,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if let Some(cmd) = config
         .startup_notify
         .as_deref()
-        .filter(|_| !shutdown.requested())
+        .filter(|_| tip_follow_ready && !shutdown.requested())
     {
         spawn_startup_notify(cmd.to_owned());
     }
@@ -1613,7 +1625,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     if entering_follow {
         let deadline = config
             .max_run_secs
-            .map(|s| Instant::now() + Duration::from_secs(s));
+            .and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
         let mut last_tip = node.tip_height().unwrap_or(0);
         let started = Instant::now();
         let mut last_tip_change = Instant::now();

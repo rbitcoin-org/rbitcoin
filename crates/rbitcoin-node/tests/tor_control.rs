@@ -19,6 +19,7 @@ const WALLET_ADD: &str = "Port=50001,";
 struct Script {
     drop_on: Option<(usize, &'static str)>,
     refuse_on: Option<(usize, &'static str)>,
+    refusal: Option<&'static str>,
 }
 
 struct FakeTor {
@@ -73,7 +74,10 @@ impl FakeTor {
                         break;
                     }
                     let reply = if hit(script.refuse_on) {
-                        "551 Unable to add onion\r\n".to_string()
+                        script
+                            .refusal
+                            .unwrap_or("551 Unable to add onion\r\n")
+                            .to_string()
                     } else if line.starts_with("PROTOCOLINFO") {
                         "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=COOKIE,SAFECOOKIE\r\n250 OK\r\n"
                             .to_string()
@@ -394,6 +398,72 @@ async fn an_onion_tor_refuses_is_an_error_and_not_kept() {
         .await
         .expect_err("Tor's refusal reaches the caller");
     assert!(err.to_string().contains("551"), "{err}");
+
+    // A temporary error is a refusal too, and a refusal of several lines is
+    // read to its end: the next command on that session gets its own reply.
+    for (sub, refusal) in [
+        (
+            "lines",
+            "551-Unable to add onion\r\n551-Really\r\n551 Sorry\r\n",
+        ),
+        ("temporary", "451 Resource exhausted\r\n"),
+    ] {
+        let dir = dir.join(sub);
+        let tor = FakeTor::start(
+            &dir,
+            Script {
+                refuse_on: Some((0, WALLET_ADD)),
+                refusal: Some(refusal),
+                ..Script::default()
+            },
+        )
+        .await;
+        let peers = rbitcoin_net::PeerHub::new();
+        let keeper = tor.keeper(&peers).await;
+        for _ in 0..8 {
+            // Both asks are queued, so nothing else reads between them.
+            let (refused, added) = tokio::join!(
+                keeper.add_named_onion(&dir, "electrum", wallet_bind(), Box::new(|_| {})),
+                keeper.add_p2p_onion(&dir, p2p_bind(), 18444),
+            );
+            let err = refused.expect_err("refused").to_string();
+            assert!(
+                err.contains(refusal.lines().next().unwrap()),
+                "{sub}: {err}"
+            );
+            added.unwrap();
+        }
+        assert!(lists(&peers, P2P_ID), "{sub}: the next onion is added");
+        assert_eq!(tor.sessions(), 1, "{sub}: on the same session");
+    }
+
+    // After a line that is no reply line, the rest of the stream has no known
+    // start: the session is dropped, and the next one adds both onions.
+    let odd_dir = dir.join("odd");
+    let odd = FakeTor::start(
+        &odd_dir,
+        Script {
+            refuse_on: Some((0, WALLET_ADD)),
+            refusal: Some("551-Unable to add onion\r\n551?bad\r\n551 Sorry\r\n"),
+            ..Script::default()
+        },
+    )
+    .await;
+    let odd_peers = rbitcoin_net::PeerHub::new();
+    let keeper = odd.keeper(&odd_peers).await;
+    let (wallet, p2p) = tokio::join!(
+        keeper.add_named_onion(&odd_dir, "electrum", wallet_bind(), Box::new(|_| {})),
+        keeper.add_p2p_onion(&odd_dir, p2p_bind(), 18444),
+    );
+    wallet.expect("kept for the next session");
+    p2p.expect("kept for the next session");
+    wait_for("a new session adds both onions", || {
+        odd.sessions() == 2
+            && [WALLET_ADD, "Port=18444,"]
+                .iter()
+                .all(|add| odd.session(1).iter().any(|l| l.contains(add)))
+    })
+    .await;
 
     tor.restart_with_new_cookie(2);
     wait_for("the next session restores the kept onions", || {

@@ -754,6 +754,13 @@ fn operator_conf_and_argv() {
     assert_eq!(omitted.rpc.work_queue, def_wq);
     assert_eq!(ready(&["--rpc-work-queue=0"]).rpc.work_queue, def_wq);
     assert_eq!(ready(&["--rpc-work-queue=4"]).rpc.work_queue, Some(4));
+    let max = tokio::sync::Semaphore::MAX_PERMITS;
+    let most = format!("--rpc-work-queue={max}");
+    assert_eq!(ready(&[&most]).rpc.work_queue, Some(max));
+    assert_kv_err(
+        &mut NodeConfig::default(),
+        &[("rpc_work_queue", &(max + 1).to_string(), "at most")],
+    );
 
     // Only the reported integer; 190000 unless an operator raises it.
     assert_eq!(omitted.rpc.client_version, 190_000);
@@ -1904,6 +1911,18 @@ fn check_trust_peer_clashes(absent: &Path, addr: &str) {
         &["--trust-peer", addr, "--listen-onion"],
         &["--trust-peer", addr, "--max-inbound", "1"],
         &["--connect", "seed.example:8333", "--trust-peer", addr],
+        &[
+            "--trust-peer",
+            addr,
+            "--net-permission-bind",
+            "noban@127.0.0.1:8334",
+        ],
+        &[
+            "--net-permission-bind",
+            "v1@127.0.0.1:8334",
+            "--trust-peer",
+            addr,
+        ],
     ];
     for extra in clashes {
         let mut args = vec!["rbitcoin-node", "--datadir", absent.to_str().unwrap()];
@@ -1923,6 +1942,14 @@ fn check_trust_peer_clashes(absent: &Path, addr: &str) {
         err.contains("trust-peer") && err.contains("--listen"),
         "{err}"
     );
+
+    for bind in ["noban@127.0.0.1:8334", "v1@127.0.0.1:8334"] {
+        let mut cfg = NodeConfig::default();
+        cfg.apply_kv("trust_peer", addr).unwrap();
+        cfg.apply_kv("net_permission_bind", bind).unwrap();
+        let err = cfg.seal_trust_peer().unwrap_err().to_string();
+        assert!(err.contains("--net-permission-bind"), "{bind}: {err}");
+    }
 
     let mut cfg = NodeConfig::default();
     cfg.apply_kv("trustpeer", addr).unwrap();
@@ -1951,6 +1978,13 @@ fn check_trust_peer_clashes(absent: &Path, addr: &str) {
     sealed.seal_trust_peer().unwrap();
     sealed.validate().unwrap();
     let cases: &[ConfigMutCase] = &[
+        (
+            |c| {
+                c.apply_kv("net_permission_bind", "noban@127.0.0.1:8334")
+                    .unwrap();
+            },
+            "--net-permission-bind",
+        ),
         (|c| c.listen.p2p = P2pListen::Auto, "--listen"),
         (
             |c| c.listen.p2p_extra.push("127.0.0.1:8334".parse().unwrap()),

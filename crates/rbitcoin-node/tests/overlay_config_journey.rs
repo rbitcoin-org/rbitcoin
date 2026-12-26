@@ -259,6 +259,25 @@ fn hidden_services_and_cjdns(c: &mut NodeConfig) {
     ));
     let err = before.validate().unwrap_err().to_string();
     assert!(err.contains("cjdns-reachable"), "{err}");
+    // The port may be left out, which keeps the address with the names.
+    for (key, addr) in [
+        ("connect", "fc00::1"),
+        ("connect", "[fc00::1]"),
+        ("trust_peer", "fc00::1"),
+    ] {
+        let mut bare = NodeConfig::default();
+        bare.apply_kv(key, addr).unwrap();
+        bare.seal_trust_peer().unwrap();
+        let err = bare.validate_only_net().unwrap_err().to_string();
+        assert!(err.contains("cjdns-reachable"), "{key} {addr}: {err}");
+        bare.apply_kv("cjdns_reachable", "1").unwrap();
+        bare.validate_only_net().unwrap();
+    }
+    let mut other = NodeConfig::default();
+    for host in ["fd00::1", "fc::1", "fc00.example"] {
+        other.apply_kv("connect", host).unwrap();
+    }
+    other.validate_only_net().unwrap();
 
     c.apply_kv("only_net", "cjdns").unwrap();
     let err = c.validate().unwrap_err().to_string();

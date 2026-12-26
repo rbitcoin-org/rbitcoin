@@ -1983,6 +1983,47 @@ async fn a_full_book_saves_the_rows_learned_while_following() {
     assert!(!held(row(0)), "the evicted row does not come back");
 }
 
+/// A capped run whose catch-up did not finish exits without following. It
+/// serves no miner and does not say the node is ready. A run that cannot have
+/// the datadir leaves the running node's published address alone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_never_follows_announces_nothing() {
+    let dir = scratch("incomplete-capped");
+    plant_regtest_genesis(dir.path());
+    // No proxy, so the only known peer cannot be dialed.
+    let book = book_with(&[], &[onion_addr(7)], &[]);
+    book.lock()
+        .unwrap()
+        .save(&dir.path().join("peers"))
+        .unwrap();
+    let (held, sv2) = rbitcoin_net::testutil::bind_std_loopback();
+    let notified = dir.path().join("notified");
+    let mut cfg = headless_node_cfg(dir.path(), Network::Regtest);
+    cfg.max_run_secs = Some(1);
+    cfg.sv2_tp_listen = Some(sv2);
+    cfg.apply_kv("sv2_tp_authority_sec", &"07".repeat(32))
+        .unwrap();
+    cfg.startup_notify = Some(format!("touch '{}'", notified.display()));
+    run_p2p(cfg.clone())
+        .await
+        .expect("the taken SV2 port is never bound");
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!notified.exists(), "--startup-notify ran");
+
+    let _running = rbitcoin_node::lock::lock_node_dirs(&cfg).unwrap();
+    let published = dir.path().join("run").join("health.addr");
+    std::fs::create_dir_all(published.parent().unwrap()).unwrap();
+    std::fs::write(&published, "127.0.0.1:9\n").unwrap();
+    cfg.listen.health = Some("127.0.0.1:0".parse().unwrap());
+    run_p2p(cfg).await.expect_err("the datadir is locked");
+    assert_eq!(
+        std::fs::read_to_string(&published).unwrap(),
+        "127.0.0.1:9\n"
+    );
+}
+
 /// `--alert-notify` runs when the block that activates an unknown rule is
 /// connected, with no RPC call to list the warning, and runs once. The node
 /// goes on while the command does.
@@ -4237,6 +4278,8 @@ async fn startup_notify_does_not_block_readyz_or_rpc_stop() {
     cfg.rpc.listen = Some("127.0.0.1:0".parse().unwrap());
     cfg.minimum_chain_work = Some([0u8; 32]);
     cfg.max_tip_age_secs = Some(i64::MAX as u64);
+    // Longer than the clock can hold: no deadline.
+    cfg.max_run_secs = Some(u64::MAX);
     cfg.startup_notify = Some(format!(
         "touch '{}'; n=0; while [ -d '{}' ] && [ ! -f '{}' ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done; touch '{}'",
         started.display(),
