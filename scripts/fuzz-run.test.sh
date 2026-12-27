@@ -65,6 +65,26 @@ assert_ok "store_reorg dry-run does not export deleted RBITCOIN_HEAD_SCALE" \
 assert_ok "store_reorg ops seed" \
   test -s "$ROOT/crates/rbitcoin-net/tests/fixtures/store_reorg_ops.bin"
 
+out="$(FUZZ_DRY_RUN=1 "$RUN" store_corrupt_open)"
+assert_ok "store_corrupt_open dry-run bin" \
+  grep -qx "FUZZ_BIN=store_corrupt_open" <<<"$out"
+assert_ok "store_corrupt_open dry-run sanitizer address" \
+  grep -qx "FUZZ_SANITIZER=address" <<<"$out"
+assert_ok "store_corrupt_open dry-run timeout 30" \
+  grep -qx "FUZZ_TIMEOUT=30" <<<"$out"
+assert_ok "store_corrupt_open dry-run no Core" \
+  grep -qx "FUZZ_NO_CORE=1" <<<"$out"
+assert_ok "store_corrupt_open listed in fuzz Cargo.toml" \
+  grep -q 'name = "store_corrupt_open"' "$ROOT/fuzz/Cargo.toml"
+assert_ok "store_corrupt_open fuzz target exists" \
+  test -f "$ROOT/fuzz/fuzz_targets/store_corrupt_open.rs"
+assert_ok "store_corrupt_open listed in fuzz.yml matrix" \
+  grep -q '{ bin: store_corrupt_open, core: false, smoke: true }' "$ROOT/.github/workflows/fuzz.yml"
+assert_ok "fuzz.yml caches core-bitcoind v32.1" \
+  grep -q 'core-bitcoind-v32.1-' "$ROOT/.github/workflows/fuzz.yml"
+assert_ok "fuzz.yml uploads corpus artifact" \
+  grep -q 'name: fuzz-corpus-\${{ matrix.bin }}' "$ROOT/.github/workflows/fuzz.yml"
+
 out="$(FUZZ_DRY_RUN=1 "$RUN" script_kernel_differential)"
 assert_ok "script_kernel dry-run bin" \
   grep -qx "FUZZ_BIN=script_kernel_differential" <<<"$out"
