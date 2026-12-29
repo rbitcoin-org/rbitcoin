@@ -234,7 +234,7 @@ itself changed.
     txout.body / create.loc / create.off / create.loc.ovf   # Class A outs (hot loc)
     seqsigwit.body / seqsigwit.loc / seqsigwit.off / seqsigwit.loc.ovf       # Class A inputs+witness when unpruned (cold loc). With seqsigwit.prune these four stay at the file header
     seqsigwit.prune                  # optional: u32 LE pruneheight sidecar (`--prune-seqsigwit`; missing = off). Presence is prune mode
-    seqsigwit.keep/                # prune window and pins: one {height}.ssw per retained height. Not a TableFile. Header rbtcssw1, then a body-relative locator
+    seqsigwit.keep/                # prune window and pins: one {height}.ssw per retained height. Not a TableFile. Header rbtcssw1 (rbtcssw2 in a compact datadir), then a body-relative locator
     seqsigwit.pins                   # optional pin sidecar: magic rbtcpin1, count, then height + hash. Torn when the byte length does not match the count, and a torn file fails open. A missing file means no pins: open then deletes keep files at or below the prune height. A pin lasts until unpin, or until a reorg disconnects that block. A pinned height whose keep file is missing or torn fails open. The keep file is synced, then this sidecar
     seqsigwit.reloc                  # optional: append-only files live under --datadir-cold/store
     class_a.synced                   # optional: u64 LE create count a spend commit or scripthash mark named after a Class A sync (missing = 0). Open keeps exactly max(this, the highest `header_txs` create). No SCHEMA_VERSION bump
@@ -486,14 +486,14 @@ input.body  8 B × input, vin order
 
 `n_in > u16::MAX` is Corrupt (no `input.loc.ovf`). A coinbase is `n_in == 1` and one null edge. Body record: parent `create_fk` as u40 LE (`0` = coinbase), then parent vout as u24 LE. `fk ≥ 2^40` or `vout ≥ 2^24` is Corrupt. A null parent with nonzero vout is Corrupt. The spending `vin` is the record index. Prefix-sum of `n_in` from the window checkpoint is the body offset (`8 × edges before this window`). Confirm appends these rows with Class A. Open with creates, no `input.loc`, and a `seqsigwit` count that matches `create.loc` walks `seqsigwit.body` with `decode_prevout_at` (prevout only) and writes the edges. A null parent in that payload is the coinbase edge (`vout` 0). `input` and `txstat` are not pruned.
 
-### Compact `input` (format 1)
+### Compact `input` and `seqsigwit` (format 1)
 
 A datadir has one Class A format, chosen when it is created. `meta` is
 `magic(4) | schema:u16` in a **wide** datadir, which is every datadir made
 before the format byte. A **compact** datadir has a seventh byte, `1`, and a
 schema of at least 32, so a binary that does not know the byte refuses it.
 Any other tail is Corrupt. Opening never changes the format and
-nothing converts a datadir: an existing one keeps the wide layout above for
+nothing converts a datadir: an existing one keeps the wide layouts for
 its old and its new blocks.
 
 No option creates a compact datadir yet. Until one does, what format 1 covers
@@ -516,6 +516,49 @@ strides. `n_in` is the number of edges in the record. The bounds on `fk` and
 no input is refused on append. Lost `input` files are never rebuilt from
 `seqsigwit`, which has no parent edges in these datadirs. 40 mainnet blocks
 measured 3.5 B per input against 8.
+
+`seqsigwit.body` has one record per create at any byte offset, with no pad.
+`seqsigwit.loc` is the same files as a wide one and counts bytes, so 0 (an
+overflow row) is a record of 64 KiB or more. Each input is a header byte and
+the parts its kind names:
+
+```text
+header    kind << 3 | sequence << 1 | has_hashtype
+sequence  0 ffffffff, 1 fffffffd, 2 fffffffe, 3 a u32 LE follows
+kind      0  P2WPKH            sig, key
+          4  P2SH-P2WPKH       sig, key
+          8  P2PKH             sig, key
+         12  taproot key spend 64-byte signature
+         13  scriptSig pushes  count, items
+         14  witness           scriptSig length, scriptSig, count, items
+         15  P2SH-P2WSH        count, items
+         16  scriptSig only    length, bytes
+sig       hashtype byte when has_hashtype, else SIGHASH_ALL; then r, s
+key       form in the kind's low two bits: 0 / 1 X of an 02 / 03 key,
+          2 X and Y of an 04 key, 3 reference uleb(distance << 2 | form)
+item      00..f7 length, bytes      fd u16 length, bytes    fe u32 length, bytes
+          f8 CHECKMULTISIG: m << 4 | n, then n times a form byte and a key
+          fa signature: r, s        fb signature: hashtype, r, s
+          fc reference: uleb(distance), uleb(encoded length)
+```
+
+Counts and lengths are ULEB128. The scriptSig of kinds 4 and 15 is the hash of
+the key or script, so it is not stored. A signature is stored as `r` and `s`
+only when that gives back the same DER bytes, and any input that fits no kind
+is stored whole under 14 or 16.
+
+A reference counts bytes back from its first ULEB byte to a key or an item
+stored earlier **in the same block**. Records of one block therefore read
+alone, and a reorg or a crash that cuts later creates never cuts a target. An
+item's target is not itself a reference, but it can hold key references, so
+one record needs at most two reads after its own. In 40 mainnet blocks 25% of
+transactions needed one and 0.2% needed two. Those blocks measured 104.9 B per
+input against 134.6.
+
+The whole record is XORed with `store.secret` by its body offset, so a target
+is unmasked without knowing its record. A compact keep file has the magic
+`rbtcssw2` and byte lengths in its locator, and its offsets count from its
+body.
 
 ### Split bodies (schema 15)
 

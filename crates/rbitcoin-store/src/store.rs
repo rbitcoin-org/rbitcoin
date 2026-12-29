@@ -1647,7 +1647,7 @@ impl Store {
         header_ranges: &[(Fk, Fk, u32)],
         input_edges: &[Vec<crate::input::InputEdge>],
         est_seqsigwit: usize,
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
+        encode_in: impl FnMut(usize, &mut crate::SeqsigwitEncoder<'_>, &mut Vec<u8>),
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         self.txs.put_pins_encoded(
             pins,
@@ -3410,7 +3410,7 @@ fn replaces_incomplete_first_creation(err: &StoreError) -> bool {
     }
 }
 
-/// How a datadir encodes `input`. It is chosen when the datadir is created,
+/// How a datadir encodes `input` and `seqsigwit`. It is chosen when the datadir is created,
 /// recorded in `meta`, and never changes: no file holds both encodings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClassAFormat {
@@ -3419,6 +3419,16 @@ pub enum ClassAFormat {
     Wide,
     /// `meta` has a format byte of 1 after the schema.
     Compact,
+}
+
+impl ClassAFormat {
+    /// What `seqsigwit.loc` counts.
+    pub fn seqsigwit_unit(self) -> crate::delta_loc::LocUnit {
+        match self {
+            Self::Wide => crate::delta_loc::LocUnit::Stride8,
+            Self::Compact => crate::delta_loc::LocUnit::Byte,
+        }
+    }
 }
 
 /// Lowest `meta` schema a compact datadir has. Older binaries read the schema

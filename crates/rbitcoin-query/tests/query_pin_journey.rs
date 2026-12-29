@@ -7,7 +7,7 @@ fn encoded_coinbase(q: &Query, witness: &[u8]) -> Vec<u8> {
         witness: vec![witness.to_vec()],
     }];
     let mut enc = Vec::new();
-    q.store().txs.seqsigwit_codec().encode(&ins, &mut enc);
+    q.store().txs.seqsigwit_codec().encoder().encode(&ins, &mut enc);
     enc
 }
 
@@ -106,7 +106,7 @@ fn seqsigwit_pin_image_stride_empty_and_gapped_slots() {
                 witness: vec![witness.to_vec()],
             }];
             let mut enc = Vec::new();
-            rbitcoin_store::SeqsigwitCodec::clear().encode(&ins, &mut enc);
+            rbitcoin_store::SeqsigwitCodec::clear().encoder().encode(&ins, &mut enc);
             enc
         })
         .collect();
@@ -275,7 +275,7 @@ fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
         &hash,
         2,
         &[(0, 1), (1, 1)],
-        &rbitcoin_store::SeqsigwitCodec::masked(secret.clone()),
+        &rbitcoin_store::SeqsigwitCodec::masked(rbitcoin_store::ClassAFormat::Wide, secret.clone()),
     )
     .unwrap()
     .unwrap();
@@ -291,7 +291,7 @@ fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
         &hash,
         2,
         &[(0, 1)],
-        &rbitcoin_store::SeqsigwitCodec::masked(secret.clone()),
+        &rbitcoin_store::SeqsigwitCodec::masked(rbitcoin_store::ClassAFormat::Wide, secret.clone()),
     )
     .unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
@@ -315,7 +315,7 @@ fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
         &uhash,
         2,
         &[(1, 1)],
-        &rbitcoin_store::SeqsigwitCodec::masked(secret.clone()),
+        &rbitcoin_store::SeqsigwitCodec::masked(rbitcoin_store::ClassAFormat::Wide, secret.clone()),
     )
     .unwrap()
     .unwrap();
@@ -340,7 +340,7 @@ fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
             &bhash,
             1,
             &[(0, 1)],
-            &rbitcoin_store::SeqsigwitCodec::masked(secret.clone()),
+            &rbitcoin_store::SeqsigwitCodec::masked(rbitcoin_store::ClassAFormat::Wide, secret.clone()),
         )
         .unwrap_err();
         assert!(err.to_string().contains("window miss"), "{err}");
@@ -353,7 +353,7 @@ fn legacy_bin(q: &Query, height: u32) -> Vec<u8> {
     for fk in q.block_tx_fks(Height(height)).unwrap() {
         let (_tx, ins, _outs) = q.store().get_tx_full(fk).unwrap();
         let mut enc = Vec::new();
-        q.store().txs.seqsigwit_codec().encode(&ins, &mut enc);
+        q.store().txs.seqsigwit_codec().encoder().encode(&ins, &mut enc);
         raw.extend_from_slice(&fk.get().unwrap().to_le_bytes());
         raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
         raw.extend_from_slice(&enc);
@@ -378,7 +378,7 @@ fn write_clear_legacy_bin(q: &Query, height: u32, wrong_script: bool) {
             ins[0].script_sig = vec![0x04, 1, 2, 3, 4];
         }
         let mut enc = Vec::new();
-        rbitcoin_store::SeqsigwitCodec::clear().encode(&ins, &mut enc);
+        rbitcoin_store::SeqsigwitCodec::clear().encoder().encode(&ins, &mut enc);
         raw.extend_from_slice(&fk.get().unwrap().to_le_bytes());
         raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
         raw.extend_from_slice(&enc);
@@ -1419,4 +1419,52 @@ fn seqsigwit_restore_request_uses_the_confirm_write_channel() {
     });
     assert!(q.seqsigwit_pin_contains(1));
     q.detach_confirm_write();
+}
+
+/// A compact keep file holds one block's records, so a slot reads the key or
+/// script it refers to from the same file. Neither encoding reads the other's
+/// file.
+#[test]
+fn compact_keep_file_reads_references_between_slots() {
+    use rbitcoin_store::{ClassAFormat, SeqsigwitCodec};
+    let dir = rbitcoin_store::testutil::TempDir::labeled("compact-keep").unwrap();
+    let secret = rbitcoin_store::store_secret::StoreSecret::load_or_create(dir.path()).unwrap();
+    let codec = SeqsigwitCodec::masked(ClassAFormat::Compact, secret.clone());
+    let script = vec![0x51; 200];
+    let blocks: Vec<Vec<InputRecord>> = (0..1100u32)
+        .map(|i| {
+            let mut witness = vec![vec![i as u8; 20], script.clone()];
+            if i == 700 {
+                witness.push(vec![7; 70_000]);
+            }
+            vec![InputRecord::unstamped([0; 32], i, vec![], witness)]
+        })
+        .collect();
+    let mut encoder = codec.encoder();
+    let payloads: Vec<Vec<u8>> = blocks
+        .iter()
+        .map(|ins| {
+            let mut record = Vec::new();
+            encoder.encode(ins, &mut record);
+            record
+        })
+        .collect();
+    let hash = [0x44; 32];
+    let image = rbitcoin_query::build_image(&hash, &payloads, &codec).unwrap();
+    assert!(image.starts_with(b"rbtcssw2"));
+    assert!(image.len() < 70_000 + 1100 * 40, "{}", image.len());
+    assert_eq!(image[12..16], [1, 0, 0, 0], "one record is 64 KiB or more");
+    let path = write_image(dir.path(), "compact.ssw", &image);
+    let read = |slots: &[(u64, u32)], codec: &SeqsigwitCodec| {
+        rbitcoin_query::read_slots(&path, &hash, 1100, slots, codec)
+    };
+    for slots in [vec![1099], vec![5, 1023, 1024], (0..1100).collect::<Vec<_>>()] {
+        let wants: Vec<(u64, u32)> = slots.iter().map(|&s| (s, 1)).collect();
+        let got = read(&wants, &codec).unwrap().unwrap();
+        for (slot, ins) in slots.iter().zip(got) {
+            assert_eq!(ins, blocks[*slot as usize]);
+        }
+    }
+    let wide = SeqsigwitCodec::masked(ClassAFormat::Wide, secret);
+    assert!(read(&[(0, 1)], &wide).is_err());
 }

@@ -1536,7 +1536,7 @@ fn master_plaintext_window_is_rewritten_before_the_cut() {
             let id = fk.get().unwrap();
             raw.extend_from_slice(&id.to_le_bytes());
             let mut enc = Vec::new();
-            rbitcoin_store::SeqsigwitCodec::clear().encode(&ins, &mut enc);
+            rbitcoin_store::SeqsigwitCodec::clear().encoder().encode(&ins, &mut enc);
             raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
             raw.extend_from_slice(&enc);
         }
@@ -1957,4 +1957,14 @@ fn pruning_a_compact_datadir_keeps_its_format() {
     let (tx, parents) = q.store().get_tx_meta_and_prevouts(fk).unwrap();
     assert_eq!((tx.input_count, parents.len()), (1, 1));
     assert_eq!(witness_of(&q, fk), [b"witness".to_vec()]);
+
+    // A confirm retry counts the height's keep file only in this encoding.
+    q.confirm_block(Height(299), &hashes[299]).unwrap();
+    let keep = dir.path().join("seqsigwit.keep/299.ssw");
+    let mut image = std::fs::read(&keep).unwrap();
+    assert!(image.starts_with(b"rbtcssw2"));
+    image[7] = b'1';
+    std::fs::write(&keep, &image).unwrap();
+    let err = q.confirm_block(Height(299), &hashes[299]).unwrap_err();
+    assert!(err.to_string().contains("window miss"), "{err}");
 }

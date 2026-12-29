@@ -888,6 +888,7 @@ fn open_or_create_create_loc_above(
 
 fn open_or_create_seqsigwit_loc_above(
     seqsigwit_dir: &Path,
+    unit: LocUnit,
     floor: u64,
     keep_through: Option<u64>,
 ) -> Result<crate::delta_loc::DeltaLoc, StoreError> {
@@ -895,14 +896,14 @@ fn open_or_create_seqsigwit_loc_above(
         crate::delta_loc::DeltaLoc::open_above(
             seqsigwit_dir,
             "seqsigwit",
-            LocUnit::Stride8,
+            unit,
             floor,
             keep_through,
         )
     } else if class_a_body_occupied(seqsigwit_dir, "seqsigwit") {
         Err(StoreError::Corrupt("invariant: seqsigwit.loc missing"))
     } else {
-        crate::delta_loc::DeltaLoc::create(seqsigwit_dir, "seqsigwit", LocUnit::Stride8)
+        crate::delta_loc::DeltaLoc::create(seqsigwit_dir, "seqsigwit", unit)
     }
 }
 
@@ -1018,6 +1019,9 @@ pub fn stem_min(n_loc: u64, n_txids: u64, n_seqsigwit_loc: u64, prune_seqsigwit_
 /// `true` when create `fk` stores its parent edge on `input.body`.
 #[doc(hidden)]
 pub fn create_prevout_on_inputs(stems: &ClassASkewStems<'_>, fk: Fk) -> Result<bool, StoreError> {
+    if matches!(stems.input, crate::input::Input::Compact(_)) {
+        return Ok(true);
+    }
     let Some(Some((off, len))) = stems.seqsigwit_loc.range_batch(&[fk])?.into_iter().next() else {
         return Ok(false);
     };
@@ -1790,19 +1794,20 @@ impl TxTable {
         let (seal_bits, workers) = Self::resolve_open_opts(opts);
         Ok(Self {
             body: VarTable::create(dir, "txout", TableKind::TxOut)?,
-            seqsigwit: VarTable::create(seqsigwit_dir, "seqsigwit", TableKind::SeqSigWit)?,
+            seqsigwit: VarTable::create(seqsigwit_dir, "seqsigwit", TableKind::SeqSigWit)?
+                .with_unit(opts.class_a.seqsigwit_unit()),
             spent: VarTable::create_sparse_body(dir, "spent", TableKind::Spent)?,
             create_loc: crate::create_loc::CreateLoc::create(dir)?,
             seqsigwit_loc: crate::delta_loc::DeltaLoc::create(
                 seqsigwit_dir,
                 "seqsigwit",
-                LocUnit::Stride8,
+                opts.class_a.seqsigwit_unit(),
             )?,
             head: SegmentedTxHead::create(dir, layout)?,
             txids: crate::txid_body::TxidBody::create(dir)?,
             txstat: crate::txstat::TxStat::create(seqsigwit_dir)?,
             input: crate::input::Input::create(seqsigwit_dir, opts.class_a)?,
-            seqsigwit_codec: crate::SeqsigwitCodec::masked(secret.clone()),
+            seqsigwit_codec: crate::SeqsigwitCodec::masked(opts.class_a, secret.clone()),
             secret,
             pending_head: pending_head::PendingHeadInserts::new(),
             #[cfg(debug_assertions)]
@@ -1946,8 +1951,12 @@ impl TxTable {
         // A pruned witness locator is cut on purpose: no floor. Its rows past
         // `named` are still unsynced.
         let witness_floor = if prune_seqsigwit_mode { 0 } else { at_least };
-        let seqsigwit_loc =
-            open_or_create_seqsigwit_loc_above(seqsigwit_dir, witness_floor, named)?;
+        let seqsigwit_loc = open_or_create_seqsigwit_loc_above(
+            seqsigwit_dir,
+            opts.class_a.seqsigwit_unit(),
+            witness_floor,
+            named,
+        )?;
         let loc_count = create_loc.count();
         // The sidecar is prune mode for reads and later appends. The witness
         // stem still seals the tip until its locator no longer covers creates.
@@ -1972,7 +1981,8 @@ impl TxTable {
             VarTable::open_body_only(seqsigwit_dir, "seqsigwit", TableKind::SeqSigWit, in_count)?
         } else {
             VarTable::create_body_only(seqsigwit_dir, "seqsigwit", TableKind::SeqSigWit)?
-        };
+        }
+        .with_unit(opts.class_a.seqsigwit_unit());
         let spent = if had_spent {
             VarTable::open_sparse_body(dir, "spent", TableKind::Spent, loc_count)?
         } else {
@@ -2109,7 +2119,7 @@ impl TxTable {
             txids,
             txstat,
             input,
-            seqsigwit_codec: crate::SeqsigwitCodec::masked(secret.clone()),
+            seqsigwit_codec: crate::SeqsigwitCodec::masked(opts.class_a, secret.clone()),
             secret,
             pending_head: pending_head::PendingHeadInserts::new(),
             #[cfg(debug_assertions)]
@@ -2303,19 +2313,48 @@ impl TxTable {
     /// return [`StoreError::NotFound`]. The locator must still name `fk`.
     pub fn seqsigwit_inputs_from_stem(&self, fk: Fk) -> Result<Vec<InputRecord>, StoreError> {
         let tx = self.get(fk)?;
-        let ir = self
+        let mut ins = self.read_seqsigwit(fk, tx.input_count)?;
+        self.stamp_seqsigwit_prevouts(fk, &mut ins)?;
+        Ok(ins)
+    }
+
+    /// One create's decoded `seqsigwit` record, parents not stamped.
+    pub fn read_seqsigwit(&self, fk: Fk, n_in: u32) -> Result<Vec<InputRecord>, StoreError> {
+        let (at, len) = self
             .seqsigwit_loc
             .range_batch(&[fk])?
             .into_iter()
             .next()
             .flatten()
             .ok_or(StoreError::NotFound)?;
-        let seqsigwit = self
-            .seqsigwit
-            .with_bytes_at(ir.0, ir.1, |b| Ok(b.to_vec()))?;
-        let mut ins = self.seqsigwit_codec.decode(&seqsigwit, tx.input_count)?;
-        self.stamp_seqsigwit_prevouts(fk, &mut ins)?;
-        Ok(ins)
+        let raw = self.seqsigwit.with_bytes_at(at, len, |b| Ok(b.to_vec()))?;
+        let row = crate::SeqsigwitRow {
+            at,
+            raw: &raw,
+            n_in,
+        };
+        let mut rows = self.decode_seqsigwit_rows(&[row])?;
+        rows.pop().ok_or(StoreError::NotFound)
+    }
+
+    /// Decode stem records, reading what they refer to in as few batches as
+    /// the references are deep.
+    pub fn decode_seqsigwit_rows(
+        &self,
+        rows: &[crate::SeqsigwitRow<'_>],
+    ) -> Result<Vec<Vec<InputRecord>>, StoreError> {
+        self.seqsigwit_codec
+            .decode_rows(rows, crate::file::FILE_HEADER_LEN as u64, &mut |ranges| {
+                let ranges: Vec<_> = ranges.iter().copied().map(Some).collect();
+                let mut jobs = crate::sp_tweaks_uring::jobs_from_ranges(&ranges, None);
+                crate::sp_tweaks_uring::run_stage(
+                    self.seqsigwit.body_read_fd(),
+                    self.seqsigwit.body_file_path(),
+                    crate::uring_session::KIND_SP_SEQSIGWIT,
+                    &mut jobs,
+                )?;
+                Ok(jobs.into_iter().map(|job| job.buf).collect())
+            })
     }
 
     /// Drop the witness stem's rows and its allocation back to the file header.
@@ -2708,10 +2747,7 @@ impl TxTable {
 
     /// The encoding this datadir was created with.
     pub fn class_a_format(&self) -> crate::ClassAFormat {
-        match &self.input {
-            crate::input::Input::Wide(_) => crate::ClassAFormat::Wide,
-            crate::input::Input::Compact(_) => crate::ClassAFormat::Compact,
-        }
+        self.seqsigwit_codec.format()
     }
 
     /// How this store's `seqsigwit` records are read and written.
@@ -3308,17 +3344,7 @@ impl TxTable {
             .with_bytes_at(pair.txout.0, pair.txout.1, |b| Ok(b.to_vec()))?;
         let (mut tx, _ins, outs, _) =
             decode_packed_tx_with_spender_rels_secret(&raw, pair.n_out, Some(&self.secret))?;
-        let ir = self
-            .seqsigwit_loc
-            .range_batch(&[fk])?
-            .into_iter()
-            .next()
-            .flatten()
-            .ok_or(StoreError::NotFound)?;
-        let seqsigwit = self
-            .seqsigwit
-            .with_bytes_at(ir.0, ir.1, |b| Ok(b.to_vec()))?;
-        let mut ins = self.seqsigwit_codec.decode(&seqsigwit, tx.input_count)?;
+        let mut ins = self.read_seqsigwit(fk, tx.input_count)?;
         self.stamp_seqsigwit_prevouts(fk, &mut ins)?;
         tx.input_count = ins.len() as u32;
         tx.txid = self.txids.get(fk)?;
@@ -3388,15 +3414,24 @@ impl TxTable {
         if edge_rows.len() != n {
             return Err(StoreError::Corrupt("invariant: input span length"));
         }
-        let mut out = Vec::with_capacity(n);
+        let mut packed = Vec::with_capacity(n);
+        let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             let (toff, tlen) = txout_ranges[i];
-            let (ioff, ilen) = seqsigwit_ranges[i];
+            let (at, ilen) = seqsigwit_ranges[i];
             let traw = span_rec(&txout_span, t0, toff, tlen)?;
-            let iraw = span_rec(&seqsigwit_span, i0, ioff, ilen)?;
-            let (mut tx, _ins, outs, _) =
+            let (tx, _ins, outs, _) =
                 decode_packed_tx_with_spender_rels_secret(traw, n_outs[i], Some(&self.secret))?;
-            let mut ins = self.seqsigwit_codec.decode(iraw, tx.input_count)?;
+            rows.push(crate::SeqsigwitRow {
+                at,
+                raw: span_rec(&seqsigwit_span, i0, at, ilen)?,
+                n_in: tx.input_count,
+            });
+            packed.push((tx, outs));
+        }
+        let inputs = self.decode_seqsigwit_rows(&rows)?;
+        let mut out = Vec::with_capacity(n);
+        for (i, ((mut tx, outs), mut ins)) in packed.into_iter().zip(inputs).enumerate() {
             if let Some(edges) = edge_rows[i].as_ref() {
                 apply_input_edges(&mut ins, edges)?;
             }
@@ -3681,6 +3716,8 @@ impl TxTable {
             return Err(StoreError::Corrupt("invariant: create n_out"));
         }
         let n_outs: Vec<u32> = items.iter().map(|(_, _, o)| o.len() as u32).collect();
+        // No header names these creates' blocks, so none refers to another.
+        let mut encoder = self.seqsigwit_codec.encoder();
         let fks = self.class_a_append(|| {
             let spent = self.spent.prepare_sized(&spent_lens(&n_outs))?;
             let (fks, _loc) = self.append_stems_one_wave(
@@ -3692,7 +3729,10 @@ impl TxTable {
                     let (tx, ins, outs) = &items[i];
                     encode_packed_tx_with_secret(tx, ins, outs, buf, Some(&self.secret));
                 },
-                |i, buf| self.seqsigwit_codec.encode(&items[i].1, buf),
+                |i, buf| {
+                    encoder.start_block();
+                    encoder.encode(&items[i].1, buf);
+                },
                 spent,
             )?;
             run_after_bodies_hook();
@@ -3741,15 +3781,21 @@ impl TxTable {
         let pins: Vec<&P> = items.iter().map(|(pin, _)| pin).collect();
         let edges: Vec<Vec<crate::input::InputEdge>> =
             items.iter().map(|(_, ins)| input_edges(ins)).collect();
-        self.put_pins_with_edges(&pins, index, txstat, header_ranges, &edges, 0, |i, buf| {
-            self.seqsigwit_codec.encode(&items[i].1, buf)
-        })
+        self.put_pins_with_edges(
+            &pins,
+            index,
+            txstat,
+            header_ranges,
+            &edges,
+            0,
+            |i, encoder, buf| encoder.encode(&items[i].1, buf),
+        )
     }
 
     #[allow(clippy::too_many_arguments)] // same wave as append_stems_one_wave
     /// Class A append from pins. `input_edges[i]` is `(parent_fk, vout)` per vin.
     /// A null parent is coinbase (`vout` ignored). `encode_in` writes that row's
-    /// `seqsigwit` bytes, XOR included when a secret applies.
+    /// `seqsigwit` record with the encoder it is given.
     pub fn put_pins_encoded<P: PackedCreate>(
         &self,
         pins: &[&P],
@@ -3758,7 +3804,7 @@ impl TxTable {
         header_ranges: &[(Fk, Fk, u32)],
         input_edges: &[Vec<crate::input::InputEdge>],
         est_seqsigwit: usize,
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
+        encode_in: impl FnMut(usize, &mut crate::SeqsigwitEncoder<'_>, &mut Vec<u8>),
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         self.put_pins_with_edges(
             pins,
@@ -3781,7 +3827,7 @@ impl TxTable {
         header_ranges: &[(Fk, Fk, u32)],
         input_edges: &[Vec<crate::input::InputEdge>],
         est_seqsigwit: usize,
-        encode_in: impl FnMut(usize, &mut Vec<u8>),
+        mut encode_in: impl FnMut(usize, &mut crate::SeqsigwitEncoder<'_>, &mut Vec<u8>),
     ) -> Result<(Vec<Fk>, Vec<crate::create_loc::CreateLocPair>), StoreError> {
         if pins.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -3810,6 +3856,20 @@ impl TxTable {
             }
             n_outs.push(n_out);
         }
+        // Creates that follow another of their block. One that no range names
+        // stands alone.
+        let mut same_block = vec![false; pins.len()];
+        for &(_, first, n) in header_ranges {
+            let second = first.0.checked_sub(base).filter(|&second| second > 0);
+            let Some(second) = second.and_then(|second| usize::try_from(second).ok()) else {
+                continue;
+            };
+            let after = second.saturating_add((n as usize).saturating_sub(1));
+            if let Some(rest) = same_block.get_mut(second..after) {
+                rest.fill(true);
+            }
+        }
+        let mut encoder = self.seqsigwit_codec.encoder();
         let (fks, loc) = self.class_a_append(|| {
             let spent = self.spent.prepare_sized(&spent_lens(&n_outs))?;
             let (fks, loc) = self.append_stems_one_wave(
@@ -3820,7 +3880,12 @@ impl TxTable {
                 |i, buf| {
                     pins[i].encode_txout_body(buf, Some(&self.secret));
                 },
-                encode_in,
+                |i, buf| {
+                    if !same_block[i] {
+                        encoder.start_block();
+                    }
+                    encode_in(i, &mut encoder, buf);
+                },
                 spent,
             )?;
             run_after_bodies_hook();
@@ -3939,12 +4004,14 @@ impl TxTable {
         p_sp: crate::var_table::PreparedAppend,
         staged_loc: crate::create_loc::StagedCreate,
     ) -> Result<Vec<Fk>, StoreError> {
-        let Some(p_in) = self
+        let Some(mut p_in) = self
             .seqsigwit
             .prepare_batch_encode(n, est_seqsigwit, encode_in)?
         else {
             return Err(StoreError::Corrupt("Class A seqsigwit prepare empty"));
         };
+        self.seqsigwit_codec
+            .mask_body(p_in.start, &mut p_in.body_blob);
         let seq_lens = p_in.aligned_lens();
         let staged_seq = self.seqsigwit_loc.stage(&p_in.starts, &seq_lens)?;
         crate::var_table::write_prepared_bodies_one_wave(

@@ -654,7 +654,7 @@ impl Store {
 
     #[doc(hidden)]
     pub fn seqsigwit_input_count(&self, fk: Fk) -> Result<usize, TipFault> {
-        let (off, len) = self
+        let (at, len) = self
             .txs
             .seqsigwit_range(fk)
             .map_err(TipFault::read("seqsigwit range"))?;
@@ -664,13 +664,18 @@ impl Store {
         let raw = self
             .txs
             .seqsigwit
-            .with_bytes_at(off, len, |b| Ok(b.to_vec()))
+            .with_bytes_at(at, len, |b| Ok(b.to_vec()))
             .map_err(TipFault::read("seqsigwit read"))?;
-        self.txs
-            .seqsigwit_codec()
-            .decode(&raw, 0)
-            .map(|ins| ins.len())
-            .map_err(|_| TipFault::Bad("seqsigwit decode"))
+        let row = crate::SeqsigwitRow {
+            at,
+            raw: &raw,
+            n_in: 0,
+        };
+        match self.txs.decode_seqsigwit_rows(&[row]) {
+            Ok(rows) => Ok(rows.iter().map(Vec::len).sum()),
+            Err(StoreError::Corrupt(_)) => Err(TipFault::Bad("seqsigwit decode")),
+            Err(e) => Err(TipFault::read("seqsigwit read")(e)),
+        }
     }
 
     /// Truncate confirmed tip to `last_good` (inclusive), or empty if `None`.

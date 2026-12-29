@@ -11,9 +11,11 @@ fn witness_refs(items: &[Vec<u8>]) -> Vec<&[u8]> {
 fn assert_matches(rec: &InputRecord, codec: &SeqsigwitCodec) {
     let wit = witness_refs(&rec.witness);
     let mut owned = Vec::new();
-    codec.encode(std::slice::from_ref(rec), &mut owned);
+    codec
+        .encoder()
+        .encode(std::slice::from_ref(rec), &mut owned);
     let mut from_wire = Vec::new();
-    codec.encode_input(
+    codec.encoder().encode_input(
         rec.sequence,
         rec.script_sig.as_slice(),
         wit.iter().copied(),
@@ -66,7 +68,10 @@ fn borrowed_input_encode_matches_record() {
     ];
     for rec in &cases {
         assert_matches(rec, &SeqsigwitCodec::clear());
-        assert_matches(rec, &SeqsigwitCodec::masked(secret.clone()));
+        assert_matches(
+            rec,
+            &SeqsigwitCodec::masked(rbitcoin_store::ClassAFormat::Wide, secret.clone()),
+        );
     }
 }
 

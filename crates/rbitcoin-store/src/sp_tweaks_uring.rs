@@ -251,13 +251,22 @@ pub fn load_tweak_wave(table: &TxTable, fks: &[Fk]) -> Result<TweakWave, StoreEr
             uring_session::KIND_SP_SEQSIGWIT,
             &mut seqsigwit_jobs,
         )?;
-        for (j, &ti) in p2tr_i.iter().enumerate() {
-            if seqsigwit_jobs[j].buf.is_empty() {
-                continue;
-            }
-            let mut ins = table
-                .seqsigwit_codec()
-                .decode(&seqsigwit_jobs[j].buf, txs[ti].rec.input_count)?;
+        let read: Vec<(usize, &PreadJob)> = p2tr_i
+            .iter()
+            .copied()
+            .zip(&seqsigwit_jobs)
+            .filter(|(_, job)| !job.buf.is_empty())
+            .collect();
+        let rows: Vec<crate::SeqsigwitRow<'_>> = read
+            .iter()
+            .map(|&(ti, job)| crate::SeqsigwitRow {
+                at: job.off,
+                raw: &job.buf,
+                n_in: txs[ti].rec.input_count,
+            })
+            .collect();
+        let inputs = table.decode_seqsigwit_rows(&rows)?;
+        for (&(ti, _), mut ins) in read.iter().zip(inputs) {
             table.stamp_seqsigwit_prevouts(txs[ti].fk, &mut ins)?;
             txs[ti].inputs = Some(ins);
         }

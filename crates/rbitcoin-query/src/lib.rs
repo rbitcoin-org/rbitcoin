@@ -2143,7 +2143,7 @@ impl Query {
         codec: &SeqsigwitCodec,
     ) -> Result<Option<Vec<InputRecord>>, QueryError> {
         let tx = self.store.txs.get(fk)?;
-        match codec.decode(raw, tx.input_count) {
+        match codec.decode_wide(raw, tx.input_count) {
             Ok(rows) => Ok(Some(rows)),
             Err(StoreError::Corrupt(_)) => Ok(None),
             Err(e) => Err(e),
@@ -2170,12 +2170,13 @@ impl Query {
         let clear_codec = SeqsigwitCodec::clear();
         let read = if was_secret { masked } else { &clear_codec };
         let first_id = first.get().ok_or(StoreError::InvalidFk)?;
+        let mut encoder = masked.encoder();
         let mut encoded = Vec::with_capacity(payloads.len());
         for (slot, raw) in payloads.iter().enumerate() {
             let fk = Fk(first_id + slot as u64);
             let clear = self.decode_legacy_row(fk, raw, read)?;
             let mut enc = Vec::new();
-            masked.encode(&clear, &mut enc);
+            encoder.encode(&clear, &mut enc);
             encoded.push(enc);
         }
         Ok(encoded)
@@ -2273,10 +2274,13 @@ impl Query {
         if header.hash != hash {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
+        let format = self.store.txs.class_a_format();
         let len = std::fs::metadata(&path)
             .map_err(|e| StoreError::io(&path, e))?
             .len();
-        if seqsigwit_keep::image_len_of(header.n_tx, header.n_ovf, header.body_len) != Some(len) {
+        if header.format != format
+            || seqsigwit_keep::image_len_of(header.n_tx, header.n_ovf, header.body_len) != Some(len)
+        {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
         Ok(())
@@ -2956,6 +2960,7 @@ impl Query {
                 .store(true, AtomicOrdering::Release);
         }
         let codec = self.store.txs.seqsigwit_codec();
+        let mut encoder = codec.encoder();
         let mut payloads = Vec::with_capacity(rows.len());
         let mut prev: Option<u64> = None;
         for (fk, ins) in rows {
@@ -2967,7 +2972,7 @@ impl Query {
             }
             prev = Some(id);
             let mut enc = Vec::new();
-            codec.encode(ins, &mut enc);
+            encoder.encode(ins, &mut enc);
             payloads.push(enc);
         }
         let image = seqsigwit_keep::build_image(&block_hash, &payloads, codec)?;
@@ -3161,7 +3166,8 @@ impl Query {
         if header.hash != hash {
             return Ok(false);
         }
-        if header.n_tx != tx_fks.len() as u32 {
+        let format = self.store.txs.class_a_format();
+        if header.n_tx != tx_fks.len() as u32 || header.format != format {
             return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
         let len = std::fs::metadata(&path)

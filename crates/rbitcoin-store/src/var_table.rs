@@ -2,7 +2,7 @@
 //!
 //! Layout: `{stem}.body` — file header + append-only **unframed** payloads.
 //! Record ranges live on [`crate::create_loc::CreateLoc`] / [`crate::delta_loc::DeltaLoc`].
-//! Starts are **8-byte aligned**.
+//! Starts are **8-byte aligned**, except in a compact `seqsigwit.body`.
 //!
 //! # Publish order (lock-free)
 //!
@@ -10,6 +10,7 @@
 //! Readers load a consistent `(count, published_body_end)` pair (never
 //! `(old_count, new_end)`).
 
+use crate::delta_loc::LocUnit;
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::io_handle::IoHandle;
@@ -41,13 +42,6 @@ impl PreparedAppend {
             })
             .collect()
     }
-}
-
-/// Next 8-byte-aligned body start (schema 13+: no body-txid page rule).
-#[inline]
-#[doc(hidden)]
-pub fn next_aligned_tx_start(cursor: u64) -> u64 {
-    cursor.saturating_add(7) & !7u64
 }
 
 /// File starts for an exact body image. `cursor` is the spent file end.
@@ -91,11 +85,18 @@ pub struct VarTable {
     /// even = stable. Prevents readers from pairing a stale count with a newer end
     /// (writer stores end then count; naive double-load of count alone is racy).
     pub publish_seq: AtomicU64,
+    pub unit: LocUnit,
 }
 
 impl VarTable {
     pub fn create(dir: &Path, stem: &str, body_kind: TableKind) -> Result<Self, StoreError> {
         Self::create_body_only(dir, stem, body_kind)
+    }
+
+    /// Place appended records on `unit` boundaries.
+    pub fn with_unit(mut self, unit: LocUnit) -> Self {
+        self.unit = unit;
+        self
     }
 
     pub fn create_body_only(
@@ -109,6 +110,7 @@ impl VarTable {
             count: AtomicU64::new(0),
             published_body_end: AtomicU64::new(FILE_HEADER_LEN as u64),
             publish_seq: AtomicU64::new(0),
+            unit: LocUnit::Stride8,
         })
     }
 
@@ -125,6 +127,7 @@ impl VarTable {
             count: AtomicU64::new(count),
             published_body_end: AtomicU64::new(body_end),
             publish_seq: AtomicU64::new(0),
+            unit: LocUnit::Stride8,
         })
     }
 
@@ -141,6 +144,7 @@ impl VarTable {
             count: AtomicU64::new(0),
             published_body_end: AtomicU64::new(FILE_HEADER_LEN as u64),
             publish_seq: AtomicU64::new(0),
+            unit: LocUnit::Stride8,
         })
     }
 
@@ -158,6 +162,7 @@ impl VarTable {
             count: AtomicU64::new(count),
             published_body_end: AtomicU64::new(body_end),
             publish_seq: AtomicU64::new(0),
+            unit: LocUnit::Stride8,
         })
     }
 
@@ -455,7 +460,7 @@ impl VarTable {
         let mut cursor = start;
         for i in 0..n {
             fks.push(Fk(base_count + 1 + i as u64));
-            let aligned = next_aligned_tx_start(cursor);
+            let aligned = self.unit.align_up(cursor);
             let pad = aligned.saturating_sub(cursor) as usize;
             if pad > 0 {
                 body_blob.resize(body_blob.len() + pad, 0);
@@ -468,11 +473,14 @@ impl VarTable {
             // seqsigwit) get an 8-byte zero pad so the next start advances one stride.
             // Decode treats trailing zeros as pad. Spent `n_out ≥ 1` is 8×n.
             if body_blob.len() == before {
+                if self.unit == LocUnit::Byte {
+                    return Err(StoreError::Corrupt("invariant: empty record"));
+                }
                 body_blob.resize(body_blob.len().saturating_add(8), 0);
             }
             cursor += (body_blob.len() - before) as u64;
         }
-        let aligned_end = next_aligned_tx_start(cursor);
+        let aligned_end = self.unit.align_up(cursor);
         let tail = aligned_end.saturating_sub(cursor) as usize;
         if tail > 0 {
             body_blob.resize(body_blob.len() + tail, 0);

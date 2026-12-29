@@ -1366,12 +1366,12 @@ pub fn encode_plan_row_seqsigwit(
     plan: &ArchiveWritePlan,
     i: usize,
     buf: &mut Vec<u8>,
-    codec: &rbitcoin_store::SeqsigwitCodec,
+    encoder: &mut rbitcoin_store::SeqsigwitEncoder<'_>,
 ) {
     let (pin, ins) = &plan.packed[i];
     let encoded = pin.with_wire_tx(|tx| {
         for inp in &tx.input {
-            codec.encode_input(
+            encoder.encode_input(
                 inp.sequence.to_consensus_u32(),
                 inp.script_sig.as_bytes(),
                 inp.witness.iter(),
@@ -1380,7 +1380,7 @@ pub fn encode_plan_row_seqsigwit(
         }
     });
     if encoded.is_none() {
-        codec.encode(ins, buf);
+        encoder.encode(ins, buf);
     }
 }
 
@@ -1862,7 +1862,6 @@ impl Query {
         self.confirm_stats().note_write_txstat(txstat_ns);
 
         let t = Instant::now();
-        let codec = self.store.txs.seqsigwit_codec();
         let pins: Vec<&CreatePin> = plan.packed.iter().map(|(pin, _)| pin).collect();
         let (got_tx_fks, loc) = self.store.put_tx_pins_encoded(
             &pins,
@@ -1871,7 +1870,7 @@ impl Query {
             &plan.per_header_ranges,
             &edge_rows,
             seqsigwit_est,
-            |i, buf| encode_plan_row_seqsigwit(&plan, i, buf, codec),
+            |i, encoder, buf| encode_plan_row_seqsigwit(&plan, i, buf, encoder),
         )?;
         let body_ns = t.elapsed().as_nanos() as u64;
         if got_tx_fks.len() != plan.packed.len() {

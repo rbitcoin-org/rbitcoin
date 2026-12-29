@@ -27,6 +27,8 @@ pub mod compact;
 #[doc(hidden)]
 pub mod compact_input;
 #[doc(hidden)]
+pub mod compact_seqsigwit;
+#[doc(hidden)]
 pub mod coord_io;
 pub mod create_loc;
 #[doc(hidden)]
@@ -162,6 +164,7 @@ pub use address_head::{is_probe_exhausted_error, is_store_corrupt_display};
 pub use block_filter::{BlockFilterRecord, BlockFilterSlot, BlockFilterTable, StoredBlockFilter};
 pub use block_queue::{BlockQueue, QueuedBlockMeta, TakenRaw};
 pub use block_wire::block_wire_input_count;
+pub use compact_seqsigwit::SeqsigwitRow;
 pub use coord_io::{coord_shared_lock_held, CoordSharedLock};
 pub use create_loc::CreateLocPair;
 pub use error::StoreError;
@@ -190,7 +193,7 @@ pub use scripthash_materialize::{
     unsorted_collect_workers, unsorted_done_last_fk, unsorted_marks_last_fk, unsorted_pack_workers,
     unsorted_shard_dir,
 };
-pub use seqsigwit_codec::SeqsigwitCodec;
+pub use seqsigwit_codec::{SeqsigwitCodec, SeqsigwitEncoder};
 pub use sorted_run::free_gib_label;
 pub use sp_tweaks::{SpTweaksTable, TrimLast};
 pub use sp_tweaks_uring::{load_tweak_wave, LoadedTweakTx};
