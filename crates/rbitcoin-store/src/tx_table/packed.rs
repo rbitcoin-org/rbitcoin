@@ -398,36 +398,6 @@ pub fn seqsigwit_input_len_upper(
     1 + 8 + 9 + 4 + 9 + script_len + 9 + witness_item_lens.map(|n| 9 + n).sum::<usize>()
 }
 
-/// One `seqsigwit` input from wire slices, XOR included when `secret` is set.
-pub fn encode_wire_seqsigwit_input<'a>(
-    sequence: u32,
-    script_sig: &[u8],
-    witness: impl ExactSizeIterator<Item = &'a [u8]>,
-    out: &mut Vec<u8>,
-    secret: Option<&crate::store_secret::StoreSecret>,
-) {
-    let start = out.len();
-    encode_seqsigwit_input(sequence, script_sig, witness, out);
-    if let Some(sec) = secret {
-        xor_script_regions_in_input(out, start, sec);
-    }
-}
-
-/// Encode a per-tx input run (concat of compact inputs; count lives on TxRecord).
-pub fn encode_input_run_secret(
-    recs: &[InputRecord],
-    out: &mut Vec<u8>,
-    secret: Option<&crate::store_secret::StoreSecret>,
-) {
-    for r in recs {
-        let start = out.len();
-        r.encode_into(out);
-        if let Some(sec) = secret {
-            xor_script_regions_in_input(out, start, sec);
-        }
-    }
-}
-
 /// Inline `create_fk` and vout are present only when neither location bit is set.
 fn has_inline_prevout(flags: u8) -> bool {
     if flags & input_flags::NULL_PREV != 0 {
@@ -559,25 +529,9 @@ pub fn xor_script_kind_v17_payload(
     }
 }
 
-/// Decode `count` inputs; returns records + bytes consumed (allows trailing data).
-pub fn decode_input_run_prefix(
-    buf: &[u8],
-    count: u32,
-) -> Result<(Vec<InputRecord>, usize), StoreError> {
-    check_input_count_fits(buf, count)?;
-    let mut out = Vec::with_capacity(count as usize);
-    let mut off = 0;
-    for _ in 0..count {
-        let (rec, used) = InputRecord::decode_at(&buf[off..])?;
-        off += used;
-        out.push(rec);
-    }
-    Ok((out, off))
-}
-
 /// Every input record holds at least its flags byte, so a stored count past
 /// `buf.len()` is Corrupt before any reservation sized by that count.
-fn check_input_count_fits(buf: &[u8], count: u32) -> Result<(), StoreError> {
+pub(crate) fn check_input_count_fits(buf: &[u8], count: u32) -> Result<(), StoreError> {
     if count as usize > buf.len() {
         return Err(StoreError::Corrupt("seqsigwit input count past payload"));
     }
@@ -589,7 +543,7 @@ pub const BODY_PAGE_SIZE: u64 = 4096;
 
 /// Encode `txout.body` (schema 17) with optional at-rest XOR of scriptPubKey.
 ///
-/// Inputs and witness go to [`encode_seqsigwit_with_secret`]. Spender slots
+/// Inputs and witness go to [`crate::SeqsigwitCodec`]. Spender slots
 /// go to [`encode_spent_zeros`]. `inputs` is the count assert only.
 /// `secret: None` is the no-XOR path.
 pub fn encode_packed_tx_with_secret(
@@ -614,15 +568,6 @@ pub fn encode_txout_meta_and_outs(
     debug_assert_eq!(outputs.len() as u32, tx.output_count);
     tx.encode_body_meta_into(out);
     encode_output_run_secret(outputs, out, secret);
-}
-
-/// Encode `seqsigwit.body` payload (input-side + witness).
-pub fn encode_seqsigwit_with_secret(
-    inputs: &[InputRecord],
-    out: &mut Vec<u8>,
-    secret: Option<&crate::store_secret::StoreSecret>,
-) {
-    encode_input_run_secret(inputs, out, secret);
 }
 
 /// Append a zeroed `spent.body` run (`8 × n_out` bytes).
@@ -840,58 +785,6 @@ pub fn decode_spent_slot(raw: &[u8]) -> Result<(u8, Fk, u32), StoreError> {
 #[inline]
 pub fn spent_abs(spent_off: u64, vout: u32) -> u64 {
     spent_off.saturating_add(u64::from(vout).saturating_mul(OutputRecord::SPENT_SLOT_LEN as u64))
-}
-
-/// Decode `seqsigwit.body` payload into input records (script_sig + witness).
-pub fn decode_seqsigwit_secret(
-    raw: &[u8],
-    in_count: u32,
-    secret: Option<&crate::store_secret::StoreSecret>,
-) -> Result<Vec<InputRecord>, StoreError> {
-    if in_count == 0 {
-        return decode_seqsigwit_secret_to_end(raw, secret);
-    }
-    let (mut inputs, used) = decode_input_run_prefix(raw, in_count)?;
-    check_trailing_zero_pad(raw, used)?;
-    if let Some(sec) = secret {
-        for inp in &mut inputs {
-            if !inp.script_sig.is_empty() {
-                sec.xor_bytes(0, &mut inp.script_sig);
-            }
-            for (wi, item) in inp.witness.iter_mut().enumerate() {
-                sec.xor_bytes(u64::from(wi as u32).saturating_add(1) << 16, item);
-            }
-        }
-    }
-    Ok(inputs)
-}
-
-pub fn decode_seqsigwit_secret_to_end(
-    raw: &[u8],
-    secret: Option<&crate::store_secret::StoreSecret>,
-) -> Result<Vec<InputRecord>, StoreError> {
-    let mut inputs = Vec::new();
-    let mut off = 0usize;
-    loop {
-        if off >= raw.len() || raw[off..].iter().all(|&b| b == 0) {
-            break;
-        }
-        let (rec, used) = InputRecord::decode_at(&raw[off..])?;
-        off += used;
-        inputs.push(rec);
-    }
-    check_trailing_zero_pad(raw, off)?;
-    if let Some(sec) = secret {
-        for inp in &mut inputs {
-            if !inp.script_sig.is_empty() {
-                sec.xor_bytes(0, &mut inp.script_sig);
-            }
-            for (wi, item) in inp.witness.iter_mut().enumerate() {
-                sec.xor_bytes(u64::from(wi as u32).saturating_add(1) << 16, item);
-            }
-        }
-    }
-    Ok(inputs)
 }
 
 /// After walking a packed payload to `logical_end`, accept only zero pad to `raw.len()`.

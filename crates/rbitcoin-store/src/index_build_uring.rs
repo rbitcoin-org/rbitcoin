@@ -23,8 +23,7 @@ use crate::input::{decode_edges_span, EdgesPlan, InputEdge};
 use crate::io_handle::IoHandle;
 use crate::sp_tweaks_uring::LoadedTweakTx;
 use crate::tx_table::{
-    apply_input_edges, decode_packed_tx_outs_with_spender_rels_secret, decode_seqsigwit_secret,
-    OutputRecord, TxTable,
+    apply_input_edges, decode_packed_tx_outs_with_spender_rels_secret, OutputRecord, TxTable,
 };
 use crate::txid_body::{TxidBody, TXID_ENTRY_LEN};
 use crate::uring_session::{self, UringSession};
@@ -611,7 +610,7 @@ pub fn read_witnesses_and_parent_locs(
     give_back(&mut jobs, ploc_r, ploc_plan.reads());
     for (bi, ti, j) in sws_jobs {
         let n_in = blocks[bi].txs[ti].rec.input_count;
-        let mut ins = decode_seqsigwit_secret(&jobs[j].buf, n_in, Some(&table.secret))?;
+        let mut ins = table.seqsigwit_codec().decode(&jobs[j].buf, n_in)?;
         apply_input_edges(&mut ins, &blocks[bi].edges[ti])?;
         blocks[bi].txs[ti].inputs = Some(ins);
     }

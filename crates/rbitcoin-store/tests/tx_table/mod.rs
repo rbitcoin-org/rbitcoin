@@ -26,6 +26,7 @@ use rbitcoin_store::compact::{
 };
 use rbitcoin_store::hashhead::HeadScale;
 use rbitcoin_store::tx_table::*;
+use rbitcoin_store::SeqsigwitCodec;
 use std::io::{Seek, Write};
 
 #[test]
@@ -159,14 +160,6 @@ fn decode_output_run(buf: &[u8], count: u32) -> Result<Vec<OutputRecord>, StoreE
     let (out, used) = decode_output_run_prefix(buf, count)?;
     if used != buf.len() {
         return Err(StoreError::Corrupt("output run trailing bytes"));
-    }
-    Ok(out)
-}
-
-fn decode_input_run(buf: &[u8], count: u32) -> Result<Vec<InputRecord>, StoreError> {
-    let (out, used) = decode_input_run_prefix(buf, count)?;
-    if used != buf.len() {
-        return Err(StoreError::Corrupt("input run trailing bytes"));
     }
     Ok(out)
 }
@@ -1349,10 +1342,9 @@ fn tx_table_input_prevout_scan_and_denserels_layout() {
         }
     }
     let mut seqsigwit = Vec::new();
-    encode_seqsigwit_with_secret(
+    SeqsigwitCodec::clear().encode(
         &[InputRecord::coinbase(u32::MAX, vec![0x01], vec![]), plain],
         &mut seqsigwit,
-        None,
     );
     assert!(matches!(
         scan_seqsigwit_prevouts(&seqsigwit, 2),
@@ -1991,8 +1983,8 @@ fn check_input_flags_and_run_roundtrip() {
         },
     ];
     let mut renc = Vec::new();
-    encode_input_run_secret(&run, &mut renc, None);
-    let mut rdec = decode_input_run(&renc, 3).unwrap();
+    SeqsigwitCodec::clear().encode(&run, &mut renc);
+    let mut rdec = SeqsigwitCodec::clear().decode(&renc, 3).unwrap();
     assert!(!rdec[0].is_coinbase() && rdec[1].create_fk().is_null());
     assert_eq!(
         (rdec[1].witness.clone(), rdec[1].prev_txid),
@@ -2145,8 +2137,10 @@ fn check_packed_tx_secret_xor_and_script_hashes() {
         ([0u8; 32], 0, 2)
     );
     let mut seqsigwit = Vec::new();
-    encode_seqsigwit_with_secret(&inputs, &mut seqsigwit, None);
-    let dins = decode_seqsigwit_secret(&seqsigwit, tx.input_count, None).unwrap();
+    SeqsigwitCodec::clear().encode(&inputs, &mut seqsigwit);
+    let dins = SeqsigwitCodec::clear()
+        .decode(&seqsigwit, tx.input_count)
+        .unwrap();
     assert_eq!(
         (
             &dins[0].script_sig,
@@ -2177,15 +2171,17 @@ fn check_packed_tx_secret_xor_and_script_hashes() {
     let sout = vec![OutputRecord::unspent(42, vec![0x00, 0x14, 0x99])];
     let (mut txout, mut ssw, mut plain) = (Vec::new(), Vec::new(), Vec::new());
     encode_packed_tx_with_secret(&stx, &sin, &sout, &mut txout, Some(&secret));
-    encode_seqsigwit_with_secret(&sin, &mut ssw, Some(&secret));
-    encode_seqsigwit_with_secret(&sin, &mut plain, None);
+    SeqsigwitCodec::masked(secret.clone()).encode(&sin, &mut ssw);
+    SeqsigwitCodec::clear().encode(&sin, &mut plain);
     assert_ne!(ssw, plain);
     let (dx, do1, _) = decode_packed_tx_outs_with_spender_rels(&txout, 1).unwrap();
     assert!(do1[0].script != sout[0].script && dx.input_count == 0);
     let (dx2, do2, _) =
         decode_packed_tx_outs_with_spender_rels_secret(&txout, 1, Some(&secret)).unwrap();
     assert_eq!((dx2.input_count, &do2[0].script), (0, &sout[0].script));
-    let di2 = decode_seqsigwit_secret(&ssw, stx.input_count, Some(&secret)).unwrap();
+    let di2 = SeqsigwitCodec::masked(secret.clone())
+        .decode(&ssw, stx.input_count)
+        .unwrap();
     assert_eq!(
         (&di2[0].script_sig, &di2[0].witness),
         (&sin[0].script_sig, &sin[0].witness)
@@ -2367,13 +2363,12 @@ fn packed_tx_secret_visit_truncated_and_txid_lookup() {
         Err(StoreError::Corrupt(_))
     ));
     let mut irun = Vec::new();
-    encode_input_run_secret(
+    SeqsigwitCodec::clear().encode(
         &[InputRecord::coinbase(u32::MAX, vec![], vec![])],
         &mut irun,
-        None,
     );
     assert!(matches!(
-        decode_seqsigwit_secret(&irun, u32::MAX, None),
+        SeqsigwitCodec::clear().decode(&irun, u32::MAX),
         Err(StoreError::Corrupt("seqsigwit input count past payload"))
     ));
     assert!(matches!(
@@ -2564,7 +2559,7 @@ fn packed_encode_decode_flags_and_error_arms() {
     let (m2, _) = TxRecord::decode_body_meta(&raw).unwrap();
     assert_eq!(m2.txid, [0u8; 32]);
     let mut seqsigwit = Vec::new();
-    encode_seqsigwit_with_secret(&inputs, &mut seqsigwit, None);
+    SeqsigwitCodec::clear().encode(&inputs, &mut seqsigwit);
     assert!(matches!(
         scan_seqsigwit_prevouts(&seqsigwit, tx.input_count),
         Err(StoreError::Corrupt("seqsigwit prevout is on inputs"))
@@ -2616,8 +2611,8 @@ fn packed_encode_decode_flags_and_error_arms() {
     assert_eq!(decoded.len(), 2);
     assert_eq!(decode_output_run(&run, 2).unwrap().len(), 2);
     let mut irun = Vec::new();
-    encode_input_run_secret(&inputs, &mut irun, None);
-    assert_eq!(decode_input_run(&irun, 2).unwrap().len(), 2);
+    SeqsigwitCodec::clear().encode(&inputs, &mut irun);
+    assert_eq!(SeqsigwitCodec::clear().decode(&irun, 2).unwrap().len(), 2);
     let mut trail_run = run.clone();
     trail_run.push(1);
     assert!(matches!(
@@ -2698,7 +2693,7 @@ fn packed_encode_decode_flags_and_error_arms() {
         let outputs = [OutputRecord::unspent(1, vec![0x51])];
         let mut raw = Vec::new();
         tx.encode_body_meta_into(&mut raw);
-        encode_input_run_secret(&inputs, &mut raw, None);
+        SeqsigwitCodec::clear().encode(&inputs, &mut raw);
         encode_output_run_secret(&outputs, &mut raw, None);
         // ends after 1 output but meta says 2
         assert!(matches!(
@@ -2726,14 +2721,13 @@ fn packed_encode_decode_flags_and_error_arms() {
     }
     {
         let mut irun = Vec::new();
-        encode_input_run_secret(
+        SeqsigwitCodec::clear().encode(
             &[InputRecord::coinbase(u32::MAX, vec![], vec![])],
             &mut irun,
-            None,
         );
-        irun.push(0);
+        irun.push(0xee);
         assert!(matches!(
-            decode_input_run(&irun, 1),
+            SeqsigwitCodec::clear().decode(&irun, 1),
             Err(StoreError::Corrupt(_))
         ));
     }

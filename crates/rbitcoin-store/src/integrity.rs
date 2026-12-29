@@ -666,7 +666,9 @@ impl Store {
             .seqsigwit
             .with_bytes_at(off, len, |b| Ok(b.to_vec()))
             .map_err(TipFault::read("seqsigwit read"))?;
-        crate::tx_table::decode_seqsigwit_secret_to_end(&raw, None)
+        self.txs
+            .seqsigwit_codec()
+            .decode(&raw, 0)
             .map(|ins| ins.len())
             .map_err(|_| TipFault::Bad("seqsigwit decode"))
     }

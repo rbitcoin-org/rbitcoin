@@ -7,11 +7,7 @@ fn encoded_coinbase(q: &Query, witness: &[u8]) -> Vec<u8> {
         witness: vec![witness.to_vec()],
     }];
     let mut enc = Vec::new();
-    rbitcoin_store::encode_seqsigwit_with_secret(
-        &ins,
-        &mut enc,
-        Some(q.store().txs.store_secret()),
-    );
+    q.store().txs.seqsigwit_codec().encode(&ins, &mut enc);
     enc
 }
 
@@ -23,7 +19,8 @@ fn write_image(dir: &std::path::Path, name: &str, image: &[u8]) -> std::path::Pa
 
 fn roundtrip_slots(q: &Query, payloads: &[Vec<u8>], slot: u64) -> Vec<InputRecord> {
     let hash = [0x11u8; 32];
-    let image = rbitcoin_query::build_image(&hash, payloads).unwrap();
+    let image =
+        rbitcoin_query::build_image(&hash, payloads, q.store().txs.seqsigwit_codec()).unwrap();
     let path = write_image(q.store().path(), "image-roundtrip.ssw", &image);
     let n_tx = u32::try_from(payloads.len()).unwrap();
     rbitcoin_query::arm_retained_read_trace();
@@ -32,7 +29,7 @@ fn roundtrip_slots(q: &Query, payloads: &[Vec<u8>], slot: u64) -> Vec<InputRecor
         &hash,
         n_tx,
         &[(slot, 1)],
-        Some(q.store().txs.store_secret()),
+        q.store().txs.seqsigwit_codec(),
     )
     .unwrap()
     .unwrap();
@@ -52,47 +49,47 @@ fn seqsigwit_pin_image_stride_empty_and_gapped_slots() {
     for (len, expect_ovf) in [(fit, 0u32), (overflow, 1), (overflow + 8, 1)] {
         let mut payload = secret_payload.clone();
         payload.resize(len, 0);
-        let image = rbitcoin_query::build_image(&hash, &[payload]).unwrap();
+        let image = rbitcoin_query::build_image(&hash, &[payload], q.store().txs.seqsigwit_codec())
+            .unwrap();
         assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), expect_ovf);
         assert_eq!(u32::from_le_bytes(image[8..12].try_into().unwrap()), 1);
         let path = write_image(q.store().path(), "boundary.ssw", &image);
-        let got = rbitcoin_query::read_slots(
-            &path,
-            &hash,
-            1,
-            &[(0, 1)],
-            Some(q.store().txs.store_secret()),
-        )
-        .unwrap()
-        .unwrap();
+        let got =
+            rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 1)], q.store().txs.seqsigwit_codec())
+                .unwrap()
+                .unwrap();
         assert_eq!(got[0][0].witness, vec![b"pin-image".to_vec()]);
         let _ = std::fs::remove_file(path);
     }
 
     // Empty single-tx record.
-    let empty = rbitcoin_query::build_image(&hash, &[Vec::new()]).unwrap();
+    let empty =
+        rbitcoin_query::build_image(&hash, &[Vec::new()], q.store().txs.seqsigwit_codec()).unwrap();
     assert_eq!(&empty[64..66], &1u16.to_le_bytes());
     assert_eq!(&empty[empty.len() - 8..], &[0u8; 8]);
     assert!(!empty.windows(8).any(|w| w == 7u64.to_le_bytes()));
     let path = write_image(q.store().path(), "empty.ssw", &empty);
-    let got = rbitcoin_query::read_slots(
-        &path,
-        &hash,
-        1,
-        &[(0, 0)],
-        Some(q.store().txs.store_secret()),
-    )
-    .unwrap()
-    .unwrap();
+    let got =
+        rbitcoin_query::read_slots(&path, &hash, 1, &[(0, 0)], q.store().txs.seqsigwit_codec())
+            .unwrap()
+            .unwrap();
     assert!(got[0].is_empty());
     let _ = std::fs::remove_file(path);
 
     // Zero-tx image has no locator checkpoint.
     let zero_hash = [0x71u8; 32];
-    let zero_img = rbitcoin_query::build_image(&zero_hash, &[]).unwrap();
+    let zero_img =
+        rbitcoin_query::build_image(&zero_hash, &[], q.store().txs.seqsigwit_codec()).unwrap();
     let zero_path = write_image(q.store().path(), "zero.ssw", &zero_img);
     assert_eq!(
-        rbitcoin_query::read_slots(&zero_path, &zero_hash, 0, &[], None).unwrap(),
+        rbitcoin_query::read_slots(
+            &zero_path,
+            &zero_hash,
+            0,
+            &[],
+            &rbitcoin_store::SeqsigwitCodec::clear()
+        )
+        .unwrap(),
         Some(Vec::new())
     );
 
@@ -109,15 +106,22 @@ fn seqsigwit_pin_image_stride_empty_and_gapped_slots() {
                 witness: vec![witness.to_vec()],
             }];
             let mut enc = Vec::new();
-            rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
+            rbitcoin_store::SeqsigwitCodec::clear().encode(&ins, &mut enc);
             enc
         })
         .collect();
-    let gap_img = rbitcoin_query::build_image(&gap_hash, &payloads).unwrap();
+    let gap_img =
+        rbitcoin_query::build_image(&gap_hash, &payloads, q.store().txs.seqsigwit_codec()).unwrap();
     let gap_path = write_image(q.store().path(), "gap.ssw", &gap_img);
-    let got = rbitcoin_query::read_slots(&gap_path, &gap_hash, 3, &[(0, 1), (2, 1)], None)
-        .unwrap()
-        .unwrap();
+    let got = rbitcoin_query::read_slots(
+        &gap_path,
+        &gap_hash,
+        3,
+        &[(0, 1), (2, 1)],
+        &rbitcoin_store::SeqsigwitCodec::clear(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(got[0][0].witness, vec![b"gap-a".to_vec()]);
     assert_eq!(got[1][0].witness, vec![b"gap-c".to_vec()]);
 }
@@ -134,7 +138,8 @@ fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
     for n in [1024usize, 1025, 2049] {
         let mut payloads = vec![small.clone(); n];
         payloads[n - 1] = large.clone();
-        let image = rbitcoin_query::build_image(&hash, &payloads).unwrap();
+        let image =
+            rbitcoin_query::build_image(&hash, &payloads, q.store().txs.seqsigwit_codec()).unwrap();
         assert_eq!(u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize, n);
         let path = write_image(q.store().path(), "windows.ssw", &image);
         rbitcoin_query::arm_retained_read_trace();
@@ -143,7 +148,7 @@ fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
             &hash,
             n as u32,
             &[(n as u64 - 1, 1)],
-            Some(q.store().txs.store_secret()),
+            q.store().txs.seqsigwit_codec(),
         )
         .unwrap()
         .unwrap();
@@ -158,10 +163,18 @@ fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
 
     // Bad n_tx (wrong count and u32::MAX) allocates zero locator bytes.
     let bad_hash = [0x44u8; 32];
-    let img = rbitcoin_query::build_image(&bad_hash, &[small]).unwrap();
+    let img =
+        rbitcoin_query::build_image(&bad_hash, &[small], q.store().txs.seqsigwit_codec()).unwrap();
     let bad_path = write_image(q.store().path(), "bad-ntx.ssw", &img);
     rbitcoin_query::arm_retained_read_trace();
-    let err = rbitcoin_query::read_slots(&bad_path, &bad_hash, 2, &[(0, 1)], None).unwrap_err();
+    let err = rbitcoin_query::read_slots(
+        &bad_path,
+        &bad_hash,
+        2,
+        &[(0, 1)],
+        &rbitcoin_store::SeqsigwitCodec::clear(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
     assert_eq!(rbitcoin_query::take_retained_loc_alloc_bytes(), 0);
 
@@ -171,8 +184,14 @@ fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
     huge[24..56].copy_from_slice(&bad_hash);
     let huge_path = write_image(q.store().path(), "huge-ntx.ssw", &huge);
     rbitcoin_query::arm_retained_read_trace();
-    let err = rbitcoin_query::read_slots(&huge_path, &bad_hash, u32::MAX, &[(0, 1)], None)
-        .unwrap_err();
+    let err = rbitcoin_query::read_slots(
+        &huge_path,
+        &bad_hash,
+        u32::MAX,
+        &[(0, 1)],
+        &rbitcoin_store::SeqsigwitCodec::clear(),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
     assert_eq!(rbitcoin_query::take_retained_loc_alloc_bytes(), 0);
 
@@ -192,12 +211,16 @@ fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
     later[ovf_at..ovf_at + 8].copy_from_slice(&1024u64.to_le_bytes());
     later[ovf_at + 8..ovf_at + 12].copy_from_slice(&1u32.to_le_bytes());
     let later_path = write_image(q.store().path(), "later.ssw", &later);
-    assert!(
-        rbitcoin_query::read_slots(&later_path, &later_hash, n_tx, &[(1024, 0)], None)
-            .unwrap()
-            .unwrap()[0]
-            .is_empty()
-    );
+    assert!(rbitcoin_query::read_slots(
+        &later_path,
+        &later_hash,
+        n_tx,
+        &[(1024, 0)],
+        &rbitcoin_store::SeqsigwitCodec::clear()
+    )
+    .unwrap()
+    .unwrap()[0]
+        .is_empty());
 
     // In-body slot 0 must not open an unsorted overflow table.
     let uns_hash = [0x92u8; 32];
@@ -215,12 +238,16 @@ fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
     uns[78..86].copy_from_slice(&1u64.to_le_bytes());
     uns[86..90].copy_from_slice(&1u32.to_le_bytes());
     let uns_path = write_image(q.store().path(), "unsorted.ssw", &uns);
-    assert!(
-        rbitcoin_query::read_slots(&uns_path, &uns_hash, 1, &[(0, 0)], None)
-            .unwrap()
-            .unwrap()[0]
-            .is_empty()
-    );
+    assert!(rbitcoin_query::read_slots(
+        &uns_path,
+        &uns_hash,
+        1,
+        &[(0, 0)],
+        &rbitcoin_store::SeqsigwitCodec::clear()
+    )
+    .unwrap()
+    .unwrap()[0]
+        .is_empty());
 }
 
 /// Consecutive overflow slots roundtrip, duplicate overflow slot rejects,
@@ -238,12 +265,20 @@ fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
     first.resize(overflow, 0);
     second.resize(overflow, 0);
     let hash = [0x55u8; 32];
-    let image = rbitcoin_query::build_image(&hash, &[first, second]).unwrap();
+    let image =
+        rbitcoin_query::build_image(&hash, &[first, second], q.store().txs.seqsigwit_codec())
+            .unwrap();
     assert_eq!(u32::from_le_bytes(image[12..16].try_into().unwrap()), 2);
     let path = write_image(q.store().path(), "ovf-pair.ssw", &image);
-    let got = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1), (1, 1)], Some(secret))
-        .unwrap()
-        .unwrap();
+    let got = rbitcoin_query::read_slots(
+        &path,
+        &hash,
+        2,
+        &[(0, 1), (1, 1)],
+        &rbitcoin_store::SeqsigwitCodec::masked(secret.clone()),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(got[0][0].witness, vec![b"ovf-a".to_vec()]);
     assert_eq!(got[1][0].witness, vec![b"ovf-b".to_vec()]);
 
@@ -251,7 +286,14 @@ fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
     let row1 = 64 + 2 * 2 + 12;
     dup[row1..row1 + 8].copy_from_slice(&0u64.to_le_bytes());
     std::fs::write(&path, &dup).unwrap();
-    let err = rbitcoin_query::read_slots(&path, &hash, 2, &[(0, 1)], Some(secret)).unwrap_err();
+    let err = rbitcoin_query::read_slots(
+        &path,
+        &hash,
+        2,
+        &[(0, 1)],
+        &rbitcoin_store::SeqsigwitCodec::masked(secret.clone()),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("window miss"), "{err}");
 
     // 2. Slot 1 shorter than slot 0 reads slot 1's own stride.
@@ -260,23 +302,31 @@ fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
     long.resize(overflow + 8, 0);
     short.resize(overflow, 0);
     let uhash = [0x56u8; 32];
-    let uimg = rbitcoin_query::build_image(&uhash, &[long, short]).unwrap();
+    let uimg = rbitcoin_query::build_image(&uhash, &[long, short], q.store().txs.seqsigwit_codec())
+        .unwrap();
     assert_eq!(u32::from_le_bytes(uimg[12..16].try_into().unwrap()), 2);
     assert_ne!(
         u32::from_le_bytes(uimg[76..80].try_into().unwrap()),
         u32::from_le_bytes(uimg[88..92].try_into().unwrap())
     );
     let upath = write_image(q.store().path(), "ovf-unequal.ssw", &uimg);
-    let ugot = rbitcoin_query::read_slots(&upath, &uhash, 2, &[(1, 1)], Some(secret))
-        .unwrap()
-        .unwrap();
+    let ugot = rbitcoin_query::read_slots(
+        &upath,
+        &uhash,
+        2,
+        &[(1, 1)],
+        &rbitcoin_store::SeqsigwitCodec::masked(secret.clone()),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(ugot[0][0].witness, vec![b"ovf-short".to_vec()]);
 
     // 3. Overflow stride past body_len (body_len/8 + 1 and u32::MAX) fails with zero body preads.
     let mut bound = encoded_coinbase(&q, b"ovf-bound");
     bound.resize(overflow, 0);
     let bhash = [0x66u8; 32];
-    let mut bimg = rbitcoin_query::build_image(&bhash, &[bound]).unwrap();
+    let mut bimg =
+        rbitcoin_query::build_image(&bhash, &[bound], q.store().txs.seqsigwit_codec()).unwrap();
     assert_eq!(u32::from_le_bytes(bimg[12..16].try_into().unwrap()), 1);
     let body_len = u64::from_le_bytes(bimg[16..24].try_into().unwrap());
     let strides_at = 64 + 2 + 8;
@@ -285,8 +335,14 @@ fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
         bimg[strides_at..strides_at + 4].copy_from_slice(&bad_stride.to_le_bytes());
         std::fs::write(&bpath, &bimg).unwrap();
         rbitcoin_query::arm_retained_read_trace();
-        let err = rbitcoin_query::read_slots(&bpath, &bhash, 1, &[(0, 1)], Some(secret))
-            .unwrap_err();
+        let err = rbitcoin_query::read_slots(
+            &bpath,
+            &bhash,
+            1,
+            &[(0, 1)],
+            &rbitcoin_store::SeqsigwitCodec::masked(secret.clone()),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("window miss"), "{err}");
         assert!(rbitcoin_query::take_retained_body_preads().is_empty());
     }
@@ -297,11 +353,7 @@ fn legacy_bin(q: &Query, height: u32) -> Vec<u8> {
     for fk in q.block_tx_fks(Height(height)).unwrap() {
         let (_tx, ins, _outs) = q.store().get_tx_full(fk).unwrap();
         let mut enc = Vec::new();
-        rbitcoin_store::encode_seqsigwit_with_secret(
-            &ins,
-            &mut enc,
-            Some(q.store().txs.store_secret()),
-        );
+        q.store().txs.seqsigwit_codec().encode(&ins, &mut enc);
         raw.extend_from_slice(&fk.get().unwrap().to_le_bytes());
         raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
         raw.extend_from_slice(&enc);
@@ -326,7 +378,7 @@ fn write_clear_legacy_bin(q: &Query, height: u32, wrong_script: bool) {
             ins[0].script_sig = vec![0x04, 1, 2, 3, 4];
         }
         let mut enc = Vec::new();
-        rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
+        rbitcoin_store::SeqsigwitCodec::clear().encode(&ins, &mut enc);
         raw.extend_from_slice(&fk.get().unwrap().to_le_bytes());
         raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
         raw.extend_from_slice(&enc);
@@ -423,7 +475,7 @@ fn seqsigwit_pin_migrates_secret_disconnected_dir_and_12b_windows() {
         &hashes[1],
         1,
         &[(0, 1)],
-        Some(q.store().txs.store_secret()),
+        q.store().txs.seqsigwit_codec(),
     )
     .unwrap()
     .unwrap();
@@ -487,7 +539,7 @@ fn seqsigwit_pin_migrates_two_tx_secret_windows() {
         &h7,
         2,
         &[(0, 1)],
-        Some(q.store().txs.store_secret()),
+        q.store().txs.seqsigwit_codec(),
     )
     .unwrap()
     .unwrap();
@@ -510,7 +562,7 @@ fn seqsigwit_pin_migrates_two_tx_secret_windows() {
         &h7,
         2,
         &[(1, 1)],
-        Some(q.store().txs.store_secret()),
+        q.store().txs.seqsigwit_codec(),
     )
     .unwrap()
     .unwrap();

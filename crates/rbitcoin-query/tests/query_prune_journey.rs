@@ -1536,7 +1536,7 @@ fn master_plaintext_window_is_rewritten_before_the_cut() {
             let id = fk.get().unwrap();
             raw.extend_from_slice(&id.to_le_bytes());
             let mut enc = Vec::new();
-            rbitcoin_store::encode_seqsigwit_with_secret(&ins, &mut enc, None);
+            rbitcoin_store::SeqsigwitCodec::clear().encode(&ins, &mut enc);
             raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
             raw.extend_from_slice(&enc);
         }

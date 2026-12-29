@@ -15,9 +15,8 @@
 
 use super::*;
 use rbitcoin_store::{
-    encode_seqsigwit_with_secret, encode_txout_meta_and_outs, encode_unspent_output_into_secret,
-    encode_wire_seqsigwit_input, seqsigwit_input_len_upper, txout_len_upper, InputEdge,
-    PackedCreate,
+    encode_txout_meta_and_outs, encode_unspent_output_into_secret, seqsigwit_input_len_upper,
+    txout_len_upper, InputEdge, PackedCreate,
 };
 use std::sync::{Arc, Mutex};
 
@@ -1367,22 +1366,21 @@ pub fn encode_plan_row_seqsigwit(
     plan: &ArchiveWritePlan,
     i: usize,
     buf: &mut Vec<u8>,
-    secret: &rbitcoin_store::StoreSecret,
+    codec: &rbitcoin_store::SeqsigwitCodec,
 ) {
     let (pin, ins) = &plan.packed[i];
     let encoded = pin.with_wire_tx(|tx| {
         for inp in &tx.input {
-            encode_wire_seqsigwit_input(
+            codec.encode_input(
                 inp.sequence.to_consensus_u32(),
                 inp.script_sig.as_bytes(),
                 inp.witness.iter(),
                 buf,
-                Some(secret),
             );
         }
     });
     if encoded.is_none() {
-        encode_seqsigwit_with_secret(ins, buf, Some(secret));
+        codec.encode(ins, buf);
     }
 }
 
@@ -1864,7 +1862,7 @@ impl Query {
         self.confirm_stats().note_write_txstat(txstat_ns);
 
         let t = Instant::now();
-        let secret = self.store.txs.store_secret().clone();
+        let codec = self.store.txs.seqsigwit_codec();
         let pins: Vec<&CreatePin> = plan.packed.iter().map(|(pin, _)| pin).collect();
         let (got_tx_fks, loc) = self.store.put_tx_pins_encoded(
             &pins,
@@ -1873,7 +1871,7 @@ impl Query {
             &plan.per_header_ranges,
             &edge_rows,
             seqsigwit_est,
-            |i, buf| encode_plan_row_seqsigwit(&plan, i, buf, &secret),
+            |i, buf| encode_plan_row_seqsigwit(&plan, i, buf, codec),
         )?;
         let body_ns = t.elapsed().as_nanos() as u64;
         if got_tx_fks.len() != plan.packed.len() {

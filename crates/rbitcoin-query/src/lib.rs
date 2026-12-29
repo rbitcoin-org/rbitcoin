@@ -191,7 +191,7 @@ pub use seqsigwit_keep::{build_image, read_slots};
 
 use rbitcoin_store::{
     script_hash, HeaderRecord, InputRecord, OutputRecord, PointRecord, ScriptHashRecord,
-    SpTweaksTable, Store, StoreError, StoreLayout, TxRecord,
+    SeqsigwitCodec, SpTweaksTable, Store, StoreError, StoreLayout, TxRecord,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -2037,7 +2037,7 @@ impl Query {
         // or no match, refuses the file. The image is secret-encoded.
         let was_secret = self.legacy_payloads_were_secret(first, &payloads)?;
         let encoded = self.reencode_legacy_payloads(first, &payloads, was_secret)?;
-        let image = seqsigwit_keep::build_image(&hash, &encoded)?;
+        let image = seqsigwit_keep::build_image(&hash, &encoded, self.store.txs.seqsigwit_codec())?;
         let dest = self.seqsigwit_spill_file(height)?;
         seqsigwit_keep::write_synced(&dest, &image)?;
         Ok(())
@@ -2062,14 +2062,14 @@ impl Query {
         first: Fk,
         payloads: &[Vec<u8>],
     ) -> Result<bool, QueryError> {
-        let secret = self.store.txs.store_secret();
+        let masked = self.store.txs.seqsigwit_codec();
         let first_id = first.get().ok_or(StoreError::InvalidFk)?;
         let mut was_secret = None;
         for (slot, raw) in payloads.iter().enumerate() {
             let fk = Fk(first_id + slot as u64);
             let stem = self.store.txs.seqsigwit_inputs_from_stem(fk)?;
-            let clear = self.try_decode_legacy_row(fk, raw, None)?;
-            let hidden = self.try_decode_legacy_row(fk, raw, Some(secret))?;
+            let clear = self.try_decode_legacy_row(fk, raw, &SeqsigwitCodec::clear())?;
+            let hidden = self.try_decode_legacy_row(fk, raw, masked)?;
             // Empty script and witness match both readings. That row does
             // not choose the encoding.
             let row_secret = match (
@@ -2103,9 +2103,9 @@ impl Query {
         first: Fk,
         payloads: &[Vec<u8>],
     ) -> Result<bool, QueryError> {
-        let secret = self.store.txs.store_secret();
-        let clear = self.try_decode_legacy_row(first, &payloads[0], None)?;
-        let hidden = self.try_decode_legacy_row(first, &payloads[0], Some(secret))?;
+        let masked = self.store.txs.seqsigwit_codec();
+        let clear = self.try_decode_legacy_row(first, &payloads[0], &SeqsigwitCodec::clear())?;
+        let hidden = self.try_decode_legacy_row(first, &payloads[0], masked)?;
         let clear_ok = match &clear {
             Some(rows) => self.legacy_rows_match_txid(first, rows)?,
             None => false,
@@ -2140,10 +2140,10 @@ impl Query {
         &self,
         fk: Fk,
         raw: &[u8],
-        secret: Option<&rbitcoin_store::StoreSecret>,
+        codec: &SeqsigwitCodec,
     ) -> Result<Option<Vec<InputRecord>>, QueryError> {
         let tx = self.store.txs.get(fk)?;
-        match rbitcoin_store::decode_seqsigwit_secret(raw, tx.input_count, secret) {
+        match codec.decode(raw, tx.input_count) {
             Ok(rows) => Ok(Some(rows)),
             Err(StoreError::Corrupt(_)) => Ok(None),
             Err(e) => Err(e),
@@ -2154,9 +2154,9 @@ impl Query {
         &self,
         fk: Fk,
         raw: &[u8],
-        secret: Option<&rbitcoin_store::StoreSecret>,
+        codec: &SeqsigwitCodec,
     ) -> Result<Vec<InputRecord>, QueryError> {
-        self.try_decode_legacy_row(fk, raw, secret)?
+        self.try_decode_legacy_row(fk, raw, codec)?
             .ok_or(StoreError::Corrupt("seqsigwit window miss"))
     }
 
@@ -2166,15 +2166,16 @@ impl Query {
         payloads: &[Vec<u8>],
         was_secret: bool,
     ) -> Result<Vec<Vec<u8>>, QueryError> {
-        let secret = self.store.txs.store_secret();
-        let decode_secret = was_secret.then_some(secret);
+        let masked = self.store.txs.seqsigwit_codec();
+        let clear_codec = SeqsigwitCodec::clear();
+        let read = if was_secret { masked } else { &clear_codec };
         let first_id = first.get().ok_or(StoreError::InvalidFk)?;
         let mut encoded = Vec::with_capacity(payloads.len());
         for (slot, raw) in payloads.iter().enumerate() {
             let fk = Fk(first_id + slot as u64);
-            let clear = self.decode_legacy_row(fk, raw, decode_secret)?;
+            let clear = self.decode_legacy_row(fk, raw, read)?;
             let mut enc = Vec::new();
-            rbitcoin_store::encode_seqsigwit_with_secret(&clear, &mut enc, Some(secret));
+            masked.encode(&clear, &mut enc);
             encoded.push(enc);
         }
         Ok(encoded)
@@ -2954,6 +2955,7 @@ impl Query {
             self.seqsigwit_window_dir_fresh
                 .store(true, AtomicOrdering::Release);
         }
+        let codec = self.store.txs.seqsigwit_codec();
         let mut payloads = Vec::with_capacity(rows.len());
         let mut prev: Option<u64> = None;
         for (fk, ins) in rows {
@@ -2965,14 +2967,10 @@ impl Query {
             }
             prev = Some(id);
             let mut enc = Vec::new();
-            rbitcoin_store::encode_seqsigwit_with_secret(
-                ins,
-                &mut enc,
-                Some(self.store.txs.store_secret()),
-            );
+            codec.encode(ins, &mut enc);
             payloads.push(enc);
         }
-        let image = seqsigwit_keep::build_image(&block_hash, &payloads)?;
+        let image = seqsigwit_keep::build_image(&block_hash, &payloads, codec)?;
         let path = self.seqsigwit_spill_file(height.0)?;
         seqsigwit_keep::write_synced(&path, &image)?;
         note_keep_write();
@@ -3062,7 +3060,7 @@ impl Query {
             &hash,
             n_tx,
             &slots,
-            Some(self.store.txs.store_secret()),
+            self.store.txs.seqsigwit_codec(),
         )?
         else {
             if self.retained_for_height(height)? {
@@ -3098,7 +3096,7 @@ impl Query {
             block_hash,
             n_tx,
             &[(slot, input_count)],
-            Some(self.store.txs.store_secret()),
+            self.store.txs.seqsigwit_codec(),
         )?
         else {
             return Ok(None);

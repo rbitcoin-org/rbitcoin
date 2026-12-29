@@ -2,6 +2,7 @@ use rbitcoin_primitives::write_uleb128;
 use rbitcoin_store::compact::{amount_exp_mantissa, SCRIPT_KIND_V17_P2TR};
 use rbitcoin_store::tx_table::packed::*;
 use rbitcoin_store::tx_table::*;
+use rbitcoin_store::SeqsigwitCodec;
 
 fn packed_p2tr_body(value: u64) -> Vec<u8> {
     let meta = TxRecord {
@@ -125,11 +126,11 @@ fn scan_packed_p2tr_outs_overflow_is_corrupt() {
 }
 
 #[test]
-fn decode_seqsigwit_secret_zero_count_walks_payload() {
+fn seqsigwit_decode_zero_count_walks_payload() {
     let ins = vec![InputRecord::coinbase(u32::MAX, vec![0x01, 0x02], vec![])];
     let mut raw = Vec::new();
-    encode_seqsigwit_with_secret(&ins, &mut raw, None);
-    let got = decode_seqsigwit_secret(&raw, 0, None).unwrap();
+    SeqsigwitCodec::clear().encode(&ins, &mut raw);
+    let got = SeqsigwitCodec::clear().decode(&raw, 0).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].script_sig, vec![0x01, 0x02]);
     assert!(!got[0].is_coinbase());

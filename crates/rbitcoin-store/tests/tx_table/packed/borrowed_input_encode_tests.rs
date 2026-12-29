@@ -2,23 +2,22 @@ use rbitcoin_primitives::Fk;
 use rbitcoin_store::compact::input_flags;
 use rbitcoin_store::tx_table::packed::*;
 use rbitcoin_store::tx_table::{OutputRecord, TxRecord};
-use rbitcoin_store::StoreError;
+use rbitcoin_store::{SeqsigwitCodec, StoreError};
 
 fn witness_refs(items: &[Vec<u8>]) -> Vec<&[u8]> {
     items.iter().map(|i| i.as_slice()).collect()
 }
 
-fn assert_matches(rec: &InputRecord, secret: Option<&rbitcoin_store::store_secret::StoreSecret>) {
+fn assert_matches(rec: &InputRecord, codec: &SeqsigwitCodec) {
     let wit = witness_refs(&rec.witness);
     let mut owned = Vec::new();
-    encode_seqsigwit_with_secret(std::slice::from_ref(rec), &mut owned, secret);
+    codec.encode(std::slice::from_ref(rec), &mut owned);
     let mut from_wire = Vec::new();
-    encode_wire_seqsigwit_input(
+    codec.encode_input(
         rec.sequence,
         rec.script_sig.as_slice(),
         wit.iter().copied(),
         &mut from_wire,
-        secret,
     );
     assert_eq!(owned, from_wire);
     let upper = seqsigwit_input_len_upper(rec.script_sig.len(), wit.iter().map(|i| i.len()));
@@ -66,13 +65,13 @@ fn borrowed_input_encode_matches_record() {
         },
     ];
     for rec in &cases {
-        assert_matches(rec, None);
-        assert_matches(rec, Some(&secret));
+        assert_matches(rec, &SeqsigwitCodec::clear());
+        assert_matches(rec, &SeqsigwitCodec::masked(secret.clone()));
     }
 }
 
 /// Legacy seqsigwit still stores an inline prevout only when neither location
-/// bit is set. `encode_seqsigwit_with_secret` reaches this XOR for new records.
+/// bit is set. [`SeqsigwitCodec::encode`] reaches this XOR for new records.
 #[test]
 fn xor_script_skips_inline_prev_only_without_either_location_bit() {
     let secret = rbitcoin_store::store_secret::StoreSecret::from_bytes([0x5au8; 32]);

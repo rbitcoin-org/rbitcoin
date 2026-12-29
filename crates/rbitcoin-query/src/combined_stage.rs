@@ -91,14 +91,13 @@ pub fn load_creates_once(
                             "invariant: Full create seqsigwit body missing after load",
                         ));
                     }
-                    let mut ins = rbitcoin_store::decode_seqsigwit_secret(
-                        &ij.body,
-                        tx.input_count,
-                        Some(secret),
-                    )
-                    .map_err(|_| {
-                        StoreError::Corrupt("invariant: packed create seqsigwit decode failed")
-                    })?;
+                    let mut ins = store
+                        .txs
+                        .seqsigwit_codec()
+                        .decode(&ij.body, tx.input_count)
+                        .map_err(|_| {
+                            StoreError::Corrupt("invariant: packed create seqsigwit decode failed")
+                        })?;
                     store.stamp_input_prevouts(*fk, &mut ins)?;
                     if tx.input_count == 0 {
                         tx.input_count = ins.len() as u32;
