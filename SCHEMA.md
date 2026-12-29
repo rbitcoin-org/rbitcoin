@@ -1,6 +1,8 @@
 # On-disk schema (current)
 
 **Version:** `SCHEMA_VERSION = 31` (`rbitcoin_primitives`).
+**New datadirs:** `meta` is 32 plus a format byte, for the compact `input` and
+`seqsigwit` below. A datadir from before that stays at 31 and wide.
 **Status:** 31 adds page-guard marks under `store/guard/` and changes no table. Opening a 22–30 datadir rewrites `meta` to 31, so a 30 binary refuses it. 30 replaces the `spend.pages` image log with a schema-30 spend delta that records every spend slot. `spent.body` keeps its layout but is sparse: Class A writes none of its bytes, and only a fold writes its pages. `store/spent.delta/` holds page records in capped segments, a page directory written as a base plus a log of one batch per generation, and the commit that names the snapshot. Old segments fold into `spent.body`. A 29 binary would read stale `spent.body` and miss the delta, so it refuses 30 `meta`. Opening any 22–29 datadir here rewrites `meta` to 29, publishes its dense `spent.body` as the delta's first generation, rewrites `meta` to 31, and then removes the 29 files. A 29 binary then refuses the directory. No release wrote a `spend.pages` log; a committed leftover from a development build is refused, because it may hold spends the body does not. Open that datadir once with 0.10 to adopt it. Uncommitted images name no spends and are removed. 28 rewrites `meta` only. `--prune-seqsigwit` can leave `seqsigwit` at a header while creates remain. A 26 binary treats that empty locator as damage and truncates the chain. A 27 binary refuses 28 `meta`. A 0.9.0 binary refuses it too. 26 is `header.body` 88 B (consensus fields only). Occupied 24/25
 rewrites each 96 B row down to 88 B (`header.body.grow` then rename), dropping
 the trailing `size:u32` + `weight:u32`. Block size and weight are summed from
@@ -252,7 +254,7 @@ itself changed.
     tx.body / tx.idx.*                              # schema ≤14 packed (refused if non-empty)
     txid.body                                       # dense create_fk-ordered txids (schema 13+)
     txstat.body / txstat.ovf / txstat.blk            # 8 B/create ULEB econ + per-header tails (schema 25)
-    input.loc / input.off / input.body               # spender → parent edges (8 B/input) + n_in (2 B/create)
+    input.loc / input.off / input.body               # spender → parent edges. Compact: packed records + byte lengths. Wide: 8 B/input + n_in (2 B/create)
     input.loc.ovf                                    # compact datadir only: records of 64 KiB or more
     tx.head/                     # meta + shutdown snapshot NNNNNN; sealed NNNNNN.mphf|.fuse8
     spent.ovf                    # multi-spender overflow (was spenders.body)
@@ -287,7 +289,7 @@ itself changed.
     cold.owner                            # 32 B: hash of the hot store's store.secret. Open refuses another datadir's record before it repairs or cuts a file. Missing (written before this record): adopted when txstat.body here and txid.body in the hot store hold the same create count. No SCHEMA_VERSION bump
     seqsigwit.body / seqsigwit.loc / seqsigwit.off / seqsigwit.loc.ovf
     txstat.body / txstat.ovf / txstat.blk
-    input.loc / input.off / input.body
+    input.loc / input.off / input.body / input.loc.ovf   # .loc.ovf in a compact datadir only
     blockfilter.idx/  blockfilter.body/   # when --block-filter-index has created them
     sp_tweaks.idx/  sp_tweaks.body/       # when --sp-tweaks has created them
 ```
@@ -496,8 +498,7 @@ Any other tail is Corrupt. Opening never changes the format and
 nothing converts a datadir: an existing one keeps the wide layouts for
 its old and its new blocks.
 
-No option creates a compact datadir yet. Until one does, what format 1 covers
-can still change.
+A new datadir is compact. Only tests create a wide one.
 
 ```text
 input.body      one record per create, at any byte offset, inputs in vin order:

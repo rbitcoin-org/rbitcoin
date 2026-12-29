@@ -13,6 +13,7 @@ Versions below are listed **newest → oldest** after the summary table.
 
 | Version | Headline change | Still in current tree as… |
 |--------:|-----------------|---------------------------|
+| **32** | Compact `input` and `seqsigwit`, chosen when a datadir is created and named by a format byte in `meta`. A 31 datadir is not rewritten. | A new datadir |
 | **31** | A page-guard mark may exist under `store/guard/`. No table rewrite; new sealed SH `.mphf` and ingest `ScriptHashHead` files append an optional 24 B `SHMX` SipHash footer, and new `SortedHead` / `multi/NN.fuse8` filters write `BF8R` v3 with the `SHMX` footer inside `body_len` (legacy files soft-open with a `warn!`). Open rewrites 22–30 `meta` to 31. A 30 binary refuses 31 `meta`. | **Current** |
 | **30** | `spent.delta/` records every spend: segments of page records, a directory base plus a log, and a commit. `spent.body` is sparse; only a fold writes it. Open adopts a 29 `spent.body` as the first delta generation; no release wrote a page log, and a committed leftover is refused rather than dropped. A 29 binary refuses 30 `meta`. | superseded by 31 |
 | **29** | Each `spend.pages` record names the generation file that holds that image. An unchanged page stays in the older file. A 28 binary would read every offset as the newest file, so it refuses 29 `meta`. Open rewrites 22–28 `meta` to 29. | superseded by 30 |

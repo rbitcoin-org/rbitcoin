@@ -588,6 +588,8 @@ mv /mnt/nvme/rbtc/store/seqsigwit.body /mnt/nvme/rbtc/store/seqsigwit.loc \
    /mnt/nvme/rbtc/store/input.loc /mnt/nvme/rbtc/store/input.off \
    /mnt/nvme/rbtc/store/input.body \
    /mnt/hdd/rbtc-cold/store/
+# only in a compact datadir, where this file exists:
+mv /mnt/nvme/rbtc/store/input.loc.ovf /mnt/hdd/rbtc-cold/store/
 # only when those indexes already exist:
 mv /mnt/nvme/rbtc/store/blockfilter.idx /mnt/nvme/rbtc/store/blockfilter.body \
    /mnt/nvme/rbtc/store/sp_tweaks.idx /mnt/nvme/rbtc/store/sp_tweaks.body \

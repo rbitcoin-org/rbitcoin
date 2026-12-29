@@ -618,7 +618,9 @@ fn schema_29_store_with(d: &std::path::Path, chain: impl FnOnce(&rbitcoin_store:
     use rbitcoin_store::header_table::HeaderRecord;
     use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
 
-    let s = rbitcoin_store::Store::create_tiny(d).unwrap();
+    let layout =
+        rbitcoin_store::StoreLayout::tiny(d).with_class_a(rbitcoin_store::ClassAFormat::Wide);
+    let s = rbitcoin_store::Store::create_layout(layout).unwrap();
     chain(&s);
     let hdr = HeaderRecord {
         prev_fk: Fk::NULL,

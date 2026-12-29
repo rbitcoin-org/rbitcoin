@@ -903,9 +903,8 @@ fn chain_ops_echo_overlap(ctx: &RpcContext) {
 /// chain; this one mines its own pad inside 121..144.
 #[test]
 fn rpc_regtest_mature_chain_ops() {
-    let (mut ctx, dir, hub) = ctx_regtest_hub();
+    let (mut ctx, _dir, hub) = ctx_regtest_hub();
     let (addr, p2wpkh) = p2wpkh_regtest();
-    let store = dir.join("store");
     let mut cbs = TrueCoinbases(tip_count(&ctx) as u32 + 1);
     rpc_ok(&ctx, "generate", vec![json!(130)]);
     chain_ops_mature_pad_work(&ctx);
@@ -960,7 +959,7 @@ fn rpc_regtest_mature_chain_ops() {
         .unwrap_or_else(|e| panic!("submitblock on mainnet must not be regtest-only: {e}"));
     assert!(r.is_null(), "good submitblock on mainnet: {r}");
     assert_eq!(tip_count(&ctx), before + 1);
-    chain_ops_corrupt_input_edge(&ctx, &store, fee_block);
+    chain_ops_corrupt_input_edge(&ctx, fee_block);
 }
 
 fn chain_ops_genesis_not_an_ordinary_tx(ctx: &RpcContext) {
@@ -4617,13 +4616,11 @@ fn chain_ops_held_height_and_work(
 
 /// Last beat, because it corrupts the store: a connected spend whose parent
 /// edge in `input.body` is gone is a broken promise, not a txid lookup.
-fn chain_ops_corrupt_input_edge(ctx: &RpcContext, store: &std::path::Path, height: u32) {
-    use rbitcoin_primitives::Fk;
+fn chain_ops_corrupt_input_edge(ctx: &RpcContext, height: u32) {
     use rbitcoin_store::TxStatRow;
-    use std::io::{Seek, SeekFrom, Write};
+    use rbitcoin_store::input::InputEdge;
     let fks = ctx.query.block_tx_fks(Height(height)).unwrap();
     let parent = fks[1];
-    assert!(parent.0 < 1024, "one input.loc window: {parent:?}");
     let db = ctx.query.store();
     let unstamped = TxStatRow {
         fee_sat: 0,
@@ -4634,14 +4631,7 @@ fn chain_ops_corrupt_input_edge(ctx: &RpcContext, store: &std::path::Path, heigh
         db.write_txstat_row(fk, &unstamped).unwrap();
     }
     assert!(ctx.query.stamped_txstat_block(Height(height)).unwrap().is_none());
-    let earlier: u64 = (1..parent.0)
-        .map(|id| db.input_edges(Fk(id)).unwrap().map_or(0, |e| e.len() as u64))
-        .sum();
-    let body = walk_for(store, "input.body").expect("input.body");
-    let mut f = std::fs::OpenOptions::new().write(true).open(body).unwrap();
-    f.seek(SeekFrom::Start(16 + 8 * earlier)).unwrap();
-    f.write_all(&[0u8; 8]).unwrap();
-    drop(f);
+    rbitcoin_store::testutil::rewrite_input_edges(db, parent, &[InputEdge::coinbase()]);
     assert!(
         db.input_edges(parent).unwrap().unwrap()[0].parent.is_null(),
         "the parent's one edge now reads as a coinbase edge"

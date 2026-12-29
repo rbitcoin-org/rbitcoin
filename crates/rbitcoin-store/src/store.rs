@@ -199,7 +199,7 @@ impl StoreLayout {
             head_scale: HeadScale::Mainnet,
             tx_head_rebuild_seal_bits: None,
             tx_head_rebuild_workers: None,
-            class_a: ClassAFormat::Wide,
+            class_a: ClassAFormat::Compact,
         }
     }
 
@@ -210,7 +210,7 @@ impl StoreLayout {
             head_scale: HeadScale::Tiny,
             tx_head_rebuild_seal_bits: None,
             tx_head_rebuild_workers: None,
-            class_a: ClassAFormat::Wide,
+            class_a: ClassAFormat::Compact,
         }
     }
 

@@ -570,6 +570,10 @@ fn default_datadir_and_store_layout_scales() {
         ),
         (HeadScale::Tiny, HeadScale::Tiny, 64, 1)
     );
+    for config in [&mainnet, &tiny] {
+        let format = config.store_layout().class_a;
+        assert_eq!(format, rbitcoin_store::ClassAFormat::Compact);
+    }
 
     let dir = tmp();
     let mut split = NodeConfig::default().with_datadir(&dir).with_tiny_heads();

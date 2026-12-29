@@ -11,6 +11,15 @@ fn encoded_coinbase(q: &Query, witness: &[u8]) -> Vec<u8> {
     enc
 }
 
+/// A query on a datadir as binaries before the compact encoding made it.
+fn wide_query(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
+    let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("create temp dir");
+    let layout = rbitcoin_store::StoreLayout::tiny(dir.path())
+        .with_class_a(rbitcoin_store::ClassAFormat::Wide);
+    let q = Query::open_or_create_layout(layout).expect("create store");
+    (dir, q)
+}
+
 fn write_image(dir: &std::path::Path, name: &str, image: &[u8]) -> std::path::PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, image).unwrap();
@@ -41,7 +50,7 @@ fn roundtrip_slots(q: &Query, payloads: &[Vec<u8>], slot: u64) -> Vec<InputRecor
 /// skipping checkpoint 0, and gapped slot reads not reusing the earlier span.
 #[test]
 fn seqsigwit_pin_image_stride_empty_and_gapped_slots() {
-    let (_dir, q) = temp_query("pin-image-stride");
+    let (_dir, q) = wide_query("pin-image-stride");
     let secret_payload = encoded_coinbase(&q, b"pin-image");
     let fit = 512 * 1024 - 8;
     let overflow = 512 * 1024;
@@ -131,7 +140,7 @@ fn seqsigwit_pin_image_stride_empty_and_gapped_slots() {
 /// unsorted overflow table when not needed.
 #[test]
 fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
-    let (_dir, q) = temp_query("pin-image-windows");
+    let (_dir, q) = wide_query("pin-image-windows");
     let small = encoded_coinbase(&q, b"a");
     let large = encoded_coinbase(&q, b"bbbb-larger-witness");
     let hash = [0x33u8; 32];
@@ -255,7 +264,7 @@ fn seqsigwit_pin_locator_windows_bad_ntx_and_overflow_table_guards() {
 /// strides fail before any body pread.
 #[test]
 fn seqsigwit_pin_overflow_pair_unequal_and_oob_stride() {
-    let (_dir, q) = temp_query("pin-ovf-all");
+    let (_dir, q) = wide_query("pin-ovf-all");
     let secret = q.store().txs.store_secret();
     let overflow = 512 * 1024;
 
@@ -438,9 +447,9 @@ fn connect_two_tx_block_7(
 
 /// A tiny query whose `store.secret` starts with zero (forces legacy migration
 /// to distinguish clear vs secret encoding using the multi-byte script).
-fn temp_query_with_zero_secret(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
-    let dir = rbitcoin_query::testutil::TempDir::labeled(label).expect("create temp dir");
-    drop(Query::open_or_create_tiny(dir.path()).expect("create store"));
+fn wide_query_with_zero_secret(label: &str) -> (rbitcoin_query::testutil::TempDir, Query) {
+    let (dir, q) = wide_query(label);
+    drop(q);
     let mut secret = [0x5au8; 32];
     secret[0] = 0;
     std::fs::write(
@@ -458,7 +467,7 @@ fn temp_query_with_zero_secret(label: &str) -> (rbitcoin_query::testutil::TempDi
 #[test]
 fn seqsigwit_pin_migrates_secret_disconnected_dir_and_12b_windows() {
     // 1. Secret window migrates to .ssw and serves identical witness.
-    let (dir, q) = temp_query("pin-migrate");
+    let (dir, q) = wide_query("pin-migrate");
     let witness: &[u8] = b"migrated-witness";
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
@@ -483,7 +492,7 @@ fn seqsigwit_pin_migrates_secret_disconnected_dir_and_12b_windows() {
     assert_eq!(q.store().get_tx_full(fk).unwrap().1[0].witness, vec![witness.to_vec()]);
 
     // 2. Disconnected {tip+1}.bin is copied before removing seqsigwit.window.
-    let (dir, q) = temp_query("pin-migrate-disconnected");
+    let (dir, q) = wide_query("pin-migrate-disconnected");
     let disc_wit: &[u8] = b"migrate-disconnected";
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 9, disc_wit, &mut hashes);
@@ -505,7 +514,7 @@ fn seqsigwit_pin_migrates_secret_disconnected_dir_and_12b_windows() {
     assert_eq!(witness_of(&q, fk8), vec![disc_wit.to_vec()]);
 
     // 3. Stray subdirectory in seqsigwit.window is ignored and cleaned up.
-    let (dir, q) = temp_query("pin-legacy-dir");
+    let (dir, q) = wide_query("pin-legacy-dir");
     let legacy = q.store().path().join("seqsigwit.window");
     std::fs::create_dir_all(legacy.join("0.bin.tmp")).unwrap();
     q.flush_for_shutdown().unwrap();
@@ -514,7 +523,7 @@ fn seqsigwit_pin_migrates_secret_disconnected_dir_and_12b_windows() {
     assert!(!legacy.exists());
 
     // 4. Twelve-byte empty disconnected row is accepted as a valid empty row.
-    let (dir, q) = temp_query("pin-legacy-12");
+    let (dir, q) = wide_query("pin-legacy-12");
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 8, b"twelve", &mut hashes);
     let mut raw = [0u8; 12];
@@ -530,7 +539,7 @@ fn seqsigwit_pin_migrates_secret_disconnected_dir_and_12b_windows() {
 #[test]
 fn seqsigwit_pin_migrates_two_tx_secret_windows() {
     // 1. Marked coinbase + empty spend input.
-    let (dir, q) = temp_query("pin-migrate-empty");
+    let (dir, q) = wide_query("pin-migrate-empty");
     let h7 = connect_two_tx_block_7(&q, b"marked-script", b"marked-witness", b"", None);
     plant_legacy_bin_bytes(&q, 7, &legacy_bin(&q, 7));
     let q = reopen_after_flush(&dir, q).unwrap();
@@ -547,7 +556,7 @@ fn seqsigwit_pin_migrates_two_tx_secret_windows() {
     assert_eq!(got[0][0].script_sig, b"marked-script");
 
     // 2. Two secret rows agreeing on encoding.
-    let (dir, q) = temp_query("pin-migrate-two-secret");
+    let (dir, q) = wide_query("pin-migrate-two-secret");
     let h7 = connect_two_tx_block_7(
         &q,
         b"row-a-script",
@@ -577,9 +586,9 @@ fn seqsigwit_pin_migrates_clear_and_refuses_unknown_windows() {
     let witness: &[u8] = b"clear-window-witness";
     for (label, zero_secret) in [("pin-migrate-clear", false), ("pin-migrate-clear-zero", true)] {
         let (dir, q) = if zero_secret {
-            temp_query_with_zero_secret(label)
+            wide_query_with_zero_secret(label)
         } else {
-            temp_query(label)
+            wide_query(label)
         };
         let mut hashes = Vec::new();
         connect_range(&q, Fk::NULL, None, 8, witness, &mut hashes);
@@ -599,7 +608,7 @@ fn seqsigwit_pin_migrates_clear_and_refuses_unknown_windows() {
     }
 
     // Wrong script matches neither clear nor secret encoding: open refuses.
-    let (dir, q) = temp_query("pin-migrate-unknown");
+    let (dir, q) = wide_query("pin-migrate-unknown");
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 8, b"unknown-window", &mut hashes);
     write_clear_legacy_bin(&q, 7, true);
@@ -616,7 +625,7 @@ fn seqsigwit_pin_migrates_clear_and_refuses_unknown_windows() {
 #[test]
 fn legacy_window_migration_respects_prune_fence() {
     // 1. Garbage file at the prune fence (height 4) is skipped.
-    let (dir, q) = temp_query("legacy-at-prune");
+    let (dir, q) = wide_query("legacy-at-prune");
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 9, b"legacy-fence", &mut hashes);
     q.persist_pruneheight(4).unwrap();
@@ -627,7 +636,7 @@ fn legacy_window_migration_respects_prune_fence() {
     assert!(!q.store().path().join("seqsigwit.keep/4.ssw").exists());
 
     // 2. Garbage files at and under a fence above the tip (9, 10 with fence 10) are skipped.
-    let (dir, q) = temp_query("legacy-under-fence");
+    let (dir, q) = wide_query("legacy-under-fence");
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 9, b"legacy-under", &mut hashes);
     q.persist_pruneheight(10).unwrap();
@@ -640,7 +649,7 @@ fn legacy_window_migration_respects_prune_fence() {
     assert!(!q.store().path().join("seqsigwit.keep/10.ssw").exists());
 
     // 3. Disconnected file strictly above both tip (7) and sidecar fence (1) is copied.
-    let (dir, q) = temp_query("legacy-above-fence");
+    let (dir, q) = wide_query("legacy-above-fence");
     let mut hashes = Vec::new();
     connect_range(&q, Fk::NULL, None, 9, b"above-fence", &mut hashes);
     plant_legacy_bin_bytes(&q, 8, &legacy_bin(&q, 8));

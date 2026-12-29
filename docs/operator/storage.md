@@ -170,6 +170,7 @@ Meta **below 29** is rewritten to 29 before the spend delta adopts `spent.body`,
 
 | Incoming `meta` | What this binary does |
 |-----------------|------------------------|
+| **32** | Open. A compact datadir, which is what a new one is. See below. |
 | **31** | Open. Page-guard marks may exist under `store/guard/`. No table change. |
 | **30** | Rewrite `meta` to 31 before anything else is written. No table change. `spent.delta/` already records every spend; `spent.body` holds only folded pages. A `spent.delta` from an earlier build of schema 30 refuses with `spent.delta is from an earlier schema-30 build; wipe datadir and redo IBD`. A 30 binary then refuses the directory. |
 | **29** | Read `spent.body` once to take its pages as folded and publish them as the first spend delta generation, then rewrite `meta` to 31 and remove the 29 files. A committed `spend.pages` log is refused; open once with 0.10 to adopt it. Uncommitted images are removed without being read. `spent.body` is not written. No Class A rewrite. A 29 binary then refuses the directory. |
@@ -182,6 +183,16 @@ Meta **below 29** is rewritten to 29 before the spend delta adopts `spent.body`,
 | **22**, occupied Class A | Rewrite `create.loc.ovf` 12 B→16 B. Headers stay 88 B. Then the same `meta` rewrite, `txstat` align, spend adoption, and `meta` 31 as 23. |
 | **22**, empty Class A | Rewrite `meta` to 29, then to 31, and open. |
 | **Below 22**, empty or occupied | **Refuse.** One line: `schema before 22 refuses this datadir; wipe datadir and redo IBD`. Wipe the datadir and redo IBD. No per-version rewrite. |
+
+A datadir keeps the encoding of `input` and `seqsigwit` it was created with. One
+created by this version or later is **compact**. An older one is **wide**, and
+stays wide for its new blocks too: every open works as before, and start logs
+one line that says so. Nothing converts a datadir. To get the smaller files,
+sync into an empty datadir, with an empty `--datadir-cold` if you use one. On an
+unpruned mainnet node that is an estimated 115 GiB less, from 40 sampled blocks:
+104.9 against 134.6 bytes an input in `seqsigwit`, and 3.5 against 8 in `input`.
+With `--prune-seqsigwit` only `input` and the keep window shrink, about 15 GiB.
+A binary older than this one refuses a compact datadir.
 
 On every open of meta 22–25 the node also renames leftover `inwit.*` to `seqsigwit.*` and `inputs.*` to `input.*`. A missing `input.loc` with seqsigwit prevouts backfills parent edges.
 

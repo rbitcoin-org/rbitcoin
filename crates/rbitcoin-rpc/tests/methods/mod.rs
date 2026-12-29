@@ -2522,14 +2522,16 @@ fn getblock_unreadable_undo_and_unresolved_prevout_error() {
     for corrupt_edge in [false, true] {
         let (ctx, dir, _hub) = mature_ctx();
         let parent_sat = generated_coinbase_value(&ctx, 1);
-        let (hex, _) = mature_coinbase_spend(&ctx, parent_sat - 1_000, op_true_script());
+        let (hex, spend) = mature_coinbase_spend(&ctx, parent_sat - 1_000, op_true_script());
         send_raw_ok(&ctx, &hex);
         let tip = gen_one(&ctx)[0].clone();
         if corrupt_edge {
-            let cb_fk = generated_coinbase_fk(&ctx, 1);
-            let mut edge = cb_fk.0.to_le_bytes();
-            edge[5..].copy_from_slice(&[7, 0, 0]);
-            rewrite_edge_naming(&dir, cb_fk, edge);
+            let edge = rbitcoin_store::input::InputEdge {
+                parent: generated_coinbase_fk(&ctx, 1),
+                vout: 7,
+            };
+            let store = ctx.query.store();
+            rbitcoin_store::testutil::rewrite_input_edges(store, tx_fk(&ctx, &spend), &[edge]);
         } else {
             let parent_cb = generated_coinbase_txid(&ctx, 1);
             set_create_n_out(&ctx, &dir, &parent_cb, 0xff);
@@ -2570,23 +2572,23 @@ fn generated_coinbase_fk(ctx: &RpcContext, height: u32) -> rbitcoin_primitives::
     ctx.query.get_tx_by_txid(&txid).unwrap().unwrap().0
 }
 
-/// Overwrite the one `input.body` edge that names `parent:0` (8 bytes per
-/// input: parent fk u40 LE, vout u24 LE). The file is pre-allocated with
-/// trailing zeros, so the edge is found by its bytes.
-fn rewrite_edge_naming(dir: &TempDir, parent: rbitcoin_primitives::Fk, edge: [u8; 8]) {
-    let mut want = parent.0.to_le_bytes();
-    want[5..].fill(0);
-    let path = walk_for(&dir.join("store"), "input.body").expect("input.body");
-    let bytes = std::fs::read(&path).unwrap();
-    let hits: Vec<usize> = bytes
-        .windows(8)
-        .enumerate()
-        .filter(|(_, w)| *w == want)
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(hits.len(), 1, "one edge names {parent:?}: {hits:?}");
-    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    std::os::unix::fs::FileExt::write_all_at(&f, &edge, hits[0] as u64).unwrap();
+fn tx_fk(ctx: &RpcContext, tx: &Transaction) -> rbitcoin_primitives::Fk {
+    let txid = tx.compute_txid().to_byte_array();
+    ctx.query.get_tx_by_txid(&txid).unwrap().unwrap().0
+}
+
+/// Overwrite the `input` record of `fk` with a number that never ends.
+fn garble_input_record(ctx: &RpcContext, fk: rbitcoin_primitives::Fk) {
+    let rbitcoin_store::input::Input::Compact(input) = &ctx.query.store().txs.input else {
+        panic!("a new datadir is compact");
+    };
+    let (at, len) = input.loc.range_batch(&[fk]).unwrap()[0].unwrap();
+    let body = std::fs::OpenOptions::new()
+        .write(true)
+        .open(input.body.path())
+        .unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&body, &vec![0xff; len as usize], at).unwrap();
+    assert!(input.edges(fk).is_err());
 }
 
 /// Verbosity 2 needs each parent output's value for `fee`, and nothing else.
@@ -2595,7 +2597,7 @@ fn rewrite_edge_naming(dir: &TempDir, parent: rbitcoin_primitives::Fk, edge: [u8
 /// from that edge, so they fail with Core's undo error.
 #[test]
 fn getblock_verbosity_2_reads_only_parent_outputs() {
-    let (ctx, dir, _hub) = mature_ctx();
+    let (ctx, _dir, _hub) = mature_ctx();
     let (addr, _) = p2wpkh_regtest();
     let parent_sat = generated_coinbase_value(&ctx, 1);
     let (parent_hex, parent) = mature_coinbase_spend(&ctx, parent_sat - 1_000, op_true_script());
@@ -2607,12 +2609,7 @@ fn getblock_verbosity_2_reads_only_parent_outputs() {
     .unwrap();
     let (child_hex, child) = spend_outpoint(&parent, 0, 2_000);
     let tip = rpc_ok(&ctx, "generateblock", vec![json!(addr), json!([child_hex])])["hash"].clone();
-    // A null parent with a nonzero vout does not decode.
-    rewrite_edge_naming(
-        &dir,
-        generated_coinbase_fk(&ctx, 1),
-        [0, 0, 0, 0, 0, 7, 0, 0],
-    );
+    garble_input_record(&ctx, tx_fk(&ctx, &parent));
 
     let v2 = dispatch(&ctx, "getblock", vec![tip.clone(), json!(2)])
         .unwrap_or_else(|e| panic!("the fee reads only parent outputs: {e}"));

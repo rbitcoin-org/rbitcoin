@@ -12,6 +12,12 @@ use std::path::Path;
 
 mod legacy_rename_tests;
 
+/// A datadir as binaries before the compact encoding made it.
+fn create_wide(dir: &Path) -> Store {
+    let layout = StoreLayout::tiny(dir).with_class_a(rbitcoin_store::ClassAFormat::Wide);
+    Store::create_layout(layout).unwrap()
+}
+
 fn tmp() -> rbitcoin_store::testutil::TempDir {
     rbitcoin_store::testutil::TempDir::labeled("store").unwrap()
 }
@@ -110,7 +116,7 @@ fn occupied_schema23_header_body_opens_as_24() {
     let dir = tmp();
     let hash = [0x44u8; 32];
     {
-        let s = Store::create_tiny(&dir).unwrap();
+        let s = create_wide(&dir);
         let hdr = HeaderRecord {
             prev_fk: Fk::NULL,
             version: 1,
@@ -878,7 +884,7 @@ fn open_refuses_96_byte_or_forged_modern_header_body() {
 
     let dir = tmp();
     {
-        let s = Store::create_tiny(&dir).unwrap();
+        let s = create_wide(&dir);
         s.put_header(&loose_header(0x61)).unwrap();
         s.flush().unwrap();
     }
@@ -892,7 +898,7 @@ fn open_refuses_96_byte_or_forged_modern_header_body() {
     for ver in [30u16, 31] {
         let dir = tmp();
         {
-            let s = Store::create_tiny(&dir).unwrap();
+            let s = create_wide(&dir);
             s.put_header(&loose_header(0x71)).unwrap();
             s.put_header(&loose_header(0x72)).unwrap();
             s.flush().unwrap();
@@ -1007,7 +1013,7 @@ fn schema_24_27_and_30_meta_upgrade_rewrites() {
     // 1. Occupied schema-24 store creates zero-filled txstat and upgrades meta.
     let dir = tmp();
     {
-        let s = Store::create_tiny(&dir).unwrap();
+        let s = create_wide(&dir);
         let item = coinbase_item([0x25u8; 32], vec![OutputRecord::unspent(50, vec![0x51])]);
         s.put_tx_full_batch_indexed(&[item], true).unwrap();
         s.txs.sync_class_a_named(s.txs.count()).unwrap();
@@ -1024,13 +1030,13 @@ fn schema_24_27_and_30_meta_upgrade_rewrites() {
 
     // 2. Schema 27 and plain schema 30 restamp rewrite meta to 31.
     let dir = tmp();
-    Store::create_tiny(&dir).unwrap().flush().unwrap();
+    create_wide(&dir).flush().unwrap();
     write_store_meta_ver(&dir, 27);
     drop(Store::open_tiny(&dir).unwrap());
     assert_eq!(read_store_meta_ver(&dir), SCHEMA_VERSION);
 
     let dir = tmp();
-    Store::create_tiny(&dir).unwrap().flush().unwrap();
+    create_wide(&dir).flush().unwrap();
     restamp_store(&dir, 30);
     assert_eq!(read_store_meta_ver(&dir), 30);
     drop(Store::open_tiny(&dir).unwrap());
@@ -1038,7 +1044,7 @@ fn schema_24_27_and_30_meta_upgrade_rewrites() {
 
     // 3. Schema 30 rewrites meta to 31 before a later open failure.
     let dir = tmp();
-    Store::create_tiny(&dir).unwrap().flush().unwrap();
+    create_wide(&dir).flush().unwrap();
     write_store_meta_ver(&dir, 30);
     let delta = dir.join("spent.delta");
     std::fs::remove_dir_all(&delta).unwrap();
@@ -1054,7 +1060,7 @@ fn pruned_schema_26_future_and_pre22_meta_checks() {
     // 1. Pruned schema 26 keeps creates and fsyncs meta rewrite before witness cut.
     let dir = tmp();
     {
-        let s = Store::create_tiny(&dir).unwrap();
+        let s = create_wide(&dir);
         let item = coinbase_item([0x27u8; 32], vec![OutputRecord::unspent(50, vec![0x51])]);
         s.put_tx_full_batch_indexed(&[item], true).unwrap();
         s.txs.sync_class_a_named(s.txs.count()).unwrap();
@@ -1090,7 +1096,7 @@ fn pruned_schema_26_future_and_pre22_meta_checks() {
     // 3. Pre-22 schemas refuse with PRE22_WIPE and leave meta untouched.
     for ver in [21u16, 13u16] {
         let dir = tmp();
-        Store::create_tiny(&dir).unwrap().flush().unwrap();
+        create_wide(&dir).flush().unwrap();
         write_store_meta_ver(&dir, ver);
         assert!(matches!(
             Store::open_tiny(&dir),
@@ -1170,7 +1176,7 @@ fn snapshot_create_ovf_as_v22_12b(dir: &Path) {
 fn fat_txout_schema22_ovf_rewrite_and_seqsigwit_prevouts() {
     // 1. Fat txout past u16 strides survives reopen; meta+prevouts & seqsigwit range work.
     let dir = tmp();
-    let s = Store::create_tiny(&dir).unwrap();
+    let s = create_wide(&dir);
     let item1 = coinbase_item(
         [0x89u8; 32],
         vec![OutputRecord::unspent(0, vec![0u8; 524_288])],
@@ -1191,7 +1197,7 @@ fn fat_txout_schema22_ovf_rewrite_and_seqsigwit_prevouts() {
     let dir = tmp();
     let n_out = 256u32;
     {
-        let s = Store::create_tiny(&dir).unwrap();
+        let s = create_wide(&dir);
         let outs = vec![OutputRecord::unspent(1, vec![0x51]); n_out as usize];
         let item = coinbase_item([0x22u8; 32], outs);
         s.put_tx_full_batch_indexed(&[item], true).unwrap();
@@ -1556,11 +1562,15 @@ fn tiponly_miss_classification_no_dump_and_mixed_head_page() {
         txid,
         version: 1,
         locktime: 0,
-        input_count: 0,
+        input_count: 1,
         output_count: 1,
     };
     s.put_tx_full_batch_indexed(
-        &[(rec, vec![], vec![OutputRecord::unspent(1, vec![0x51])])],
+        &[(
+            rec,
+            vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
+            vec![OutputRecord::unspent(1, vec![0x51])],
+        )],
         true,
     )
     .unwrap();
@@ -1603,12 +1613,16 @@ fn tiponly_same_page_foreigner_records_probe_diag() {
         txid: a,
         version: 1,
         locktime: 0,
-        input_count: 0,
+        input_count: 1,
         output_count: 1,
     };
     let a_fk = s
         .put_tx_full_batch_indexed(
-            &[(rec, vec![], vec![OutputRecord::unspent(1, vec![0x51])])],
+            &[(
+                rec,
+                vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
+                vec![OutputRecord::unspent(1, vec![0x51])],
+            )],
             true,
         )
         .unwrap()[0];
@@ -1894,15 +1908,29 @@ fn resolve_txid_prefers_connected_over_newer_unconnected() {
         txid,
         version: 1,
         locktime: lock,
-        input_count: 0,
+        input_count: 1,
         output_count: 1,
     };
     let out = vec![OutputRecord::unspent(1, vec![0x51])];
     let old = s
-        .put_tx_full_batch_indexed(&[(rec(1), vec![], out.clone())], true)
+        .put_tx_full_batch_indexed(
+            &[(
+                rec(1),
+                vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
+                out.clone(),
+            )],
+            true,
+        )
         .unwrap()[0];
     let new = s
-        .put_tx_full_batch_indexed(&[(rec(2), vec![], out)], true)
+        .put_tx_full_batch_indexed(
+            &[(
+                rec(2),
+                vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
+                out,
+            )],
+            true,
+        )
         .unwrap()[0];
     assert_ne!(old, new);
     assert_eq!(s.get_fk_by_txid(&txid).unwrap(), Some(new));
@@ -1991,12 +2019,19 @@ fn tip_then_any_connected_in_cold_beats_unconnected_hot() {
             txid,
             version: 1,
             locktime: lock,
-            input_count: 0,
+            input_count: 1,
             output_count: 1,
         };
         let out = vec![OutputRecord::unspent(1, vec![0x51])];
-        s.put_tx_full_batch_indexed(&[(rec, vec![], out)], true)
-            .unwrap()[0]
+        s.put_tx_full_batch_indexed(
+            &[(
+                rec,
+                vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
+                out,
+            )],
+            true,
+        )
+        .unwrap()[0]
     }
 
     let dir = tmp();
@@ -2016,10 +2051,10 @@ fn tip_then_any_connected_in_cold_beats_unconnected_hot() {
                 txid: dummy,
                 version: 1,
                 locktime: i,
-                input_count: 0,
+                input_count: 1,
                 output_count: 1,
             },
-            vec![],
+            vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
             vec![OutputRecord::unspent(1, vec![0x51])],
         ));
     }
@@ -3494,7 +3529,7 @@ fn class_a_format_is_fixed_when_the_datadir_is_created() {
     }
 
     let wide = tmp();
-    drop(Store::create_tiny(&wide).unwrap());
+    drop(create_wide(&wide));
     let wide_meta = std::fs::read(wide.join("meta")).unwrap();
     assert_eq!(wide_meta.len(), 6, "older binaries wrote this");
     let layout = StoreLayout::tiny(wide.path()).with_class_a(ClassAFormat::Compact);

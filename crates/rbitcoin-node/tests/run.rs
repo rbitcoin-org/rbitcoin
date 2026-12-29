@@ -4569,3 +4569,26 @@ fn trim_prealloc_at_tip_releases_slab_headroom() {
     // Second call with nothing to trim is a no-op.
     trim_prealloc_at_tip(&hub, true);
 }
+
+/// A datadir made before the compact encoding keeps the wide one, and start
+/// says how to get the smaller one. A new datadir has it and says nothing.
+#[test]
+fn start_names_a_datadir_that_keeps_the_wide_encoding() {
+    use rbitcoin_store::{ClassAFormat, Store};
+    for (format, said) in [(ClassAFormat::Wide, 1), (ClassAFormat::Compact, 0)] {
+        let dir = scratch("class-a-format");
+        let cfg = tiny_regtest(dir.path());
+        if format == ClassAFormat::Wide {
+            let layout = cfg.store_layout().with_class_a(format);
+            std::fs::create_dir_all(&layout.dir).unwrap();
+            drop(Store::create_layout(layout).unwrap());
+        }
+        for _ in 0..2 {
+            let (handle, logs) = capture_logs_during(|| run_node(cfg.clone()).unwrap());
+            assert_eq!(handle.query.store().txs.class_a_format(), format);
+            let lines = logs.iter().filter(|(_, l)| l.contains("wide encoding"));
+            assert_eq!(lines.count(), said);
+            handle.shutdown().unwrap();
+        }
+    }
+}

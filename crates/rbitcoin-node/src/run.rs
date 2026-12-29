@@ -430,6 +430,12 @@ fn run_node_locked(config: NodeConfig, locked: impl FnOnce()) -> Result<NodeHand
     )?;
     refuse_foreign_genesis(&query, &params)?;
     marker.record()?;
+    if query.store().txs.class_a_format() == rbitcoin_store::ClassAFormat::Wide {
+        rbitcoin_log::info!(
+            "store: this datadir keeps the wide encoding of inputs and witnesses; \
+             only a new sync into an empty datadir gets the smaller one"
+        );
+    }
     rbitcoin_query::replay_spend_annotations(&query)
         .map_err(|e| NodeError::Init(format!("spend annotation replay: {e}")))?;
     Ok(NodeHandle {

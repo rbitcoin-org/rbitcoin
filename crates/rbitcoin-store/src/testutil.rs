@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rbitcoin_primitives::Fk;
+
+use crate::input::InputEdge;
 use crate::Store;
 
 #[doc(hidden)]
@@ -253,6 +256,24 @@ pub fn create_tiny_with_spend_policy(dir: &Path, policy: crate::spend_delta::Pol
     let head = crate::address_head::default_layout(layout.head_scale);
     Store::create_layout_with_head_and_spend_policy(layout, head, policy)
         .expect("create tiny store")
+}
+
+/// Replace the parent edges of `fk` on disk, in the store's own encoding.
+/// Later creates keep theirs. Nothing in memory or in another table changes.
+pub fn rewrite_input_edges(store: &Store, fk: Fk, edges: &[InputEdge]) {
+    let input = &store.txs.input;
+    let read = |id| {
+        input
+            .edges(Fk(id))
+            .expect("read edges")
+            .expect("stored edges")
+    };
+    let mut tail = vec![edges.to_vec()];
+    tail.extend((fk.0 + 1..=input.count()).map(read));
+    input.truncate_to_count(fk.0 - 1).expect("cut edges");
+    // As store open does, so the append writes past the durable end.
+    input.flush().expect("sync the cut");
+    input.append(&tail).expect("append edges");
 }
 
 /// Zero the slot pages of every unsealed `tx.head` segment under `root`,

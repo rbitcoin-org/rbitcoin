@@ -113,7 +113,8 @@ pub struct HeadOpenOpts {
     pub scale: HeadScale,
     pub rebuild_seal_bits: Option<u32>,
     pub rebuild_workers: Option<usize>,
-    /// The Class A encoding to create, or the one an opened table has.
+    /// The Class A encoding to create, or the one an opened table has. A
+    /// store passes its layout's. The constants here are wide.
     pub class_a: crate::ClassAFormat,
 }
 

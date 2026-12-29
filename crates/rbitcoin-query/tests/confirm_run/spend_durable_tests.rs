@@ -9,7 +9,9 @@ use rbitcoin_consensus::{ChainParams, ConsensusError, Milestone};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{accept_and_connect_block, ConfirmError, Query};
 use rbitcoin_store::file::RawWrites as _;
-use rbitcoin_store::spent_abs;
+use rbitcoin_store::input::InputEdge;
+use rbitcoin_store::testutil::rewrite_input_edges;
+use rbitcoin_store::{spent_abs, ClassAFormat, StoreLayout};
 
 use super::{mine, spend_one};
 
@@ -69,7 +71,28 @@ fn mature_chain(
     BlockHash,
     u32,
 ) {
-    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled(label);
+    mature_chain_in(ClassAFormat::Compact, label, spend_index, end_height)
+}
+
+fn mature_chain_in(
+    format: ClassAFormat,
+    label: &str,
+    spend_index: bool,
+    end_height: u32,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    Query,
+    ChainParams,
+    Milestone,
+    u32,
+    Txid,
+    Txid,
+    BlockHash,
+    u32,
+) {
+    let dir = rbitcoin_query::testutil::TempDir::labeled(label).unwrap();
+    let layout = StoreLayout::tiny(dir.path()).with_class_a(format);
+    let q = Query::open_or_create_layout(layout).unwrap();
     if spend_index {
         q.set_spend_index(true);
     }
@@ -169,8 +192,50 @@ fn sealed_spend_chain() -> (
     Block,
     u32,
 ) {
-    let (dir, q, params, ms, maturity, c1, _c2, mut tip, tip_time) =
-        open_mature_spend("spend-edge-loss");
+    seal_spend(open_mature_spend("spend-edge-loss"))
+}
+
+/// The same chain in each encoding a datadir can have.
+fn sealed_spend_chain_in(
+    format: ClassAFormat,
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    Query,
+    ChainParams,
+    Milestone,
+    u32,
+    Txid,
+    Block,
+    u32,
+) {
+    let end = ChainParams::regtest().coinbase_maturity() + 2;
+    seal_spend(mature_chain_in(format, "spend-edge-loss", true, end))
+}
+
+#[allow(clippy::type_complexity)]
+fn seal_spend(
+    chain: (
+        rbitcoin_query::testutil::TempDir,
+        Query,
+        ChainParams,
+        Milestone,
+        u32,
+        Txid,
+        Txid,
+        BlockHash,
+        u32,
+    ),
+) -> (
+    rbitcoin_query::testutil::TempDir,
+    Query,
+    ChainParams,
+    Milestone,
+    u32,
+    Txid,
+    Block,
+    u32,
+) {
+    let (dir, q, params, ms, maturity, c1, _c2, mut tip, tip_time) = chain;
     let h_spend = maturity + 3;
     let tx = spend_one(c1, Amount::from_sat(49_0000_0000));
     let mut next_time = tip_time;
@@ -826,15 +891,6 @@ fn shrink_input_loc_hwm(store: &Path, keep: u64) {
     write_store_bytes(store, "input.loc", 8, &logical.to_le_bytes());
 }
 
-fn input_body_off(q: &Query, spend_fk: rbitcoin_primitives::Fk) -> u64 {
-    let mut before = 0u64;
-    for id in 1..spend_fk.0 {
-        let (_, ins, _) = q.store().get_tx_full(rbitcoin_primitives::Fk(id)).unwrap();
-        before += ins.len() as u64;
-    }
-    16 + before * 8
-}
-
 /// The input locator fell back below the sealed spend block. The barrier
 /// syncs it before the seal, so only an older binary leaves this image:
 /// open refuses and asks for a reindex rather than free the spend's number.
@@ -853,55 +909,58 @@ fn short_input_hwm_below_the_sealed_tip_refuses() {
 
 #[test]
 fn zeroed_input_body_shrinks_and_is_not_a_coinbase() {
-    let (_dir, q, _params, _ms, h_spend, c1, block, _tip_time) = sealed_spend_chain();
-    let spend_fk = q
-        .tx_fk_by_txid(block.txdata[1].compute_txid().as_byte_array())
-        .unwrap()
-        .unwrap();
-    let off = input_body_off(&q, spend_fk);
-    let store = q.store().path().to_path_buf();
-    drop(q);
-    write_store_bytes(&store, "input.body", off, &[0u8; 8]);
+    for format in [ClassAFormat::Wide, ClassAFormat::Compact] {
+        let (_dir, q, _params, _ms, h_spend, c1, block, _tip_time) = sealed_spend_chain_in(format);
+        let spend_fk = q
+            .tx_fk_by_txid(block.txdata[1].compute_txid().as_byte_array())
+            .unwrap()
+            .unwrap();
+        rewrite_input_edges(q.store(), spend_fk, &[InputEdge::coinbase()]);
+        let store = q.store().path().to_path_buf();
+        drop(q);
 
-    let q = reopen_spend_query(&store);
-    let tip_h = q.tip_height().unwrap();
-    assert!(
-        tip_h.0 < h_spend,
-        "a coinbase-shaped edge on a non-coinbase shrinks the tip, got {}",
-        tip_h.0
-    );
-    rbitcoin_query::replay_spend_annotations(&q).unwrap();
-    assert_ne!(q.store().spend_annotated_through().unwrap(), Some(h_spend));
-    assert!(
-        !q.is_outpoint_spent(c1.as_byte_array(), 0).unwrap(),
-        "the rolled-back spend must not leave the parent spent"
-    );
+        let q = reopen_spend_query(&store);
+        let tip_h = q.tip_height().unwrap();
+        assert!(
+            tip_h.0 < h_spend,
+            "a coinbase-shaped edge on a non-coinbase shrinks the tip, got {}",
+            tip_h.0
+        );
+        rbitcoin_query::replay_spend_annotations(&q).unwrap();
+        assert_ne!(q.store().spend_annotated_through().unwrap(), Some(h_spend));
+        assert!(
+            !q.is_outpoint_spent(c1.as_byte_array(), 0).unwrap(),
+            "the rolled-back spend must not leave the parent spent"
+        );
+    }
 }
 
 #[test]
 fn replay_rejects_coinbase_edge_on_a_non_coinbase() {
-    let (_dir, q, _params, _ms, h_spend, _c1, block, _tip_time) = sealed_spend_chain();
-    q.store().checkpoint_spend_through(h_spend - 1).unwrap();
-    assert_eq!(
-        q.store().spend_annotated_through().unwrap(),
-        Some(h_spend - 1)
-    );
-    let spend_fk = q
-        .tx_fk_by_txid(block.txdata[1].compute_txid().as_byte_array())
-        .unwrap()
-        .unwrap();
-    let off = input_body_off(&q, spend_fk);
-    let store = q.store().path().to_path_buf();
-    write_store_bytes(&store, "input.body", off, &[0u8; 8]);
-    let err = rbitcoin_query::replay_spend_annotations(&q).expect_err("replay must fail closed");
-    assert!(
-        matches!(
-            err,
-            ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(_))
-        ),
-        "{err}"
-    );
-    assert_eq!(marker_heights(&store), Some((h_spend - 1, h_spend - 1)));
+    for format in [ClassAFormat::Wide, ClassAFormat::Compact] {
+        let (_dir, q, _params, _ms, h_spend, _c1, block, _tip_time) = sealed_spend_chain_in(format);
+        q.store().checkpoint_spend_through(h_spend - 1).unwrap();
+        assert_eq!(
+            q.store().spend_annotated_through().unwrap(),
+            Some(h_spend - 1)
+        );
+        let spend_fk = q
+            .tx_fk_by_txid(block.txdata[1].compute_txid().as_byte_array())
+            .unwrap()
+            .unwrap();
+        rewrite_input_edges(q.store(), spend_fk, &[InputEdge::coinbase()]);
+        let store = q.store().path().to_path_buf();
+        let err =
+            rbitcoin_query::replay_spend_annotations(&q).expect_err("replay must fail closed");
+        assert!(
+            matches!(
+                err,
+                ConfirmError::Store(rbitcoin_store::StoreError::Corrupt(_))
+            ),
+            "{err}"
+        );
+        assert_eq!(marker_heights(&store), Some((h_spend - 1, h_spend - 1)));
+    }
 }
 
 fn chain_at_height(label: &str, height: u32) -> (rbitcoin_query::testutil::TempDir, Query) {
