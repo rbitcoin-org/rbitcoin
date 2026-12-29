@@ -1391,7 +1391,7 @@ impl Query {
         }
         // Current schema is on disk before the locator goes to zero. A crash
         // that leaves schema 26 and an empty locator is what a 26 binary wipes.
-        rbitcoin_store::store::write_meta(self.store.path())?;
+        rbitcoin_store::store::write_meta(self.store.path(), self.store.txs.class_a_format())?;
         self.store.txs.flush_input()?;
         self.store.set_prune_seqsigwit_mode(true);
         let before = std::fs::metadata(self.store.txs.seqsigwit.body_file_path())

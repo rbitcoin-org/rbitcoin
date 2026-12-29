@@ -25,6 +25,8 @@ mod cold_owner;
 #[doc(hidden)]
 pub mod compact;
 #[doc(hidden)]
+pub mod compact_input;
+#[doc(hidden)]
 pub mod coord_io;
 pub mod create_loc;
 #[doc(hidden)]
@@ -195,7 +197,7 @@ pub use sp_tweaks_uring::{load_tweak_wave, LoadedTweakTx};
 pub use spend_durable::{
     elapsed_after_checkpoint, spend_sync_due, SPEND_DURABLE_INTERVAL_MS, SPEND_DURABLE_NAME,
 };
-pub use store::{keep_unspent_vout_subsequence, SpindleHold, Store, StoreLayout};
+pub use store::{keep_unspent_vout_subsequence, ClassAFormat, SpindleHold, Store, StoreLayout};
 pub use store_secret::StoreSecret;
 pub use tx_table::HeadResizeSizeSnapshot;
 pub use tx_table::{

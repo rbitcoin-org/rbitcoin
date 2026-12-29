@@ -317,7 +317,7 @@ fn reopen_without_inputs_refuses_new_seqsigwit() {
     for name in ["input.loc", "input.off", "input.body"] {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
-    let partial = rbitcoin_store::input::Input::create(&dir).unwrap();
+    let partial = rbitcoin_store::input::WideInput::create(&dir).unwrap();
     partial
         .append(&[vec![
             rbitcoin_store::input::InputEdge::coinbase(),
@@ -993,7 +993,7 @@ fn legacy_backfill_fixture(dir: &std::path::Path) {
     for name in ["input.loc", "input.off", "input.body"] {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
-    let partial = rbitcoin_store::input::Input::create(dir).unwrap();
+    let partial = rbitcoin_store::input::WideInput::create(dir).unwrap();
     partial
         .append(&[vec![rbitcoin_store::input::InputEdge::coinbase()]])
         .unwrap();
@@ -1035,10 +1035,12 @@ fn a_failed_backfill_sync_leaves_the_durable_input_count() {
     let t = TxTable::open_tiny(&dir).unwrap();
     assert_eq!(t.input.count(), 2);
     t.input.truncate_to_count(1).unwrap();
-    rbitcoin_store::io_handle::arm_fail_sync(t.input.loc.io_handle(), 1);
+    rbitcoin_store::io_handle::arm_fail_sync(t.input.loc().io_handle(), 1);
     assert!(t.backfill_inputs_from_seqsigwit(2).is_err());
     assert_eq!(
-        rbitcoin_store::input::Input::open(&dir).unwrap().count(),
+        rbitcoin_store::input::WideInput::open(&dir)
+            .unwrap()
+            .count(),
         1,
         "a backfilled length moved before its rows synced"
     );
@@ -1098,7 +1100,7 @@ fn pruned_open_resumes_a_partial_legacy_input_backfill() {
     for name in ["input.loc", "input.off", "input.body"] {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
-    let partial = rbitcoin_store::input::Input::create(&dir).unwrap();
+    let partial = rbitcoin_store::input::WideInput::create(&dir).unwrap();
     partial
         .append(&[vec![rbitcoin_store::input::InputEdge::coinbase()]])
         .unwrap();
@@ -1178,7 +1180,7 @@ fn input_backfill_resume_starts_at_backfilled_count() {
     for name in ["input.loc", "input.off", "input.body"] {
         std::fs::remove_file(dir.join(name)).unwrap();
     }
-    let partial = rbitcoin_store::input::Input::create(&dir).unwrap();
+    let partial = rbitcoin_store::input::WideInput::create(&dir).unwrap();
     partial
         .append(&[vec![rbitcoin_store::input::InputEdge::coinbase()]])
         .unwrap();

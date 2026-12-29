@@ -849,7 +849,7 @@ fn failed_header_writes_stop_class_a_across_stems() {
             false,
         ),
         (|s: &Store| s.txs.txids.file.read_fd(), coinbase(1), false),
-        (|s: &Store| s.txs.input.loc.read_fd(), coinbase(1), false),
+        (|s: &Store| s.txs.input.loc().read_fd(), coinbase(1), false),
         (|s: &Store| s.txs.txstat.body.read_fd(), coinbase(1), false),
     ] {
         failed_header_write_stops_class_a(pick, tx, prune);
@@ -1404,9 +1404,9 @@ const CLASS_A_FILES: [(&str, ClassAPick); 16] = [
     ("txstat.body", |s| s.txs.txstat.body.io_handle()),
     ("txstat.ovf", |s| s.txs.txstat.ovf.io_handle()),
     ("txstat.blk", |s| s.txs.txstat.blk.io_handle()),
-    ("input.loc", |s| s.txs.input.loc.io_handle()),
-    ("input.off", |s| s.txs.input.off.io_handle()),
-    ("input.body", |s| s.txs.input.body.io_handle()),
+    ("input.loc", |s| s.txs.input.loc().io_handle()),
+    ("input.off", |s| s.txs.input.files()[1].io_handle()),
+    ("input.body", |s| s.txs.input.body().io_handle()),
 ];
 
 /// Create 3 of the archive models: a spend of create 1 with a witness, so

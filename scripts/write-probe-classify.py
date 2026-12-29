@@ -22,7 +22,7 @@ SAFE = {"CREATE", "ARMED", "ONE_SECTOR", "LEN_ONE_SECTOR", "LEN_ARMED",
         "LEN_AFTER_SYNC", "FIXTURE"}
 
 CLASS_A = (r"(txout|seqsigwit|spent|txid|txstat|input)\.body|"
-           r"(create|seqsigwit)\.(loc|loc\.ovf|off)|txstat\.(ovf|blk)|input\.(loc|off)")
+           r"(create|seqsigwit|input)\.(loc|loc\.ovf|off)|txstat\.(ovf|blk)")
 
 # (class regex, file regex, frames regex, reason). First match wins.
 RULES = [

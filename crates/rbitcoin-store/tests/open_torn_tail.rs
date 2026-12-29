@@ -6,7 +6,7 @@
 //! without judging the unsynced tail, and must still refuse a hole below them.
 use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
-use rbitcoin_store::delta_loc::DeltaLoc;
+use rbitcoin_store::delta_loc::{DeltaLoc, LocUnit};
 use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::store::Store;
 use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
@@ -221,14 +221,14 @@ fn append_lens(loc: &DeltaLoc, lens: &[u64]) {
 #[test]
 fn seqsigwit_ovf_length_page_lands_without_its_rows() {
     let dir = tmp("open-torn-tail");
-    let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(&dir, "seqsigwit", LocUnit::Stride8).unwrap();
     append_lens(&loc, &[FAT; 400]);
     let old = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
     append_lens(&loc, &[FAT; 20]);
     drop(loc);
     let new = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
     std::fs::write(dir.join("seqsigwit.loc.ovf"), page0_only(&old, &new)).unwrap();
-    let loc = DeltaLoc::open_above(&dir, "seqsigwit", 400, Some(400))
+    let loc = DeltaLoc::open_above(&dir, "seqsigwit", LocUnit::Stride8, 400, Some(400))
         .unwrap_or_else(|e| panic!("open refused: {e}"));
     assert_eq!(loc.count(), 400, "open keeps the named creates");
     let fks: Vec<Fk> = (1..=400).map(Fk).collect();
@@ -243,7 +243,7 @@ fn seqsigwit_ovf_length_page_lands_without_its_rows() {
 #[test]
 fn seqsigwit_compact_creates_past_the_last_row_open() {
     let dir = tmp("open-torn-tail");
-    let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(&dir, "seqsigwit", LocUnit::Stride8).unwrap();
     append_lens(&loc, &[FAT; 400]);
     let compact: Vec<u64> = (0..300)
         .map(|i| if i % 2 == 0 { 8 } else { 2048 })
@@ -254,7 +254,7 @@ fn seqsigwit_compact_creates_past_the_last_row_open() {
     drop(loc);
     let new = std::fs::read(dir.join("seqsigwit.loc.ovf")).unwrap();
     std::fs::write(dir.join("seqsigwit.loc.ovf"), page0_only(&old, &new)).unwrap();
-    let loc = DeltaLoc::open_above(&dir, "seqsigwit", 700, Some(700))
+    let loc = DeltaLoc::open_above(&dir, "seqsigwit", LocUnit::Stride8, 700, Some(700))
         .unwrap_or_else(|e| panic!("open refused: {e}"));
     assert_eq!(loc.count(), 700, "open keeps the named creates");
     let fks: Vec<Fk> = (401..=700).map(Fk).collect();
@@ -267,7 +267,7 @@ fn seqsigwit_compact_creates_past_the_last_row_open() {
 /// all named. Open refuses before it cuts either file.
 fn lost_synced_witness_refuses(damage: impl FnOnce(&mut Vec<u8>)) {
     let dir = tmp("open-torn-tail");
-    let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(&dir, "seqsigwit", LocUnit::Stride8).unwrap();
     append_lens(&loc, &[FAT; 300]);
     drop(loc);
     let path = dir.join("seqsigwit.loc.ovf");
@@ -277,7 +277,7 @@ fn lost_synced_witness_refuses(damage: impl FnOnce(&mut Vec<u8>)) {
     let files = ["seqsigwit.loc", "seqsigwit.loc.ovf", "seqsigwit.off"];
     let read = || files.map(|f| std::fs::read(dir.join(f)).unwrap());
     let before = read();
-    let err = DeltaLoc::open_above(&dir, "seqsigwit", 300, Some(300))
+    let err = DeltaLoc::open_above(&dir, "seqsigwit", LocUnit::Stride8, 300, Some(300))
         .map(|_| ())
         .expect_err("lost synced rows refuse");
     assert!(err.to_string().contains("seqsigwit.loc.ovf"), "{err}");
@@ -312,7 +312,7 @@ fn lost_last_synced_witness_rows_refuse() {
 #[test]
 fn ovf_ending_at_its_prefix_skips_the_slot_scan() {
     let dir = tmp("open-torn-tail");
-    let loc = DeltaLoc::create(&dir, "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(&dir, "seqsigwit", LocUnit::Stride8).unwrap();
     let starts: Vec<u64> = (0..1025)
         .map(|i| FILE_HEADER_LEN as u64 + i * FAT)
         .collect();
@@ -321,7 +321,7 @@ fn ovf_ending_at_its_prefix_skips_the_slot_scan() {
     loc.append(&starts[1024..], &[FAT]).unwrap();
     drop(loc);
     std::fs::write(dir.join("seqsigwit.loc.ovf"), &old).unwrap();
-    let loc = DeltaLoc::open_above(&dir, "seqsigwit", 1025, Some(1025))
+    let loc = DeltaLoc::open_above(&dir, "seqsigwit", LocUnit::Stride8, 1025, Some(1025))
         .unwrap_or_else(|e| panic!("open refused: {e}"));
     assert_eq!(loc.count(), 1025);
     let fks: Vec<Fk> = (1..=1024).map(Fk).collect();

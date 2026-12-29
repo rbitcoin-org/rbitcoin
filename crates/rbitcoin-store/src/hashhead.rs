@@ -113,6 +113,8 @@ pub struct HeadOpenOpts {
     pub scale: HeadScale,
     pub rebuild_seal_bits: Option<u32>,
     pub rebuild_workers: Option<usize>,
+    /// The Class A encoding to create, or the one an opened table has.
+    pub class_a: crate::ClassAFormat,
 }
 
 impl HeadOpenOpts {
@@ -120,12 +122,14 @@ impl HeadOpenOpts {
         scale: HeadScale::Mainnet,
         rebuild_seal_bits: None,
         rebuild_workers: None,
+        class_a: crate::ClassAFormat::Wide,
     };
 
     pub const TINY: Self = Self {
         scale: HeadScale::Tiny,
         rebuild_seal_bits: None,
         rebuild_workers: None,
+        class_a: crate::ClassAFormat::Wide,
     };
 
     pub fn tiny() -> Self {
@@ -138,6 +142,11 @@ impl HeadOpenOpts {
 
     pub fn with_rebuild_seal_bits(mut self, bits: u32) -> Self {
         self.rebuild_seal_bits = Some(bits);
+        self
+    }
+
+    pub fn with_class_a(mut self, format: crate::ClassAFormat) -> Self {
+        self.class_a = format;
         self
     }
 

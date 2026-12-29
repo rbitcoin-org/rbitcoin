@@ -3,6 +3,7 @@ use crate::compact::{
     amount_exp_mantissa, decode_output_amount, encode_script_kind_v17, input_flags, output_flags,
     script_kind_v17_disk_used, split_output_flags,
 };
+use crate::delta_loc::LocUnit;
 use crate::error::StoreError;
 use crate::hashhead::HeadOpenOpts;
 use crate::segmented_head::SegmentedTxHead;
@@ -891,11 +892,17 @@ fn open_or_create_seqsigwit_loc_above(
     keep_through: Option<u64>,
 ) -> Result<crate::delta_loc::DeltaLoc, StoreError> {
     if seqsigwit_dir.join("seqsigwit.loc").exists() {
-        crate::delta_loc::DeltaLoc::open_above(seqsigwit_dir, "seqsigwit", floor, keep_through)
+        crate::delta_loc::DeltaLoc::open_above(
+            seqsigwit_dir,
+            "seqsigwit",
+            LocUnit::Stride8,
+            floor,
+            keep_through,
+        )
     } else if class_a_body_occupied(seqsigwit_dir, "seqsigwit") {
         Err(StoreError::Corrupt("invariant: seqsigwit.loc missing"))
     } else {
-        crate::delta_loc::DeltaLoc::create(seqsigwit_dir, "seqsigwit")
+        crate::delta_loc::DeltaLoc::create(seqsigwit_dir, "seqsigwit", LocUnit::Stride8)
     }
 }
 
@@ -1786,11 +1793,15 @@ impl TxTable {
             seqsigwit: VarTable::create(seqsigwit_dir, "seqsigwit", TableKind::SeqSigWit)?,
             spent: VarTable::create_sparse_body(dir, "spent", TableKind::Spent)?,
             create_loc: crate::create_loc::CreateLoc::create(dir)?,
-            seqsigwit_loc: crate::delta_loc::DeltaLoc::create(seqsigwit_dir, "seqsigwit")?,
+            seqsigwit_loc: crate::delta_loc::DeltaLoc::create(
+                seqsigwit_dir,
+                "seqsigwit",
+                LocUnit::Stride8,
+            )?,
             head: SegmentedTxHead::create(dir, layout)?,
             txids: crate::txid_body::TxidBody::create(dir)?,
             txstat: crate::txstat::TxStat::create(seqsigwit_dir)?,
-            input: crate::input::Input::create(seqsigwit_dir)?,
+            input: crate::input::Input::create(seqsigwit_dir, opts.class_a)?,
             seqsigwit_codec: crate::SeqsigwitCodec::masked(secret.clone()),
             secret,
             pending_head: pending_head::PendingHeadInserts::new(),
@@ -1901,6 +1912,7 @@ impl TxTable {
                 "txstat.ovf",
                 "txstat.blk",
                 "input.loc",
+                "input.loc.ovf",
                 "input.off",
                 "input.body",
             ] {
@@ -1974,13 +1986,19 @@ impl TxTable {
         let txstat = crate::txstat::TxStat::open(seqsigwit_dir)?;
         let input_existed = seqsigwit_dir.join("input.loc").exists();
         let input = if input_existed {
-            crate::input::Input::open_through(seqsigwit_dir, named)?
-        } else if seqsigwit_dir.join("input.body").exists()
-            || seqsigwit_dir.join("input.off").exists()
+            // A Class C fixture names creates with no archive behind it.
+            let floor = if loc_count == 0 { 0 } else { at_least };
+            crate::input::Input::open_through(seqsigwit_dir, opts.class_a, floor, named)?
+        } else if ["input.body", "input.off", "input.loc.ovf"]
+            .iter()
+            .any(|name| seqsigwit_dir.join(name).exists())
         {
             return Err(StoreError::Corrupt("invariant: input stems partial"));
+        } else if opts.class_a == crate::ClassAFormat::Compact && create_loc.count() > 0 {
+            // Nothing else holds a compact datadir's parent edges.
+            return Err(StoreError::Corrupt("invariant: input files missing"));
         } else {
-            crate::input::Input::create(seqsigwit_dir)?
+            crate::input::Input::create(seqsigwit_dir, opts.class_a)?
         };
         // A Class C fixture names creates with no archive behind it. Only an
         // archive has creates to refuse over.
@@ -2567,12 +2585,13 @@ impl TxTable {
     pub fn get_meta_and_prevouts(&self, fk: Fk) -> Result<(TxRecord, Vec<(Fk, u32)>), StoreError> {
         // Stamped rows read `input`. Prune drops script and witness, not edges.
         // An unstamped row still needs the witness stem, which prune has cut.
-        let mut tx = if let Some(n_in) = self.input.n_in(fk)? {
+        let edges = self.input.edges(fk)?;
+        let mut tx = if let Some(edges) = &edges {
             TxRecord {
                 txid: [0u8; 32],
                 version: 0,
                 locktime: 0,
-                input_count: n_in,
+                input_count: edges.len() as u32,
                 output_count: 0,
             }
         } else if self.prune_seqsigwit_mode() {
@@ -2580,7 +2599,7 @@ impl TxTable {
         } else {
             self.get(fk)?
         };
-        let prevs = if let Some(edges) = self.input.edges(fk)? {
+        let prevs = if let Some(edges) = edges {
             prevouts_from_edges(&edges)
         } else if self.prune_seqsigwit_mode() {
             return Err(StoreError::NotFound);
@@ -2685,6 +2704,14 @@ impl TxTable {
     /// Store secret (script XOR / head mix).
     pub fn store_secret(&self) -> &crate::store_secret::StoreSecret {
         &self.secret
+    }
+
+    /// The encoding this datadir was created with.
+    pub fn class_a_format(&self) -> crate::ClassAFormat {
+        match &self.input {
+            crate::input::Input::Wide(_) => crate::ClassAFormat::Wide,
+            crate::input::Input::Compact(_) => crate::ClassAFormat::Compact,
+        }
     }
 
     /// How this store's `seqsigwit` records are read and written.
@@ -2804,6 +2831,10 @@ impl TxTable {
 
     #[doc(hidden)]
     pub fn backfill_inputs_from_seqsigwit(&self, from: u64) -> Result<(), StoreError> {
+        // Inline prevouts are older than the compact encoding.
+        let crate::input::Input::Wide(input) = &self.input else {
+            return Err(StoreError::Corrupt("invariant: input tail missing"));
+        };
         let n = self.create_loc.count();
         let mut id = from.max(1);
         rbitcoin_log::info!("store: input backfill from seqsigwit n={n} start={id}");
@@ -2819,11 +2850,11 @@ impl TxTable {
                 INPUT_BACKFILL_SPAN,
                 &mut buf,
             )?;
-            self.input.append_staged(&edges)?;
+            input.append_staged(&edges)?;
             live.set_done(end);
             if backfill_progress_due(end, id) {
                 // A restart resumes from the last publish.
-                self.class_a_latched(|| self.input.publish_staged())?;
+                self.class_a_latched(|| input.publish_staged())?;
                 rbitcoin_log::info!("store: input backfill progress {end}/{n}");
             }
             let next_id = end + 1;
@@ -2840,7 +2871,7 @@ impl TxTable {
         // These creates are already synced Class A, so no open cuts a torn
         // row: the rows sync before any length that names them, here and at
         // each progress publish.
-        self.class_a_latched(|| self.input.publish_staged())
+        self.class_a_latched(|| input.publish_staged())
     }
 
     /// `seqsigwit.body` range for one create.
@@ -4525,8 +4556,8 @@ impl TxTable {
     }
 
     /// Every Class A stem file.
-    fn class_a_files(&self) -> [&crate::file::TableFile; 16] {
-        [
+    fn class_a_files(&self) -> Vec<&crate::file::TableFile> {
+        let mut files = vec![
             &self.body.body,
             &self.seqsigwit.body,
             &self.spent.body,
@@ -4540,10 +4571,9 @@ impl TxTable {
             &self.txstat.body,
             &self.txstat.ovf,
             &self.txstat.blk,
-            &self.input.loc,
-            &self.input.off,
-            &self.input.body,
-        ]
+        ];
+        files.extend(self.input.files());
+        files
     }
 
     /// Store and sync the lengths open left pending on the stems: the cuts

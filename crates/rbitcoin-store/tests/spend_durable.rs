@@ -427,9 +427,9 @@ fn clean_replay_does_not_publish_the_marker_before_the_barrier() {
         &s.txs.txstat.body,
         &s.txs.txstat.ovf,
         &s.txs.txstat.blk,
-        &s.txs.input.loc,
-        &s.txs.input.off,
-        &s.txs.input.body,
+        s.txs.input.loc(),
+        s.txs.input.files()[1],
+        s.txs.input.body(),
         &s.spenders.body,
     ] {
         file.needs_sync.store(false, Ordering::Release);

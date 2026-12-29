@@ -225,7 +225,7 @@ itself changed.
 ```text
 <datadir>/
   store/
-    meta                         # store magic + schema version
+    meta                         # store magic + schema version, + a format byte in a compact datadir
     store.secret                 # 32 B CSPRNG secret (scripts/witness XOR, head mix)
     tip_seal                     # soft tip seal after a complete Class C barrier. No SCHEMA_VERSION bump
     header.body / header.head    # Class A headers + hash index (overflow: header.head.gN; each gen has a .mlt multi-list sidecar)
@@ -253,6 +253,7 @@ itself changed.
     txid.body                                       # dense create_fk-ordered txids (schema 13+)
     txstat.body / txstat.ovf / txstat.blk            # 8 B/create ULEB econ + per-header tails (schema 25)
     input.loc / input.off / input.body               # spender → parent edges (8 B/input) + n_in (2 B/create)
+    input.loc.ovf                                    # compact datadir only: records of 64 KiB or more
     tx.head/                     # meta + shutdown snapshot NNNNNN; sealed NNNNNN.mphf|.fuse8
     spent.ovf                    # multi-spender overflow (was spenders.body)
     confirmed.body               # Class C: height → header_fk
@@ -337,12 +338,12 @@ and cuts it). `txout`, `txstat`, `input`, block filters, and tweaks are not prun
 | 15 | sp_tweaks (`sp_tweaks.body`; idx uses array_link) |
 | 16 | seqsigwit (`seqsigwit.body`) |
 | 17 | spent (`spent.body`) |
-| 18 | delta loc (`create.loc` / `seqsigwit.loc` and `.ovf`) |
+| 18 | delta loc (`create.loc` / `seqsigwit.loc` / compact `input.loc`, and `.ovf`) |
 | 19 | txstat (`txstat.body`, 8 B/create) |
 | 20 | txstat overflow (`txstat.ovf`) |
 | 21 | txstat per-header locator (`txstat.blk`, 16 B/header) |
-| 22 | inputs (`input.body`, 8 B/input) |
-| 23 | inputs loc (`input.loc`, 2 B/create `n_in`) |
+| 22 | inputs (`input.body`) |
+| 23 | inputs loc (wide `input.loc`, 2 B/create `n_in`) |
 | 24 | blockfilter (`blockfilter.body`) |
 | 25 | spend delta segment (`spent.delta/seg.<id>`) |
 | 26 | spend delta directory base (`spent.delta/idx.<id>`) |
@@ -484,6 +485,37 @@ input.body  8 B × input, vin order
 ```
 
 `n_in > u16::MAX` is Corrupt (no `input.loc.ovf`). A coinbase is `n_in == 1` and one null edge. Body record: parent `create_fk` as u40 LE (`0` = coinbase), then parent vout as u24 LE. `fk ≥ 2^40` or `vout ≥ 2^24` is Corrupt. A null parent with nonzero vout is Corrupt. The spending `vin` is the record index. Prefix-sum of `n_in` from the window checkpoint is the body offset (`8 × edges before this window`). Confirm appends these rows with Class A. Open with creates, no `input.loc`, and a `seqsigwit` count that matches `create.loc` walks `seqsigwit.body` with `decode_prevout_at` (prevout only) and writes the edges. A null parent in that payload is the coinbase edge (`vout` 0). `input` and `txstat` are not pruned.
+
+### Compact `input` (format 1)
+
+A datadir has one Class A format, chosen when it is created. `meta` is
+`magic(4) | schema:u16` in a **wide** datadir, which is every datadir made
+before the format byte. A **compact** datadir has a seventh byte, `1`, and a
+schema of at least 32, so a binary that does not know the byte refuses it.
+Any other tail is Corrupt. Opening never changes the format and
+nothing converts a datadir: an existing one keeps the wide layout above for
+its old and its new blocks.
+
+No option creates a compact datadir yet. Until one does, what format 1 covers
+can still change.
+
+```text
+input.body      one record per create, at any byte offset, inputs in vin order:
+                  0                            coinbase
+                  uleb(delta << 2 | min(vout, 3))   delta = child fk - parent fk
+                    uleb(vout - 3)             only when the low bits are 3
+                  1, uleb(parent), uleb(vout)  a parent fk that is not older
+input.loc       2 B/create: record length in bytes as u16 LE. 0 = overflow row
+input.loc.ovf   12 B: fk:u64 | length:u32
+input.off       u64 body offset after each 1024 creates
+```
+
+The locator is the one `seqsigwit.loc` uses, counting bytes instead of 8-byte
+strides. `n_in` is the number of edges in the record. The bounds on `fk` and
+`vout` are the wide ones, and a first ULEB of 2 or 3 is Corrupt. A create with
+no input is refused on append. Lost `input` files are never rebuilt from
+`seqsigwit`, which has no parent edges in these datadirs. 40 mainnet blocks
+measured 3.5 B per input against 8.
 
 ### Split bodies (schema 15)
 

@@ -390,7 +390,7 @@ impl End {
 }
 
 /// Class A stems can live in a cold directory with no `meta` beside them.
-const CLASS_A_STEMS: [&str; 16] = [
+const CLASS_A_STEMS: [&str; 17] = [
     "txout.body",
     "seqsigwit.body",
     "spent.body",
@@ -405,6 +405,7 @@ const CLASS_A_STEMS: [&str; 16] = [
     "txstat.ovf",
     "txstat.blk",
     "input.loc",
+    "input.loc.ovf",
     "input.off",
     "input.body",
 ];
