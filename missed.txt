@@ -7242,3 +7242,32 @@ MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1415:40: replace > with == in ibd_ou
 MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1415:40: replace > with >= in ibd_outcome_cancellable in 3s build + 20s test
 MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1514:28: replace < with <= in ibd_outcome_cancellable in 3s build + 20s test
 MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1555:38: replace >= with < in ibd_outcome_cancellable in 3s build + 20s test
+# 52702492905 1 47154a33049fb675ea92acf11a66247ef5151296
+MISSED   crates/rbitcoin-ibd/src/ibd/assign.rs:629:67: replace - with + in collect_height_band in 102s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/assign.rs:629:67: replace - with / in collect_height_band in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/assign.rs:673:73: replace - with + in rewind_densify_scan_lo in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/assign.rs:673:73: replace - with / in rewind_densify_scan_lo in 4s build + 23s test
+MISSED   crates/rbitcoin-cli/src/lib.rs:1118:17: replace match guard cfg!(windows) && cfg.socket.is_none() with false in connect in 102s build + 18s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:1651:26: replace * with + in params_for_log in 107s build + 32s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:1666:13: replace params_for_log::Head::full -> bool with false in 5s build + 32s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:1712:26: replace > with == in params_for_log::write_json_head in 5s build + 32s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:4003:18: replace > with >= in param_hex_txs in 5s build + 32s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:1854:27: replace match guard read.is_at_block() with false in sh_stats_json in 105s build + 23s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:2668:28: replace > with >= in NewestRows<T>::add_page in 4s build + 23s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:98:20: delete ! in meter_rest in 105s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/peer_chain.rs:299:26: replace == with != in PeerChain::note_hashed_headers in 104s build + 23s test
+MISSED   crates/rbitcoin-log/src/lib.rs:348:5: replace reset_repeated_info with () in 147s build + 118s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:2453:27: delete ! in ActiveMempool::finish_commit_inner in 142s build + 97s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:97:43: replace -= with += in BodyPresence::unnote in 101s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:97:43: replace -= with /= in BodyPresence::unnote in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:98:45: replace -= with += in BodyPresence::unnote in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:98:45: replace -= with /= in BodyPresence::unnote in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:124:9: replace BodyPresence::pending_hashes -> impl Iterator<Item =&BlockHash> with ::std::iter::empty() in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:245:9: replace BodyPresence::heap_bytes -> u64 with 0 in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:245:9: replace BodyPresence::heap_bytes -> u64 with 1 in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:247:13: replace + with - in BodyPresence::heap_bytes in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:247:13: replace + with * in BodyPresence::heap_bytes in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:308:22: replace -= with += in BodyPresence::hygiene_retain in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:309:22: replace -= with += in BodyPresence::hygiene_retain in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:315:8: replace += with *= in tally_dropped_pending in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:320:8: replace += with *= in tally_dropped_missing in 4s build + 23s test
