@@ -7271,3 +7271,32 @@ MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:308:22: replace -= with += in BodyP
 MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:309:22: replace -= with += in BodyPresence::hygiene_retain in 4s build + 23s test
 MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:315:8: replace += with *= in tally_dropped_pending in 4s build + 23s test
 MISSED   crates/rbitcoin-ibd/src/ibd/body.rs:320:8: replace += with *= in tally_dropped_missing in 4s build + 23s test
+# 52702492905 2 47154a33049fb675ea92acf11a66247ef5151296
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:407:44: replace > with == in ConfirmFeed::set_unproven_bounds in 75s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:407:44: replace > with < in ConfirmFeed::set_unproven_bounds in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:407:44: replace > with >= in ConfirmFeed::set_unproven_bounds in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:716:40: replace <= with > in ConfirmFeed::clear in 3s build + 22s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:1333:5: replace take_lookup_wave_faults -> u64 with 0 in 3s build + 22s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:1333:5: replace take_lookup_wave_faults -> u64 with 1 in 3s build + 22s test
+MISSED   crates/rbitcoin-net/src/tx_relay.rs:6339:23: replace match guard is_reconsiderable_error(&e) && announcers.len() > 1 with true in MempoolHub::promote_one_orphan_async in 96s build + 61s test
+MISSED   crates/rbitcoin-net/src/tx_relay.rs:6339:71: replace > with >= in MempoolHub::promote_one_orphan_async in 10s build + 60s test
+MISSED   crates/rbitcoin-net/src/tx_relay.rs:6367:27: replace match guard is_reconsiderable_error(&e) with true in MempoolHub::promote_one_orphan_async in 10s build + 62s test
+MISSED   crates/rbitcoin-node/src/cli.rs:51:50: replace == with != in operator_config_from_args in 100s build + 18s test
+MISSED   crates/rbitcoin-node/src/cli.rs:637:13: delete match arm "all" in parse_log_categories in 3s build + 18s test
+MISSED   crates/rbitcoin-query/src/header_merkle.rs:124:32: replace > with >= in HeaderMerkleCache::keep in 122s build + 93s test
+MISSED   crates/rbitcoin-query/src/header_merkle.rs:205:14: replace < with <= in drop_moved in 15s build + 91s test
+MISSED   crates/rbitcoin-query/src/header_merkle.rs:208:14: replace < with <= in drop_moved in 14s build + 90s test
+MISSED   crates/rbitcoin-rpc/src/http.rs:97:40: replace | with ^ in lock_socket_path in 86s build + 35s test
+MISSED   crates/rbitcoin-rpc/src/http.rs:135:19: replace match guard e.kind() == ErrorKind::PermissionDenied with false in remove_stale_socket in 6s build + 35s test
+MISSED   crates/rbitcoin-store/src/compact.rs:332:26: replace match guard payload.len() <= SCRIPT_KIND_V17_INLINE_MAX with false in visit_expanded_script_kind in 121s build + 104s test
+MISSED   crates/rbitcoin-store/src/store.rs:3211:34: delete ! in incomplete_creation_files in 140s build + 104s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:1677:13: replace < with <= in split_wave_into_load_batches_kind in 94s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:3169:45: delete ! in spawn_confirm_engine in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:3759:84: replace != with == in spawn_confirm_engine in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:4030:25: replace > with >= in take_unproven_lead_at in 89s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:4036:30: replace > with >= in take_unproven_lead_at in 3s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:4065:19: replace > with >= in take_unproven_lead_at in 3s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:116:57: replace < with <= in relative_slow_pick in 95s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:194:36: replace < with <= in global_first_block_ms in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:1186:29: replace == with != in disconnect_relative_slow_block_peers_at in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:1191:27: replace > with == in disconnect_relative_slow_block_peers_at in 89s build + 23s test
