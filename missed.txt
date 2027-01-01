@@ -7363,3 +7363,43 @@ MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:273:9: replace HeaderWalk::h
 MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:688:39: replace >= with < in settle_walk_peer in 5s build + 24s test
 MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:689:33: replace > with < in settle_walk_peer in 4s build + 25s test
 MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:694:40: replace == with != in settle_walk_peer in 4s build + 25s test
+# 53108402490 1 dfce238e9132c60be1ffad3096fa8295148f5c3a
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:766:9: replace WitnessLead::retire with () in 81s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:767:13: delete field matched from struct Self expression in WitnessLead::retire in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:785:56: replace < with <= in probe_unprobed_peer in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:793:37: replace > with >= in probe_unprobed_peer in 3s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:859:29: replace == with != in forget_walk_peer in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:968:12: delete ! in apply_split_confirms in 4s build + 24s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1094:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 112s build + 115s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1093:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 13s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1092:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 15s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1091:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 13s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1090:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 13s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1089:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 15s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1088:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 15s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1087:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 15s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1086:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 13s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1085:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 14s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1084:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 15s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1083:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 15s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/script/mod.rs:214:23: replace match guard keep_faults && crate::is_warn_and_apply(&e) with true in verify_script_chunk in 113s build + 115s test
+MISSED   crates/rbitcoin-consensus/src/script/mod.rs:220:29: replace + with * in verify_script_chunk in 14s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/script/mod.rs:269:38: replace + with * in verify_job_inputs_batched in 15s build + 113s test
+MISSED   crates/rbitcoin-consensus/src/script/mod.rs:297:33: replace >= with < in verify_job_inputs_batched in 13s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:83:72: replace | with ^ in 114s build + 116s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:83:52: replace | with ^ in 12s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:976:61: replace - with / in eval_script in 12s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:989:61: replace - with / in eval_script in 12s build + 113s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:1486:23: replace -= with += in WayKeyType::check in 12s build + 115s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:1486:23: replace -= with /= in WayKeyType::check in 12s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:1508:23: replace -= with += in WayKeyType::check in 12s build + 114s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:1508:23: replace -= with /= in WayKeyType::check in 12s build + 115s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:4064:47: replace != with == in admit_new_members in 5s build + 33s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:4102:60: replace == with != in admit_new_members in 7s build + 32s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:856:31: replace < with <= in FirstPeers<'_, C>::wait_dark in 81s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:905:9: replace FirstPeers<'_, C>::drop_unusable with () in 7s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1550:26: replace > with == in ibd_outcome_cancellable in 7s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1579:53: replace != with == in ibd_outcome_cancellable in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1632:29: replace == with != in ibd_outcome_cancellable in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1187:32: replace == with != in refuse_invalid_linked in 82s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1916:34: replace < with > in promote_challenger in 4s build + 24s test
