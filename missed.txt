@@ -7403,3 +7403,34 @@ MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1579:53: replace != with == in ibd_o
 MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1632:29: replace == with != in ibd_outcome_cancellable in 4s build + 24s test
 MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1187:32: replace == with != in refuse_invalid_linked in 82s build + 24s test
 MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1916:34: replace < with > in promote_challenger in 4s build + 24s test
+# 53108402490 2 dfce238e9132c60be1ffad3096fa8295148f5c3a
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:2604:30: replace < with <= in unproved_anchor in 77s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:2907:36: delete ! in note_empty in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/events/mod.rs:1402:8: delete ! in apply_peer_dead in 76s build + 20s test
+MISSED   crates/rbitcoin-net/src/peers.rs:3140:27: delete ! in PeerHub::set_network_active in 88s build + 59s test
+MISSED   crates/rbitcoin-net/src/peers.rs:3158:9: replace PeerHub::wait_network_active with () in 12s build + 23s test
+MISSED   crates/rbitcoin-net/src/tx_relay.rs:7560:33: delete field evicted from struct PackageReject expression in MempoolHub::admit_package_work in 88s build + 60s test
+MISSED   crates/rbitcoin-p521/src/lib.rs:22:46: replace | with ^ in 104s build + 95s test
+MISSED   crates/rbitcoin-p521/src/lib.rs:25:40: replace * with + in 11s build + 94s test
+MISSED   crates/rbitcoin-p521/src/lib.rs:25:40: replace * with / in 10s build + 95s test
+MISSED   crates/rbitcoin-p521/src/lib.rs:248:9: delete match arm [] in verify_batch in 10s build + 94s test
+MISSED   crates/rbitcoin-p521/src/lib.rs:249:9: delete match arm [one] in verify_batch in 11s build + 94s test
+MISSED   crates/rbitcoin-p521/src/lib.rs:250:9: delete match arm [a, b] in verify_batch in 11s build + 95s test
+MISSED   crates/rbitcoin-p521/src/lib.rs:295:24: delete ! in verify_batch in 11s build + 94s test
+MISSED   crates/rbitcoin-sv2/src/lib.rs:239:46: replace > with >= in run_sv2_tp_on in 76s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3152:14: replace > with == in adopt_checkpoint_due in 78s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3152:14: replace > with >= in adopt_checkpoint_due in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3156:26: replace - with + in adopt_checkpoint_due in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3169:21: replace != with == in remember_milestone in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3202:13: replace != with == in publish_work in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3212:8: delete ! in publish_work in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3224:5: delete ! in publish_just_opened in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3505:17: replace != with == in note_lane in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3821:16: delete ! in pick_any_header_peer::rank in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3840:37: delete ! in pick_any_header_peer::rank in 3s build + 21s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3880:64: delete ! in pick_header_peer::rank in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:3971:26: replace == with != in confirmed_chain_tail in 73s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:4059:7: replace == with != in warn_hash_at_height in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:4263:36: replace != with == in lookahead_bits_at in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:4393:10: replace == with != in adopt_file_missing in 3s build + 20s test
+MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:4680:5: delete ! in clock_warning_due in 3s build + 20s test
