@@ -663,13 +663,18 @@ impl SpChain {
         while self.q.tip_height().is_some_and(|h| h.0 >= from) {
             self.q.disconnect_tip().unwrap();
         }
-        let (fk, rec) = self
-            .q
-            .header_at_height(Height(from - 1))
-            .unwrap()
-            .expect("the fork's parent is stored");
-        self.tip_fk = fk;
-        self.tip_hash = Some(rec.hash);
+        if from == 0 {
+            self.tip_fk = rbitcoin_primitives::Fk::NULL;
+            self.tip_hash = None;
+        } else {
+            let (fk, rec) = self
+                .q
+                .header_at_height(Height(from - 1))
+                .unwrap()
+                .expect("the fork's parent is stored");
+            self.tip_fk = fk;
+            self.tip_hash = Some(rec.hash);
+        }
         self.next = from;
         self.epoch += 1;
     }

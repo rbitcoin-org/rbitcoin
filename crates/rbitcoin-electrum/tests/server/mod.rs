@@ -2685,6 +2685,77 @@ async fn restatus_waits_for_held_pool_across_reorg_tip_and_announces() {
         }
         ping_then_null_push(&mut pad, hold).await;
     }
+    // 5. A permanently capped script during a full restatus is skipped
+    // instead of pinning `rescan.sh` into repeated 50 ms tick rescans.
+    {
+        let mut pad = held_pool_pad().await;
+        pad_block(&pad.q, 1, 0, &[pad_coinbase(1, 0)]);
+        let mut cb2 = pad_coinbase(2, 0);
+        cb2.outputs = vec![rbitcoin_store::OutputRecord::unspent(1, vec![0x54])];
+        pad_block(&pad.q, 2, 0, &[cb2]);
+        pad.q.apply_sh_pending().unwrap();
+
+        let sh_ok = electrum_scripthash_hex(&[0x54]);
+        let sub = pad
+            .call(1, "blockchain.scripthash.subscribe", json!([sh_ok]))
+            .await;
+        assert!(sub["result"].is_string(), "{sub}");
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        pad.send(json!({"jsonrpc":"2.0","id":10,"method":"server.ping","params":[]}))
+            .await;
+        loop {
+            let msg = pad.read().await;
+            if msg.get("id") == Some(&json!(10)) {
+                break;
+            }
+        }
+
+        // `pad.sh` (0x51) now has 2 creates and hits `ShCreatesCap`; `sh_ok` has 1.
+        pad.q.set_max_sh_creates(1);
+        pad.q.disconnect_tip().unwrap();
+        let mut cb2b = pad_coinbase(2, 1);
+        cb2b.outputs = vec![rbitcoin_store::OutputRecord::unspent(1, vec![0x55])];
+        pad_block(&pad.q, 2, 1, &[cb2b]);
+        pad.q.apply_sh_pending().unwrap();
+        pad.tip_tx
+            .send(TipNotify {
+                height: 2,
+                header_hex: header_hex(&pad.q.wire_header_at_height(Height(2)).unwrap()),
+                reorg_from_height: Some(1),
+            })
+            .unwrap();
+        let push = pad.read().await;
+        assert_eq!(push["method"], "blockchain.scripthash.subscribe", "{push}");
+        assert_eq!(push["params"][0], json!(sh_ok), "{push}");
+        assert_eq!(push["params"][1], Value::Null, "{push}");
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        let ping = pad.call(11, "server.ping", json!([])).await;
+        assert_eq!(ping["id"], 11, "{ping}");
+
+        pad.q.set_api_read_budget(1);
+        let held = pad
+            .q
+            .api_read_budget()
+            .acquire(rbitcoin_query::ApiSurface::Rpc)
+            .await;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(60)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            pad.q
+                .api_read_budget()
+                .waiting(rbitcoin_query::ApiSurface::Electrum),
+            0,
+            "a permanently capped script must not pin rescan.sh into repeated tick rescans"
+        );
+        drop(held);
+        let ping = pad.call(12, "server.ping", json!([])).await;
+        assert_eq!(ping["id"], 12, "{ping}");
+    }
 }
 
 /// A request split across two reads survives scripthash ticks that win the
@@ -3441,6 +3512,121 @@ async fn tip_after_a_lag_restatuses_every_outpoint() {
         let push = pad.read().await;
         assert_eq!(push["params"][0]["height"], h, "{push}");
     }
+
+    // 2. A lag recovery that skips a queued reorg event still forces a full
+    // scripthash restatus so a script confirmed only on the orphaned branch
+    // receives null even when `sh_tick` has already moved past height 6.
+    let mut pad_sh = pool_pad().await;
+    for h in 1..=6 {
+        pad_block(&pad_sh.q, h, 0, &[pad_coinbase(h, 0)]);
+    }
+    let mut cb7a = pad_coinbase(7, 0);
+    cb7a.outputs = vec![rbitcoin_store::OutputRecord::unspent(1, vec![0x53])];
+    pad_block(&pad_sh.q, 7, 0, &[cb7a]);
+    pad_sh.q.apply_sh_pending().unwrap();
+
+    let sh_reorg = electrum_scripthash_hex(&[0x53]);
+    let sub_base = pad_sh
+        .call(1, "blockchain.scripthash.subscribe", json!([pad_sh.sh]))
+        .await;
+    assert!(sub_base["result"].is_string(), "{sub_base}");
+    let sub_reorg = pad_sh
+        .call(2, "blockchain.scripthash.subscribe", json!([sh_reorg]))
+        .await;
+    assert!(sub_reorg["result"].is_string(), "{sub_reorg}");
+    pad_sh
+        .call(3, "blockchain.headers.subscribe", json!([]))
+        .await;
+
+    let hdr_at = |q: &Query, h: u32| header_hex(&q.wire_header_at_height(Height(h)).unwrap());
+    let hdr6 = hdr_at(&pad_sh.q, 6);
+    pad_sh
+        .tip_tx
+        .send(TipNotify {
+            height: 6,
+            header_hex: hdr6.clone(),
+            reorg_from_height: None,
+        })
+        .unwrap();
+    let push = pad_sh.read().await;
+    assert_eq!(push["params"][0]["height"], 6, "{push}");
+    // Let `sh_tick` advance `sh_seen` through height 7 before the reorg.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let ping = pad_sh.call(4, "server.ping", json!([])).await;
+    assert_eq!(ping["id"], 4, "{ping}");
+
+    pad_sh.q.set_api_read_budget(1);
+    let held = pad_sh
+        .q
+        .api_read_budget()
+        .acquire(rbitcoin_query::ApiSurface::Rpc)
+        .await;
+    pad_sh
+        .tip_tx
+        .send(TipNotify {
+            height: 6,
+            header_hex: hdr6.clone(),
+            reorg_from_height: None,
+        })
+        .unwrap();
+    let push = pad_sh.read().await;
+    assert_eq!(push["params"][0]["height"], 6, "{push}");
+
+    // Reorg 7A -> 7B..=10B with no payment to 0x53.
+    pad_sh.q.disconnect_tip().unwrap();
+    for h in 7..=10 {
+        pad_block(&pad_sh.q, h, 1, &[pad_coinbase(h, 1)]);
+    }
+    pad_sh.q.apply_sh_pending().unwrap();
+
+    // Overflow the capacity-4 channel while keeping reorg(7B, fork=6) queued.
+    let mut tip_events = vec![
+        (6, hdr6, None),
+        (7, hdr_at(&pad_sh.q, 7), Some(6)),
+        (8, hdr_at(&pad_sh.q, 8), None),
+        (9, hdr_at(&pad_sh.q, 9), None),
+        (10, hdr_at(&pad_sh.q, 10), None),
+    ];
+    for (height, header_hex, reorg_from_height) in tip_events.drain(..) {
+        pad_sh
+            .tip_tx
+            .send(TipNotify {
+                height,
+                header_hex,
+                reorg_from_height,
+            })
+            .unwrap();
+    }
+    drop(held);
+
+    pad_sh
+        .send(json!({"jsonrpc":"2.0","id":5,"method":"server.ping","params":[]}))
+        .await;
+    let mut got_null = false;
+    let mut hdrs = Vec::new();
+    loop {
+        let msg = pad_sh.read().await;
+        if msg.get("id") == Some(&json!(5)) {
+            break;
+        }
+        if msg["method"] == "blockchain.headers.subscribe" {
+            hdrs.push(msg["params"][0]["height"].as_u64().unwrap());
+        } else if msg["method"] == "blockchain.scripthash.subscribe"
+            && msg["params"][0] == json!(sh_reorg)
+        {
+            assert_eq!(
+                msg["params"][1],
+                Value::Null,
+                "orphaned 0x53 must become null: {msg}"
+            );
+            got_null = true;
+        }
+    }
+    assert!(
+        got_null,
+        "lag recovery must restatus orphaned scripthash 0x53"
+    );
+    assert_eq!(hdrs, [7, 8, 9, 10], "queued headers arrive in order");
 }
 
 #[cfg(debug_assertions)]
@@ -5668,14 +5854,246 @@ async fn sp_reorg_lower_tip_and_lag_rescans() {
         "the rescan starts above the fork at 7"
     );
     s_fork.assert_quiet(3).await;
+
+    // 4. Queued lower-tip reorg and queued same-height reorg after lag
+    // recovery push their headers in order without resending already-sent
+    // SP hits, while a genuine subsequent reorg still notifies.
+    let mut chain_q = SpChain::new("el-sp-lag-qreorg", 10, &[9, 10]);
+    let mut s_q = sp_session(&chain_q.q);
+    let reply = s_q
+        .ask(&[sp_subscribe_line(1, chain_q.sub(json!(0)))])
+        .await;
+    let (history, _) = sp_read_history(&mut s_q.client, &reply[0]["result"]).await;
+    assert_eq!(sp_heights(&history), [9, 10]);
+    let hdr_sub = format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":2,"method":"blockchain.headers.subscribe","params":[]})
+    );
+    s_q.ask(&[hdr_sub]).await;
+    let old10 = sp_tip_for(&chain_q.q, 10);
+    s_q.tip_tx.send(old10.clone()).unwrap();
+    let hdr10 = sp_next_line(&mut s_q.client).await;
+    assert_eq!(hdr10["params"][0]["height"], 10, "{hdr10}");
+    s_q.assert_quiet(3).await;
+
+    let drain_tips = async |s: &mut SpSession, ping_id: u32| -> (Vec<u64>, Vec<u64>) {
+        let ping = json!({"jsonrpc":"2.0","id":ping_id,"method":"server.ping","params":[]});
+        s.send
+            .write_all(format!("{ping}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut hdrs = Vec::new();
+        let mut hits = Vec::new();
+        loop {
+            let msg = sp_next_line(&mut s.client).await;
+            if msg.get("id") == Some(&json!(ping_id)) {
+                return (hdrs, hits);
+            }
+            if msg["method"] == "blockchain.headers.subscribe" {
+                hdrs.push(msg["params"][0]["height"].as_u64().unwrap());
+            } else if msg["method"] == "blockchain.silentpayments.subscribe" {
+                for item in msg["params"][2].as_array().unwrap() {
+                    hits.push(item["height"].as_u64().unwrap());
+                }
+            } else {
+                panic!("unexpected message: {msg}");
+            }
+        }
+    };
+
+    chain_q.rewind(7);
+    chain_q.extend(10, &[9, 10]);
+    let reorg8 = TipNotify {
+        height: 8,
+        header_hex: header_hex(&chain_q.q.wire_header_at_height(Height(8)).unwrap()),
+        reorg_from_height: Some(6),
+    };
+    let tip9 = sp_tip_for(&chain_q.q, 9);
+    let tip10 = sp_tip_for(&chain_q.q, 10);
+    for _ in 0..8 {
+        s_q.tip_tx.send(old10.clone()).unwrap();
+    }
+    s_q.tip_tx.send(reorg8).unwrap();
+    s_q.tip_tx.send(tip9).unwrap();
+    s_q.tip_tx.send(tip10.clone()).unwrap();
+    let (hdrs, hits) = drain_tips(&mut s_q, 4).await;
+    assert!(
+        hdrs.len() < 11,
+        "burst must lag channel before drain: {hdrs:?}"
+    );
+    assert!(
+        hdrs.ends_with(&[8, 9, 10]),
+        "queued headers arrive in order: {hdrs:?}"
+    );
+    assert_eq!(
+        hits,
+        [9, 10],
+        "queued lower-tip reorg after lag must not resend hits"
+    );
+
+    let prev10 = tip10;
+    chain_q.rewind(10);
+    chain_q.extend(10, &[10]);
+    let reorg10 = TipNotify {
+        height: 10,
+        header_hex: header_hex(&chain_q.q.wire_header_at_height(Height(10)).unwrap()),
+        reorg_from_height: Some(9),
+    };
+    for _ in 0..9 {
+        s_q.tip_tx.send(prev10.clone()).unwrap();
+    }
+    s_q.tip_tx.send(reorg10).unwrap();
+    let (hdrs, hits) = drain_tips(&mut s_q, 5).await;
+    assert!(
+        hdrs.len() < 10,
+        "same-height burst must lag channel before drain: {hdrs:?}"
+    );
+    assert!(
+        hdrs.ends_with(&[10]),
+        "queued same-height header arrives: {hdrs:?}"
+    );
+    assert_eq!(
+        hits,
+        [10],
+        "queued same-height reorg after lag must not resend hits"
+    );
+
+    chain_q.rewind(10);
+    chain_q.extend(10, &[10]);
+    let live_reorg10 = TipNotify {
+        height: 10,
+        header_hex: header_hex(&chain_q.q.wire_header_at_height(Height(10)).unwrap()),
+        reorg_from_height: Some(9),
+    };
+    s_q.tip_tx.send(live_reorg10).unwrap();
+    let hdr_live = sp_next_line(&mut s_q.client).await;
+    assert_eq!(hdr_live["params"][0]["height"], 10, "{hdr_live}");
+    let (history, _) = sp_read_history(&mut s_q.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        [10],
+        "a genuine subsequent reorg still rescans"
+    );
+    s_q.assert_quiet(6).await;
+
+    // 5. Deep queued fork (depth 8 > LAG_REORG_DEPTH) with last_tip = None
+    // still rescans height 3 when the queued reorg event stays in tip_rx.
+    let mut chain_deep = SpChain::new("el-sp-lag-deep-fork", 10, &[]);
+    let mut s_deep = sp_session(&chain_deep.q);
+    let reply = s_deep
+        .ask(&[sp_subscribe_line(1, chain_deep.sub(json!(0)))])
+        .await;
+    let (history, _) = sp_read_history(&mut s_deep.client, &reply[0]["result"]).await;
+    assert!(history.is_empty(), "{history:?}");
+
+    chain_deep.rewind(3);
+    chain_deep.extend(10, &[3]);
+    chain_deep.q.set_api_read_budget(1);
+    let budget = chain_deep.q.api_read_budget();
+    let held = budget.acquire(rbitcoin_query::ApiSurface::Electrum).await;
+    let hdr_req = json!({"jsonrpc":"2.0","id":2,"method":"blockchain.block.header","params":[0]});
+    s_deep
+        .send
+        .write_all(format!("{hdr_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "header request never parked on api_read_budget"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    let tip10_deep = sp_tip_for(&chain_deep.q, 10);
+    for _ in 0..4 {
+        s_deep.tip_tx.send(tip10_deep.clone()).unwrap();
+    }
+    s_deep
+        .tip_tx
+        .send(TipNotify {
+            height: 4,
+            header_hex: header_hex(&chain_deep.q.wire_header_at_height(Height(4)).unwrap()),
+            reorg_from_height: Some(2),
+        })
+        .unwrap();
+    for _ in 0..6 {
+        s_deep.tip_tx.send(tip10_deep.clone()).unwrap();
+    }
+    drop(held);
+
+    let r2 = sp_next_line(&mut s_deep.client).await;
+    assert_eq!(r2["id"], 2, "{r2}");
+    let (history, _) = sp_read_history(&mut s_deep.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        [3],
+        "deep queued fork must rescan height 3"
+    );
+    s_deep.assert_quiet(3).await;
+
+    // 6. When lag recovery fails (`lagged_tip` returns None on an empty store),
+    // the drained fork stays pending and rescans on the next normal tip event.
+    let mut chain_fail = SpChain::new("el-sp-lag-fail-fork", 3, &[]);
+    let mut s_fail = sp_session(&chain_fail.q);
+    let reply = s_fail
+        .ask(&[sp_subscribe_line(1, chain_fail.sub(json!(0)))])
+        .await;
+    let (history, _) = sp_read_history(&mut s_fail.client, &reply[0]["result"]).await;
+    assert!(history.is_empty(), "{history:?}");
+
+    chain_fail.rewind(0);
+    chain_fail.q.set_api_read_budget(1);
+    let budget = chain_fail.q.api_read_budget();
+    let held = budget.acquire(rbitcoin_query::ApiSurface::Electrum).await;
+    let hdr_req = json!({"jsonrpc":"2.0","id":2,"method":"blockchain.block.header","params":[0]});
+    s_fail
+        .send
+        .write_all(format!("{hdr_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "header request never parked on api_read_budget"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    for _ in 0..4 {
+        s_fail.tip_tx.send(sp_tip(3, None)).unwrap();
+    }
+    s_fail.tip_tx.send(sp_tip(2, Some(0))).unwrap();
+    for _ in 0..6 {
+        s_fail.tip_tx.send(sp_tip(3, None)).unwrap();
+    }
+    drop(held);
+
+    let r2 = sp_next_line(&mut s_fail.client).await;
+    assert_eq!(r2["id"], 2, "{r2}");
+    s_fail.assert_quiet(3).await;
+
+    chain_fail.extend(4, &[1]);
+    s_fail.tip_tx.send(sp_tip_for(&chain_fail.q, 4)).unwrap();
+    let (history, _) = sp_read_history(&mut s_fail.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        [1],
+        "drained fork survives failed lag recovery and rescans on the next tip"
+    );
+    s_fail.assert_quiet(4).await;
 }
 
 /// A running scan reads ahead of the steps the session has taken, past the
 /// last tip event it handled. A lag can hide a reorg of those heights while
 /// that tip stays on the chain, so the scan reads them again: height 9's
-/// payment, which only the new chain has, is sent.
+/// payment, which only the new chain has, is sent. An open-ended scan that
+/// has not read past the last handled tip is not restarted on a non-reorg lag.
 #[tokio::test]
 async fn sp_lag_restarts_a_scan_that_read_past_the_last_handled_tip() {
+    // 1. Closed-range scan reading past last_tip restarts on lag.
     let paid: Vec<u32> = (0..=8).collect();
     let mut chain = crate::silent_scan::SpChain::new("el-sp-lag-scan", 10, &paid);
     let mut s = sp_session_with(&chain.q, sp_cfg_short_steps(), SP_STALL_BUF);
@@ -5705,6 +6123,282 @@ async fn sp_lag_restarts_a_scan_that_read_past_the_last_handled_tip() {
         (0..=9).collect::<Vec<u64>>(),
         "the scan reads heights 9 and 10 again from the new chain"
     );
+
+    // 2. Open-ended scan reading past last_tip still restarts on lag.
+    let mut chain_open_past = crate::silent_scan::SpChain::new("el-sp-lag-scan-open", 10, &paid);
+    let mut s_open_past = sp_session_with(&chain_open_past.q, sp_cfg_short_steps(), SP_STALL_BUF);
+    s_open_past.tip_tx.send(at(&chain_open_past.q, 5)).unwrap();
+    s_open_past.assert_quiet(2).await;
+    let reply = s_open_past
+        .ask(&[sp_subscribe_line(1, chain_open_past.sub(json!(0)))])
+        .await;
+    s_open_past.stall_in_first_note().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    chain_open_past.rewind(9);
+    chain_open_past.extend(10, &[9]);
+    for _ in 0..12 {
+        s_open_past.tip_tx.send(at(&chain_open_past.q, 10)).unwrap();
+    }
+    let (history, _) = sp_read_history(&mut s_open_past.client, &reply[0]["result"]).await;
+    assert_eq!(
+        sp_heights(&history),
+        (0..=9).collect::<Vec<u64>>(),
+        "the open-ended scan reads heights 9 and 10 again from the new chain"
+    );
+
+    // 3. Open-ended scan still behind last_tip is not restarted on a non-reorg lag.
+    let mut chain_behind = crate::silent_scan::SpChain::new("el-sp-lag-open-behind", 0, &[0]);
+    let paid_behind: Vec<(u32, u8)> = (1..=12).map(|h| (h, if h == 10 { 1 } else { 0 })).collect();
+    chain_behind.extend_paying(12, &paid_behind);
+    let mut s_behind = sp_session_with(&chain_behind.q, sp_cfg_short_steps(), SP_STALL_BUF);
+    s_behind.tip_tx.send(at(&chain_behind.q, 12)).unwrap();
+    s_behind.assert_quiet(2).await;
+    let w1_reply = s_behind
+        .ask(&[sp_subscribe_line(1, chain_behind.sub_for(1, json!(0)))])
+        .await;
+    let (w1_init, _) = sp_read_history(&mut s_behind.client, &w1_reply[0]["result"]).await;
+    assert_eq!(sp_heights(&w1_init), [10]);
+    let w1_addr = w1_reply[0]["result"]["address"].as_str().unwrap();
+
+    let w0_reply = s_behind
+        .ask(&[sp_subscribe_line(2, chain_behind.sub_for(0, json!(0)))])
+        .await;
+    let w0_addr = w0_reply[0]["result"]["address"].as_str().unwrap();
+    s_behind.stall_in_first_note().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    chain_behind.extend_paying(15, &[(13, 0), (14, 1), (15, 0)]);
+    sp_send_tip_burst(&s_behind.tip_tx, &at(&chain_behind.q, 15));
+
+    let mut w0_hits = Vec::new();
+    let mut w0_progress = Vec::new();
+    let mut w1_hits = Vec::new();
+    let mut w0_done = false;
+    while !w0_done {
+        let note = sp_next_line(&mut s_behind.client).await;
+        assert_eq!(
+            note["method"], "blockchain.silentpayments.subscribe",
+            "{note}"
+        );
+        let addr = note["params"][0]["address"].as_str().unwrap();
+        let p = note["params"][1].as_f64().unwrap();
+        let items = note["params"][2].as_array().unwrap();
+        if addr == w0_addr {
+            w0_hits.extend(items.iter().cloned());
+            w0_progress.push(p);
+            w0_done = p >= 1.0;
+        } else if addr == w1_addr {
+            w1_hits.extend(items.iter().cloned());
+        } else {
+            panic!("unexpected address in note: {note}");
+        }
+    }
+    let ping = json!({"jsonrpc":"2.0","id":3,"method":"server.ping","params":[]});
+    s_behind
+        .send
+        .write_all(format!("{ping}\n").as_bytes())
+        .await
+        .unwrap();
+    loop {
+        let msg = sp_next_line(&mut s_behind.client).await;
+        if msg.get("id") == Some(&json!(3)) {
+            break;
+        }
+        assert_eq!(
+            msg["method"], "blockchain.silentpayments.subscribe",
+            "{msg}"
+        );
+        let addr = msg["params"][0]["address"].as_str().unwrap();
+        let items = msg["params"][2].as_array().unwrap();
+        if addr == w0_addr {
+            w0_hits.extend(items.iter().cloned());
+        } else if addr == w1_addr {
+            w1_hits.extend(items.iter().cloned());
+        } else {
+            panic!("unexpected address in note: {msg}");
+        }
+    }
+    let mut want_w0: Vec<u64> = (0..=9).collect();
+    want_w0.extend([11, 12, 13, 15]);
+    assert_eq!(sp_heights(&w0_hits), want_w0, "no duplicate hits on w0");
+    assert!(
+        w0_progress.len() >= 2 && (w0_progress[1] - (8.0 / 13.0)).abs() < 1e-9,
+        "queued step 4..=7 must keep pre-lag denominator 8/13 (not restarted to 8/16): {w0_progress:?}"
+    );
+    assert_eq!(
+        sp_heights(&w1_hits),
+        [14],
+        "live sub w1 receives only the new height"
+    );
+
+    // 4. If the scan starts reading Chain A above last_tip while `lagged_tip`
+    // waits on `api_read_budget`, and a reorg to Chain B lands before
+    // `lagged_tip` reads the store, run both without a reorg notification
+    // (isolating the post-read `sp_scanned_top` check) and with one (verifying
+    // single-receiver arrival accounting with no duplicates).
+    for (send_reorg_event, label) in [
+        (false, "el-sp-lag-race-hidden"),
+        (true, "el-sp-lag-race-event"),
+    ] {
+        let mut chain_race = crate::silent_scan::SpChain::new(label, 16, &[0, 4, 8]);
+        let mut s_race = sp_session_with(&chain_race.q, sp_cfg_short_steps(), SP_STALL_BUF);
+        s_race.tip_tx.send(at(&chain_race.q, 11)).unwrap();
+        s_race.assert_quiet(2).await;
+
+        chain_race.q.set_api_read_budget(1);
+        let budget = chain_race.q.api_read_budget();
+        let mut held = budget.acquire(rbitcoin_query::ApiSurface::Electrum).await;
+        s_race
+            .send
+            .write_all(sp_subscribe_line(1, chain_race.sub(json!(0))).as_bytes())
+            .await
+            .unwrap();
+
+        // Pace `serve_sp_subscribe` (`parse_sp_sub`, `tweaks_at_height(0)`) and
+        // `run_sp_scan` chunks 0, 1, and 2 through the FIFO queue with zero sleeps.
+        for step in ["parse_sp_sub", "tweaks_at_height(0)"] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 1 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: {step} never parked on api_read_budget"
+                );
+                tokio::task::yield_now().await;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let b = Arc::clone(&budget);
+            let waiter = tokio::spawn(async move {
+                let permit = b.acquire(rbitcoin_query::ApiSurface::Electrum).await;
+                let _ = tx.send(permit);
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 2 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: pace waiter never parked after {step}"
+                );
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+            held = rx.await.unwrap();
+            waiter.await.unwrap();
+        }
+        let reply = sp_next_line(&mut s_race.client).await;
+        assert_eq!(reply["id"], 1, "{label}: {reply}");
+        for step in ["chunk 0", "chunk 1", "chunk 2"] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 1 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: {step} never parked on api_read_budget"
+                );
+                tokio::task::yield_now().await;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let b = Arc::clone(&budget);
+            let waiter = tokio::spawn(async move {
+                let permit = b.acquire(rbitcoin_query::ApiSurface::Electrum).await;
+                let _ = tx.send(permit);
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 2 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: pace waiter never parked after {step}"
+                );
+                tokio::task::yield_now().await;
+            }
+            drop(held);
+            held = rx.await.unwrap();
+            waiter.await.unwrap();
+            if step == "chunk 0" {
+                // Confirm `write_sp_scan_step` popped chunk 0 so chunk 1 fits in mpsc(1).
+                s_race.stall_in_first_note().await;
+            }
+        }
+
+        // Draining chunk 0 (0..=3) lets chunk 1 (4..=7) stall writing and frees
+        // `run_sp_scan` to queue chunk 2 (8..=11) and park chunk 3 (12..=15) as
+        // waiter 1 on `api_read_budget`.
+        let n0 = sp_next_line(&mut s_race.client).await;
+        assert_eq!(
+            sp_heights(n0["params"][2].as_array().unwrap()),
+            [0],
+            "{label}: {n0}"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: run_sp_scan chunk 3 never parked as waiter 1"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let (w2_got_tx, w2_got_rx) = tokio::sync::oneshot::channel();
+        let (w2_drop_tx, w2_drop_rx) = tokio::sync::oneshot::channel();
+        let b2 = Arc::clone(&budget);
+        let w2 = tokio::spawn(async move {
+            let _permit = b2.acquire(rbitcoin_query::ApiSurface::Electrum).await;
+            let _ = w2_got_tx.send(());
+            let _ = w2_drop_rx.await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: test waiter never parked as waiter 2"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        for _ in 0..12 {
+            s_race.tip_tx.send(at(&chain_race.q, 16)).unwrap();
+        }
+        let n1 = sp_next_line(&mut s_race.client).await;
+        assert_eq!(
+            sp_heights(n1["params"][2].as_array().unwrap()),
+            [4],
+            "{label}: {n1}"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while budget.waiting(rbitcoin_query::ApiSurface::Electrum) < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: lagged_tip never parked as waiter 3"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Release waiter 1 so chunk 3 reads Chain A (12..=15) and sets `read_top`,
+        // then reorg to Chain B while waiter 2 holds the budget ahead of waiter 3
+        // (`lagged_tip`).
+        drop(held);
+        w2_got_rx.await.unwrap();
+        chain_race.rewind(12);
+        chain_race.extend(16, &[13, 15]);
+        if send_reorg_event {
+            s_race
+                .tip_tx
+                .send(TipNotify {
+                    height: 16,
+                    header_hex: header_hex(
+                        &chain_race.q.wire_header_at_height(Height(16)).unwrap(),
+                    ),
+                    reorg_from_height: Some(11),
+                })
+                .unwrap();
+        }
+        let _ = w2_drop_tx.send(());
+        w2.await.unwrap();
+
+        let (history, _) = sp_read_history(&mut s_race.client, &reply["result"]).await;
+        assert_eq!(
+            sp_heights(&history),
+            [8, 13, 15],
+            "{label}: lagged recovery must observe read_top past last_tip and deliver Chain B payments once"
+        );
+        s_race.assert_quiet(3).await;
+    }
 }
 
 /// A range scan cut short by a reorg ends at the new tip. Blocks that

@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -742,6 +742,7 @@ where
         ConnWrite::new(writer, config.write_stall).with_read_idle(config.idle_timeout());
     let mut sh_seen = query.sh_indexed_through_height();
     let mut rescan = PendingRescan::default();
+    let mut pending_lag_fork: Option<u32> = None;
     let mut sh_tick = tokio::time::interval(Duration::from_millis(50));
     sh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // One idle window per completed request line, and per silent-payments
@@ -763,7 +764,7 @@ where
             _ = stop_wait => break,
             tip = tip_rx.recv() => {
                 match tip {
-                    Ok(t) => {
+                    Ok(mut t) => {
                         if conn.header_sub {
                             let msg = json!({
                                 "jsonrpc": "2.0",
@@ -772,27 +773,110 @@ where
                             });
                             writer.line(msg).await?;
                         }
-                        on_tip_notes(&mut writer, &query, &params, &mempool, &mut conn, &mut last_sent_status, &mut rescan.sh, &t).await?;
+                        if let Some(fork) = pending_lag_fork.take() {
+                            t.reorg_from_height =
+                                Some(t.reorg_from_height.map_or(fork, |cur| cur.min(fork)));
+                        }
+                        on_tip_notes(
+                            &mut writer,
+                            &query,
+                            &params,
+                            &mempool,
+                            &mut conn,
+                            &mut last_sent_status,
+                            &mut rescan.sh,
+                            &t,
+                        )
+                        .await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // A lost event can be a reorg. A tip built from the
-                        // store stands in for the events, as a reorg when the
-                        // last tip this session handled is gone.
+                        // Drain `tip_rx` inside the blocking closure right before
+                        // `lagged_tip` reads the store: every event queued before
+                        // the lag or arriving during the budget wait is consumed
+                        // from the same receiver, so its fork folds into recovery
+                        // and its header flushes in order.
+                        let header_sub = conn.header_sub;
+                        let rx_slot = Arc::new(Mutex::new(tip_rx));
+                        let drained =
+                            Arc::new(Mutex::new((pending_lag_fork, Vec::<TipNotify>::new())));
+                        let rx_in = Arc::clone(&rx_slot);
+                        let drained_in = Arc::clone(&drained);
                         let q = Arc::clone(&query);
                         let fork_floor = sp_fork_floor(&conn);
-                        let sp_top = sp_scanned_top(&conn);
                         let last = conn.last_tip;
-                        let lagged = budgeted_blocking(&query, move || lagged_tip(&q, last, fork_floor, sp_top))
-                            .await
-                            .ok()
-                            .flatten();
+                        let lagged = budgeted_blocking(&query, move || {
+                            {
+                                let mut rx = rx_in.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut state =
+                                    drained_in.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok(ev) => {
+                                            if let Some(fork) = ev.reorg_from_height {
+                                                state.0 = Some(
+                                                    state.0.map_or(fork, |cur| cur.min(fork)),
+                                                );
+                                            }
+                                            if header_sub {
+                                                state.1.push(ev);
+                                            }
+                                        }
+                                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                                        Err(
+                                            broadcast::error::TryRecvError::Empty
+                                            | broadcast::error::TryRecvError::Closed,
+                                        ) => break,
+                                    }
+                                }
+                            }
+                            lagged_tip(&q, last, fork_floor)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        tip_rx = match Arc::try_unwrap(rx_slot) {
+                            Ok(m) => m.into_inner().unwrap_or_else(|e| e.into_inner()),
+                            Err(rc) => rc.lock().unwrap_or_else(|e| e.into_inner()).resubscribe(),
+                        };
+                        let (drained_fork, queued_headers) = {
+                            let mut state = drained.lock().unwrap_or_else(|e| e.into_inner());
+                            (state.0, std::mem::take(&mut state.1))
+                        };
                         match lagged {
-                            Some(t) => {
+                            Some(mut t) => {
+                                pending_lag_fork = None;
+                                // Check `sp_scanned_top` while `t.reorg_from_height`
+                                // still reflects only `lagged_tip`'s `kept` result.
+                                if t.reorg_from_height.is_none() {
+                                    if let Some((height, _)) = last {
+                                        if sp_scanned_top(&conn).is_some_and(|top| top > height) {
+                                            t.reorg_from_height = Some(height);
+                                        }
+                                    }
+                                }
+                                if let Some(fork) = drained_fork {
+                                    t.reorg_from_height =
+                                        Some(t.reorg_from_height.map_or(fork, |cur| cur.min(fork)));
+                                }
                                 // The next block restatuses every outpoint.
                                 conn.outpoint_tip = None;
-                                on_tip_notes(&mut writer, &query, &params, &mempool, &mut conn, &mut last_sent_status, &mut rescan.sh, &t).await?;
+                                if !conn.sh_subs.is_empty() {
+                                    rescan.sh = true;
+                                }
+                                on_tip_notes(
+                                    &mut writer,
+                                    &query,
+                                    &params,
+                                    &mempool,
+                                    &mut conn,
+                                    &mut last_sent_status,
+                                    &mut rescan.sh,
+                                    &t,
+                                )
+                                .await?;
                             }
                             None => {
+                                pending_lag_fork = drained_fork;
                                 rbitcoin_log::warn!(
                                     "electrum: tip events lagged and the tip could not be read; only scripthash statuses are sent again"
                                 );
@@ -809,6 +893,17 @@ where
                                     .await?;
                                 }
                             }
+                        }
+                        for ev in queued_headers {
+                            if stop.load() {
+                                break;
+                            }
+                            let msg = json!({
+                                "jsonrpc": "2.0",
+                                "method": "blockchain.headers.subscribe",
+                                "params": [{ "hex": ev.header_hex, "height": ev.height }]
+                            });
+                            writer.line(msg).await?;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -2125,12 +2220,9 @@ async fn on_tip_notes<W: AsyncWrite + Unpin>(
     restart_sp_scans_after_reorg(&mut conn.sp_scans, query, params, t);
     emit_sp_tips(writer, query, params, conn, t).await?;
     if !conn.sh_subs.is_empty() {
-        let heights = if t.reorg_from_height.is_some() {
-            None
-        } else {
-            Some(vec![t.height])
-        };
-        *sh_rescan |= !emit_sh_notes(
+        let full = t.reorg_from_height.is_some() || *sh_rescan;
+        let heights = if full { None } else { Some(vec![t.height]) };
+        let ok = emit_sh_notes(
             writer,
             query,
             mempool.clone(),
@@ -2139,6 +2231,11 @@ async fn on_tip_notes<W: AsyncWrite + Unpin>(
             heights,
         )
         .await?;
+        if ok && full {
+            *sh_rescan = false;
+        } else if !ok {
+            *sh_rescan = true;
+        }
     }
     // A queued event older than the tip a lag recovered to must not lower
     // the mark: a later lag would test a block below what was scanned. A
@@ -2205,17 +2302,20 @@ async fn on_mempool_announce<W: AsyncWrite + Unpin>(
     let q = Arc::clone(query);
     let hub = Arc::clone(mp);
     let statuses = budgeted_blocking(query, move || {
-        settled_restatus_notes(&q, Some(&hub), &touched, None)
+        settled_restatus_notes_checked(&q, Some(&hub), &touched, None)
     })
     .await
     .unwrap_or_else(|e| {
         rbitcoin_log::warn!("electrum: mempool scripthash status join failed: {e}");
         None
     });
-    let Some(statuses) = statuses else {
+    let Some((statuses, read_all)) = statuses else {
         rescan.sh = true;
         return Ok(());
     };
+    if !read_all {
+        rescan.sh = true;
+    }
     push_sh_notes(writer, &mut conn.sh_subs, last_sent_status, statuses).await
 }
 
@@ -2286,27 +2386,26 @@ fn stored_fork(query: &Query, hash: [u8; 32]) -> Option<u32> {
     None
 }
 
-/// The highest height this session's silent-payment subscriptions may have
-/// read. A running scan reads ahead of the steps the session has taken, up
-/// to its range's end or the store's tip, so it counts as its end.
+/// The highest height this session's silent-payment subscriptions and
+/// running scans have sent or started reading.
 fn sp_scanned_top(conn: &ElectrumConn) -> Option<u32> {
     let live = conn.sp_subs.iter().map(|l| l.through);
-    let scans = conn.sp_scans.iter().map(|r| r.sub.end.unwrap_or(u32::MAX));
+    let scans = conn.sp_scans.iter().filter_map(SpScanRun::scanned_top);
     live.chain(scans).max()
 }
 
 /// A tip event for the store's tip after the channel lagged. When `last`
 /// (the last tip this session handled) is still on the chain the lost events
-/// only extended it, unless a silent-payment subscription or running scan
-/// may have read past it (`sp_top`): no handled event checked those heights, so the event forks at
-/// `last` and they are scanned again. Otherwise one was a reorg: the event
-/// forks [`LAG_REORG_DEPTH`] below the lowest silent-payment height (or the
-/// last tip), so those scans start again there. `None` without a tip.
+/// only extended it, and `reorg_from_height` is `None`; the caller upgrades
+/// it to `Some(last.height)` after this read if any silent-payment
+/// subscription or running scan has read past `last`. Otherwise one was a
+/// reorg: the event forks at [`stored_fork`], or [`LAG_REORG_DEPTH`] below
+/// the lowest silent-payment height (or the last tip) when the replaced tip
+/// header is not stored. `None` without a tip.
 fn lagged_tip(
     query: &Query,
     last: Option<(u32, [u8; 32])>,
     sp_floor: Option<u32>,
-    sp_top: Option<u32>,
 ) -> Option<TipNotify> {
     use bitcoin::hashes::Hash;
     let tip = query.tip_height()?;
@@ -2317,25 +2416,20 @@ fn lagged_tip(
                 .wire_header_at_height(Height(height))
                 .is_ok_and(|h| h.block_hash().to_byte_array() == hash)
     });
-    let unchecked_above = last
-        .filter(|(height, _)| kept && sp_top.is_some_and(|top| top > *height))
-        .map(|(height, _)| height);
-    let reorg_from_height = unchecked_above.or_else(|| {
-        (!kept).then(|| {
-            if let Some(fork) = last.and_then(|(_, hash)| stored_fork(query, hash)) {
-                return fork;
-            }
-            let below = sp_floor
-                .or(last.map(|(h, _)| h))
-                .unwrap_or(tip.0)
-                .min(tip.0);
-            let fork = below.saturating_sub(LAG_REORG_DEPTH);
-            rbitcoin_log::info!(
-                "electrum: tip events lagged past a replaced tip whose header is not stored; \
-                 treating it as a reorg from {fork}"
-            );
-            fork
-        })
+    let reorg_from_height = (!kept).then(|| {
+        if let Some(fork) = last.and_then(|(_, hash)| stored_fork(query, hash)) {
+            return fork;
+        }
+        let below = sp_floor
+            .or(last.map(|(h, _)| h))
+            .unwrap_or(tip.0)
+            .min(tip.0);
+        let fork = below.saturating_sub(LAG_REORG_DEPTH);
+        rbitcoin_log::info!(
+            "electrum: tip events lagged past a replaced tip whose header is not stored; \
+             treating it as a reorg from {fork}"
+        );
+        fork
     });
     Some(TipNotify {
         height: tip.0,
@@ -2645,6 +2739,9 @@ struct SpScanRun {
     noted: Instant,
     /// First height whose step the session has not taken.
     next: u32,
+    /// One plus the highest height `run_sp_scan` has started reading, or 0
+    /// before its first chunk.
+    read_top: Arc<AtomicU64>,
     chunk: u32,
     task: OwnedTask<()>,
     /// This scan's share of [`ElectrumConfig::sp_scan_slots`].
@@ -2663,12 +2760,13 @@ impl SpScanRun {
         chunk: u32,
         slot: tokio::sync::OwnedSemaphorePermit,
     ) -> Self {
-        let (steps, task) = Self::spawn(query, chain, &sub, from, last, chunk);
+        let (read_top, steps, task) = Self::spawn(query, chain, &sub, from, last, chunk);
         Self {
             sub,
             steps,
             noted: Instant::now(),
             next: from,
+            read_top,
             chunk,
             task,
             slot,
@@ -2678,10 +2776,23 @@ impl SpScanRun {
     /// Scan again from `from`, in the same slot. The old task is aborted
     /// and a step it had queued is dropped.
     fn restart(&mut self, query: &Arc<Query>, chain: &Arc<ChainParams>, from: u32, last: u32) {
-        let (steps, task) = Self::spawn(query, chain, &self.sub, from, last, self.chunk);
+        let (read_top, steps, task) = Self::spawn(query, chain, &self.sub, from, last, self.chunk);
+        self.read_top = read_top;
         self.steps = steps;
         self.task = task;
         self.next = from;
+    }
+
+    /// Highest height this scan has sent or started reading, or `None` before
+    /// its first chunk read begins.
+    fn scanned_top(&self) -> Option<u32> {
+        let sent = (self.next > self.sub.start).then(|| self.next - 1);
+        let read = self
+            .read_top
+            .load(Ordering::SeqCst)
+            .checked_sub(1)
+            .and_then(|n| u32::try_from(n).ok());
+        sent.max(read)
     }
 
     fn spawn(
@@ -2692,12 +2803,14 @@ impl SpScanRun {
         last: u32,
         chunk: u32,
     ) -> (
+        Arc<AtomicU64>,
         tokio::sync::mpsc::Receiver<Result<SpScanStep, String>>,
         OwnedTask<()>,
     ) {
         // One step of slack: the scan reads the next chunk while the session
         // writes this one, and no further ahead of a slow client.
         let (tx, steps) = tokio::sync::mpsc::channel(1);
+        let read_top = Arc::new(AtomicU64::new(0));
         let task = tokio::spawn(run_sp_scan(
             Arc::clone(query),
             Arc::clone(chain),
@@ -2705,9 +2818,10 @@ impl SpScanRun {
             from,
             last,
             chunk,
+            Arc::clone(&read_top),
             tx,
         ));
-        (steps, OwnedTask(task))
+        (read_top, steps, OwnedTask(task))
     }
 }
 
@@ -2756,6 +2870,7 @@ fn restart_sp_scans_after_reorg(
 
 /// Scan `from..=last`, `chunk` heights a step. A start with no end goes on
 /// to the tip while it keeps moving. Stops when the receiver is gone.
+#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 async fn run_sp_scan(
     query: Arc<Query>,
     chain: Arc<ChainParams>,
@@ -2763,6 +2878,7 @@ async fn run_sp_scan(
     mut from: u32,
     mut last: u32,
     chunk: u32,
+    read_top: Arc<AtomicU64>,
     steps: tokio::sync::mpsc::Sender<Result<SpScanStep, String>>,
 ) {
     use crate::silent_scan::SP_SCAN_PERMITS;
@@ -2777,8 +2893,10 @@ async fn run_sp_scan(
             return;
         };
         let (q, c, piece) = (Arc::clone(&query), Arc::clone(&chain), sub.clone());
+        let rt = Arc::clone(&read_top);
         let outcome = budgeted_blocking(&query, move || {
             let _sp = &permit;
+            rt.fetch_max(u64::from(end) + 1, Ordering::SeqCst);
             crate::silent_scan::scan_hits(&q, &c, &piece, from, end)
         })
         .await
@@ -3327,8 +3445,9 @@ fn restatus_notes(
     read: &JoinedRead<'_>,
     subs: &[([u8; 32], String)],
     heights: Option<&[u32]>,
-) -> Vec<ShNote> {
+) -> (Vec<ShNote>, bool) {
     let mut out = Vec::new();
+    let mut read_all = true;
     // Each height's touch set is the block's scripthashes, kept for recent
     // blocks and shared by every connection ([`Query::block_touch`]); a sub
     // is checked by a set lookup. A height whose set cannot be read could
@@ -3351,15 +3470,43 @@ fn restatus_notes(
         if !hit {
             continue;
         }
-        if let Ok((status, pool)) = scripthash_status_full(read, sh, &mut None) {
-            out.push(ShNote {
+        match scripthash_status_full(read, sh, &mut None) {
+            Ok((status, pool)) => out.push(ShNote {
                 sh: *sh,
                 status,
                 pool,
-            });
+            }),
+            // Permanent decode caps will fail again on every tick; skip them
+            // rather than pinning `rescan.sh` forever.
+            Err(
+                StoreError::ShCreatesCap { .. }
+                | StoreError::ShOutputsCap { .. }
+                | StoreError::ShTxOutputsCap { .. },
+            ) => {}
+            Err(_) => read_all = false,
         }
     }
-    out
+    (out, read_all)
+}
+
+/// [`settled_restatus_notes`] together with whether every matched script read
+/// succeeded.
+fn settled_restatus_notes_checked(
+    query: &Query,
+    mempool: Option<&MempoolHub>,
+    subs: &[([u8; 32], String)],
+    heights: Option<&[u32]>,
+) -> Option<(Vec<ShNote>, bool)> {
+    // A degraded or rebuilding index reads as an empty history. Pushing that
+    // would tell a wallet its address emptied, so hold instead: the caller
+    // reads every sub again once the index serves.
+    // A read that a fault or an unlink batch overlapped is held the same way.
+    let sh_guard = query.sh_read_enter()?;
+    let notes = joined_read_once(query, mempool, HoldWait::Never, |read| {
+        restatus_notes(read, subs, heights)
+    })
+    .ok()?;
+    sh_guard.still_valid().then_some(notes)
 }
 
 /// [`restatus_notes`] read while no connect or reorg holds the pool, else
@@ -3371,16 +3518,7 @@ pub fn settled_restatus_notes(
     subs: &[([u8; 32], String)],
     heights: Option<&[u32]>,
 ) -> Option<Vec<ShNote>> {
-    // A degraded or rebuilding index reads as an empty history. Pushing that
-    // would tell a wallet its address emptied, so hold instead: the caller
-    // reads every sub again once the index serves.
-    // A read that a fault or an unlink batch overlapped is held the same way.
-    let sh_guard = query.sh_read_enter()?;
-    let notes = joined_read_once(query, mempool, HoldWait::Never, |read| {
-        restatus_notes(read, subs, heights)
-    })
-    .ok()?;
-    sh_guard.still_valid().then_some(notes)
+    settled_restatus_notes_checked(query, mempool, subs, heights).map(|(notes, _)| notes)
 }
 
 #[doc(hidden)]
@@ -3485,16 +3623,16 @@ pub async fn emit_sh_notes<W: AsyncWrite + Unpin>(
     let q = Arc::clone(query);
     let subs: Vec<_> = sh_subs.iter().map(|(sh, p)| (*sh, p.clone())).collect();
     let notes = budgeted_blocking(query, move || {
-        settled_restatus_notes(&q, mempool.as_deref(), &subs, heights.as_deref())
+        settled_restatus_notes_checked(&q, mempool.as_deref(), &subs, heights.as_deref())
     })
     .await
     .ok()
     .flatten();
-    let Some(notes) = notes else {
+    let Some((notes, read_all)) = notes else {
         return Ok(false);
     };
     push_sh_notes(writer, sh_subs, last_sent, notes).await?;
-    Ok(true)
+    Ok(read_all)
 }
 
 /// Push each status in `notes` that differs from the last one sent.
@@ -4397,7 +4535,8 @@ fn dispatch_method(
             // Subscribed only once the read is an answer.
             let (status, pool) = joined_read(query, mempool, |read| {
                 sh_attempt(query, sh_join, |slot| {
-                    let status = scripthash_status_full(read, &sh, slot)?;
+                    let status =
+                        scripthash_status_full(read, &sh, slot).map_err(|e| e.to_string())?;
                     outpoint_read_step(query, OutpointReadStep::SettledRead)?;
                     Ok(status)
                 })
@@ -5146,11 +5285,8 @@ pub fn scripthash_status_full(
     read: &JoinedRead<'_>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
-) -> Result<(String, String), String> {
-    let mut hist = read
-        .query()
-        .scripthash_history_slot(sh, slot)
-        .map_err(|e| e.to_string())?;
+) -> Result<(String, String), StoreError> {
+    let mut hist = read.query().scripthash_history_slot(sh, slot)?;
     let rows = pool_rows(read, sh);
     let pool = scripthash_status(&rows);
     append_pool_rows(&mut hist, rows);
