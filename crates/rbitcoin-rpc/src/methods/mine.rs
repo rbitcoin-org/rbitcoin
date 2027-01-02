@@ -1387,7 +1387,11 @@ fn prepare_submit(hub: &rbitcoin_net::ChainHub, mut block: Block) -> SubmitPrep 
     }
     // Read before accept parks a first-time side block. A block we already
     // hold, and that still does not beat the tip, is Core's `duplicate`.
-    let already_held = hub.held_body(&hash).is_some();
+    // A block that was connected and reorged off has its body only in the store.
+    let already_held = match hub.query.is_block_archived(&hash.to_byte_array()) {
+        Ok(archived) => archived || hub.held_body(&hash).is_some(),
+        Err(e) => return SubmitPrep::Done(SubmitBlockOutcome::Error(format!("store: {e}"))),
+    };
     let target = Target::from_compact(block.header.bits);
     if block.header.validate_pow(target).is_err() {
         return SubmitPrep::Done(SubmitBlockOutcome::Rejected("high-hash".into()));

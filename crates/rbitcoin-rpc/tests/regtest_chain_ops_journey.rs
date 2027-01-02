@@ -112,6 +112,7 @@ fn rpc_regtest_from_genesis() {
     chain_ops_submit_tx_shape(&ctx, &hub, &p2wpkh);
     chain_ops_echo_overlap(&ctx);
     chain_ops_reconsider_invalidated_side_block(&ctx, &hub);
+    chain_ops_resubmit_reorged_off_block(&ctx, &hub);
     chain_ops_decode_acceptance(&ctx, &hub);
     chain_ops_child_of_invalidated_block(&ctx, &hub);
     chain_ops_side_branch_contextual(&ctx, &hub);
@@ -2324,6 +2325,28 @@ fn chain_ops_reconsider_invalidated_side_block(ctx: &RpcContext, hub: &rbitcoin_
         "heavier child of the reconsidered side block connects: {child_r}"
     );
     assert_eq!(best_hash(ctx), json!(child.block_hash().to_string()));
+}
+
+/// A connected block that a reorg took off the chain is still held, so a
+/// resubmit is `duplicate`.
+fn chain_ops_resubmit_reorged_off_block(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub) {
+    let tip = hub.tip_header().unwrap();
+    let height = hub.tip_height().unwrap();
+    let mine = |prev, time, height| {
+        rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true_script(), vec![])
+    };
+    let submit = |b: &Block| rpc_ok(ctx, "submitblock", vec![json!(block_hex(b))]);
+    let a = mine(tip.block_hash(), tip.time + 1, height + 1);
+    assert!(submit(&a).is_null(), "A connects");
+    let b = mine(tip.block_hash(), tip.time + 2, height + 1);
+    assert_eq!(submit(&b), "inconclusive", "B is an equal-work sibling");
+    let c = mine(b.block_hash(), tip.time + 3, height + 2);
+    assert!(submit(&c).is_null(), "C reorgs to the B branch");
+    assert_eq!(best_hash(ctx), json!(c.block_hash().to_string()));
+    for again in ["first", "second"] {
+        assert_eq!(submit(&a), "duplicate", "{again} resubmit of A");
+    }
+    assert_eq!(best_hash(ctx), json!(c.block_hash().to_string()));
 }
 
 /// Coinbase scriptSig length, BIP34 height, and the legacy sigop cap on the
