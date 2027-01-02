@@ -2733,7 +2733,10 @@ fn ensure_headers_batch_chain_and_missing_parent() {
     assert!(err.to_string().contains("header parent unknown"), "{err}");
     assert_eq!(
         hub.process_submitted_header(&zero).unwrap_err(),
-        "Must submit previous header"
+        format!(
+            "Must submit previous header ({}) first",
+            zero.prev_blockhash
+        )
     );
     assert_eq!(hub.query.store().header_count(), after_ok);
     assert!(!hub.knows_header(&zero.block_hash()));

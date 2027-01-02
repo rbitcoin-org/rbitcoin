@@ -2876,7 +2876,7 @@ impl ChainHub {
                 .is_some()
             || self.held_body(&prev).is_some();
         if !prev_known {
-            return Err("Must submit previous header".into());
+            return Err(format!("Must submit previous header ({prev}) first"));
         }
         if self.is_block_invalid(&prev) {
             return Err("bad-prevblk".into());
@@ -2889,7 +2889,11 @@ impl ChainHub {
             }
         }
         // A submitted header is local. The cell stays off, so the mode does not soften it.
-        self.ensure_header(header).map_err(|e| e.to_string())
+        self.ensure_header(header)
+            .map_err(|e| match e.consensus_rules() {
+                Some(rules) => rbitcoin_consensus::block_reject_reason(rules),
+                None => e.to_string(),
+            })
     }
 
     /// Validate a header (parent exists, PoW, timestamp/MTP, difficulty)

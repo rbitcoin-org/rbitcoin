@@ -617,7 +617,7 @@ A BIP9 deployment that can activate gets Core's `bip9` row: `status` and `status
 
 ### `submitheader`
 
-All networks. Same `ChainHub::ensure_header` as P2P `headers`. Hex may be an 80-byte header or a full block.
+All networks. Same `ChainHub::ensure_header` as P2P `headers`. Hex may be an 80-byte header or a full block. A rejected header is `-25` with Core's reason, for example `high-hash` or `bad-diffbits`.
 
 ### `waitforblock` / `waitforblockheight` / `waitfornewblock`
 

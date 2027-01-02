@@ -1636,19 +1636,60 @@ fn chain_ops_refusals_at_genesis(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub)
         nonce: 0,
     });
     let e = assert_err_code(ctx, "submitheader", vec![json!(rbitcoin_primitives::hex_encode(&(orphan)))], ERR_VERIFY_ERROR);
-    assert!(
-        e["message"]
-            .as_str()
-            .unwrap()
-            .contains("Must submit previous header"),
-        "{e}"
+    assert_eq!(
+        e["message"],
+        format!(
+            "Must submit previous header ({}) first",
+            BlockHash::from_byte_array([0x12; 32])
+        )
     );
+    chain_ops_submitheader_reasons(ctx);
     for m in ["invalidateblock", "preciousblock"] {
         let miss = dispatch(ctx, m, vec![json!("00".repeat(32))]).unwrap_err();
         assert_eq!(miss["code"], ERR_INVALID_ADDRESS_OR_KEY, "{m}");
         assert_eq!(miss["message"], "Block not found", "{m}");
     }
     assert_eq!(tip_count(ctx), 0, "not-found invalidate/precious move nothing");
+}
+
+/// A rejected header carries Core's bare reject reason.
+fn chain_ops_submitheader_reasons(ctx: &RpcContext) {
+    let genesis: BlockHash = best_hash(ctx).as_str().unwrap().parse().unwrap();
+    let good = bitcoin::block::Header {
+        version: bitcoin::block::Version::from_consensus(4),
+        prev_blockhash: genesis,
+        merkle_root: bitcoin::TxMerkleNode::from_byte_array([0; 32]),
+        time: 1_296_688_603,
+        bits: bitcoin::CompactTarget::from_consensus(0x207f_ffff),
+        nonce: 0,
+    };
+    let mined = |mut h: bitcoin::block::Header| {
+        rbitcoin_consensus::grind_regtest_pow(&mut h);
+        h
+    };
+    let mut high = good;
+    while high.validate_pow(high.target()).is_ok() {
+        high.nonce += 1;
+    }
+    let mut new = good;
+    new.time = u32::MAX;
+    let mut old_version = good;
+    old_version.version = bitcoin::block::Version::from_consensus(1);
+    let mut bits = good;
+    bits.bits = bitcoin::CompactTarget::from_consensus(0x207f_fffe);
+    let mut old = good;
+    old.time = 1;
+    for (header, reason) in [
+        (high, "high-hash"),
+        (mined(new), "time-too-new"),
+        (mined(old_version), "bad-version(0x00000001)"),
+        (mined(bits), "bad-diffbits"),
+        (mined(old), "time-too-old"),
+    ] {
+        let hex = rbitcoin_primitives::hex_encode(bitcoin::consensus::encode::serialize(&header));
+        let e = assert_err_code(ctx, "submitheader", vec![json!(hex)], ERR_VERIFY_ERROR);
+        assert_eq!(e["message"], reason, "submitheader {reason}");
+    }
 }
 
 fn chain_ops_first_block_to_an_address(
