@@ -25,7 +25,7 @@
 
 use crate::chain::ChainHub;
 use crate::error::NetError;
-use crate::peers::LivePeer;
+use crate::peers::{LivePeer, PeerHub};
 use crate::send_queue::PeerOutTx;
 use crate::tx_relay::parent_req::MAX_PARENT_ANN_PER_PEER;
 use bitcoin::hashes::Hash;
@@ -192,6 +192,36 @@ fn wants_peer_mempool(hub: &ChainHub, s: &LivePeer) -> bool {
         .unwrap_or(false)
 }
 
+/// Queue `txids` for each `--connect` or `--trust-peer` session that relays
+/// transactions, to be asked for like announcements that wait for the tracker.
+/// Runs on the blocking pool: it waits out a busy `--connect` table.
+pub(crate) fn queue_missing(hub: &ChainHub, peers: &PeerHub, txids: &[bitcoin::Txid]) {
+    crate::reactor::assert_not_reactor("queue missing txs");
+    let cap = hub.peer_mempool_backlog_cap();
+    // A table is held for a lookup or an insert, never across a wait.
+    let is_connect = |s: &LivePeer| loop {
+        if let Some(known) = peers.try_session_is_connect_peer(s) {
+            return known;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    for s in peers.live_peers() {
+        if !s.relay || !is_connect(&s) {
+            continue;
+        }
+        let mut backlog = s.mempool_sync.backlog();
+        for txid in txids {
+            backlog.push(
+                WaitingAnn {
+                    hash: txid.to_byte_array(),
+                    wtxid: false,
+                },
+                cap,
+            );
+        }
+    }
+}
+
 /// Whether this session's tx announcements are classified now: our tx relay
 /// is on or the peer has the `relay` permission, and we are not in IBD.
 fn session_relays(hub: &ChainHub, s: &LivePeer) -> bool {
@@ -245,9 +275,6 @@ pub(crate) async fn queue_backlog_getdata(
     s: &LivePeer,
     out_tx: &PeerOutTx,
 ) -> Result<(), NetError> {
-    if !s.mempool_sync.sent() {
-        return Ok(());
-    }
     let Some(mp) = hub.mempool() else {
         return Ok(());
     };

@@ -1397,7 +1397,8 @@ impl UnbroadcastDirty {
 }
 
 /// Broadcast unit for mempool accepts (P2P inv, Electrum status, Esplora WS),
-/// and for expired txs, whose scripthashes are all in `removed_scripthashes`.
+/// and for expired or peer-dropped txs, whose scripthashes are all in
+/// `removed_scripthashes`.
 ///
 /// `replaced` lists conflict txids removed by full-RBF/RBFR when admitting `txid`
 /// (empty when there was no replacement). `removed_scripthashes` are the output
@@ -1411,8 +1412,8 @@ pub struct MempoolAnnounce {
     pub removed_scripthashes: Vec<[u8; 32]>,
     /// Output + spent-input scripthashes of the **new** body (Electrum notify filter).
     pub scripthashes: Vec<[u8; 32]>,
-    /// Outpoints whose status this accept or expiry may have changed: the
-    /// inputs and outputs of the new body and of every replaced or expired
+    /// Outpoints whose status this accept or removal may have changed: the
+    /// inputs and outputs of the new body and of every replaced or removed
     /// body, sorted and deduplicated.
     /// Shared, so each receiver's clone does not copy the list.
     pub outpoints: Arc<[OutPoint]>,
@@ -3737,6 +3738,42 @@ impl MempoolHub {
 
     #[doc(hidden)]
     pub fn remove_expired_roots(&self, roots: &[Txid]) -> usize {
+        self.remove_roots_with(roots, RemovalReason::Expiry, |_, _| true)
+    }
+
+    /// Drop `txid`, which the followed Core node reported removed, with its
+    /// in-mempool descendants, as Core's own removals take them along. A tx
+    /// this node is still broadcasting stays (unbroadcast, or in isolated
+    /// broadcast), and so do its ancestors: a child may be sent to bring its
+    /// parent back. Returns how many left.
+    #[doc(hidden)]
+    pub fn remove_core_dropped(&self, txid: &Txid) -> usize {
+        self.remove_roots_with(
+            std::slice::from_ref(txid),
+            RemovalReason::PeerDropped,
+            |g, t| {
+                g.graph
+                    .descendant_set(t)
+                    .is_some_and(|set| !set.iter().any(|d| self.is_own_broadcast(d)))
+            },
+        )
+    }
+
+    /// `txid` is unbroadcast, or in isolated broadcast while that is on.
+    fn is_own_broadcast(&self, txid: &Txid) -> bool {
+        self.unbroadcast.lock().unwrap().live.contains(txid)
+            || (self.isolated_broadcast()
+                && self.local_origin.lock().unwrap().txs.contains_key(txid))
+    }
+
+    /// Remove `roots` that `still` confirms under the write guard, with their
+    /// in-mempool descendants.
+    fn remove_roots_with(
+        &self,
+        roots: &[Txid],
+        reason: RemovalReason,
+        still: impl Fn(&ActiveMempool, &Txid) -> bool,
+    ) -> usize {
         if roots.is_empty() {
             return 0;
         }
@@ -3747,7 +3784,7 @@ impl MempoolHub {
             // `cs`: a child admitted between the two would outlive its parent.
             let mut g = self.lock_write();
             let mut kill = BTreeSet::new();
-            for t in roots {
+            for t in roots.iter().filter(|t| still(&g, t)) {
                 if let Some(set) = g.graph.descendant_set(t) {
                     kill.extend(set);
                 } else {
@@ -3767,7 +3804,7 @@ impl MempoolHub {
                 }
             }
             let outpoints = touched_outpoints(present.iter().filter_map(|t| g.get_tx(t)));
-            let _ = g.remove_live_txids(&present, Removal::Committed(RemovalReason::Expiry));
+            let _ = g.remove_live_txids(&present, Removal::Committed(reason));
             present.retain(|t| !g.graph.contains(t));
             n += present.len();
             let (removed_scripthashes, dropped) = self.unindex_txids(&present);
@@ -3780,6 +3817,7 @@ impl MempoolHub {
                 outpoints,
             });
             if n > 0 {
+                self.mark_fee_dirty();
                 self.note_template_update();
             }
             (n, ann)
@@ -11180,7 +11218,15 @@ impl MempoolHub {
     /// import). Admits use [`AdmitUnbroadcast::Record`] so the mark is written
     /// under the commit lock.
     pub fn note_unbroadcast(&self, txid: Txid) {
-        self.unbroadcast.lock().unwrap().live.insert(txid);
+        {
+            // A removal keeps an unbroadcast tx, and decides that under the
+            // write lock.
+            let pool = self.inner.read().unwrap();
+            if !pool.graph.contains(&txid) {
+                return;
+            }
+            self.unbroadcast.lock().unwrap().live.insert(txid);
+        }
         self.persist_unbroadcast();
         // A peer whose own relay flag is off may have read the accept-time
         // release before this note and skipped it. The note itself queues the

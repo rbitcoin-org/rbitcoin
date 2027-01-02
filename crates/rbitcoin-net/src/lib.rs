@@ -15,6 +15,8 @@ pub mod codec;
 #[doc(hidden)]
 pub mod compact;
 #[doc(hidden)]
+pub mod core_removals;
+#[doc(hidden)]
 pub mod ephemeral;
 #[doc(hidden)]
 pub mod error;
@@ -95,6 +97,9 @@ pub mod v2;
 pub mod versionbits_warn;
 #[doc(hidden)]
 pub mod write_deadline;
+
+#[doc(hidden)]
+pub mod zmq_sequence;
 
 pub use asmap::{
     AsMap, ASMAP_EIGHT_TRAILING_ZEROS, ASMAP_JUMP_OFF_END, ASMAP_JUMP_PAST_FILE,
