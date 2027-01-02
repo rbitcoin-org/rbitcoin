@@ -534,12 +534,16 @@ pub fn parse_output_descriptor(ctx: &RpcContext, desc: &str) -> Result<ScriptBuf
 }
 
 pub fn mockscheduler(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["delta_seconds"])?;
+    params.reject_unknown(&["delta_time"])?;
     require_regtest(ctx, "mockscheduler")?;
-    let delta = params.req_u64(0, "delta_seconds")?;
-    if delta > 0 {
-        ctx.mempool.rebroadcast_unbroadcast();
+    let delta: i64 = params.req_core_int(0, "delta_time")?;
+    if !(1..=3600).contains(&delta) {
+        return Err(rpc_error(
+            ERR_MISC,
+            "delta_time must be between 1 and 3600 seconds (1 hr)",
+        ));
     }
+    ctx.mempool.rebroadcast_unbroadcast();
     Ok(Value::Null)
 }
 

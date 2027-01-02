@@ -564,12 +564,38 @@ fn chain_ops_regtest_type_errors(ctx: &RpcContext) {
         ("reconsiderblock", vec![json!(false)], "must be a string"),
         ("preciousblock", vec![json!(0)], "must be a string"),
         ("setmocktime", vec![json!("0")], "must be an integer"),
-        ("mockscheduler", vec![json!("1")], "must be an integer"),
+        (
+            "mockscheduler",
+            vec![json!("1")],
+            "JSON value of type string is not of expected type number",
+        ),
     ] {
         let err = dispatch(ctx, method, params).unwrap_err();
         assert!(
             err["message"].as_str().unwrap_or("").contains(needle),
             "{method}: expected {needle:?} in {err}"
+        );
+    }
+}
+
+/// Core's `mockscheduler` takes `delta_time`, from 1 to 3600 seconds.
+fn chain_ops_mockscheduler_range(ctx: &RpcContext) {
+    let e = dispatch(ctx, "mockscheduler", vec![]).unwrap_err();
+    assert!(
+        e["message"].as_str().unwrap_or("").contains("delta_time"),
+        "mockscheduler missing: {e}"
+    );
+    for ok in [1, 3600] {
+        let got = dispatch(ctx, "mockscheduler", vec![json!(ok)]);
+        assert_eq!(got, Ok(Value::Null), "mockscheduler positional {ok}");
+        let got = dispatch(ctx, "mockscheduler", named(json!({"delta_time": ok})));
+        assert_eq!(got, Ok(Value::Null), "mockscheduler named {ok}");
+    }
+    for bad in [-1, 0, 3601] {
+        let e = assert_err_code(ctx, "mockscheduler", vec![json!(bad)], ERR_MISC);
+        assert_eq!(
+            e["message"], "delta_time must be between 1 and 3600 seconds (1 hr)",
+            "mockscheduler range {bad}"
         );
     }
 }
@@ -1609,13 +1635,7 @@ fn chain_ops_refusals_at_genesis(ctx: &RpcContext, hub: &rbitcoin_net::ChainHub)
         e["message"],
         "Mocktime must be in the range [0, 9223372036], not -1."
     );
-    let e = dispatch(ctx, "mockscheduler", vec![]).unwrap_err();
-    assert!(
-        e["message"].as_str().unwrap_or("").contains("delta_seconds"),
-        "{e}"
-    );
-    assert!(rpc_ok(ctx, "mockscheduler", vec![json!(900)])
-        .is_null());
+    chain_ops_mockscheduler_range(ctx);
 
     for bad in ["xx".repeat(80), "ff".repeat(78)] {
         let e = assert_err_code(ctx, "submitheader", vec![json!(bad)], ERR_DESERIALIZATION);

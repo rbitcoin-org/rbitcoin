@@ -1127,7 +1127,7 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
     ),
     (
         "mockscheduler",
-        "mockscheduler delta_seconds\n\
+        "mockscheduler delta_time\n\
          Regtest harness only. Advance the scheduler; rebroadcast unbroadcast txs.",
     ),
     (

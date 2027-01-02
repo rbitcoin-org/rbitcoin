@@ -204,7 +204,7 @@ still wait for durable SH when shindex is on.
 | `submitheader` | `submitheader` is documented below. Details follow. |
 | `waitforblock` / `waitforblockheight` / `waitfornewblock` | `waitforblock` / `waitforblockheight` / `waitfornewblock` are documented below. Details follow. |
 | `setmocktime` | **Regtest only.** `0` = wall clock. Generate timestamps and future-header checks use `NodeClock` (not a process `time()` hook). |
-| `mockscheduler` | **Regtest / harness.** Advance the scheduler by `delta_seconds`; rebroadcast unbroadcast txs. |
+| `mockscheduler` | **Regtest / harness.** Advance the scheduler by `delta_time` (1 to 3600 seconds, as Core); rebroadcast unbroadcast txs. |
 | `invalidateblock` / `reconsiderblock` / `preciousblock` | `invalidateblock` / `reconsiderblock` / `preciousblock` are documented below. Details follow. |
 
 ### `logging`
