@@ -129,6 +129,8 @@ async fn config_helpers_and_param_parsers() {
     assert_eq!(ping, Value::Null);
     handle.shutdown().await;
 
+    assert_block_headers_hex_and_list().await;
+
     let mut sh_bytes = [0u8; 32];
     sh_bytes[0] = 0xaa;
     let sh_hex = hash_hex_rev(&sh_bytes);
@@ -285,108 +287,146 @@ async fn config_helpers_and_param_parsers() {
     );
 }
 
-#[test]
-fn restatus_notes_scans_intermediate_tick_heights() {
+#[tokio::test]
+async fn restatus_notes_scans_intermediate_tick_heights() {
     use rbitcoin_primitives::{Fk, Height};
     use rbitcoin_query::TxApply;
     use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
-    let (_dir, q) = tmp_store();
-    let merkle = [0x51; 32];
-    let h0 = HeaderRecord {
-        prev_fk: Fk::NULL,
-        version: 1,
-        timestamp: 1,
-        bits: 0x207fffff,
-        nonce: 0,
-        merkle_root: merkle,
-        hash: merkle,
-        size: 0,
-        weight: 0,
-    };
-    let mut txid0 = [0u8; 32];
-    txid0[0] = 0xa0;
-    let ta0 = TxApply {
-        tx: TxRecord {
-            txid: txid0,
+    let block_paying = |height: u32, prev: Fk, parent: [u8; 32], script: Vec<u8>| {
+        let mut merkle = [0x11; 32];
+        merkle[0] = height as u8;
+        let hash =
+            rbitcoin_store::block_header_hash(1, &parent, &merkle, height + 1, 0x207fffff, height);
+        let hdr = HeaderRecord {
+            prev_fk: prev,
             version: 1,
-            locktime: 0,
-            input_count: 1,
-            output_count: 1,
-        },
-        inputs: vec![InputRecord::coinbase(u32::MAX, vec![0], vec![])],
-        outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
-    };
-    let hfk0 = q.connect_block(Height(0), &h0, &[ta0]).unwrap();
-    let hash1 = rbitcoin_store::block_header_hash(1, &merkle, &[0x11; 32], 2, 0x207fffff, 1);
-    let h1 = HeaderRecord {
-        prev_fk: hfk0,
-        version: 1,
-        timestamp: 2,
-        bits: 0x207fffff,
-        nonce: 1,
-        merkle_root: [0x11; 32],
-        hash: hash1,
-        size: 0,
-        weight: 0,
-    };
-    let mut txid1 = [0u8; 32];
-    txid1[0] = 0xa1;
-    q.connect_block(
-        Height(1),
-        &h1,
-        &[TxApply {
+            timestamp: height + 1,
+            bits: 0x207fffff,
+            nonce: height,
+            merkle_root: merkle,
+            hash,
+            size: 0,
+            weight: 0,
+        };
+        let mut txid = [0u8; 32];
+        txid[0] = 0xa0 + height as u8;
+        let tx = TxApply {
             tx: TxRecord {
-                txid: txid1,
+                txid,
                 version: 1,
                 locktime: 0,
                 input_count: 1,
                 output_count: 1,
             },
-            inputs: vec![InputRecord::coinbase(u32::MAX, vec![1], vec![])],
-            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x00])],
-        }],
-    )
-    .unwrap();
+            inputs: vec![InputRecord::coinbase(u32::MAX, vec![height as u8], vec![])],
+            outputs: vec![OutputRecord::unspent(50_0000_0000, script)],
+        };
+        (hdr, hash, tx)
+    };
+    let connect_paying = |q: &Query, height: u32, prev: Fk, parent: [u8; 32], script: Vec<u8>| {
+        let (hdr, hash, tx) = block_paying(height, prev, parent, script);
+        let fk = q.connect_block(Height(height), &hdr, &[tx]).unwrap();
+        (fk, hash)
+    };
+
+    let (_dir, q) = tmp_store();
+    let (hfk0, hash0) = connect_paying(&q, 0, Fk::NULL, [0u8; 32], vec![0x00]);
     q.apply_sh_pending().unwrap();
-    let sh = rbitcoin_store::script_hash(&[0x51]);
+    let q = Arc::new(q);
+
+    let sh_hex = electrum_scripthash_hex(&[0x51]);
+    let sub_req = format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "blockchain.scripthash.subscribe", "params": [&sh_hex]})
+    );
+    let mut s1 = sp_session(&q);
+    let mut s2 = sp_session(&q);
+    assert_eq!(
+        s2.ask(std::slice::from_ref(&sub_req)).await[0]["result"],
+        Value::Null
+    );
+    s2.assert_quiet(2).await;
+
     // The load and build meters are debug-only; release builds check the
-    // answers alone.
+    // pushed notes alone.
     #[cfg(debug_assertions)]
     {
         let _ = q.sample_reset_sh_posting_loads();
         let _ = q.sample_reset_block_touch_builds();
     }
-    let only_tip = settled_restatus_notes(&q, None, &[(sh, String::new())], Some(&[1])).unwrap();
-    assert!(
-        only_tip.is_empty(),
-        "height 1 does not touch the OP_TRUE script"
+    let (hfk1, hash1) = connect_paying(&q, 1, hfk0, hash0, vec![0x00]);
+    q.apply_sh_pending().unwrap();
+    // Let `s2` populate the cached touch set for height 1 while `s1` has no
+    // subscriptions yet (`sh_tick` is parked on `pending()`): `block_touch_in`
+    // drops its cache lock during a build, so two concurrent cold misses may
+    // both build before the first is kept. `s1` still has `sh_seen == Some(0)`.
+    s2.tip_tx.send(sp_tip(1, None)).unwrap();
+    s2.assert_quiet(3).await;
+    assert_eq!(
+        s1.ask(std::slice::from_ref(&sub_req)).await[0]["result"],
+        Value::Null
     );
+    #[cfg(debug_assertions)]
+    let _ = q.sample_reset_sh_posting_loads();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(60)).await;
+    tokio::time::resume();
+    s1.assert_quiet(3).await;
+    s2.assert_quiet(4).await;
     #[cfg(debug_assertions)]
     assert_eq!(
         q.sample_reset_sh_posting_loads(),
         0,
         "an untouched subscription loads no posting list"
     );
-    let again = settled_restatus_notes(&q, None, &[(sh, String::new())], Some(&[1])).unwrap();
-    assert!(again.is_empty());
     #[cfg(debug_assertions)]
     assert_eq!(
         q.sample_reset_block_touch_builds(),
         1,
         "every connection shares one touch set per block"
     );
-    let range = settled_restatus_notes(&q, None, &[(sh, String::new())], Some(&[1, 0])).unwrap();
-    assert_eq!(range.len(), 1, "range must include the height-0 create");
-    // A height whose touch set cannot be read (no block at 7) could have
-    // touched any script, so every subscription is read again.
-    let unreadable =
-        settled_restatus_notes(&q, None, &[(sh, String::new())], Some(&[1, 7])).unwrap();
+
+    // Intermediate height 2 touches 0x51 while tip height 3 does not.
+    let (hfk2, hash2) = connect_paying(&q, 2, hfk1, hash1, vec![0x51]);
+    let (hfk3, hash3) = connect_paying(&q, 3, hfk2, hash2, vec![0x00]);
+    q.apply_sh_pending().unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(60)).await;
+    tokio::time::resume();
+    let p1 = sp_next_line(&mut s1.client).await;
+    let p2 = sp_next_line(&mut s2.client).await;
+    assert_eq!(p1["method"], "blockchain.scripthash.subscribe", "{p1}");
+    assert_eq!(p1["params"][0], json!(sh_hex), "{p1}");
+    let after_h2 = p1["params"][1]
+        .as_str()
+        .expect("intermediate height push must carry a status")
+        .to_owned();
+    assert_eq!(p2["method"], "blockchain.scripthash.subscribe", "{p2}");
+    assert_eq!(p2["params"][0], json!(sh_hex), "{p2}");
+    assert_eq!(p2["params"][1], json!(after_h2), "{p2}");
+
+    // Leave height 4 pending so `sh_indexed_through_height` stays at 3 and the
+    // periodic tick cannot satisfy this assertion; only the tip notification
+    // for missing height 7 (unreadable touch set) can restatus and push it.
+    let (hdr4, hash4, tx4) = block_paying(4, hfk3, hash3, vec![0x51]);
+    q.commit_class_a_only(&hdr4, &[tx4]).unwrap();
+    q.confirm_block(Height(4), &hash4).unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(3));
+    s1.tip_tx.send(sp_tip(7, None)).unwrap();
+    let fallback = sp_next_line(&mut s1.client).await;
     assert_eq!(
-        unreadable.len(),
-        1,
-        "an unreadable touch set counted as untouched"
+        fallback["method"], "blockchain.scripthash.subscribe",
+        "{fallback}"
     );
+    assert_eq!(fallback["params"][0], json!(sh_hex), "{fallback}");
+    let after_h4 = fallback["params"][1]
+        .as_str()
+        .expect("an unreadable touch set must restatus every subscription");
+    assert_ne!(after_h4, after_h2, "{fallback}");
+
+    s1.hang_up().await;
+    s2.hang_up().await;
 }
 
 /// A history read that finds a torn extent key answers `scripthash index
@@ -395,41 +435,117 @@ fn restatus_notes_scans_intermediate_tick_heights() {
 /// same read after the rebuild answers.
 #[tokio::test]
 async fn torn_key_read_answers_rebuilding_and_latches_for_every_script() {
+    use rbitcoin_query::TxApply;
+    use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
     let (_dir, q, _key) = rbitcoin_query::testutil::heavy_sh_extent_query("electrum-torn", 0);
     let q = Arc::new(q);
-    let params = ChainParams::regtest();
-    let cfg = local_cfg(&params);
-    let (handle, _first) = electrum_tcp_client(&q, cfg, None).await;
-    // A fresh connection per read: a connection keeps its own join cache, which
+    // A fresh session per read: a connection keeps its own join cache, which
     // would serve the pre-tear answer at the same tip.
-    async fn history(addr: std::net::SocketAddr, script: &[u8]) -> Result<Value, String> {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        electrum_tcp_call(
-            &mut stream,
-            "blockchain.scripthash.get_history",
-            json!([electrum_scripthash_hex(script)]),
-        )
-        .await
+    async fn history(q: &Arc<Query>, script: &[u8]) -> Result<Value, String> {
+        let mut s = sp_session(q);
+        let req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "blockchain.scripthash.get_history",
+                "params": [electrum_scripthash_hex(script)]
+            })
+        );
+        let reply = s.ask(&[req]).await.pop().unwrap();
+        s.hang_up().await;
+        match reply.get("error") {
+            Some(err) => Err(err["message"].as_str().unwrap_or("").to_owned()),
+            None => Ok(reply["result"].clone()),
+        }
     }
     let heavy = rbitcoin_query::testutil::SH_HEAVY_SCRIPT;
-    let healthy = history(handle.local_addr, heavy).await.unwrap();
+    let heavy_hex = electrum_scripthash_hex(heavy);
+    let other_hex = electrum_scripthash_hex(&[0x51]);
+    let mut sub = sp_session(&q);
+    let subs = sub
+        .ask(&[
+            format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": 1, "method": "blockchain.scripthash.subscribe", "params": [&heavy_hex]})
+            ),
+            format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": 2, "method": "blockchain.scripthash.subscribe", "params": [&other_hex]})
+            ),
+        ])
+        .await;
+    assert!(subs[0]["result"].is_string(), "{subs:?}");
+    assert_eq!(subs[1]["result"], Value::Null, "{subs:?}");
+    sub.assert_quiet(3).await;
+
+    let healthy = history(&q, heavy).await.unwrap();
     assert!(healthy.as_array().is_some_and(|h| h.len() > 200));
     rbitcoin_query::testutil::tear_sh_extent_head(&q, &rbitcoin_store::script_hash(heavy));
     assert_eq!(
-        history(handle.local_addr, heavy).await.unwrap_err(),
+        history(&q, heavy).await.unwrap_err(),
         "scripthash index rebuilding"
     );
     assert!(q.sh_degraded(), "the read latched");
     assert_eq!(
-        history(handle.local_addr, &[0x51]).await.unwrap_err(),
+        history(&q, &[0x51]).await.unwrap_err(),
         "scripthash index rebuilding"
     );
-    let sh = rbitcoin_store::script_hash(heavy);
-    assert!(settled_restatus_notes(&q, None, &[(sh, String::new())], None).is_none());
-    assert!(q.rebuild_sh_if_degraded(None).unwrap());
-    assert_eq!(history(handle.local_addr, heavy).await.unwrap(), healthy);
-    assert!(settled_restatus_notes(&q, None, &[(sh, String::new())], None).is_some());
-    handle.shutdown().await;
+    let next_h = q.tip_height().unwrap().0 + 1;
+    let prev_fk = q.tip_header_fk().unwrap().unwrap();
+    let prev_hash = q.get_header(prev_fk).unwrap().hash;
+    let merkle = [0x22; 32];
+    let hash =
+        rbitcoin_store::block_header_hash(1, &prev_hash, &merkle, next_h + 1, 0x207fffff, next_h);
+    let hdr = HeaderRecord {
+        prev_fk,
+        version: 1,
+        timestamp: next_h + 1,
+        bits: 0x207fffff,
+        nonce: next_h,
+        merkle_root: merkle,
+        hash,
+        size: 0,
+        weight: 0,
+    };
+    let mut txid = [0u8; 32];
+    txid[0] = 0xb0;
+    q.connect_block(
+        Height(next_h),
+        &hdr,
+        &[TxApply {
+            tx: TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            inputs: vec![InputRecord::coinbase(u32::MAX, vec![next_h as u8], vec![])],
+            outputs: vec![OutputRecord::unspent(50_0000_0000, vec![0x51])],
+        }],
+    )
+    .unwrap();
+    let rebuild = q.begin_sh_rebuild(None).unwrap().expect("degraded");
+    rebuild.drain_and_wipe(None).unwrap();
+    sub.tip_tx.send(sp_tip(next_h, Some(0))).unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(60)).await;
+    tokio::time::resume();
+    sub.assert_quiet(99).await;
+
+    rebuild.collect(None).unwrap();
+    rebuild.publish().unwrap();
+    assert_eq!(history(&q, heavy).await.unwrap(), healthy);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(60)).await;
+    tokio::time::resume();
+    let push = sp_next_line(&mut sub.client).await;
+    assert_eq!(push["method"], "blockchain.scripthash.subscribe", "{push}");
+    assert_eq!(push["params"][0], json!(other_hex), "{push}");
+    assert!(push["params"][1].is_string(), "{push}");
+    sub.hang_up().await;
 }
 
 /// Unsubscribe while rebuilding/disabled, fee reports, package count cap,
@@ -630,33 +746,26 @@ fn assert_sh_degraded_and_stale_join() {
     assert!(!last.contains_key(&[1u8; 32]));
 
     let (_dir, q) = tmp_store();
-    let sh = rbitcoin_store::script_hash(&[0x51]);
     let mut rescan = false;
-    assert!(settled_restatus_notes(&q, None, &[(sh, String::new())], None).is_some());
     assert!(!sh_tick_blocked(&q, &mut rescan), "healthy: read");
     assert!(!rescan);
 
-    let mut conn = ElectrumConn::new();
-    conn.sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
+    let mut sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
     let guard = q.sh_read_enter();
     assert!(guard.is_some());
     q.mark_sh_degraded("test fault");
-    assert!(
-        settled_restatus_notes(&q, None, &[(sh, String::new())], None).is_none(),
-        "degraded index must not produce statuses"
-    );
     assert!(sh_tick_blocked(&q, &mut rescan), "degraded: skip");
     assert!(rescan, "every sub is read again once it serves");
-    let stale = settle_sh_attempt(guard.unwrap(), &q, &mut conn.sh_join, Ok("short"));
+    let stale = settle_sh_attempt(guard.unwrap(), &q, &mut sh_join, Ok("short"));
     assert_eq!(stale.unwrap_err(), "scripthash index rebuilding");
-    assert!(conn.sh_join.is_none(), "the short join is not cached");
+    assert!(sh_join.is_none(), "the short join is not cached");
 
     let (_dir2, healthy) = tmp_store();
-    conn.sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
+    sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
     let guard = healthy.sh_read_enter().unwrap();
-    let ok = settle_sh_attempt(guard, &healthy, &mut conn.sh_join, Ok("whole"));
+    let ok = settle_sh_attempt(guard, &healthy, &mut sh_join, Ok("whole"));
     assert_eq!(ok.unwrap(), "whole");
-    assert!(conn.sh_join.is_some());
+    assert!(sh_join.is_some());
 }
 
 fn assert_protocol_negotiation() {
@@ -693,56 +802,40 @@ fn assert_protocol_negotiation() {
     );
 }
 
-fn assert_block_headers_hex_and_list() {
+async fn assert_block_headers_hex_and_list() {
     let (_dir, q) = tmp_store();
-    let params = ChainParams::regtest();
-    let cfg = local_cfg(&params);
-    let mut v14 = ElectrumConn::new();
-    dispatch_with_join(
-        "server.version",
-        &json!(["c", "1.4"]),
-        &q,
-        &cfg,
-        &params,
-        None,
-        &mut v14,
-    )
-    .unwrap();
-    let old = dispatch_with_join(
-        "blockchain.block.headers",
-        &json!([0, 1]),
-        &q,
-        &cfg,
-        &params,
-        None,
-        &mut v14,
-    )
-    .unwrap();
-    assert_eq!(old["hex"], "");
+    let q = Arc::new(q);
+    let req = |id: u32, method: &str, params: Value| {
+        format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        )
+    };
+    let mut v14 = sp_session(&q);
+    let old_replies = v14
+        .ask(&[
+            req(1, "server.version", json!(["c", "1.4"])),
+            req(2, "blockchain.block.headers", json!([0, 1])),
+        ])
+        .await;
+    assert!(old_replies[0]["error"].is_null(), "{old_replies:?}");
+    let old = &old_replies[1]["result"];
+    assert_eq!(old["hex"], "", "{old}");
     assert!(old.get("headers").is_none(), "{old}");
-    let mut v16 = ElectrumConn::new();
-    dispatch_with_join(
-        "server.version",
-        &json!(["c", "1.6"]),
-        &q,
-        &cfg,
-        &params,
-        None,
-        &mut v16,
-    )
-    .unwrap();
-    let cur = dispatch_with_join(
-        "blockchain.block.headers",
-        &json!([0, 1]),
-        &q,
-        &cfg,
-        &params,
-        None,
-        &mut v16,
-    )
-    .unwrap();
-    assert_eq!(cur["headers"], json!([]));
+    v14.hang_up().await;
+
+    let mut v16 = sp_session(&q);
+    let cur_replies = v16
+        .ask(&[
+            req(1, "server.version", json!(["c", "1.6"])),
+            req(2, "blockchain.block.headers", json!([0, 1])),
+        ])
+        .await;
+    assert!(cur_replies[0]["error"].is_null(), "{cur_replies:?}");
+    let cur = &cur_replies[1]["result"];
+    assert_eq!(cur["headers"], json!([]), "{cur}");
     assert!(cur.get("hex").is_none(), "{cur}");
+    v16.hang_up().await;
 }
 
 /// One line, one byte at a time. A `BufReader` can pull the next server line
@@ -1310,7 +1403,6 @@ fn pure_config_protocol_headers_and_tx_helpers() {
 
     assert_sh_degraded_and_stale_join();
     assert_protocol_negotiation();
-    assert_block_headers_hex_and_list();
 
     assert_eq!(batch_window(1), 1);
     assert_eq!(batch_window(MIN_BLOCKING_POOL), 2);

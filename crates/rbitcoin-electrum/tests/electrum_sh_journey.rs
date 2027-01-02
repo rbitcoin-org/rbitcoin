@@ -118,111 +118,82 @@ fn mempool_stats(
     .unwrap()
 }
 
-#[doc(hidden)]
-pub fn view_hash(q: &Query) -> ([u8; 32], Height) {
-    let params = ChainParams::regtest();
-    let cfg = local_cfg(&params);
+async fn view_hash(addr: std::net::SocketAddr) -> ([u8; 32], Height) {
     let sh = electrum_scripthash_hex(&[0x51]);
-    let (out, view) = dispatch_stamped(
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let reply = electrum_tcp_rpc(
+        &mut stream,
+        1,
         "blockchain.scripthash.get_balance",
-        &json!([sh]),
-        q,
-        &cfg,
-        &params,
-        None,
-        &mut ElectrumConn::new(),
+        json!([sh]),
+    )
+    .await;
+    assert!(
+        reply.get("error").is_none() && reply.get("result").is_some(),
+        "{reply}"
     );
-    assert!(out.is_ok(), "{out:?}");
-    let v = view.unwrap();
-    (v.hash, v.height)
+    let hash =
+        rbitcoin_primitives::parse_display_hash32(reply["chain_tip"].as_str().unwrap()).unwrap();
+    let height = Height(reply["chain_tip_height"].as_u64().unwrap() as u32);
+    (hash, height)
 }
 
-#[doc(hidden)]
-pub fn stamp_follows_pending(q: &Query, height: u32, prev: Fk, parent: [u8; 32]) {
+async fn stamp_follows_pending(q: &Arc<Query>, height: u32, prev: Fk, parent: [u8; 32]) {
+    let params = ChainParams::regtest();
+    let (handle, _keep) = electrum_tcp_client(q, local_cfg(&params), None).await;
     let indexed = q.sh_indexed_through_height();
     let hash = class_a_op_true(q, height, prev, parent);
     assert_eq!(q.tip_height(), Some(Height(height)));
     assert_eq!(q.sh_indexed_through_height(), indexed);
-    let (pending_hash, pending_h) = view_hash(q);
+    let (pending_hash, pending_h) = view_hash(handle.local_addr).await;
     assert_eq!(pending_hash, hash);
     assert_eq!(pending_h, Height(height));
     q.apply_sh_pending().unwrap();
-    let (durable_hash, durable_h) = view_hash(q);
+    let (durable_hash, durable_h) = view_hash(handle.local_addr).await;
     assert_eq!(durable_hash, hash);
     assert_eq!(durable_h, Height(height));
+    handle.shutdown().await;
 }
 
-#[doc(hidden)]
-pub fn casa_cap_then_balance_history_unspent(q: &Query) {
+async fn casa_cap_then_balance_history_unspent(q: &Arc<Query>) {
     let params = ChainParams::regtest();
     let cfg = local_cfg(&params);
     let sh = electrum_scripthash_hex(&[0x51]);
+    let (handle, mut capped) = electrum_tcp_client(q, cfg, None).await;
     q.set_max_sh_creates(2);
-    let mut capped = ElectrumConn::new();
-    let err = dispatch_with_join(
-        "blockchain.scripthash.get_balance",
-        &json!([sh]),
-        q,
-        &cfg,
-        &params,
-        None,
+    let err = electrum_tcp_call(
         &mut capped,
+        "blockchain.scripthash.get_balance",
+        json!([sh]),
     )
+    .await
     .unwrap_err();
     assert!(
         err.contains("scripthash join exceeds --max-sh-creates"),
         "{err}"
     );
-    let ping = dispatch_with_join(
-        "server.ping",
-        &json!([]),
-        q,
-        &cfg,
-        &params,
-        None,
-        &mut capped,
-    )
-    .unwrap();
+    let ping = electrum_tcp_call(&mut capped, "server.ping", json!([]))
+        .await
+        .unwrap();
     assert!(ping.is_null(), "{ping}");
     q.set_max_sh_creates(0);
 
-    let mut conn = ElectrumConn::new();
-
-    let bal = dispatch_with_join(
-        "blockchain.scripthash.get_balance",
-        &json!([sh]),
-        q,
-        &cfg,
-        &params,
-        None,
-        &mut conn,
-    )
-    .unwrap();
+    let mut conn = TcpStream::connect(handle.local_addr).await.unwrap();
+    let bal = electrum_tcp_call(&mut conn, "blockchain.scripthash.get_balance", json!([sh]))
+        .await
+        .unwrap();
     assert!(bal["confirmed"].as_i64().unwrap() > 0, "{bal}");
 
-    let hist = dispatch_with_join(
-        "blockchain.scripthash.get_history",
-        &json!([sh]),
-        q,
-        &cfg,
-        &params,
-        None,
-        &mut conn,
-    )
-    .unwrap();
+    let hist = electrum_tcp_call(&mut conn, "blockchain.scripthash.get_history", json!([sh]))
+        .await
+        .unwrap();
     assert!(!hist.as_array().unwrap().is_empty());
 
-    let unspent = dispatch_with_join(
-        "blockchain.scripthash.listunspent",
-        &json!([sh]),
-        q,
-        &cfg,
-        &params,
-        None,
-        &mut conn,
-    )
-    .unwrap();
+    let unspent = electrum_tcp_call(&mut conn, "blockchain.scripthash.listunspent", json!([sh]))
+        .await
+        .unwrap();
     assert!(!unspent.as_array().unwrap().is_empty());
+    handle.shutdown().await;
 }
 
 #[cfg(debug_assertions)]
@@ -942,9 +913,13 @@ async fn from_height_ignores_a_spend_of_another_output() {
     handle.shutdown().await;
 }
 
-/// Regtest store whose OP_TRUE script has several creates (the heavy one in
-/// [`heavy_joins_take_turns`]), plus the mature coinbases it padded with.
-fn sh_join_store() -> (rbitcoin_query::testutil::TempDir, Query, Vec<bitcoin::Txid>) {
+fn sh_join_store_base() -> (
+    rbitcoin_query::testutil::TempDir,
+    Query,
+    Vec<bitcoin::Txid>,
+    Fk,
+    [u8; 32],
+) {
     let (dir, q) = tmp_store();
     let params = ChainParams::regtest();
     let genesis = regtest_genesis();
@@ -966,16 +941,23 @@ fn sh_join_store() -> (rbitcoin_query::testutil::TempDir, Query, Vec<bitcoin::Tx
         parent = connect_op_true(&q, base + step, prev, parent);
         prev = q.tip_header_fk().unwrap().unwrap();
     }
-    stamp_follows_pending(&q, base + 3, prev, parent);
+    (dir, q, coinbase_txids, prev, parent)
+}
+
+/// Regtest store whose OP_TRUE script has several creates (the heavy one in
+/// [`heavy_joins_take_turns`]), plus the mature coinbases it padded with.
+fn sh_join_store() -> (rbitcoin_query::testutil::TempDir, Query, Vec<bitcoin::Txid>) {
+    let (dir, q, coinbase_txids, _prev, _parent) = sh_join_store_base();
     (dir, q, coinbase_txids)
 }
 
 #[tokio::test]
 pub async fn electrum_sh_join() {
-    let (dir, q, coinbase_txids) = sh_join_store();
-    casa_cap_then_balance_history_unspent(&q);
-
+    let (dir, q, coinbase_txids, prev, parent) = sh_join_store_base();
     let q = Arc::new(q);
+    let base = q.tip_height().unwrap().0;
+    stamp_follows_pending(&q, base + 1, prev, parent).await;
+    casa_cap_then_balance_history_unspent(&q).await;
     #[cfg(debug_assertions)]
     {
         heavy_joins_take_turns(Arc::clone(&q)).await;
@@ -1711,8 +1693,8 @@ fn pay_outputs(tag: u8, outputs: u32, spk: &[u8]) -> TxApply {
 /// (set to 8). The cap also counts the outputs paying the script:
 /// at the cap in outputs, `get_balance` and `listunspent` answer; one
 /// output past it, both return the cap's error.
-#[test]
-fn output_cap_counts_outputs_not_transactions() {
+#[tokio::test]
+async fn output_cap_counts_outputs_not_transactions() {
     let (_dir, q) = tmp_store();
     let cap = 8;
     let half = cap / 2;
@@ -1754,24 +1736,18 @@ fn output_cap_counts_outputs_not_transactions() {
             .unwrap(),
         2
     );
+    let q = Arc::new(q);
     let params = ChainParams::regtest();
     let cfg = local_cfg(&params);
-    let call = |method: &str, script: &[u8]| {
-        let mut conn = ElectrumConn::new();
-        dispatch_with_join(
-            method,
-            &json!([electrum_scripthash_hex(script)]),
-            &q,
-            &cfg,
-            &params,
-            None,
-            &mut conn,
-        )
+    let (handle, _keep) = electrum_tcp_client(&q, cfg, None).await;
+    let call = async |method: &str, script: &[u8]| {
+        let mut conn = TcpStream::connect(handle.local_addr).await.unwrap();
+        electrum_tcp_call(&mut conn, method, json!([electrum_scripthash_hex(script)])).await
     };
     let expected: u64 = (1..=u64::from(half)).sum::<u64>() * 2;
-    let bal = call("blockchain.scripthash.get_balance", at).unwrap();
+    let bal = call("blockchain.scripthash.get_balance", at).await.unwrap();
     assert_eq!(bal["confirmed"], expected, "{bal}");
-    let unspent = call("blockchain.scripthash.listunspent", at).unwrap();
+    let unspent = call("blockchain.scripthash.listunspent", at).await.unwrap();
     assert_eq!(unspent.as_array().unwrap().len(), cap as usize);
 
     let refusal = format!(
@@ -1783,14 +1759,15 @@ fn output_cap_counts_outputs_not_transactions() {
         "blockchain.scripthash.listunspent",
         "blockchain.scripthash.get_history",
     ] {
-        let err = call(method, over).unwrap_err();
+        let err = call(method, over).await.unwrap_err();
         assert!(err.contains(&refusal), "{method}: {err}");
     }
 
     // get_history answers for the at-cap script too: a bare call is unpaged,
     // so it takes the same output-counting path as balance and listunspent.
-    let hist = call("blockchain.scripthash.get_history", at).unwrap();
+    let hist = call("blockchain.scripthash.get_history", at).await.unwrap();
     assert_eq!(hist.as_array().unwrap().len(), 2, "{hist}");
+    handle.shutdown().await;
 }
 
 /// A wallet checks headers against its checkpoint: with a non-zero

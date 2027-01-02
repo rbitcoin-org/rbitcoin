@@ -655,21 +655,20 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     }
 }
 
-#[doc(hidden)]
-pub struct ElectrumConn {
-    pub protocol: String,
-    pub header_sub: bool,
+struct ElectrumConn {
+    protocol: String,
+    header_sub: bool,
     /// Subscribed scripthashes, each with the [`pool_side`] its last status
     /// read. A tx can leave the pool, or a pool parent confirm, with no
     /// announce or block that names the script, so each height scanned also
     /// restatuses the scripts whose pool side moved.
-    pub sh_subs: HashMap<[u8; 32], String>,
-    pub sh_join: Option<Arc<ShJoinSlot>>,
+    sh_subs: HashMap<[u8; 32], String>,
+    sh_join: Option<Arc<ShJoinSlot>>,
     /// Subscribed outpoints, each with the pool side its last status sent
     /// read. A spender can leave the pool, a rollback put one back, or a
     /// block confirm a pool parent, without an announce for the outpoint, so
     /// each block also restatuses the outpoints whose pool side moved.
-    pub outpoint_subs: HashMap<([u8; 32], u32), PoolOutpoint>,
+    outpoint_subs: HashMap<([u8; 32], u32), PoolOutpoint>,
     /// Height the outpoint statuses were last checked at. The next block
     /// restatuses only the outpoints it touches; a gap or a reorg restatuses
     /// all.
@@ -691,8 +690,7 @@ pub struct ElectrumConn {
 }
 
 impl ElectrumConn {
-    #[doc(hidden)]
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             protocol: String::new(),
             header_sub: false,
@@ -3305,18 +3303,16 @@ pub async fn write_line<W: AsyncWrite + Unpin>(
 }
 
 /// A status read of one subscribed scripthash.
-#[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct ShNote {
-    pub sh: [u8; 32],
-    pub status: String,
+struct ShNote {
+    sh: [u8; 32],
+    status: String,
     /// The [`pool_side`] of the rows in that status.
-    pub pool: String,
+    pool: String,
 }
 
 /// The status of a script's pool rows alone, `""` when it has none.
-#[doc(hidden)]
-pub fn pool_side(read: &JoinedRead<'_>, sh: &[u8; 32]) -> String {
+fn pool_side(read: &JoinedRead<'_>, sh: &[u8; 32]) -> String {
     scripthash_status(&pool_rows(read, sh))
 }
 
@@ -3364,8 +3360,7 @@ fn restatus_notes(
 
 /// [`restatus_notes`] read while no connect or reorg holds the pool, else
 /// `None`.
-#[doc(hidden)]
-pub fn settled_restatus_notes(
+fn settled_restatus_notes(
     query: &Query,
     mempool: Option<&MempoolHub>,
     subs: &[([u8; 32], String)],
@@ -3498,8 +3493,7 @@ pub async fn emit_sh_notes<W: AsyncWrite + Unpin>(
 }
 
 /// Push each status in `notes` that differs from the last one sent.
-#[doc(hidden)]
-pub async fn push_sh_notes<W: AsyncWrite + Unpin>(
+async fn push_sh_notes<W: AsyncWrite + Unpin>(
     writer: &mut ConnWrite<W>,
     sh_subs: &mut HashMap<[u8; 32], String>,
     last_sent: &mut HashMap<[u8; 32], String>,
@@ -3736,8 +3730,7 @@ fn meets_pool(method: &str, params: &Value) -> bool {
 
 /// One request that runs on the calling thread, and the tip it was answered
 /// at when its method stamps one ([`method_stamps_chain_tip`]).
-#[doc(hidden)]
-pub fn dispatch_stamped(
+fn dispatch_stamped(
     method: &str,
     params: &Value,
     query: &Query,
@@ -3774,8 +3767,7 @@ pub fn dispatch_stamped(
 }
 
 /// [`dispatch_stamped`] without the tip.
-#[doc(hidden)]
-pub fn dispatch_with_join(
+fn dispatch_with_join(
     method: &str,
     params: &Value,
     query: &Query,
