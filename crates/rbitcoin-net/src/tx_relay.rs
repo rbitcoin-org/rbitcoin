@@ -889,6 +889,8 @@ struct VerboseRawNode {
     weight: u64,
     sigop_cost: u64,
     fee_delta: i64,
+    /// Place in the order the cluster keeps.
+    kept: Option<rbitcoin_mempool::graph::OrderKey>,
     accept_time: u64,
     accept_height: u32,
     unbroadcast: bool,
@@ -8144,6 +8146,10 @@ impl MempoolHub {
             let n = g
                 .remove_live_txids(txids, Removal::Committed(RemovalReason::Block))
                 .unwrap_or(0);
+            // Core `removeForBlock` does this for every block, one that
+            // confirms nothing included.
+            g.graph
+                .do_work(rbitcoin_mempool::linearize::POST_CHANGE_COST);
             let unsaved = if n > 0 {
                 let absent: Vec<Txid> = txids
                     .iter()
@@ -9718,6 +9724,7 @@ impl MempoolHub {
             weight: e.weight,
             sigop_cost: e.sigop_cost,
             fee_delta: g.graph.fee_delta(txid),
+            kept: g.graph.kept_key(&txid),
             accept_time: 0,
             accept_height: e.height,
             unbroadcast: false,
@@ -9923,7 +9930,8 @@ impl MempoolHub {
             local_parents.push(ps);
         }
         let dep = rbitcoin_mempool::linearize::DepGraph::new(feerates.clone(), &local_parents);
-        let lin = dep.linearize();
+        let keys: Vec<_> = member_idxs.iter().map(|&i| nodes[i].kept).collect();
+        let lin = rbitcoin_mempool::graph::linearize_copied(&dep, &keys);
         #[cfg(debug_assertions)]
         self.verbose_cluster_linearizations
             .fetch_add(1, Ordering::Relaxed);
@@ -9985,6 +9993,12 @@ impl MempoolHub {
             g.graph.cluster_count_limit() as u32,
             g.graph.cluster_vsize_limit(),
         )
+    }
+
+    /// Whether every cluster's order is known optimal (Core getmempoolinfo
+    /// `optimal`).
+    pub fn ordering_optimal(&self) -> bool {
+        self.lock_read().graph.ordering_optimal()
     }
 
     /// Defaults when no hub is attached (`MAX_CLUSTER_COUNT`, `MAX_CLUSTER_VSIZE`).

@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use std::sync::OnceLock;
 
-use crate::linearize::{chunk_feerates, chunk_lengths, improves_diagram, DepGraph, FeeFrac};
+use crate::linearize::{
+    chunk_feerates, chunk_lengths, improves_diagram, DepGraph, FeeFrac, ACCEPTABLE_COST,
+};
+use std::ops::Bound;
 
 /// Hard cap on txs in one cluster.
 pub const MAX_CLUSTER_COUNT: usize = 64;
@@ -203,6 +206,9 @@ pub struct Cluster {
     /// Mining linearization ([`crate::linearize`]).
     pub linearization: Vec<Txid>,
     pub chunks: Vec<Chunk>,
+    /// Whether the linearizer finished within its budget, so the order is
+    /// optimal with minimal chunks.
+    pub optimal: bool,
 }
 
 /// Inclusive ancestor/descendant aggregates for RPC (self counts as 1).
@@ -227,6 +233,34 @@ pub struct RemovalBatch {
     touched: Vec<Txid>,
     /// Entries this batch removed.
     removed: Vec<Txid>,
+}
+
+/// A tx's place in the order its cluster keeps: position `pos` of the
+/// `len`-tx linearization made by run `run`. A cluster whose members are
+/// exactly one run's `len` txs still has the order that run gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OrderKey {
+    run: u64,
+    pos: u32,
+    len: u32,
+}
+
+/// The order readers of a copied cluster use, as [`TxGraph`]'s own reads
+/// do: the kept order when `keys` show the members are exactly one run,
+/// else a run within the per-cluster budget that starts from it. `keys[i]`
+/// is [`TxGraph::kept_key`] of position `i` of `graph`, with positions in
+/// txid order and fees carrying the graph's current fee deltas, which the
+/// kept order was made with.
+pub fn linearize_copied(graph: &DepGraph, keys: &[Option<OrderKey>]) -> Vec<usize> {
+    let mut old: Vec<usize> = (0..keys.len()).collect();
+    old.sort_by_key(|&i| keys[i]);
+    let whole = keys.first().copied().flatten().is_some_and(|f| {
+        f.len as usize == keys.len() && keys.iter().all(|k| k.is_some_and(|k| k.run == f.run))
+    });
+    if whole {
+        return old;
+    }
+    graph.linearize_from(&old, ACCEPTABLE_COST, 0).0
 }
 
 /// Live-set graph. Proportional to mempool size, not file size.
@@ -255,6 +289,18 @@ pub struct TxGraph {
     pub worst_chunks: BTreeMap<(u64, Txid), Chunk>,
     /// Representative → rate key into [`Self::worst_chunks`].
     pub worst_rep_rate: HashMap<Txid, u64>,
+    /// Representative of each indexed cluster whose linearization ran out of
+    /// budget before it was known optimal.
+    non_optimal: BTreeSet<Txid>,
+    /// Each live tx's place in its cluster's kept order, as Core's txgraph
+    /// keeps one linearization per cluster. A new tx is a run of its own,
+    /// after every older run; a removal leaves the others in place.
+    order: HashMap<Txid, OrderKey>,
+    /// Next [`OrderKey::run`].
+    next_run: u64,
+    /// The non-optimal cluster [`Self::do_work`] worked on last, so the next
+    /// call starts after it and one stuck cluster does not take all of it.
+    work_cursor: Option<Txid>,
     /// Core `-limitclustercount` (default [`MAX_CLUSTER_COUNT`]).
     pub cluster_count_limit: usize,
     /// Core `-limitclustersize` as vbytes (default [`MAX_CLUSTER_VSIZE`]).
@@ -289,6 +335,10 @@ impl Default for TxGraph {
             fee_deltas: HashMap::new(),
             worst_chunks: BTreeMap::new(),
             worst_rep_rate: HashMap::new(),
+            non_optimal: BTreeSet::new(),
+            order: HashMap::new(),
+            next_run: 0,
+            work_cursor: None,
             cluster_count_limit: MAX_CLUSTER_COUNT,
             cluster_vsize_limit: MAX_CLUSTER_VSIZE,
             cluster_weight_limit: MAX_CLUSTER_WEIGHT,
@@ -331,6 +381,7 @@ impl TxGraph {
         self.invalidate_chunk_cache();
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
+        self.non_optimal.clear();
         self.over_limit.clear();
         let mut seen = HashSet::new();
         let ids: Vec<Txid> = self.entries.keys().copied().collect();
@@ -353,11 +404,98 @@ impl TxGraph {
         seen.extend(members.iter().copied());
         if self.over_cluster_limits(members.len(), total_weight) {
             self.over_limit.insert(*txid);
+            // Not relinearized on its current fees, so no part of it may be
+            // read back as a kept run.
+            for t in &members {
+                if let Some(k) = self.order.get_mut(t) {
+                    k.len = 0;
+                }
+            }
             return;
         }
-        if let Some(c) = self.cluster_from_members(members, total_weight, |t| self.fee_delta(t)) {
-            self.index_cluster(c);
+        self.relinearize(members, total_weight, ACCEPTABLE_COST, false);
+    }
+
+    /// Improve the kept order of `members`, one whole cluster, with up to
+    /// `max_cost` work on `base + delta`, keep the result, and index it.
+    /// Returns whether it is optimal and the cost spent. A run after a change
+    /// uses the replacement check's seed, so the pool orders a replaced
+    /// cluster as the check did, unless the replacement also evicted from
+    /// it: the survivors are then relinearized first, and the check made no
+    /// such run. A `rework` pass on an unchanged cluster
+    /// salts the seed with its run number, so work that did not finish is
+    /// not repeated as it was.
+    fn relinearize(
+        &mut self,
+        members: BTreeSet<Txid>,
+        total_weight: u64,
+        max_cost: u64,
+        rework: bool,
+    ) -> (bool, u64) {
+        let run = self.next_run;
+        self.next_run += 1;
+        let delta = |t| self.fee_delta(t);
+        let salt = if rework { run } else { 0 };
+        let (linearization, optimal, cost) = self.linearize_kept(&members, &delta, max_cost, salt);
+        let chunks = self.chunkify_delta(&linearization, &delta);
+        let len = linearization.len() as u32;
+        for (pos, t) in linearization.iter().enumerate() {
+            let pos = pos as u32;
+            self.order.insert(*t, OrderKey { run, pos, len });
         }
+        self.index_cluster(Cluster {
+            members,
+            total_weight,
+            linearization,
+            chunks,
+            optimal,
+        });
+        (optimal, cost)
+    }
+
+    /// Core `DoWork`: spend up to `max_cost` improving clusters that are not
+    /// known optimal, each from its kept order. Returns whether none is left.
+    /// Runs after each change, as Core's mempool does.
+    pub fn do_work(&mut self, max_cost: u64) -> bool {
+        let mut done = 0u64;
+        loop {
+            let after = self.work_cursor.map_or(Bound::Unbounded, Bound::Excluded);
+            let next = self
+                .non_optimal
+                .range((after, Bound::Unbounded))
+                .next()
+                .or_else(|| self.non_optimal.iter().next())
+                .copied();
+            let Some(rep) = next else {
+                return true;
+            };
+            if done >= max_cost {
+                return false;
+            }
+            self.work_cursor = Some(rep);
+            self.invalidate_chunk_cache();
+            let Some((members, total_weight)) = self.component_members(&rep) else {
+                self.non_optimal.remove(&rep);
+                continue;
+            };
+            // Core leaves an oversized cluster alone.
+            if self.over_cluster_limits(members.len(), total_weight) {
+                self.non_optimal.remove(&rep);
+                continue;
+            }
+            let (optimal, cost) = self.relinearize(members, total_weight, max_cost - done, true);
+            done = done.saturating_add(cost);
+            // Not finished: the budget ran out inside this cluster.
+            if !optimal {
+                return false;
+            }
+        }
+    }
+
+    /// `txid`'s place in the order its cluster keeps, for
+    /// [`linearize_copied`].
+    pub fn kept_key(&self, txid: &Txid) -> Option<OrderKey> {
+        self.order.get(txid).copied()
     }
 
     pub fn fee_delta(&self, txid: Txid) -> i64 {
@@ -372,6 +510,7 @@ impl TxGraph {
         } else {
             self.fee_deltas.insert(txid, delta);
         }
+        self.invalidate_chunk_cache();
         self.index_cluster_of(&txid);
     }
 
@@ -472,6 +611,14 @@ impl TxGraph {
         if let Some(rate) = self.worst_rep_rate.remove(&rep) {
             self.worst_chunks.remove(&(rate, rep));
         }
+        self.non_optimal.remove(&rep);
+    }
+
+    /// Whether every indexed cluster's order is known optimal (Core
+    /// getmempoolinfo `optimal`, `DoWork(0)`). A cluster over the limits is
+    /// not linearized and does not count, as Core skips an oversized graph.
+    pub fn ordering_optimal(&self) -> bool {
+        self.non_optimal.is_empty()
     }
 
     #[doc(hidden)]
@@ -486,6 +633,9 @@ impl TxGraph {
             return;
         };
         self.drop_cluster_index(rep);
+        if !c.optimal {
+            self.non_optimal.insert(rep);
+        }
         // Exact chunk feerates never rise along the linearization, so the
         // last chunk is the cluster's worst, and Core evicts it. Its floored
         // sat/kvB can still be above an earlier chunk's (vbytes round up), so
@@ -796,6 +946,16 @@ impl TxGraph {
         self.total_weight = self.total_weight.saturating_add(weight);
         self.by_wtxid.insert(e.wtxid, txid);
         self.entries.insert(txid, e);
+        let run = self.next_run;
+        self.next_run += 1;
+        self.order.insert(
+            txid,
+            OrderKey {
+                run,
+                pos: 0,
+                len: 1,
+            },
+        );
         // Children accepted while we were confirmed (reorg re-accept).
         for (vout, _) in tx.output.iter().enumerate() {
             let op = OutPoint {
@@ -846,6 +1006,7 @@ impl TxGraph {
             }
         }
         let e = self.entries.remove(txid)?;
+        self.order.remove(txid);
         batch.removed.push(*txid);
         self.total_weight = self.total_weight.saturating_sub(e.weight);
         if self.by_wtxid.get(&e.wtxid) == Some(txid) {
@@ -895,8 +1056,8 @@ impl TxGraph {
         self.assert_removals_indexed(&batch);
     }
 
-    /// Each touched surviving cluster has one index entry, the last chunk
-    /// a fresh linearization gives (see [`Self::index_cluster_of`]), and no
+    /// Each touched surviving cluster has one index entry, the last chunk of
+    /// the order a read of it gives (see [`Self::index_cluster_of`]), and no
     /// removed txid keys an entry.
     #[cfg(debug_assertions)]
     fn assert_removals_indexed(&self, batch: &RemovalBatch) {
@@ -1000,15 +1161,31 @@ impl TxGraph {
 
     /// Whether the pool's feerate diagram improves when `own`, a child of
     /// `parents`, takes the place of `evicted` (Core `ImprovesFeerateDiagram`).
-    /// `gone` left the pool earlier and is on neither side.
+    /// `gone` left the pool earlier and is on neither side. The old side is
+    /// the clusters' kept orders; the new side starts from them with `own`
+    /// last, as Core's staging graph does.
     pub(crate) fn replacement_improves_diagram(
         &self,
-        own: FeeFrac,
+        own: (Txid, FeeFrac),
         parents: &BTreeSet<Txid>,
         evicted: &BTreeSet<Txid>,
         gone: &BTreeSet<Txid>,
         delta: &impl Fn(Txid) -> i64,
     ) -> bool {
+        let (old, new) = self.replacement_diagrams(own, parents, evicted, gone, delta);
+        improves_diagram(&old, &new)
+    }
+
+    /// The two sides [`Self::replacement_improves_diagram`] compares: chunk
+    /// feerates of the touched clusters before and after, best first.
+    pub(crate) fn replacement_diagrams(
+        &self,
+        own: (Txid, FeeFrac),
+        parents: &BTreeSet<Txid>,
+        evicted: &BTreeSet<Txid>,
+        gone: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> (Vec<FeeFrac>, Vec<FeeFrac>) {
         let without = evicted | gone;
         let joined = self.connected_except(parents, &without);
         let mut old = Vec::new();
@@ -1020,18 +1197,23 @@ impl TxGraph {
             }
             let cluster = self.connected_except(&BTreeSet::from([*id]), gone);
             old.extend(self.chunks_with(&cluster, None, delta));
-            let left: BTreeSet<Txid> = cluster
-                .iter()
-                .filter(|t| !evicted.contains(*t) && !joined.contains(*t))
-                .copied()
-                .collect();
-            new.extend(self.chunks_with(&left, None, delta));
+            // An evicted tx may have been the only link between parts of
+            // the cluster. The pool then holds each part as its own cluster.
+            let mut placed = joined.clone();
+            for t in &cluster {
+                if evicted.contains(t) || placed.contains(t) {
+                    continue;
+                }
+                let part = self.connected_except(&BTreeSet::from([*t]), &without);
+                new.extend(self.chunks_with(&part, None, delta));
+                placed.extend(part);
+            }
             seen.extend(cluster);
         }
         for side in [&mut old, &mut new] {
             side.sort_by(|a, b| b.rank(a));
         }
-        improves_diagram(&old, &new)
+        (old, new)
     }
 
     /// Fee and weight of each chunk a block takes one of `txids` in, once
@@ -1065,18 +1247,40 @@ impl TxGraph {
     fn chunks_with(
         &self,
         members: &BTreeSet<Txid>,
-        added: Option<(FeeFrac, &BTreeSet<Txid>)>,
+        added: Option<((Txid, FeeFrac), &BTreeSet<Txid>)>,
         delta: &impl Fn(Txid) -> i64,
     ) -> Vec<FeeFrac> {
-        let ids: Vec<Txid> = members.iter().copied().collect();
+        let Some(((txid, own), of)) = added else {
+            let (order, _) = self.linearize_members(members, delta);
+            let rates: Vec<FeeFrac> = order
+                .iter()
+                .map(|t| FeeFrac::new(self.modified_fee(t, delta), self.adjusted_weight_of(t)))
+                .collect();
+            return chunk_feerates(&rates);
+        };
+        // The candidate sits at its txid's place, as it will once admitted,
+        // and comes last in the order the run starts from.
+        let mut ids: Vec<Txid> = members.iter().copied().collect();
+        let at = ids.partition_point(|t| *t < txid);
         let (mut feerates, mut parents) = self.dep_parts(&ids, delta);
-        if let Some((own, of)) = added {
-            parents.push((0..ids.len()).filter(|i| of.contains(&ids[*i])).collect());
-            feerates.push(own);
+        for ps in &mut parents {
+            for p in ps.iter_mut().filter(|p| **p >= at) {
+                *p += 1;
+            }
         }
-        let order = DepGraph::new(feerates.clone(), &parents).linearize();
-        let in_order: Vec<FeeFrac> = order.into_iter().map(|i| feerates[i]).collect();
-        chunk_feerates(&in_order)
+        let own_parents = (0..ids.len())
+            .filter(|i| of.contains(&ids[*i]))
+            .map(|i| if i >= at { i + 1 } else { i })
+            .collect();
+        ids.insert(at, txid);
+        feerates.insert(at, own);
+        parents.insert(at, own_parents);
+        let mut old: Vec<usize> = (0..ids.len()).filter(|&i| i != at).collect();
+        old.sort_by_key(|&i| self.order.get(&ids[i]).copied());
+        old.push(at);
+        let (order, _, _) =
+            DepGraph::new(feerates.clone(), &parents).linearize_from(&old, ACCEPTABLE_COST, 0);
+        chunk_feerates(&order.into_iter().map(|i| feerates[i]).collect::<Vec<_>>())
     }
 
     /// Whether `txids` touch more than `limit` distinct clusters. Each
@@ -1147,13 +1351,14 @@ impl TxGraph {
         total_weight: u64,
         delta: impl Fn(Txid) -> i64,
     ) -> Option<Cluster> {
-        let linearization = self.linearize_delta(&members, &delta);
+        let (linearization, optimal) = self.linearize_members(&members, &delta);
         let chunks = self.chunkify_delta(&linearization, &delta);
         Some(Cluster {
             members,
             total_weight,
             linearization,
             chunks,
+            optimal,
         })
     }
 
@@ -1249,13 +1454,68 @@ impl TxGraph {
         members: &BTreeSet<Txid>,
         delta: &impl Fn(Txid) -> i64,
     ) -> Vec<Txid> {
+        self.linearize_members(members, delta).0
+    }
+
+    /// [`Self::linearize_delta`] and whether it finished within the budget.
+    /// A whole cluster read on the fees it is kept on gets its kept order;
+    /// anything else (part of a cluster, other deltas, a cluster that changed
+    /// since its last run) is linearized from that order without keeping it.
+    fn linearize_members(
+        &self,
+        members: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> (Vec<Txid>, bool) {
+        if let Some(kept) = self.kept_whole(members, delta) {
+            let optimal = members
+                .first()
+                .is_none_or(|rep| !self.non_optimal.contains(rep));
+            return (kept, optimal);
+        }
+        let (order, optimal, _) = self.linearize_kept(members, delta, ACCEPTABLE_COST, 0);
+        (order, optimal)
+    }
+
+    /// The kept order of `members` when they are exactly one run's txs and
+    /// `delta` is the fee delta that run used.
+    fn kept_whole(
+        &self,
+        members: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> Option<Vec<Txid>> {
+        let first = self.order.get(members.first()?)?;
+        if first.len as usize != members.len() {
+            return None;
+        }
+        let mut kept = vec![None; members.len()];
+        for t in members {
+            let k = self.order.get(t)?;
+            if k.run != first.run || delta(*t) != self.fee_delta(*t) {
+                return None;
+            }
+            kept[k.pos as usize] = Some(*t);
+        }
+        kept.into_iter().collect()
+    }
+
+    /// Linearize `members` on `base + delta` with up to `max_cost` work,
+    /// starting from the order their keys give. Returns the order, whether it
+    /// is optimal, and the cost spent. `salt` varies the seed: 0 except for a
+    /// `do_work` pass.
+    fn linearize_kept(
+        &self,
+        members: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+        max_cost: u64,
+        salt: u64,
+    ) -> (Vec<Txid>, bool, u64) {
         let ids: Vec<Txid> = members.iter().copied().collect();
+        let mut old: Vec<usize> = (0..ids.len()).collect();
+        old.sort_by_key(|&i| self.order.get(&ids[i]).copied());
         let (feerates, parents) = self.dep_parts(&ids, delta);
-        DepGraph::new(feerates, &parents)
-            .linearize()
-            .into_iter()
-            .map(|i| ids[i])
-            .collect()
+        let (order, optimal, cost) =
+            DepGraph::new(feerates, &parents).linearize_from(&old, max_cost, salt);
+        (order.into_iter().map(|i| ids[i]).collect(), optimal, cost)
     }
 
     /// Split a linearization into chunks (Core `ChunkLinearization`).
@@ -1548,9 +1808,11 @@ impl TxGraph {
     pub fn rebuild_from(&mut self, items: Vec<(TxEntry, std::sync::Arc<Transaction>)>) {
         self.invalidate_chunk_cache();
         self.entries.clear();
+        self.order.clear();
         self.by_wtxid.clear();
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
+        self.non_optimal.clear();
         self.over_limit.clear();
         self.joins.clear();
         self.spends.clear();

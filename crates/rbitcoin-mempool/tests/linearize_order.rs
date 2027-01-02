@@ -1,141 +1,43 @@
 //! `DepGraph::linearize` is what a cluster chunk uses.
 
 use rbitcoin_mempool::linearize::{chunk_feerates, improves_diagram, DepGraph, FeeFrac};
-use std::collections::HashSet;
 
-/// Sixty-five independent txs, one past a 64-bit word. The highest feerate
-/// is position 64 and comes out first. Mining reads this order.
+/// Core differential: every cluster in `fixtures/linearize_core.txt` comes
+/// out in the order Core's `Linearize` then `PostLinearize` give it, and
+/// optimal. Mining and `getmempoolcluster` read this order. The corpus has
+/// clusters past one 64-bit word and the example from issue #927.
 #[test]
-fn highest_singleton_past_one_word_comes_first() {
-    let fees: Vec<_> = (0..65).map(|i| FeeFrac::new(i + 1, 1)).collect();
-    let parents = vec![vec![]; 65];
-    let order = DepGraph::new(fees, &parents).linearize();
-    assert_eq!(order.len(), 65);
-    assert_eq!(order.iter().copied().collect::<HashSet<_>>().len(), 65);
-    assert_eq!(order[0], 64);
-    assert_eq!(order[1], 63);
-}
-
-/// A hot child pulls its parent ahead of a cooler singleton. The picked
-/// set is the ancestor intersection, so the cooler tx stays behind them.
-#[test]
-fn ancestor_set_stays_ahead_of_a_cooler_singleton() {
-    let fees = vec![
-        FeeFrac::new(1, 1),
-        FeeFrac::new(100, 1),
-        FeeFrac::new(50, 1),
-    ];
-    let parents = vec![vec![], vec![0], vec![]];
-    let order = DepGraph::new(fees, &parents).linearize();
-    assert_eq!(order, vec![0, 1, 2], "{order:?}");
-}
-
-fn cluster_order(fees: &[(i64, u64)], parents: &[Vec<usize>]) -> Vec<usize> {
-    let fees: Vec<_> = fees
-        .iter()
-        .copied()
-        .map(|(f, s)| FeeFrac::new(f, s))
-        .collect();
-    DepGraph::new(fees, parents).linearize()
-}
-
-/// Mining reads this order. The best ancestor set is not the lowest index.
-#[test]
-fn ancestor_set_feerate_beats_an_earlier_index() {
-    let order = cluster_order(
-        &[(8, 3), (23, 2), (4, 2), (25, 1), (-3, 1), (14, 2), (28, 1)],
-        &[
-            vec![],
-            vec![],
-            vec![],
-            vec![2],
-            vec![3],
-            vec![2, 4],
-            vec![0, 2],
-        ],
-    );
-    assert_eq!(order, vec![1, 2, 3, 0, 6, 4, 5], "{order:?}");
-}
-
-/// Mining reads this order. Two ready chunks: the higher feerate is later.
-#[test]
-fn ready_chunk_feerate_beats_an_earlier_chunk() {
-    let order = cluster_order(
-        &[
-            (1, 2),
-            (19, 2),
-            (12, 2),
-            (20, 1),
-            (12, 2),
-            (16, 1),
-            (12, 2),
-            (12, 2),
-        ],
-        &[
-            vec![],
-            vec![0],
-            vec![0],
-            vec![2],
-            vec![],
-            vec![],
-            vec![1, 3, 5],
-            vec![3, 4],
-        ],
-    );
-    assert_eq!(order, vec![5, 0, 1, 2, 3, 4, 6, 7], "{order:?}");
-}
-
-/// Mining reads this order. Inside one chunk the higher feerate is not the
-/// lowest index.
-#[test]
-fn ready_tx_feerate_beats_an_earlier_index() {
-    let order = cluster_order(
-        &[
-            (-5, 2),
-            (27, 1),
-            (30, 1),
-            (18, 3),
-            (17, 2),
-            (24, 3),
-            (30, 1),
-        ],
-        &[
-            vec![],
-            vec![],
-            vec![1],
-            vec![],
-            vec![0],
-            vec![0, 1, 2],
-            vec![0, 2],
-        ],
-    );
-    assert_eq!(order, vec![1, 2, 0, 6, 4, 5, 3], "{order:?}");
-}
-
-/// Mining reads this order. The backward merge runs before the forward one.
-#[test]
-fn backward_pass_runs_before_the_forward_pass() {
-    let order = cluster_order(
-        &[
-            (23, 1),
-            (15, 1),
-            (-4, 1),
-            (-2, 1),
-            (28, 1),
-            (20, 1),
-            (28, 1),
-        ],
-        &[
-            vec![],
-            vec![0],
-            vec![],
-            vec![],
-            vec![0, 3],
-            vec![0, 1, 4],
-            vec![0, 3],
-        ],
-    );
-    assert_eq!(order, vec![0, 3, 4, 6, 1, 5, 2], "{order:?}");
+fn linearize_matches_core_on_its_corpus() {
+    let text = include_str!("fixtures/linearize_core.txt");
+    let mut lines = text.lines();
+    let mut clusters = 0;
+    while let Some(head) = lines.next() {
+        let n: usize = head.parse().expect("cluster size");
+        let mut fees = Vec::with_capacity(n);
+        let mut parents = Vec::with_capacity(n);
+        for _ in 0..n {
+            let row: Vec<i64> = lines
+                .next()
+                .expect("transaction row")
+                .split(' ')
+                .map(|t| t.parse().expect("number"))
+                .collect();
+            fees.push(FeeFrac::new(row[0], row[1] as u64));
+            parents.push(row[3..].iter().map(|&p| p as usize).collect::<Vec<_>>());
+        }
+        let want: Vec<usize> = lines
+            .next()
+            .and_then(|l| l.strip_prefix("= 1 "))
+            .expect("Core's optimal order")
+            .split(' ')
+            .map(|t| t.parse().expect("position"))
+            .collect();
+        let (got, optimal) = DepGraph::new(fees, &parents).linearize_within(u64::MAX);
+        assert!(optimal, "cluster {clusters}: not optimal");
+        assert_eq!(got, want, "cluster {clusters}");
+        clusters += 1;
+    }
+    assert_eq!(clusters, 307);
 }
 
 /// Core `CompareChunks`: better somewhere, worse nowhere, flat past the end.
@@ -173,4 +75,191 @@ fn a_diagram_improves_only_when_it_is_nowhere_below() {
 
     let merged = chunk_feerates(&d(&[(1, 10), (99, 10), (5, 10)]));
     assert_eq!(merged, d(&[(100, 20), (5, 10)]));
+}
+
+/// Model check: seeded random clusters against a brute-force optimum, runs
+/// cut short by their budget before, while improving and while minimizing,
+/// and runs that start from an earlier order. The optimal diagram takes,
+/// again and again, the best-feerate set of what is
+/// left that holds its own ancestors (smaller first on a tie).
+#[test]
+fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |bound: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % bound
+    };
+    // Budgets that stop before any improvement step, then partway.
+    const CUTS: [u64; 4] = [300, 1_500, 2_500, 4_000];
+    // Runs stopped while minimizing: the diagram is already optimal, the
+    // flag is not set.
+    let mut minimizing = 0u32;
+    for round in 0..400 {
+        let n = 6 + next(9) as usize;
+        let fees: Vec<FeeFrac> = (0..n)
+            .map(|_| FeeFrac::new(next(40) as i64 - 5, 1 + next(4)))
+            .collect();
+        let parents: Vec<Vec<usize>> = (0..n)
+            .map(|i| (0..i).filter(|_| next(4) == 0).collect())
+            .collect();
+        let graph = DepGraph::new(fees.clone(), &parents);
+        let order = graph.linearize();
+        let best = optimal_diagram(&fees, &graph);
+        let rates =
+            |lin: &[usize]| chunk_feerates(&lin.iter().map(|&i| fees[i]).collect::<Vec<_>>());
+        // A budget too small to finish still gives every transaction once,
+        // parents first, and the same order to each reader of the cluster.
+        // A run that says it is optimal has the optimal diagram. Starting
+        // from a cut run's order, more work never makes it worse.
+        let mut runs = vec![order.clone()];
+        for &budget in &CUTS {
+            let (lin, optimal) = graph.linearize_within(budget);
+            assert_eq!(
+                lin,
+                graph.linearize_within(budget).0,
+                "round {round} budget {budget}"
+            );
+            let at_best = !improves_diagram(&rates(&lin), &best);
+            assert!(
+                !optimal || at_best,
+                "round {round} budget {budget}: {lin:?}"
+            );
+            minimizing += u32::from(!optimal && at_best);
+            let (again, _, _) = graph.linearize_from(&lin, budget, 0);
+            assert!(
+                nowhere_below(&rates(&again), &rates(&lin)),
+                "round {round} budget {budget}: {again:?} is worse than {lin:?}"
+            );
+            runs.push(lin);
+            runs.push(again);
+        }
+        // An earlier order with children first is fixed up, then finished.
+        let backwards: Vec<usize> = runs[1].iter().rev().copied().collect();
+        let (fixed, optimal, _) = graph.linearize_from(&backwards, u64::MAX, 0);
+        assert!(optimal, "round {round}");
+        assert!(
+            !improves_diagram(&rates(&fixed), &best),
+            "round {round}: from {backwards:?} got {fixed:?}"
+        );
+        runs.push(fixed);
+        for lin in &runs {
+            let mut seen = vec![false; n];
+            for &i in lin {
+                assert!(
+                    parents[i].iter().all(|&p| seen[p]) && !seen[i],
+                    "round {round}: {lin:?} puts {i} before a parent or twice"
+                );
+                seen[i] = true;
+            }
+            assert!(seen.iter().all(|&s| s), "round {round}: {lin:?}");
+        }
+        let got = rates(&order);
+        assert!(
+            !improves_diagram(&got, &best),
+            "round {round}: fees {fees:?} parents {parents:?} got {got:?} optimal {best:?}"
+        );
+    }
+    assert!(minimizing > 0, "no run stopped while minimizing");
+    // Bigger clusters, past brute force, with budgets past their setup cost
+    // that still stop before the improvement phase ends: below what the full
+    // run reaches.
+    let mut improving = 0u32;
+    for round in 0..100 {
+        let n = 24 + next(17) as usize;
+        let fees: Vec<FeeFrac> = (0..n)
+            .map(|_| FeeFrac::new(next(40) as i64 - 5, 1 + next(4)))
+            .collect();
+        let parents: Vec<Vec<usize>> = (0..n)
+            .map(|i| (0..i).filter(|_| next(5) == 0).collect())
+            .collect();
+        let graph = DepGraph::new(fees.clone(), &parents);
+        let rates =
+            |lin: &[usize]| chunk_feerates(&lin.iter().map(|&i| fees[i]).collect::<Vec<_>>());
+        let (full, optimal) = graph.linearize_within(u64::MAX);
+        assert!(optimal, "big round {round}");
+        for budget in [5_000, 8_000, 12_000] {
+            let (lin, optimal) = graph.linearize_within(budget);
+            assert_eq!(lin, graph.linearize_within(budget).0, "big round {round}");
+            let mut seen = vec![false; n];
+            for &i in &lin {
+                assert!(
+                    parents[i].iter().all(|&p| seen[p]) && !seen[i],
+                    "big round {round}"
+                );
+                seen[i] = true;
+            }
+            assert!(seen.iter().all(|&s| s), "big round {round}");
+            assert!(
+                !optimal || !improves_diagram(&rates(&lin), &rates(&full)),
+                "big round {round}"
+            );
+            improving += u32::from(!optimal && improves_diagram(&rates(&lin), &rates(&full)));
+        }
+    }
+    assert!(improving > 0, "no run stopped while improving");
+}
+
+/// Whether diagram `new` is at or above `old` at every size (Core
+/// `CompareChunks(new, old) >= 0`): equal passes, crossing does not.
+fn nowhere_below(new: &[FeeFrac], old: &[FeeFrac]) -> bool {
+    let corners = |d: &[FeeFrac]| {
+        let mut at = vec![(0u64, 0i128)];
+        for c in d {
+            let (s, f) = at[at.len() - 1];
+            at.push((s + c.size, f + c.fee));
+        }
+        at
+    };
+    let (a, b) = (corners(new), corners(old));
+    // The fee of a diagram at size `x`, as (numerator, denominator).
+    let fee_at = |d: &[(u64, i128)], x: u64| match d.windows(2).find(|w| x < w[1].0) {
+        Some(w) => {
+            let span = i128::from(w[1].0 - w[0].0);
+            (
+                w[0].1 * span + i128::from(x - w[0].0) * (w[1].1 - w[0].1),
+                span,
+            )
+        }
+        None => (d[d.len() - 1].1, 1),
+    };
+    a.iter().chain(&b).all(|&(x, _)| {
+        let (n1, d1) = fee_at(&a, x);
+        let (n2, d2) = fee_at(&b, x);
+        n1 * d2 >= n2 * d1
+    })
+}
+
+fn optimal_diagram(fees: &[FeeFrac], graph: &DepGraph) -> Vec<FeeFrac> {
+    let n = fees.len();
+    let anc: Vec<u32> = (0..n)
+        .map(|i| graph.ancestor_positions(i).fold(0, |m, a| m | 1 << a))
+        .collect();
+    let mut left: u32 = (1 << n) - 1;
+    let mut out = Vec::new();
+    while left != 0 {
+        let mut best: Option<(u32, FeeFrac)> = None;
+        let mut sub = left;
+        while sub != 0 {
+            let closed = (0..n).all(|i| sub & 1 << i == 0 || anc[i] & left & !sub == 0);
+            if closed {
+                let mut f = FeeFrac::default();
+                for i in (0..n).filter(|i| sub & 1 << i != 0) {
+                    f = FeeFrac {
+                        fee: f.fee + fees[i].fee,
+                        size: f.size + fees[i].size,
+                    };
+                }
+                if best.is_none_or(|(_, b)| f.rank(&b).is_gt()) {
+                    best = Some((sub, f));
+                }
+            }
+            sub = (sub - 1) & left;
+        }
+        let Some((set, f)) = best else { break };
+        out.push(f);
+        left &= !set;
+    }
+    out
 }

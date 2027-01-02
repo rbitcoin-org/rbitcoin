@@ -47,7 +47,7 @@ pub fn getmempoolinfo(ctx: &RpcContext) -> Result<Value, Value> {
         "limitclustercount": limit_count,
         "limitclustersize": limit_vsize,
         "permitbaremultisig": true,
-        "optimal": true,
+        "optimal": mp.ordering_optimal(),
         "orphanage": {
             "size": orphan_size,
             "bytes": orphan_wu / 4,

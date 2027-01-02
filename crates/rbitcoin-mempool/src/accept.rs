@@ -5,7 +5,7 @@ use crate::graph::{
     sigops_adjusted_weight, Chunk, RemovalBatch, SelectBudget, Selected, TxEntry, TxGraph,
     MAX_BLOCK_SIGOPS_COST,
 };
-use crate::linearize::FeeFrac;
+use crate::linearize::{FeeFrac, POST_CHANGE_COST};
 use crate::orphanage::{OrphanSnapshot, Orphanage, PromoteOutcome};
 use crate::packed::VinAux;
 use crate::sequence::{PoolSequence, Removal, RemovalReason, RemovedRows};
@@ -2553,6 +2553,7 @@ impl ActiveMempool {
         match &mut committed {
             Ok((r, _)) => {
                 r.evicted.extend(made_room);
+                self.graph.do_work(POST_CHANGE_COST);
             }
             Err(_) => self.last_evicted.extend(made_room),
         }
@@ -3153,6 +3154,7 @@ impl ActiveMempool {
         // so a TRUC sibling stays priced here.
         if prep.replacement != Replacement::ByPackage || sibling.is_some() {
             self.check_replacement_pays(
+                txid,
                 (admit_fee, weight),
                 parent_txids,
                 &ReplacedTxs {
@@ -3199,6 +3201,7 @@ impl ActiveMempool {
     /// goes up.
     fn check_replacement_pays(
         &self,
+        txid: Txid,
         own: (u64, u64),
         parents: &BTreeSet<Txid>,
         replaced: &ReplacedTxs<'_>,
@@ -3231,7 +3234,7 @@ impl ActiveMempool {
             };
             rbf_pays_for_replacement(own.0, own.1, old_fee)
                 && self.graph.replacement_improves_diagram(
-                    own_rate,
+                    (txid, own_rate),
                     parents,
                     replaced.all,
                     replaced.earlier,
@@ -3321,7 +3324,7 @@ impl ActiveMempool {
         if !higher_feerate((sat(fee), weight), (sat(parent_fee), parent_weight)) {
             return fail(PackageRbfFailure::FeerateNotAboveParent);
         }
-        let package = FeeFrac { fee, size: weight };
+        let package = (parent.txid, FeeFrac { fee, size: weight });
         let none = BTreeSet::new();
         if !self
             .graph
@@ -3475,7 +3478,9 @@ impl ActiveMempool {
     /// The one trim after the disconnected txs returned.
     pub fn end_reorg(&mut self) -> Vec<Txid> {
         self.reorg_open = false;
-        self.evict_to_budget()
+        let gone = self.evict_to_budget();
+        self.graph.do_work(POST_CHANGE_COST);
+        gone
     }
 
     /// Remove lowest-feerate chunks until the pool is within its limits. Core
@@ -4291,6 +4296,7 @@ impl ActiveMempool {
             &mut batch,
         );
         self.graph.finish_removals(batch);
+        self.graph.do_work(POST_CHANGE_COST);
         let _ = self.store.sync_deaths();
         let n = stripped?;
         if n > 0 || !gone.is_empty() {
@@ -4313,6 +4319,7 @@ impl ActiveMempool {
             self.promote_orphans_of(*txid, utxos, tip);
         }
         self.orphanage.erase_for_block(block_txids);
+        self.graph.do_work(POST_CHANGE_COST);
         Ok(n)
     }
 

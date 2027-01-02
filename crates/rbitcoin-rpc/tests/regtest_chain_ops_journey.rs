@@ -959,6 +959,8 @@ fn rpc_regtest_mature_chain_ops() {
     // coinbase value unchanged (`bad-cb-amount`).
     chain_ops_ephemeral_anchor(&ctx, &mut cbs);
     chain_ops_legacy_sighash_budget(&ctx, &mut cbs);
+    chain_ops_big_cluster_ordering(&ctx, &mut cbs);
+    chain_ops_unfinished_cluster_ordering(&ctx, &mut cbs);
 
     // Two networks cannot be one chain: the same hub behind a mainnet RPC view.
     ctx.network = Network::Mainnet;
@@ -1193,6 +1195,191 @@ fn chain_ops_estimate_fee_accepted(ctx: &RpcContext) {
         ],
     )
     .unwrap();
+}
+
+/// An operator raises `-limitclustercount`, and a 151-tx cluster arrives one
+/// tx at a time: a funding tx, then 150 txs that each spend one output of
+/// every parent. Its shape is fixed by a seed. From scratch, the per-cluster
+/// budget almost never finishes it (1 run in 1,000), but each arrival
+/// improves the order the cluster keeps, so it ends optimal.
+fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
+    const N: usize = 150;
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["optimal"], true, "big cluster: small clusters finish: {mem}");
+    let size_before = mem["size"].as_u64().unwrap();
+    ctx.mempool.set_cluster_limits(Some(200), None);
+
+    let mut seed = 14u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut parents: Vec<Vec<usize>> = vec![vec![]];
+    for i in 1..=N {
+        let p: Vec<usize> = (1..i).filter(|_| next() % 100 < 6).collect();
+        parents.push(if p.is_empty() { vec![0] } else { p });
+    }
+    let extra: Vec<u64> = (0..=N)
+        .map(|i| if i == 0 { 0 } else { next() % 100 * 40 })
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![vec![]; N + 1];
+    for (i, ps) in parents.iter().enumerate().skip(1) {
+        for &p in ps {
+            children[p].push(i);
+        }
+    }
+
+    let h = cbs.take();
+    let mut txs: Vec<Transaction> = Vec::with_capacity(N + 1);
+    let mut values: Vec<Vec<u64>> = Vec::with_capacity(N + 1);
+    for i in 0..=N {
+        let (inputs, in_sat) = if i == 0 {
+            let cb = spend_generated_coinbase(ctx, h, 0, ScriptBuf::new()).1;
+            (cb.input, generated_coinbase_value(ctx, h))
+        } else {
+            let mut sat = 0;
+            let ins = parents[i]
+                .iter()
+                .map(|&p| {
+                    let vout = children[p].iter().position(|&c| c == i).unwrap();
+                    sat += values[p][vout];
+                    let mut tin = tx_in_max(txs[p].compute_txid(), vout as u32);
+                    tin.script_sig = op_true_script();
+                    tin
+                })
+                .collect();
+            (ins, sat)
+        };
+        let outs = children[i].len().max(1);
+        let mut tx = tx_v2(inputs, vec![op_true_out(0); outs]);
+        let vsize = tx.vsize() as u64;
+        let kin = if i == 0 { 41 } else { 42 * parents[i].len() as u64 };
+        assert_eq!(vsize, 10 + kin + 10 * outs as u64, "big cluster: tx {i} size");
+        let left = in_sat - vsize - extra[i];
+        let each = left / outs as u64;
+        assert!(each >= 10_000, "big cluster: tx {i} output {each} sat");
+        let mut vals = vec![each; outs];
+        vals[0] += left - each * outs as u64;
+        for (o, v) in tx.output.iter_mut().zip(&vals) {
+            o.value = Amount::from_sat(*v);
+        }
+        values.push(vals);
+        txs.push(tx);
+    }
+    for (i, tx) in txs.iter().enumerate() {
+        let r = dispatch(ctx, "sendrawtransaction", vec![json!(tx_hex(tx))]);
+        assert!(r.is_ok(), "big cluster: tx {i} accepted: {r:?}");
+    }
+    let cluster = rpc_ok(
+        ctx,
+        "getmempoolcluster",
+        vec![json!(txs[N].compute_txid().to_string())],
+    );
+    assert_eq!(cluster["txcount"], N + 1, "big cluster: one cluster: {cluster}");
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["optimal"], true, "big cluster: kept order finished: {mem}");
+    entries_in_cluster_chunks(ctx, &cluster, &txs);
+
+    // Replace each leaf that rides in a chunk at least 10% below its own feerate,
+    // with the least fee bump. Libre's feerate rule refuses these (the chunk
+    // is below the leaf alone), so only Core's diagram rule can admit them,
+    // judged on the pool's kept orders.
+    let mut replaced = 0;
+    for i in (1..=N).filter(|&i| children[i].is_empty()) {
+        let e = rpc_ok(ctx, "getmempoolentry", vec![json!(txs[i].compute_txid().to_string())]);
+        let chunk_sat = (e["fees"]["chunk"].as_f64().unwrap() * 1e8).round() as u64;
+        let chunk_vb = e["chunkweight"].as_u64().unwrap() / 4;
+        let own_vb = txs[i].vsize() as u64;
+        if chunk_vb == own_vb || 10 * (own_vb + extra[i]) * chunk_vb <= 11 * chunk_sat * own_vb {
+            continue;
+        }
+        let mut bumped = txs[i].clone();
+        bumped.output[0].value -= Amount::from_sat(own_vb / 10 + 1);
+        let r = dispatch(ctx, "sendrawtransaction", vec![json!(tx_hex(&bumped))]);
+        assert!(r.is_ok(), "big cluster: leaf {i} replaced by the diagram rule: {r:?}");
+        replaced += 1;
+    }
+    assert!(replaced >= 5, "big cluster: {replaced} leaves replaced");
+
+    // Back to the default limit: the pool trims the cluster to fit it.
+    ctx.mempool.set_cluster_limits(Some(64), None);
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    let kept = mem["size"].as_u64().unwrap() - size_before;
+    assert!(kept > 0 && kept <= 64, "big cluster: trimmed to {kept}: {mem}");
+    assert_eq!(mem["optimal"], true, "big cluster: trimmed: {mem}");
+}
+
+/// Each entry reports the chunk the cluster's kept order puts it in.
+fn entries_in_cluster_chunks(ctx: &RpcContext, cluster: &Value, txs: &[Transaction]) {
+    let mut chunk_of = std::collections::HashMap::new();
+    for c in cluster["chunks"].as_array().unwrap() {
+        for t in c["txs"].as_array().unwrap() {
+            chunk_of.insert(t.as_str().unwrap().to_string(), c);
+        }
+    }
+    for tx in txs {
+        let id = tx.compute_txid().to_string();
+        let e = rpc_ok(ctx, "getmempoolentry", vec![json!(id)]);
+        let c = chunk_of[&id];
+        assert_eq!(
+            (&e["fees"]["chunk"], &e["chunkweight"]),
+            (&c["chunkfee"], &c["chunkweight"]),
+            "big cluster: entry {id} chunk"
+        );
+    }
+}
+
+/// A chain of 150 txs, each paying a higher feerate than its parent, costs
+/// about 186,000 units just to load. Admitting it gets the post-change work
+/// and finishes. A fee change relinearizes it within the 75,000-unit budget
+/// alone, as Core does, so `optimal` reads false until a block, even one
+/// that confirms nothing, spends the post-change work on it.
+fn chain_ops_unfinished_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
+    const N: usize = 150;
+    let size_before = rpc_ok0(ctx, "getmempoolinfo")["size"].as_u64().unwrap();
+    ctx.mempool.set_cluster_limits(Some(200), None);
+    let h = cbs.take();
+    let mut sat = generated_coinbase_value(ctx, h);
+    let mut txs: Vec<Transaction> = Vec::with_capacity(N);
+    for i in 0..N as u64 {
+        let input = if i == 0 {
+            spend_generated_coinbase(ctx, h, 0, ScriptBuf::new()).1.input
+        } else {
+            let mut tin = tx_in_max(txs[i as usize - 1].compute_txid(), 0);
+            tin.script_sig = op_true_script();
+            vec![tin]
+        };
+        let mut tx = tx_v2(input, vec![op_true_out(0)]);
+        sat -= tx.vsize() as u64 * (2 + i);
+        tx.output[0].value = Amount::from_sat(sat);
+        txs.push(tx);
+    }
+    for (i, tx) in txs.iter().enumerate() {
+        let r = dispatch(ctx, "sendrawtransaction", vec![json!(tx_hex(tx))]);
+        assert!(r.is_ok(), "rising chain: tx {i} accepted: {r:?}");
+    }
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["size"].as_u64().unwrap(), size_before + N as u64, "{mem}");
+    assert_eq!(mem["optimal"], true, "rising chain: admitted: {mem}");
+
+    let tip = txs[N - 1].compute_txid().to_string();
+    rpc_ok(ctx, "prioritisetransaction", vec![json!(tip), json!(0), json!(1_000)]);
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["optimal"], false, "rising chain: fee change: {mem}");
+    let cluster = rpc_ok(ctx, "getmempoolcluster", vec![json!(tip)]);
+    entries_in_cluster_chunks(ctx, &cluster, &txs);
+
+    rpc_ok(ctx, "generateblock", vec![json!("raw(51)"), json!([])]);
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["size"].as_u64().unwrap(), size_before + N as u64, "{mem}");
+    assert_eq!(mem["optimal"], true, "rising chain: empty block: {mem}");
+
+    rpc_ok(ctx, "prioritisetransaction", vec![json!(tip), json!(0), json!(-1_000)]);
+    ctx.mempool.set_cluster_limits(Some(64), None);
+    let kept = rpc_ok0(ctx, "getmempoolinfo")["size"].as_u64().unwrap() - size_before;
+    assert!(kept > 0 && kept <= 64, "rising chain: trimmed to {kept}");
 }
 
 fn chain_ops_mempoolinfo_constants(ctx: &RpcContext) {
@@ -3499,7 +3686,7 @@ fn chain_ops_deprioritised_child_keeps_parent(ctx: &RpcContext, cbs: &mut TrueCo
 }
 
 /// A parent whose modified fee is negative chunks with the child that pays
-/// for it, ahead of a cheap sibling (Core ancestor-set candidate). With
+/// for it, ahead of a cheap sibling, as Core chunks it. With
 /// `-blockmintxfee` between the two, the template and `generate` take the
 /// parent and child and leave the sibling.
 fn chain_ops_deprioritised_parent_rides_child(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
