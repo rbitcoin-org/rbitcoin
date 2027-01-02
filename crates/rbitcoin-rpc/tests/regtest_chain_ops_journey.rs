@@ -1415,6 +1415,19 @@ fn chain_ops_core_arg_types(ctx: &RpcContext) {
 fn chain_ops_core_optional_args(ctx: &RpcContext) {
     let tip = rpc_ok0(ctx, "getdeploymentinfo");
     assert_eq!(tip["hash"], best_hash(ctx), "{tip}");
+    assert_eq!(
+        tip["script_flags"],
+        json!([
+            "CHECKLOCKTIMEVERIFY",
+            "CHECKSEQUENCEVERIFY",
+            "DERSIG",
+            "NULLDUMMY",
+            "P2SH",
+            "TAPROOT",
+            "WITNESS"
+        ]),
+        "Core script_flags above the buried heights"
+    );
     assert_eq!(rpc_ok(ctx, "getdeploymentinfo", vec![Value::Null]), tip);
     let hashps = rpc_ok0(ctx, "getnetworkhashps");
     assert_eq!(rpc_ok(ctx, "getnetworkhashps", vec![Value::Null, Value::Null]), hashps);
@@ -1496,6 +1509,12 @@ fn chain_ops_at_genesis(
 
     let info = rpc_ok0(ctx, "getdeploymentinfo");
     assert_eq!(info["height"], 0);
+    // Core lists its always-on flags at genesis, and NULLDUMMY from segwit's
+    // height 0.
+    assert_eq!(
+        info["script_flags"],
+        json!(["NULLDUMMY", "P2SH", "TAPROOT", "WITNESS"])
+    );
     let d = &info["deployments"];
     assert_eq!(d["csv"]["type"], "buried");
     assert_eq!(d["csv"]["height"], hub.params.csv_height());

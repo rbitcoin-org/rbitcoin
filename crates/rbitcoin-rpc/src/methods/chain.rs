@@ -2161,6 +2161,33 @@ pub fn buried_deployments(params: &rbitcoin_consensus::ChainParams, at: u32) -> 
     rows
 }
 
+/// The script rules block connect applies to `block`, under Core's names and
+/// in Core's (alphabetical) order. Waystone has no Core flag; its
+/// `deployments` row reports it.
+fn block_script_flags(
+    cp: &rbitcoin_consensus::ChainParams,
+    block: &rbitcoin_query::ChainHeader,
+) -> Vec<&'static str> {
+    let mut f =
+        rbitcoin_consensus::ScriptVerifyFlags::for_block(cp, block.height, &block.rec.hash, 0);
+    // Genesis scripts never run, but Core still lists the always-on flags.
+    if block.height == 0 {
+        (f.bip16_active, f.witness_active, f.taproot_active) = (true, true, true);
+    }
+    [
+        (f.bip65_active, "CHECKLOCKTIMEVERIFY"),
+        (f.bip112_active, "CHECKSEQUENCEVERIFY"),
+        (f.bip66_active, "DERSIG"),
+        (f.null_dummy, "NULLDUMMY"),
+        (f.bip16_active, "P2SH"),
+        (f.taproot_active, "TAPROOT"),
+        (f.witness_active, "WITNESS"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect()
+}
+
 pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["blockhash"])?;
     core_arg_types(params, &[("blockhash", Some("string"))])?;
@@ -2184,6 +2211,7 @@ pub fn getdeploymentinfo(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
     Ok(json!({
         "hash": hash_hex_display(&block.rec.hash),
         "height": block.height,
+        "script_flags": block_script_flags(&cp, &block),
         "deployments": deployments,
     }))
 }

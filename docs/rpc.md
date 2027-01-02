@@ -611,7 +611,7 @@ A tip at or above an invalidated block or a kept connect failure is `invalid`, a
 
 ### `getdeploymentinfo`
 
-All networks. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block). `waystone` (the P2MR and Wayscript `0xc2` draft) has a row only where it has a height: regtest (1) or a `waystone@H` overlay. Core leaves out a deployment that is not enabled.
+All networks. `script_flags` lists the script rules for that block under Core's names; Waystone has no Core name and shows only in `deployments`. Buried deployments from `ChainParams` including `--test-activation-height`. `active` follows Core `DeploymentActiveAfter` (true for the *next* block). `waystone` (the P2MR and Wayscript `0xc2` draft) has a row only where it has a height: regtest (1) or a `waystone@H` overlay. Core leaves out a deployment that is not enabled.
 
 A BIP9 deployment that can activate gets Core's `bip9` row: `status` and `status_next`, `since`, and, while it is started or locked in, `statistics` and the `signalling` string. A never-active deployment has no row, as in Core, so with default parameters only regtest lists `testdummy`. `blockhash` may name a stored block off the active chain, and its row is that block's own chain's state. A block more than 10,000 blocks above its fork point is `side header walk exceeded`, where Core answers. A `blockhash` that is not a string is `-3` `Wrong type passed`; null or omitted is the tip.
 
