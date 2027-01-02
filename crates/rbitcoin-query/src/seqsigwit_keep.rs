@@ -9,8 +9,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use rbitcoin_primitives::Fk;
-use rbitcoin_store::delta_loc::{pack_u16_strides_seqsigwit, IDX_STRIDE, LOC_WINDOW};
-use rbitcoin_store::{InputRecord, StoreError};
+use rbitcoin_store::delta_loc::{pack_u16_strides_seqsigwit, LOC_WINDOW};
+use rbitcoin_store::{InputRecord, SeqsigwitCodec, StoreError};
 
 pub(crate) const KEEP_DIR: &str = "seqsigwit.keep";
 pub(crate) const LEGACY_DIR: &str = "seqsigwit.window";
@@ -110,9 +110,13 @@ pub(crate) fn keep_file(store: &Path, height: u32) -> Result<PathBuf, StoreError
     Ok(path)
 }
 
-/// Encoded payloads in block order. Each one is padded to 8 bytes, minimum 8.
+/// Encoded payloads in block order.
 #[doc(hidden)]
-pub fn build_image(block_hash: &[u8; 32], payloads: &[Vec<u8>]) -> Result<Vec<u8>, StoreError> {
+pub fn build_image(
+    block_hash: &[u8; 32],
+    payloads: &[Vec<u8>],
+    codec: &SeqsigwitCodec,
+) -> Result<Vec<u8>, StoreError> {
     let n_tx = u32::try_from(payloads.len())
         .map_err(|_| StoreError::Corrupt("invariant: seqsigwit keep n_tx"))?;
     let mut body = Vec::new();
@@ -120,15 +124,12 @@ pub fn build_image(block_hash: &[u8; 32], payloads: &[Vec<u8>]) -> Result<Vec<u8
     let mut ovf: Vec<(u64, u32)> = Vec::new();
     let mut offs: Vec<u64> = Vec::new();
     for (slot, raw) in payloads.iter().enumerate() {
-        let padded = pad_record(raw)?;
-        let strides = u32::try_from(padded.len() as u64 / IDX_STRIDE)
-            .map_err(|_| StoreError::Corrupt("invariant: loc strides"))?;
+        let strides = codec.append_record(raw, &mut body)?;
         let (disk, extra) = pack_u16_strides_seqsigwit(strides)?;
         loc.extend_from_slice(&disk.to_le_bytes());
         if let Some(true_s) = extra {
             ovf.push((slot as u64, true_s));
         }
-        body.extend_from_slice(&padded);
         let done = slot as u64 + 1;
         if done.is_multiple_of(LOC_WINDOW) {
             offs.push(body.len() as u64);
@@ -162,20 +163,6 @@ pub fn build_image(block_hash: &[u8; 32], payloads: &[Vec<u8>]) -> Result<Vec<u8
     out.extend(std::iter::repeat_n(0u8, pad));
     out.extend_from_slice(&body);
     Ok(out)
-}
-
-fn pad_record(raw: &[u8]) -> Result<Vec<u8>, StoreError> {
-    let mut n = raw.len().max(8);
-    let rem = n % 8;
-    if rem != 0 {
-        n += 8 - rem;
-    }
-    if n / 8 > u32::MAX as usize {
-        return Err(StoreError::Corrupt("invariant: loc strides"));
-    }
-    let mut padded = vec![0u8; n];
-    padded[..raw.len()].copy_from_slice(raw);
-    Ok(padded)
 }
 
 pub(crate) fn parse_header(bytes: &[u8]) -> Result<KeepHeader, StoreError> {
@@ -260,7 +247,7 @@ pub fn read_slots(
     block_hash: &[u8; 32],
     expected_n_tx: u32,
     slots: &[(u64, u32)],
-    secret: Option<&rbitcoin_store::store_secret::StoreSecret>,
+    codec: &SeqsigwitCodec,
 ) -> Result<Option<Vec<Vec<InputRecord>>>, StoreError> {
     let Some(file) = open_keep_file(path)? else {
         return Ok(None);
@@ -290,7 +277,7 @@ pub fn read_slots(
             return Err(StoreError::Corrupt("seqsigwit window miss"));
         }
     }
-    let located = locate_slots(&file, path, header, slots)?;
+    let located = locate_slots(&file, path, header, slots, codec)?;
     // A torn locator can name a span past the body, or a span that does not
     // fit in u64. Reject that before coalescing or allocating the body.
     ranges_fit_body(&located, header.body_len)?;
@@ -312,7 +299,7 @@ pub fn read_slots(
         let off = (start - blob.0) as usize;
         let raw = &blob.1[off..off + n as usize];
         let n_in = slots[i].1;
-        out.push(rbitcoin_store::decode_seqsigwit_secret(raw, n_in, secret)?);
+        out.push(codec.decode(raw, n_in)?);
     }
     Ok(Some(out))
 }
@@ -322,6 +309,7 @@ fn locate_slots(
     path: &Path,
     header: KeepHeader,
     slots: &[(u64, u32)],
+    codec: &SeqsigwitCodec,
 ) -> Result<Vec<(u64, u64)>, StoreError> {
     let mut ranges = Vec::with_capacity(slots.len());
     let mut windows: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
@@ -361,7 +349,7 @@ fn locate_slots(
             } else {
                 u32::from(disk)
             };
-            ps[i + 1] = ps[i].saturating_add(u64::from(strides).saturating_mul(IDX_STRIDE));
+            ps[i + 1] = ps[i].saturating_add(codec.units_len(strides));
         }
         let _ = win_last;
         for &(slot, _) in slots {

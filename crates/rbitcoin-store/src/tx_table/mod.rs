@@ -753,6 +753,7 @@ pub struct TxTable {
     pub input: crate::input::Input,
     /// Datadir secret: keyed head probes + script XOR (schema 12+).
     pub secret: crate::store_secret::StoreSecret,
+    seqsigwit_codec: crate::SeqsigwitCodec,
     /// Unflushed head inserts (write-behind). Readers see published snapshot.
     pub pending_head: pending_head::PendingHeadInserts,
     pub rebuild_seal_bits: u32,
@@ -1790,6 +1791,7 @@ impl TxTable {
             txids: crate::txid_body::TxidBody::create(dir)?,
             txstat: crate::txstat::TxStat::create(seqsigwit_dir)?,
             input: crate::input::Input::create(seqsigwit_dir)?,
+            seqsigwit_codec: crate::SeqsigwitCodec::masked(secret.clone()),
             secret,
             pending_head: pending_head::PendingHeadInserts::new(),
             #[cfg(debug_assertions)]
@@ -2089,6 +2091,7 @@ impl TxTable {
             txids,
             txstat,
             input,
+            seqsigwit_codec: crate::SeqsigwitCodec::masked(secret.clone()),
             secret,
             pending_head: pending_head::PendingHeadInserts::new(),
             #[cfg(debug_assertions)]
@@ -2292,11 +2295,7 @@ impl TxTable {
         let seqsigwit = self
             .seqsigwit
             .with_bytes_at(ir.0, ir.1, |b| Ok(b.to_vec()))?;
-        let mut ins = if tx.input_count == 0 {
-            decode_seqsigwit_secret_to_end(&seqsigwit, Some(&self.secret))?
-        } else {
-            decode_seqsigwit_secret(&seqsigwit, tx.input_count, Some(&self.secret))?
-        };
+        let mut ins = self.seqsigwit_codec.decode(&seqsigwit, tx.input_count)?;
         self.stamp_seqsigwit_prevouts(fk, &mut ins)?;
         Ok(ins)
     }
@@ -2686,6 +2685,11 @@ impl TxTable {
     /// Store secret (script XOR / head mix).
     pub fn store_secret(&self) -> &crate::store_secret::StoreSecret {
         &self.secret
+    }
+
+    /// How this store's `seqsigwit` records are read and written.
+    pub fn seqsigwit_codec(&self) -> &crate::SeqsigwitCodec {
+        &self.seqsigwit_codec
     }
 
     /// Batch head resolve for plan stamp: **txid → (create_fk, body_range)**.
@@ -3283,11 +3287,7 @@ impl TxTable {
         let seqsigwit = self
             .seqsigwit
             .with_bytes_at(ir.0, ir.1, |b| Ok(b.to_vec()))?;
-        let mut ins = if tx.input_count == 0 {
-            decode_seqsigwit_secret_to_end(&seqsigwit, Some(&self.secret))?
-        } else {
-            decode_seqsigwit_secret(&seqsigwit, tx.input_count, Some(&self.secret))?
-        };
+        let mut ins = self.seqsigwit_codec.decode(&seqsigwit, tx.input_count)?;
         self.stamp_seqsigwit_prevouts(fk, &mut ins)?;
         tx.input_count = ins.len() as u32;
         tx.txid = self.txids.get(fk)?;
@@ -3365,11 +3365,7 @@ impl TxTable {
             let iraw = span_rec(&seqsigwit_span, i0, ioff, ilen)?;
             let (mut tx, _ins, outs, _) =
                 decode_packed_tx_with_spender_rels_secret(traw, n_outs[i], Some(&self.secret))?;
-            let mut ins = if tx.input_count == 0 {
-                decode_seqsigwit_secret_to_end(iraw, Some(&self.secret))?
-            } else {
-                decode_seqsigwit_secret(iraw, tx.input_count, Some(&self.secret))?
-            };
+            let mut ins = self.seqsigwit_codec.decode(iraw, tx.input_count)?;
             if let Some(edges) = edge_rows[i].as_ref() {
                 apply_input_edges(&mut ins, edges)?;
             }
@@ -3665,7 +3661,7 @@ impl TxTable {
                     let (tx, ins, outs) = &items[i];
                     encode_packed_tx_with_secret(tx, ins, outs, buf, Some(&self.secret));
                 },
-                |i, buf| encode_seqsigwit_with_secret(&items[i].1, buf, Some(&self.secret)),
+                |i, buf| self.seqsigwit_codec.encode(&items[i].1, buf),
                 spent,
             )?;
             run_after_bodies_hook();
@@ -3714,9 +3710,8 @@ impl TxTable {
         let pins: Vec<&P> = items.iter().map(|(pin, _)| pin).collect();
         let edges: Vec<Vec<crate::input::InputEdge>> =
             items.iter().map(|(_, ins)| input_edges(ins)).collect();
-        let secret = self.secret.clone();
         self.put_pins_with_edges(&pins, index, txstat, header_ranges, &edges, 0, |i, buf| {
-            encode_seqsigwit_with_secret(&items[i].1, buf, Some(&secret))
+            self.seqsigwit_codec.encode(&items[i].1, buf)
         })
     }
 

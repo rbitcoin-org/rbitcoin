@@ -103,6 +103,8 @@ pub mod seg_pair;
 #[doc(hidden)]
 pub mod segmented_head;
 #[doc(hidden)]
+pub mod seqsigwit_codec;
+#[doc(hidden)]
 pub mod sorted_run;
 #[doc(hidden)]
 pub mod sp_tweaks;
@@ -186,6 +188,7 @@ pub use scripthash_materialize::{
     unsorted_collect_workers, unsorted_done_last_fk, unsorted_marks_last_fk, unsorted_pack_workers,
     unsorted_shard_dir,
 };
+pub use seqsigwit_codec::SeqsigwitCodec;
 pub use sorted_run::free_gib_label;
 pub use sp_tweaks::{SpTweaksTable, TrimLast};
 pub use sp_tweaks_uring::{load_tweak_wave, LoadedTweakTx};
@@ -197,9 +200,8 @@ pub use store_secret::StoreSecret;
 pub use tx_table::HeadResizeSizeSnapshot;
 pub use tx_table::{
     decode_packed_tx_outs_with_spender_rels, decode_packed_tx_outs_with_spender_rels_secret,
-    decode_packed_tx_with_spender_rels_secret, decode_seqsigwit_secret,
-    encode_packed_tx_with_secret, encode_seqsigwit_with_secret, encode_txout_meta_and_outs,
-    encode_unspent_output_into_secret, encode_wire_seqsigwit_input, seqsigwit_input_len_upper,
+    decode_packed_tx_with_spender_rels_secret, encode_packed_tx_with_secret,
+    encode_txout_meta_and_outs, encode_unspent_output_into_secret, seqsigwit_input_len_upper,
     spend_meta_backend, spent_abs, txout_len_upper, InputParent, InputRecord, OutputRecord,
     PackedCreate, TxRecord,
 };

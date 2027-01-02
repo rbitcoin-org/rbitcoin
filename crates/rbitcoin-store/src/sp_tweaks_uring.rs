@@ -10,8 +10,7 @@
 use crate::error::StoreError;
 use crate::io_handle::IoHandle;
 use crate::tx_table::{
-    decode_packed_tx_outs_with_spender_rels_secret, decode_seqsigwit_secret, InputRecord,
-    OutputRecord, TxRecord, TxTable,
+    decode_packed_tx_outs_with_spender_rels_secret, InputRecord, OutputRecord, TxRecord, TxTable,
 };
 use crate::uring_session::{self, UringSession};
 use crate::{U64Map, U64Set};
@@ -256,11 +255,9 @@ pub fn load_tweak_wave(table: &TxTable, fks: &[Fk]) -> Result<TweakWave, StoreEr
             if seqsigwit_jobs[j].buf.is_empty() {
                 continue;
             }
-            let mut ins = decode_seqsigwit_secret(
-                &seqsigwit_jobs[j].buf,
-                txs[ti].rec.input_count,
-                Some(&table.secret),
-            )?;
+            let mut ins = table
+                .seqsigwit_codec()
+                .decode(&seqsigwit_jobs[j].buf, txs[ti].rec.input_count)?;
             table.stamp_seqsigwit_prevouts(txs[ti].fk, &mut ins)?;
             txs[ti].inputs = Some(ins);
         }
