@@ -48,8 +48,9 @@ Versions below are listed **newest → oldest** after the summary table.
 ## v32 (compact datadirs only)
 
 A datadir created compact is stamped 32 and has a format byte after the schema
-in `meta`. `input` is one packed record per create with a byte locator, not 8 B
-an edge. Table files keep the schema-31 stamp. A wide datadir stays at 31 with
+in `meta`. `input` and `seqsigwit` are one packed record per create with a byte
+locator: no 8 B edges, no DER, no rebuilt scriptSig, and a repeated key or
+script in a block is a reference. Table files keep the schema-31 stamp. A wide datadir stays at 31 with
 a 6-byte `meta`, and no open turns one into the other.
 
 ## v31 (page-guard marks)

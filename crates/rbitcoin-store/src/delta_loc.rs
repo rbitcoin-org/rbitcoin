@@ -253,6 +253,11 @@ impl LocUnit {
         }
     }
 
+    /// The next record start at or after `at`.
+    pub fn align_up(self, at: u64) -> u64 {
+        at.saturating_add(self.bytes() - 1) / self.bytes() * self.bytes()
+    }
+
     /// Units in a record of `len` bytes.
     pub fn count(self, len: u64) -> Result<u32, StoreError> {
         if len == 0 || !len.is_multiple_of(self.bytes()) {

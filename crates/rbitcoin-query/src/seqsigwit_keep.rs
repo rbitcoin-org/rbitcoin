@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::delta_loc::{pack_u16_strides_seqsigwit, LOC_WINDOW};
-use rbitcoin_store::{InputRecord, SeqsigwitCodec, StoreError};
+use rbitcoin_store::{ClassAFormat, InputRecord, SeqsigwitCodec, SeqsigwitRow, StoreError};
 
 pub(crate) const KEEP_DIR: &str = "seqsigwit.keep";
 pub(crate) const LEGACY_DIR: &str = "seqsigwit.window";
-const FILE_MAGIC: &[u8; 8] = b"rbtcssw1";
+const WIDE_MAGIC: &[u8; 8] = b"rbtcssw1";
+const COMPACT_MAGIC: &[u8; 8] = b"rbtcssw2";
 const PIN_MAGIC: &[u8; 8] = b"rbtcpin1";
 const HEADER_LEN: u64 = 64;
 const PIN_HEADER: u64 = 16;
@@ -73,6 +74,7 @@ impl PinSet {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeepHeader {
+    pub format: ClassAFormat,
     pub n_tx: u32,
     pub n_ovf: u32,
     pub body_len: u64,
@@ -110,7 +112,7 @@ pub(crate) fn keep_file(store: &Path, height: u32) -> Result<PathBuf, StoreError
     Ok(path)
 }
 
-/// Encoded payloads in block order.
+/// Payloads one encoder made, in block order.
 #[doc(hidden)]
 pub fn build_image(
     block_hash: &[u8; 32],
@@ -135,6 +137,7 @@ pub fn build_image(
             offs.push(body.len() as u64);
         }
     }
+    codec.mask_body(0, &mut body);
     if n_tx.is_multiple_of(LOC_WINDOW as u32) && n_tx > 0 {
         let last = offs.last().copied().unwrap_or(0);
         if last != body.len() as u64 {
@@ -144,7 +147,10 @@ pub fn build_image(
     let n_ovf = u32::try_from(ovf.len())
         .map_err(|_| StoreError::Corrupt("invariant: seqsigwit keep n_ovf"))?;
     let mut out = Vec::new();
-    out.extend_from_slice(FILE_MAGIC);
+    out.extend_from_slice(match codec.format() {
+        ClassAFormat::Wide => WIDE_MAGIC,
+        ClassAFormat::Compact => COMPACT_MAGIC,
+    });
     out.extend_from_slice(&n_tx.to_le_bytes());
     out.extend_from_slice(&n_ovf.to_le_bytes());
     out.extend_from_slice(&(body.len() as u64).to_le_bytes());
@@ -169,9 +175,13 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<KeepHeader, StoreError> {
     if bytes.len() < HEADER_LEN as usize {
         return Err(StoreError::Corrupt("seqsigwit window miss"));
     }
-    if &bytes[0..8] != FILE_MAGIC {
+    let format = if bytes.starts_with(WIDE_MAGIC) {
+        ClassAFormat::Wide
+    } else if bytes.starts_with(COMPACT_MAGIC) {
+        ClassAFormat::Compact
+    } else {
         return Err(StoreError::Corrupt("seqsigwit window miss"));
-    }
+    };
     let n_tx = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let n_ovf = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
     let body_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
@@ -181,6 +191,7 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<KeepHeader, StoreError> {
         return Err(StoreError::Corrupt("seqsigwit window miss"));
     }
     Ok(KeepHeader {
+        format,
         n_tx,
         n_ovf,
         body_len,
@@ -259,7 +270,7 @@ pub fn read_slots(
     if header.hash != *block_hash {
         return Ok(None);
     }
-    if header.n_tx != expected_n_tx {
+    if header.n_tx != expected_n_tx || header.format != codec.format() {
         return Err(StoreError::Corrupt("seqsigwit window miss"));
     }
     let total = image_len(header).ok_or(StoreError::Corrupt("seqsigwit window miss"))?;
@@ -290,18 +301,31 @@ pub fn read_slots(
         pread_exact(&file, body_at + start, &mut buf).map_err(|e| map_pread(path, e))?;
         blobs.push((start, buf));
     }
-    let mut out = Vec::with_capacity(slots.len());
-    for (i, (start, n)) in located.into_iter().enumerate() {
+    let mut rows = Vec::with_capacity(slots.len());
+    for (&(_, n_in), &(start, n)) in slots.iter().zip(&located) {
         let blob = blobs
             .iter()
             .find(|(s, buf)| start >= *s && start + n <= *s + buf.len() as u64)
             .ok_or(StoreError::Corrupt("seqsigwit window miss"))?;
         let off = (start - blob.0) as usize;
-        let raw = &blob.1[off..off + n as usize];
-        let n_in = slots[i].1;
-        out.push(codec.decode(raw, n_in)?);
+        rows.push(SeqsigwitRow {
+            at: start,
+            raw: &blob.1[off..off + n as usize],
+            n_in,
+        });
     }
-    Ok(Some(out))
+    let decoded = codec.decode_rows(&rows, 0, &mut |ranges| {
+        ranges
+            .iter()
+            .map(|&(start, n)| {
+                let mut buf = vec![0u8; n as usize];
+                note_body_pread(n);
+                pread_exact(&file, body_at + start, &mut buf).map_err(|e| map_pread(path, e))?;
+                Ok(buf)
+            })
+            .collect()
+    })?;
+    Ok(Some(decoded))
 }
 
 fn locate_slots(

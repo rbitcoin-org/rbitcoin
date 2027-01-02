@@ -129,8 +129,8 @@ fn scan_packed_p2tr_outs_overflow_is_corrupt() {
 fn seqsigwit_decode_zero_count_walks_payload() {
     let ins = vec![InputRecord::coinbase(u32::MAX, vec![0x01, 0x02], vec![])];
     let mut raw = Vec::new();
-    SeqsigwitCodec::clear().encode(&ins, &mut raw);
-    let got = SeqsigwitCodec::clear().decode(&raw, 0).unwrap();
+    SeqsigwitCodec::clear().encoder().encode(&ins, &mut raw);
+    let got = SeqsigwitCodec::clear().decode_wide(&raw, 0).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].script_sig, vec![0x01, 0x02]);
     assert!(!got[0].is_coinbase());

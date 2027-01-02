@@ -610,9 +610,27 @@ pub fn read_witnesses_and_parent_locs(
     }
     reader.run(&mut jobs)?;
     give_back(&mut jobs, ploc_r, ploc_plan.reads());
-    for (bi, ti, j) in sws_jobs {
-        let n_in = blocks[bi].txs[ti].rec.input_count;
-        let mut ins = table.seqsigwit_codec().decode(&jobs[j].buf, n_in)?;
+    let rows: Vec<crate::SeqsigwitRow<'_>> = sws_jobs
+        .iter()
+        .map(|&(bi, ti, j)| crate::SeqsigwitRow {
+            at: jobs[j].off,
+            raw: &jobs[j].buf,
+            n_in: blocks[bi].txs[ti].rec.input_count,
+        })
+        .collect();
+    let inputs = table.seqsigwit_codec().decode_rows(
+        &rows,
+        crate::file::FILE_HEADER_LEN as u64,
+        &mut |ranges| {
+            let mut jobs = ranges
+                .iter()
+                .map(|&(at, len)| ReadJob::new(files.seqsigwit, at, len))
+                .collect::<Result<Vec<_>, _>>()?;
+            reader.run(&mut jobs)?;
+            Ok(jobs.into_iter().map(|job| job.buf).collect())
+        },
+    )?;
+    for ((bi, ti, _), mut ins) in sws_jobs.into_iter().zip(inputs) {
         apply_input_edges(&mut ins, &blocks[bi].edges[ti])?;
         blocks[bi].txs[ti].inputs = Some(ins);
     }

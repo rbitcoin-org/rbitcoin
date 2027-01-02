@@ -8,7 +8,7 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::{
     decode_packed_tx_outs_with_spender_rels_secret, decode_packed_tx_with_spender_rels_secret,
-    IdxBodyJob, IdxBodyMode, Store, StoreError, StoreSecret,
+    IdxBodyJob, IdxBodyMode, SeqsigwitRow, Store, StoreError, StoreSecret,
 };
 
 #[allow(clippy::type_complexity)] // packed (fk, range) / span row is the on-disk shape
@@ -66,8 +66,45 @@ pub fn load_creates_once(
         store.idx_seqsigwit_pipeline(&mut seqsigwit_jobs, IdxBodyMode::Full)?;
     }
     let secret: &StoreSecret = store.txs.store_secret();
+    let mut packed = Vec::new();
+    let mut rows = Vec::new();
+    if mode == IdxBodyMode::Full {
+        for (job, sws) in jobs.iter().zip(&seqsigwit_jobs) {
+            if !job.ok || job.range.is_none() {
+                continue;
+            }
+            let (tx, _empty_ins, outs, rels) =
+                decode_packed_tx_with_spender_rels_secret(&job.body, job.n_out, Some(secret))
+                    .map_err(|_| {
+                        StoreError::Corrupt(
+                            "invariant: packed create Full decode failed after body load",
+                        )
+                    })?;
+            let Some((at, _)) = sws.range.filter(|_| sws.ok) else {
+                return Err(StoreError::Corrupt(
+                    "invariant: Full create seqsigwit body missing after load",
+                ));
+            };
+            rows.push(SeqsigwitRow {
+                at,
+                raw: &sws.body,
+                n_in: tx.input_count,
+            });
+            packed.push((tx, outs, rels));
+        }
+    }
+    let inputs = store
+        .txs
+        .decode_seqsigwit_rows(&rows)
+        .map_err(|e| match e {
+            StoreError::Corrupt(_) => {
+                StoreError::Corrupt("invariant: packed create seqsigwit decode failed")
+            }
+            e => e,
+        })?;
+    let mut full = packed.into_iter().zip(inputs);
     let mut out = Vec::with_capacity(jobs.len());
-    for (i, (fk, job)) in fks.iter().zip(jobs).enumerate() {
+    for (fk, job) in fks.iter().zip(jobs) {
         if !job.ok {
             continue;
         }
@@ -78,35 +115,12 @@ pub fn load_creates_once(
         let mut decoded_outs = None;
         match mode {
             IdxBodyMode::Full => {
-                if let Ok((mut tx, _empty_ins, outs, rels)) =
-                    decode_packed_tx_with_spender_rels_secret(&job.body, job.n_out, Some(secret))
-                {
-                    let Some(ij) = seqsigwit_jobs.get(i) else {
-                        return Err(StoreError::Corrupt(
-                            "invariant: Full create missing seqsigwit job",
-                        ));
-                    };
-                    if !ij.ok {
-                        return Err(StoreError::Corrupt(
-                            "invariant: Full create seqsigwit body missing after load",
-                        ));
-                    }
-                    let mut ins = store
-                        .txs
-                        .seqsigwit_codec()
-                        .decode(&ij.body, tx.input_count)
-                        .map_err(|_| {
-                            StoreError::Corrupt("invariant: packed create seqsigwit decode failed")
-                        })?;
+                if let Some(((mut tx, outs, rels), mut ins)) = full.next() {
                     store.stamp_input_prevouts(*fk, &mut ins)?;
                     if tx.input_count == 0 {
                         tx.input_count = ins.len() as u32;
                     }
                     decoded_full = Some((tx, ins, outs, rels));
-                } else {
-                    return Err(StoreError::Corrupt(
-                        "invariant: packed create Full decode failed after body load",
-                    ));
                 }
             }
             IdxBodyMode::Outs => {
