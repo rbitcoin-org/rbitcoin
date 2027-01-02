@@ -340,6 +340,10 @@ pub fn refuse_cold_index_dirs(hot: &Path, cold: &Path) -> Result<(), StoreError>
 
 #[doc(hidden)]
 pub fn seqsigwit_files_present(dir: &Path) -> bool {
+    !seqsigwit_files_in(dir).is_empty()
+}
+
+fn seqsigwit_files_in(dir: &Path) -> Vec<&'static str> {
     [
         "seqsigwit.body",
         "seqsigwit.loc",
@@ -348,8 +352,9 @@ pub fn seqsigwit_files_present(dir: &Path) -> bool {
         "inwit.loc",
         "inwit.idx",
     ]
-    .iter()
-    .any(|name| dir.join(name).exists())
+    .into_iter()
+    .filter(|name| dir.join(name).exists())
+    .collect()
 }
 
 #[doc(hidden)]
@@ -373,7 +378,8 @@ pub fn resolve_seqsigwit_dir(layout: &StoreLayout) -> Result<PathBuf, StoreError
         return Ok(layout.dir.clone());
     }
     let cold = layout.seqsigwit_dir();
-    let hot_has = seqsigwit_files_present(&layout.dir);
+    let hot_files = seqsigwit_files_in(&layout.dir);
+    let hot_has = !hot_files.is_empty();
     // With witness files in both, the cold ones may be another datadir's.
     if !hot_has {
         rename_legacy_inwit_files(cold)?;
@@ -387,8 +393,9 @@ pub fn resolve_seqsigwit_dir(layout: &StoreLayout) -> Result<PathBuf, StoreError
     let cold_has = seqsigwit_files_present(cold);
     match (hot_has, cold_has) {
         (true, true) => Err(StoreError::Layout(format!(
-            "seqsigwit.body exists in both {} and {}; keep it only under the cold store",
+            "witness data exists in both {} ({}) and {}; keep it only under the cold store",
             layout.dir.display(),
+            hot_files.join(", "),
             cold.display()
         ))),
         (true, false) => Err(StoreError::Layout(format!(

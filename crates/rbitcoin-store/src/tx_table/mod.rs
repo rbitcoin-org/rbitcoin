@@ -1929,6 +1929,16 @@ impl TxTable {
         // covered can leave its length on the device without its rows
         // (#2251). A dropped row is read only to decide a refusal.
         let create_loc = open_or_create_create_loc_above(dir, at_least, named)?;
+        // Refuse before any witness file is created. A start without
+        // `--datadir-cold` after a manual move must leave nothing behind, or
+        // the next start finds witness files in both stores. A pruned stem
+        // keeps `seqsigwit.body` as a header, so it is required too.
+        if had_txout && create_loc.count() > 0 && (!had_spent || !had_seqsigwit) {
+            return Err(StoreError::Corrupt(
+                "schema 15 Class A missing seqsigwit/spent for existing txout creates; wipe + IBD \
+                 (or --datadir-cold if seqsigwit is on a cold volume)",
+            ));
+        }
         // A pruned witness locator is cut on purpose: no floor. Its rows past
         // `named` are still unsynced.
         let witness_floor = if prune_seqsigwit_mode { 0 } else { at_least };
@@ -1943,12 +1953,6 @@ impl TxTable {
         } else {
             VarTable::create_body_only(dir, "txout", TableKind::TxOut)?
         };
-        if had_txout && loc_count > 0 && (!had_spent || (!had_seqsigwit && !stem_retired)) {
-            return Err(StoreError::Corrupt(
-                "schema 15 Class A missing seqsigwit/spent for existing txout creates; wipe + IBD \
-                 (or --datadir-cold if seqsigwit is on a cold volume)",
-            ));
-        }
         let seqsigwit = if had_seqsigwit {
             let in_count = if stem_retired {
                 seqsigwit_loc.count()
