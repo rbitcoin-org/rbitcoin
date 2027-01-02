@@ -6,8 +6,8 @@ use crate::bulk_io::ReadOp;
 use crate::delta_loc::{
     checkpoint_prefix, create_table_file, decode_create_pair, encode_create_ovf_row,
     load_create_ovf, loc_file_off, loc_within, migrate_create_ovf_v22_if_needed, open_table_file,
-    pack_create_pair, refuse_ovf_hole, strides_from_aligned_len, unresolved_ovf_cut, OvfLoad,
-    CREATE_OVF_HOLE, CREATE_OVF_SLOT, IDX_STRIDE, LOC_WINDOW,
+    pack_create_pair, refuse_ovf_hole, unresolved_ovf_cut, LocUnit, OvfLoad, CREATE_OVF_HOLE,
+    CREATE_OVF_SLOT, IDX_STRIDE, LOC_WINDOW,
 };
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
@@ -252,7 +252,7 @@ impl CreateLoc {
             if rec.n_out == 0 {
                 return Err(StoreError::Corrupt("invariant: create n_out"));
             }
-            let strides = strides_from_aligned_len(rec.txout_len)?;
+            let strides = LocUnit::Stride8.count(rec.txout_len)?;
             let spent_len = u64::from(rec.n_out).saturating_mul(IDX_STRIDE);
             if i + 1 < recs.len() {
                 if recs[i + 1].txout_start != rec.txout_start.saturating_add(rec.txout_len) {

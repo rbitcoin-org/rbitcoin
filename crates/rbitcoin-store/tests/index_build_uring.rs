@@ -5,6 +5,7 @@ use rbitcoin_store::index_build_uring::{
     with_index_error_after_push, IndexHeight, IndexWindow, ReadJob,
 };
 use rbitcoin_store::tx_table::{OutputRecord, TxTable};
+use rbitcoin_store::ClassAFormat;
 
 use rbitcoin_store::tx_table::{InputRecord, TxRecord};
 
@@ -270,4 +271,51 @@ fn libc_pin_complete_from_the_start() {
     };
     libc_complete(&mut job, 0).unwrap();
     assert_eq!(job.buf, [1, 2, 3, 4]);
+}
+
+/// Edges come from one read per locator window, whichever way the datadir
+/// stores them.
+#[test]
+fn window_edges_cross_a_locator_window_in_both_encodings() {
+    use rbitcoin_store::hashhead::HeadOpenOpts;
+    const N: u64 = 1100;
+    for format in [ClassAFormat::Wide, ClassAFormat::Compact] {
+        let dir = tmp("two-windows");
+        let opts = HeadOpenOpts::TINY.with_class_a(format);
+        let t = TxTable::create_with_opts(&dir, opts).unwrap();
+        let inputs = |i: u64| match i {
+            1 => vec![InputRecord::coinbase(u32::MAX, vec![2], vec![])],
+            // Over 64 KiB of compact edges: an overflow row.
+            1030 => (0..40_000).map(|v| spend(Fk(1 + v % 900))).collect(),
+            _ => vec![spend(Fk(i - 1)); 1 + i as usize % 3],
+        };
+        let creates: Vec<_> = (1..=N)
+            .map(|i| {
+                let mut rec = tx(0);
+                rec.txid[..8].copy_from_slice(&i.to_le_bytes());
+                rec.input_count = inputs(i).len() as u32;
+                (rec, inputs(i), vec![OutputRecord::unspent(1, vec![0x51])])
+            })
+            .collect();
+        t.put_full_batch_indexed(&creates, true).unwrap();
+        let blocks = [(1000, 40), (1040, 61)].map(|(first, n)| IndexHeight {
+            height: Height(first as u32),
+            header_fk: Fk(first),
+            first: Fk(first),
+            n,
+            tweaks: false,
+        });
+        let window = read_index_window(&t, &blocks).unwrap();
+        for (block, want) in window.blocks.iter().zip(&blocks) {
+            assert_eq!(block.edges.len(), want.n as usize);
+            for (fk, edges) in (want.first.0..).zip(&block.edges) {
+                let parents = edges.iter().map(|e| (e.parent, e.vout));
+                let spent = inputs(fk);
+                assert!(
+                    parents.eq(spent.iter().map(|i| (i.create_fk(), 0))),
+                    "{format:?} {fk}"
+                );
+            }
+        }
+    }
 }

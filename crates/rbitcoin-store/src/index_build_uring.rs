@@ -19,7 +19,7 @@
 
 use crate::create_loc::CreateLocPair;
 use crate::error::StoreError;
-use crate::input::{decode_edges_span, EdgesPlan, InputEdge};
+use crate::input::{EdgesPlan, InputEdge};
 use crate::io_handle::IoHandle;
 use crate::sp_tweaks_uring::LoadedTweakTx;
 use crate::tx_table::{
@@ -344,7 +344,7 @@ pub fn read_window(
             table.seqsigwit.body_file_path(),
         ),
         txid: (table.txids.body_read_fd(), table.txids.file_path()),
-        input_body: table.input.files().1,
+        input_body: (table.input.body().read_fd(), table.input.body().path()),
     };
     let locators = read_locators(table, heights, reader)?;
     let (mut blocks, in_window) =
@@ -405,8 +405,8 @@ pub fn read_locators(
     let sws_r = take_reads(&mut jobs, table.seqsigwit_loc.loc_file(), sws_plan.reads());
     let edge_r = take_reads(
         &mut jobs,
-        table.input.files().0,
-        edge_plans.iter_mut().map(|p| (p.loc_off, &mut p.loc)),
+        (table.input.loc().read_fd(), table.input.loc().path()),
+        edge_plans.iter_mut().flat_map(EdgesPlan::reads),
     );
     reader.run(&mut jobs)?;
     give_back(&mut jobs, loc_r, loc_plan.reads());
@@ -414,7 +414,7 @@ pub fn read_locators(
     give_back(
         &mut jobs,
         edge_r,
-        edge_plans.iter_mut().map(|p| (p.loc_off, &mut p.loc)),
+        edge_plans.iter_mut().flat_map(EdgesPlan::reads),
     );
     Ok(Locators {
         locs: table.create_loc.finish_range_batch(&loc_plan)?,
@@ -512,7 +512,9 @@ pub fn decode_block(
     edge_span: &[u8],
     txids: Option<&[u8]>,
 ) -> Result<IndexBlock, StoreError> {
-    let edges = decode_edges_span(plan, edge_span)?
+    let edges = table
+        .input
+        .decode_edges_span(plan, edge_span)?
         .into_iter()
         .map(|e| e.ok_or_else(|| missing("invariant: index build input edges unstamped")))
         .collect::<Result<Vec<_>, _>>()?;

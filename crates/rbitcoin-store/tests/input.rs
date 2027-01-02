@@ -3,6 +3,7 @@ use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::input::*;
 use rbitcoin_store::testutil::TempDir;
+use rbitcoin_store::ClassAFormat;
 
 fn edge(parent: u64, vout: u32) -> InputEdge {
     InputEdge {
@@ -58,7 +59,7 @@ fn input_edge_pack_unpack_and_limits() {
 #[test]
 fn input_roundtrip_truncate_span_bounds_and_store_stems() {
     let dir = TempDir::labeled("input-trunc").unwrap();
-    let t = Input::create(dir.path()).unwrap();
+    let t = WideInput::create(dir.path()).unwrap();
     t.append(&[vec![InputEdge::coinbase()], vec![edge(1, 0)]])
         .unwrap();
     t.truncate_to_count(2).unwrap();
@@ -68,7 +69,7 @@ fn input_roundtrip_truncate_span_bounds_and_store_stems() {
     assert_eq!(t.count(), 1);
 
     let rt_dir = TempDir::labeled("input-rt").unwrap();
-    let t = Input::create(rt_dir.path()).unwrap();
+    let t = WideInput::create(rt_dir.path()).unwrap();
     t.append(&[
         vec![InputEdge::coinbase()],
         vec![edge(1, 0), edge(1, 3)],
@@ -89,7 +90,7 @@ fn input_roundtrip_truncate_span_bounds_and_store_stems() {
     );
     assert!(t.edges(Fk(3)).unwrap().is_none());
     drop(t);
-    let t = Input::open(rt_dir.path()).unwrap();
+    let t = WideInput::open(rt_dir.path()).unwrap();
     assert_eq!(t.count(), 3);
     assert_eq!(
         t.edges(Fk(2)).unwrap().unwrap(),
@@ -104,7 +105,7 @@ fn input_roundtrip_truncate_span_bounds_and_store_stems() {
     );
 
     let span_dir = TempDir::labeled("input-span-bounds").unwrap();
-    let t = Input::create(span_dir.path()).unwrap();
+    let t = Input::create(span_dir.path(), ClassAFormat::Wide).unwrap();
     t.append(&[
         vec![edge(1, 0)],
         vec![edge(4, 1), edge(4, 2)],
@@ -134,14 +135,14 @@ fn input_roundtrip_truncate_span_bounds_and_store_stems() {
 #[test]
 fn window_checkpoint_serves_and_reopens_past_1024() {
     let dir = TempDir::labeled("input-win").unwrap();
-    let t = Input::create(dir.path()).unwrap();
+    let t = WideInput::create(dir.path()).unwrap();
     let batch = vec![vec![edge(7, 1)]; 1025];
     t.append(&batch).unwrap();
     for fk in [1, 1024, 1025] {
         assert_eq!(t.edges(Fk(fk)).unwrap().unwrap(), vec![edge(7, 1)]);
     }
     drop(t);
-    let t = Input::open(dir.path()).unwrap();
+    let t = WideInput::open(dir.path()).unwrap();
     assert_eq!(
         (
             t.n_in(Fk(1025)).unwrap(),
@@ -158,12 +159,12 @@ fn window_checkpoint_serves_and_reopens_past_1024() {
     assert_eq!(t.count(), 1024);
 
     let last_dir = TempDir::labeled("input-reopen-last").unwrap();
-    let t = Input::create(last_dir.path()).unwrap();
+    let t = WideInput::create(last_dir.path()).unwrap();
     let mut batch: Vec<_> = (0..1024u32).map(|i| vec![edge(1, i)]).collect();
     batch.push(vec![edge(9, 3), edge(9, 4)]);
     t.append(&batch).unwrap();
     drop(t);
-    let t = Input::open(last_dir.path()).unwrap();
+    let t = WideInput::open(last_dir.path()).unwrap();
     assert_eq!(
         t.checkpoints
             .read()
@@ -186,7 +187,7 @@ fn window_checkpoint_serves_and_reopens_past_1024() {
 #[test]
 fn input_pending_sync_after_append() {
     let dir = TempDir::labeled("input-pending").unwrap();
-    let t = Input::create(dir.path()).unwrap();
+    let t = Input::create(dir.path(), ClassAFormat::Wide).unwrap();
     assert!(!t.pending_sync());
     t.append(&[vec![InputEdge::coinbase()]]).unwrap();
     assert!(t.pending_sync());
@@ -202,7 +203,7 @@ fn reopen_with_short_body_truncates_to_covered_prefix() {
 
     // Create 1024 adds no body bytes; short body at 1023 must keep 1023 intact.
     let dir = TempDir::labeled("input-short-body").unwrap();
-    let t = Input::create(dir.path()).unwrap();
+    let t = WideInput::create(dir.path()).unwrap();
     let mut batch: Vec<_> = (0..1023u32).map(|i| vec![edge(1, i)]).collect();
     batch.push(vec![]);
     batch.push(vec![edge(9, 4)]);
@@ -211,7 +212,7 @@ fn reopen_with_short_body_truncates_to_covered_prefix() {
     drop(t);
     write_hwm(&dir.path().join("input.off"), header);
     write_hwm(&dir.path().join("input.body"), header + 1023 * REC_LEN);
-    let t = Input::open(dir.path()).expect("short body with long locator opens");
+    let t = WideInput::open(dir.path()).expect("short body with long locator opens");
     assert_eq!(
         (
             t.count(),
@@ -227,7 +228,7 @@ fn reopen_with_short_body_truncates_to_covered_prefix() {
         )
     );
     drop(t);
-    let t = Input::open(dir.path()).unwrap();
+    let t = WideInput::open(dir.path()).unwrap();
     assert_eq!((t.count(), t.edges(Fk(1023)).unwrap()), (1023, kept));
 
     for (label, total, clear_off, keep) in [
@@ -236,14 +237,14 @@ fn reopen_with_short_body_truncates_to_covered_prefix() {
         ("input-headers-agree-short-body", 1024, false, 100),
     ] {
         let dir = TempDir::labeled(label).unwrap();
-        let t = Input::create(dir.path()).unwrap();
+        let t = WideInput::create(dir.path()).unwrap();
         t.append(&vec![vec![edge(1, 0)]; total]).unwrap();
         drop(t);
         if clear_off {
             write_hwm(&dir.path().join("input.off"), header);
         }
         write_hwm(&dir.path().join("input.body"), header + keep * REC_LEN);
-        let t = Input::open(dir.path()).expect(label);
+        let t = WideInput::open(dir.path()).expect(label);
         assert_eq!(t.count(), keep, "{label}");
         assert_eq!(t.edges(Fk(keep)).unwrap().unwrap(), vec![edge(1, 0)]);
         assert!(t.edges(Fk(keep + 1)).is_err(), "{label}");
@@ -260,12 +261,12 @@ fn reopen_with_short_locator_cuts_long_body() {
         ("input-same-window-long-body", 80, 40),
     ] {
         let dir = TempDir::labeled(label).unwrap();
-        let t = Input::create(dir.path()).unwrap();
+        let t = WideInput::create(dir.path()).unwrap();
         let batch: Vec<_> = (0..total).map(|i| vec![edge(1, i)]).collect();
         t.append(&batch).unwrap();
         drop(t);
         write_hwm(&dir.path().join("input.loc"), header + keep * LOC_SLOT);
-        let t = Input::open(dir.path()).expect(label);
+        let t = WideInput::open(dir.path()).expect(label);
         assert_eq!(
             (t.count(), t.body.logical_len()),
             (keep, header + keep * REC_LEN),
@@ -285,7 +286,7 @@ fn reopen_with_short_locator_cuts_long_body() {
 #[test]
 fn append_body_enospc_reopens_at_the_prefix() {
     let dir = TempDir::labeled("input-body-enospc").unwrap();
-    let t = Input::create(dir.path()).unwrap();
+    let t = WideInput::create(dir.path()).unwrap();
     let batch: Vec<_> = (0..10u32).map(|i| vec![edge(1, i)]).collect();
     t.append(&batch).unwrap();
     let body = t.body.io_handle();
@@ -298,7 +299,7 @@ fn append_body_enospc_reopens_at_the_prefix() {
     assert_eq!(t.count(), 10);
     let path = dir.path().to_path_buf();
     drop(t);
-    let t = Input::open(&path).expect("a failed body write reopens");
+    let t = WideInput::open(&path).expect("a failed body write reopens");
     assert_eq!(t.count(), 10);
     assert_eq!(t.edges(Fk(10)).unwrap().unwrap(), vec![edge(1, 9)]);
     t.append(&[vec![edge(9, 4)]]).unwrap();
@@ -315,15 +316,15 @@ fn write_hwm(path: &std::path::Path, logical: u64) {
 #[test]
 fn input_rejects_ragged_body_and_wide_n_in() {
     let dir = TempDir::labeled("input-body-size").unwrap();
-    drop(Input::create(dir.path()).unwrap());
+    drop(WideInput::create(dir.path()).unwrap());
     write_hwm(&dir.path().join("input.body"), FILE_HEADER_LEN as u64 + 1);
     assert!(matches!(
-        Input::open(dir.path()),
+        WideInput::open(dir.path()),
         Err(StoreError::Corrupt("invariant: input.body size"))
     ));
 
     let wide_dir = TempDir::labeled("input-wide").unwrap();
-    let t = Input::create(wide_dir.path()).unwrap();
+    let t = WideInput::create(wide_dir.path()).unwrap();
     let edges = vec![edge(1, 0); usize::from(u16::MAX) + 1];
     assert!(matches!(
         t.append(&[edges]),
@@ -338,14 +339,14 @@ fn input_rejects_ragged_body_and_wide_n_in() {
 #[test]
 fn staged_rows_publish_only_after_their_sync() {
     let dir = TempDir::labeled("input-staged").unwrap();
-    let t = Input::create(dir.path()).unwrap();
+    let t = WideInput::create(dir.path()).unwrap();
     t.append(&[vec![InputEdge::coinbase()]]).unwrap();
     let staged: Vec<Vec<InputEdge>> = (0..1100).map(|i| vec![edge(1, i)]).collect();
     t.append_staged(&staged).unwrap();
     assert_eq!(t.count(), 1101);
     assert_eq!(t.edges(Fk(1101)).unwrap().unwrap(), vec![edge(1, 1099)]);
     assert_eq!(
-        Input::open(dir.path()).unwrap().count(),
+        WideInput::open(dir.path()).unwrap().count(),
         1,
         "nothing durable yet"
     );
@@ -372,9 +373,9 @@ fn staged_rows_publish_only_after_their_sync() {
             "{name}: a length moved before its sync"
         );
     }
-    assert_eq!(Input::open(dir.path()).unwrap().count(), 1);
+    assert_eq!(WideInput::open(dir.path()).unwrap().count(), 1);
     t.publish_staged().unwrap();
-    let reopened = Input::open(dir.path()).unwrap();
+    let reopened = WideInput::open(dir.path()).unwrap();
     assert_eq!(reopened.count(), 1101);
     assert_eq!(
         reopened.edges(Fk(1101)).unwrap().unwrap(),
@@ -418,7 +419,7 @@ fn open_and_truncate_drop_checkpoints_past_count() {
             "input-long-off"
         })
         .unwrap();
-        let t = Input::create(dir.path()).unwrap();
+        let t = WideInput::create(dir.path()).unwrap();
         t.append(&rows).unwrap();
         assert_eq!(t.off.logical_len(), header + 16);
         let t = if use_truncate {
@@ -427,7 +428,7 @@ fn open_and_truncate_drop_checkpoints_past_count() {
         } else {
             drop(t);
             write_hwm(&dir.path().join("input.loc"), header + 1100 * LOC_SLOT);
-            Input::open(dir.path()).expect("long checkpoint file with short locator opens")
+            WideInput::open(dir.path()).expect("long checkpoint file with short locator opens")
         };
         assert_eq!((t.count(), t.off.logical_len()), (1100, header + 8));
         assert_eq!(t.edges(Fk(1024)).unwrap().unwrap(), vec![edge(1, 1023)]);
@@ -436,7 +437,7 @@ fn open_and_truncate_drop_checkpoints_past_count() {
             vec![edge(5, 1099), edge(6, 1099)]
         );
         drop(t);
-        let t = Input::open(dir.path()).unwrap();
+        let t = WideInput::open(dir.path()).unwrap();
         assert_eq!((t.count(), t.off.logical_len()), (1100, header + 8));
         assert_eq!(t.edges(Fk(1024)).unwrap().unwrap(), vec![edge(1, 1023)]);
         assert_eq!(
@@ -453,7 +454,7 @@ fn open_and_truncate_drop_checkpoints_past_count() {
 #[test]
 fn input_loc_and_off_use_tight_grow_policy() {
     let dir = TempDir::labeled("input-tight-loc").unwrap();
-    let t = Input::create(dir.path()).unwrap();
+    let t = WideInput::create(dir.path()).unwrap();
     let four = 4 * 1024 * 1024u64;
     t.loc.ensure_capacity_grow(four).unwrap();
     t.off.ensure_capacity_grow(four).unwrap();
@@ -467,7 +468,7 @@ fn input_loc_and_off_use_tight_grow_policy() {
     assert_eq!(off_len, four + (1 << 20));
     drop(t);
 
-    let reopened = Input::open(dir.path()).unwrap();
+    let reopened = WideInput::open(dir.path()).unwrap();
     let need2 = loc_len + 1;
     reopened.loc.ensure_capacity_grow(need2).unwrap();
     reopened.off.ensure_capacity_grow(need2).unwrap();

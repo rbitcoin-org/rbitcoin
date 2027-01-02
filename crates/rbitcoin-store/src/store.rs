@@ -186,6 +186,9 @@ pub struct StoreLayout {
     pub head_scale: HeadScale,
     pub tx_head_rebuild_seal_bits: Option<u32>,
     pub tx_head_rebuild_workers: Option<usize>,
+    /// Encoding of a store this layout creates. An existing store keeps
+    /// the one its `meta` names.
+    pub class_a: ClassAFormat,
 }
 
 impl StoreLayout {
@@ -196,6 +199,7 @@ impl StoreLayout {
             head_scale: HeadScale::Mainnet,
             tx_head_rebuild_seal_bits: None,
             tx_head_rebuild_workers: None,
+            class_a: ClassAFormat::Wide,
         }
     }
 
@@ -206,6 +210,7 @@ impl StoreLayout {
             head_scale: HeadScale::Tiny,
             tx_head_rebuild_seal_bits: None,
             tx_head_rebuild_workers: None,
+            class_a: ClassAFormat::Wide,
         }
     }
 
@@ -216,6 +221,11 @@ impl StoreLayout {
 
     pub fn with_rebuild_seal_bits(mut self, bits: u32) -> Self {
         self.tx_head_rebuild_seal_bits = Some(bits);
+        self
+    }
+
+    pub fn with_class_a(mut self, format: ClassAFormat) -> Self {
+        self.class_a = format;
         self
     }
 
@@ -244,6 +254,7 @@ impl StoreLayout {
             scale: self.head_scale,
             rebuild_seal_bits: self.tx_head_rebuild_seal_bits,
             rebuild_workers: self.tx_head_rebuild_workers,
+            class_a: self.class_a,
         }
     }
 
@@ -771,7 +782,7 @@ impl Store {
             head_scale: layout.head_scale,
         };
         // Commit point. A kill before this rename-less write leaves no meta.
-        write_meta(&path)?;
+        write_meta(&path, layout.class_a)?;
         Ok(store)
     }
 
@@ -789,7 +800,8 @@ impl Store {
         if !path.is_dir() {
             return Err(StoreError::NotDirectory(path));
         }
-        let meta_ver = check_meta(&path)?;
+        let meta = check_meta(&path)?;
+        let meta_ver = meta.schema;
         crate::cold_owner::check_or_adopt(&layout)?;
         restore_open_marks(&layout)?;
         open_layout_refuse_old(&path, meta_ver)?;
@@ -811,13 +823,13 @@ impl Store {
         let txs = TxTable::open_seqsigwit(
             &path,
             &seqsigwit_dir,
-            layout.open_opts(),
+            layout.open_opts().with_class_a(meta.class_a),
             Some(crate::tx_table::OpenedFromStore {
                 committed,
                 schema: meta_ver,
             }),
         )?;
-        finish_spend_delta_adoption(&path, meta_ver, &confirmed, hole_cut)?;
+        finish_spend_delta_adoption(&path, meta, &confirmed, hole_cut)?;
         if layout.is_split() {
             write_seqsigwit_reloc(&path)?;
         }
@@ -3381,6 +3393,7 @@ fn incomplete_create_corrupt(msg: &str) -> bool {
     !(msg.starts_with("index refuses")
         || msg.contains("store.secret")
         || msg == PRE22_WIPE
+        || msg == UNKNOWN_FORMAT
         || msg.contains("pre-schema-15"))
 }
 
@@ -3397,22 +3410,48 @@ fn replaces_incomplete_first_creation(err: &StoreError) -> bool {
     }
 }
 
-/// Publish store `meta` at the current [`SCHEMA_VERSION`] by a synced rename.
+/// How a datadir encodes `input`. It is chosen when the datadir is created,
+/// recorded in `meta`, and never changes: no file holds both encodings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassAFormat {
+    /// Every datadir created before the compact encoding. `meta` ends at
+    /// the schema.
+    Wide,
+    /// `meta` has a format byte of 1 after the schema.
+    Compact,
+}
+
+/// Lowest `meta` schema a compact datadir has. Older binaries read the schema
+/// and stop there, so it is what makes them refuse the encoding.
+const COMPACT_MIN_SCHEMA: u16 = 32;
+const COMPACT_FORMAT_BYTE: u8 = 1;
+
+const UNKNOWN_FORMAT: &str =
+    "meta names a Class A format this binary does not read; open it with the binary that wrote it";
+
+/// Publish store `meta` at the current schema by a synced rename.
 ///
 /// The first create writes it last, and a schema rewrite replaces it. Either
 /// way a crash leaves the old name or the whole new file, never a short one.
 /// The rename survives a crash before a witness cut: a 26 `meta` next to an
 /// empty witness locator is what an older binary truncates.
 #[doc(hidden)]
-pub fn write_meta(dir: &Path) -> Result<(), StoreError> {
-    write_meta_at(dir, SCHEMA_VERSION)
+pub fn write_meta(dir: &Path, format: ClassAFormat) -> Result<(), StoreError> {
+    match format {
+        ClassAFormat::Wide => write_meta_at(dir, SCHEMA_VERSION, &[]),
+        ClassAFormat::Compact => write_meta_at(
+            dir,
+            SCHEMA_VERSION.max(COMPACT_MIN_SCHEMA),
+            &[COMPACT_FORMAT_BYTE],
+        ),
+    }
 }
 
-/// [`write_meta`] at `version`.
-fn write_meta_at(dir: &Path, version: u16) -> Result<(), StoreError> {
-    let mut bytes = Vec::with_capacity(STORE_MAGIC.len() + 2);
+fn write_meta_at(dir: &Path, version: u16, format: &[u8]) -> Result<(), StoreError> {
+    let mut bytes = Vec::with_capacity(STORE_MAGIC.len() + 2 + format.len());
     bytes.extend_from_slice(&STORE_MAGIC);
     bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.extend_from_slice(format);
     crate::file::write_synced_tmp_rename(&dir.join("meta"), &bytes)
 }
 
@@ -3531,11 +3570,11 @@ fn open_or_create_scripthash_header_txs(
 /// `spent.body` with no `spent.delta/` refuses.
 fn finish_spend_delta_adoption(
     path: &Path,
-    meta_ver: u16,
+    meta: StoreMeta,
     confirmed: &ConfirmedTable,
     hole_cut: bool,
 ) -> Result<(), StoreError> {
-    open_layout_rewrite_current(path, meta_ver)?;
+    open_layout_rewrite_current(path, meta)?;
     crate::spend_pages_v29::remove(path)?;
     if hole_cut {
         confirmed.flush()?;
@@ -3567,7 +3606,7 @@ const SCHEMA_BEFORE_SPEND_DELTA: u16 = 29;
 /// ([`open_layout_rewrite_current`]); open arms no mark before that.
 fn open_layout_rewrite_spend_delta(path: &Path, meta_ver: u16) -> Result<(), StoreError> {
     if meta_ver == 30 {
-        write_meta(path)?;
+        write_meta(path, ClassAFormat::Wide)?;
     }
     Ok(())
 }
@@ -3579,7 +3618,7 @@ pub fn open_layout_rewrite_before_spend_delta(
     meta_ver: u16,
 ) -> Result<(), StoreError> {
     if meta_ver < SCHEMA_BEFORE_SPEND_DELTA {
-        write_meta_at(path, SCHEMA_BEFORE_SPEND_DELTA)?;
+        write_meta_at(path, SCHEMA_BEFORE_SPEND_DELTA, &[])?;
     }
     Ok(())
 }
@@ -3587,16 +3626,24 @@ pub fn open_layout_rewrite_before_spend_delta(
 /// `meta` to [`SCHEMA_VERSION`] when it is older. Runs after the tx table
 /// opened, so the spend delta's adoption of a pre-30 body is published.
 #[doc(hidden)]
-pub fn open_layout_rewrite_current(path: &Path, meta_ver: u16) -> Result<(), StoreError> {
-    if meta_ver < SCHEMA_VERSION {
-        write_meta(path)?;
+pub fn open_layout_rewrite_current(path: &Path, meta: StoreMeta) -> Result<(), StoreError> {
+    if meta.schema < SCHEMA_VERSION {
+        write_meta(path, meta.class_a)?;
     }
     Ok(())
 }
 
-/// Validate store magic + schema. Returns on-disk version when openable.
+/// What store `meta` records.
 #[doc(hidden)]
-pub fn check_meta(dir: &Path) -> Result<u16, StoreError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreMeta {
+    pub schema: u16,
+    pub class_a: ClassAFormat,
+}
+
+/// Validate store magic, schema, and format byte.
+#[doc(hidden)]
+pub fn check_meta(dir: &Path) -> Result<StoreMeta, StoreError> {
     let path = dir.join("meta");
     let bytes = std::fs::read(&path).map_err(|e| StoreError::io(&path, e))?;
     if bytes.len() < 6 {
@@ -3609,10 +3656,21 @@ pub fn check_meta(dir: &Path) -> Result<u16, StoreError> {
     if ver < 22 {
         return Err(StoreError::Corrupt(PRE22_WIPE));
     }
-    if !schema_file_openable(ver) {
+    let (class_a, openable) = match bytes[6..] {
+        [] => (ClassAFormat::Wide, schema_file_openable(ver)),
+        [COMPACT_FORMAT_BYTE] => (
+            ClassAFormat::Compact,
+            (COMPACT_MIN_SCHEMA..=SCHEMA_VERSION.max(COMPACT_MIN_SCHEMA)).contains(&ver),
+        ),
+        _ => return Err(StoreError::Corrupt(UNKNOWN_FORMAT)),
+    };
+    if !openable {
         return Err(StoreError::BadSchema(ver));
     }
-    Ok(ver)
+    Ok(StoreMeta {
+        schema: ver,
+        class_a,
+    })
 }
 
 /// One wipe-and-IBD line for every store `meta` older than schema 22.

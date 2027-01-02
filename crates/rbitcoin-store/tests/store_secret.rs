@@ -194,7 +194,7 @@ fn private_temp_file_is_owner_only_when_opened() {
 fn store_meta_is_published_through_a_synced_rename() {
     let dir = temp_dir();
     rbitcoin_store::file::arm_fsync_dir_trace();
-    rbitcoin_store::store::write_meta(dir.path()).unwrap();
+    rbitcoin_store::store::write_meta(dir.path(), rbitcoin_store::ClassAFormat::Wide).unwrap();
     let synced = rbitcoin_store::file::take_fsynced_dirs();
     assert!(
         synced.iter().any(|d| d == dir.path()),

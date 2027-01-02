@@ -54,6 +54,11 @@ do not restate them here.
    same job. Confirm-stage IO has the same rule in
    [`invariants.md`](./invariants.md).
 
+   `ClassAFormat` is the one exception. A datadir keeps the Class A
+   encoding it was created with, so both encodings are read and written.
+   The choice is made once, when the table opens. No file holds both, and
+   nothing converts one to the other.
+
 10. **First cause.** A wrong result is fixed in the type that already owns
     the fact. Do not add a downstream parser of that type's `Display`, or
     of any other rendered text, to recover a distinction the type already

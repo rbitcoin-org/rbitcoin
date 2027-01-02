@@ -1932,3 +1932,29 @@ fn load_class_a_rows_batches_spill_reads_and_dedups_prev_txids() {
     assert_eq!(rows[2].1[0].prev_txid, cb0_txid);
     assert_eq!(rows[3].1[0].prev_txid, tx1_txid);
 }
+
+/// Pruning a compact datadir rewrites `meta` and keeps its format byte, and
+/// the parent edges still read after a reopen.
+#[test]
+fn pruning_a_compact_datadir_keeps_its_format() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("prune-compact").unwrap();
+    let layout = rbitcoin_store::StoreLayout::tiny(dir.path())
+        .with_class_a(rbitcoin_store::ClassAFormat::Compact);
+    let q = Query::open_or_create_layout(layout).unwrap();
+    let meta = || std::fs::read(dir.path().join("meta")).unwrap();
+    let created = meta();
+    let mut hashes = Vec::new();
+    connect_range(&q, Fk::NULL, None, 300, b"witness", &mut hashes);
+    let fk = q.block_tx_fks(Height(299)).unwrap()[0];
+    q.set_prune_seqsigwit(true).unwrap();
+    assert_eq!(q.store().txs.seqsigwit_loc.count(), 0);
+    assert_eq!(meta(), created);
+
+    let q = reopen_after_flush(&dir, q).unwrap();
+    q.set_prune_seqsigwit(true).unwrap();
+    assert_eq!(q.tip_height(), Some(Height(299)));
+    assert_eq!(meta(), created);
+    let (tx, parents) = q.store().get_tx_meta_and_prevouts(fk).unwrap();
+    assert_eq!((tx.input_count, parents.len()), (1, 1));
+    assert_eq!(witness_of(&q, fk), [b"witness".to_vec()]);
+}

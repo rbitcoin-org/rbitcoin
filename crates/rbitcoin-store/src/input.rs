@@ -1,13 +1,19 @@
 //! Spender → parent edges (`input.loc` / `input.off` / `input.body`).
 //!
-//! `input.loc` is `n_in` as u16 LE per create (`0` = unstamped). `input.body`
+//! A datadir has one of two encodings, fixed when it is created
+//! ([`ClassAFormat`]). [`WideInput`] is described here and
+//! [`CompactInput`] in its module.
+//!
+//! Wide `input.loc` is `n_in` as u16 LE per create (`0` = unstamped). `input.body`
 //! is 8 bytes per input in vin order: parent `create_fk` u40 LE, parent vout
 //! u24 LE. `input.off` checkpoints the body file offset at each 1024-create
 //! window after the first.
 
+use crate::compact_input::{CompactInput, CompactSpan};
 use crate::delta_loc::{checkpoint_prefix, loc_window, loc_within, LOC_WINDOW};
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
+use crate::store::ClassAFormat;
 use rbitcoin_primitives::{le_u64, DisjointBits, Fk, TableKind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,7 +45,7 @@ impl InputEdge {
         }
     }
 
-    pub fn pack(self) -> Result<[u8; 8], StoreError> {
+    pub(crate) fn check(self) -> Result<(), StoreError> {
         if self.parent.0 >= FK_LIMIT {
             return Err(StoreError::Corrupt("input create_fk"));
         }
@@ -49,6 +55,11 @@ impl InputEdge {
         if self.parent.is_null() && self.vout != 0 {
             return Err(StoreError::Corrupt("input coinbase vout"));
         }
+        Ok(())
+    }
+
+    pub fn pack(self) -> Result<[u8; 8], StoreError> {
+        self.check()?;
         let mut b = [0u8; 8];
         let fk = self.parent.0.to_le_bytes();
         b[..5].copy_from_slice(&fk[..5]);
@@ -76,7 +87,7 @@ impl InputEdge {
     }
 }
 
-pub struct Input {
+pub struct WideInput {
     pub loc: TableFile,
     pub off: TableFile,
     pub body: TableFile,
@@ -86,25 +97,7 @@ pub struct Input {
     pub body_end: AtomicU64,
 }
 
-impl Input {
-    pub fn flush(&self) -> Result<(), StoreError> {
-        self.loc.flush()?;
-        self.off.flush()?;
-        self.body.flush()?;
-        Ok(())
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn pending_sync(&self) -> bool {
-        if self.loc.pending_sync() {
-            return true;
-        }
-        if self.off.pending_sync() {
-            return true;
-        }
-        self.body.pending_sync()
-    }
-
+impl WideInput {
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
         let loc = TableFile::create(dir.join("input.loc"), TableKind::InputLoc)?;
         loc.set_grow_tight(true);
@@ -194,34 +187,8 @@ impl Input {
         Ok(if n == 0 { None } else { Some(u32::from(n)) })
     }
 
-    /// Parent edges for contiguous creates `first..=last` (1-based ids).
-    ///
-    /// One locator pread (from the window start, for the body offset) and one
-    /// body pread. `None` is unstamped.
-    pub fn edges_span(
-        &self,
-        first: u64,
-        last: u64,
-    ) -> Result<Vec<Option<Vec<InputEdge>>>, StoreError> {
-        let mut plan = self.plan_edges_span(first, last)?;
-        self.loc.read_at(plan.loc_off, &mut plan.loc)?;
-        let (abs, len) = self.edges_body_read(&plan)?;
-        let mut body = vec![0u8; len as usize];
-        if len > 0 {
-            self.body.read_at(abs, &mut body)?;
-        }
-        decode_edges_span(&plan, &body)
-    }
-
-    /// Locator read for [`Self::edges_span`]: `n_in` from the window start of
-    /// `first` through `last` (no IO).
-    pub fn plan_edges_span(&self, first: u64, last: u64) -> Result<EdgesPlan, StoreError> {
-        if first == 0 || last < first {
-            return Err(StoreError::InvalidFk);
-        }
-        if last > self.count() {
-            return Err(StoreError::NotFound);
-        }
+    /// `n_in` from the window start of `first` through `last` (no IO).
+    fn plan_edges_span(&self, first: u64, last: u64) -> Result<WideSpan, StoreError> {
         let w = loc_window(first);
         let win_first = w * LOC_WINDOW + 1;
         let base = if w == 0 {
@@ -231,7 +198,7 @@ impl Input {
             *cps.get((w - 1) as usize)
                 .ok_or(StoreError::Corrupt("invariant: input.off checkpoint"))?
         };
-        Ok(EdgesPlan {
+        Ok(WideSpan {
             base,
             skip: (first - win_first) as usize,
             loc_off: FILE_HEADER_LEN as u64 + (win_first - 1) * LOC_SLOT,
@@ -240,7 +207,7 @@ impl Input {
     }
 
     /// Body read `(abs, len)` for a plan whose locator bytes are filled.
-    pub fn edges_body_read(&self, plan: &EdgesPlan) -> Result<(u64, u64), StoreError> {
+    fn edges_body_read(&self, plan: &WideSpan) -> (u64, u64) {
         let n_in = |c: &[u8]| u64::from(u16::from_le_bytes([c[0], c[1]]));
         let mut slots = plan.loc.as_chunks::<{ LOC_SLOT as usize }>().0.iter();
         let before: u64 = slots
@@ -249,20 +216,7 @@ impl Input {
             .map(|slot| n_in(slot.as_slice()))
             .sum();
         let span: u64 = slots.map(|slot| n_in(slot.as_slice())).sum();
-        Ok((plan.base + before * REC_LEN, span * REC_LEN))
-    }
-
-    /// `input.loc` / `input.body` handles and paths for a machine's reads.
-    pub fn files(
-        &self,
-    ) -> (
-        (crate::io_handle::IoHandle, &Path),
-        (crate::io_handle::IoHandle, &Path),
-    ) {
-        (
-            (self.loc.read_fd(), self.loc.path()),
-            (self.body.read_fd(), self.body.path()),
-        )
+        (plan.base + before * REC_LEN, span * REC_LEN)
     }
 
     /// Parent edges in vin order. `None` when unstamped.
@@ -528,8 +482,8 @@ impl Input {
     }
 }
 
-/// Locator read of one [`Input::plan_edges_span`].
-pub struct EdgesPlan {
+/// Locator read of one `WideInput::plan_edges_span`.
+pub struct WideSpan {
     pub base: u64,
     pub skip: usize,
     pub loc_off: u64,
@@ -537,8 +491,8 @@ pub struct EdgesPlan {
 }
 
 /// Edges per create of a filled plan and its body bytes.
-pub fn decode_edges_span(
-    plan: &EdgesPlan,
+fn decode_wide_span(
+    plan: &WideSpan,
     body: &[u8],
 ) -> Result<Vec<Option<Vec<InputEdge>>>, StoreError> {
     let mut out = Vec::new();
@@ -569,4 +523,179 @@ pub fn decode_edges_span(
         out.push(Some(edges));
     }
     Ok(out)
+}
+
+/// A datadir's edges, in the encoding it was created with.
+pub enum Input {
+    Wide(WideInput),
+    Compact(CompactInput),
+}
+
+/// Reads of one contiguous span of creates, planned and not yet run.
+pub enum EdgesPlan {
+    Wide(WideSpan),
+    Compact(CompactSpan),
+}
+
+impl EdgesPlan {
+    /// `(file offset, buffer)` for each `input.loc` read.
+    pub fn reads(&mut self) -> Vec<(u64, &mut Vec<u8>)> {
+        match self {
+            Self::Wide(p) => vec![(p.loc_off, &mut p.loc)],
+            Self::Compact(p) => p.loc.reads().collect(),
+        }
+    }
+}
+
+const FORMAT_MISMATCH: StoreError = StoreError::Corrupt("invariant: input plan format");
+
+impl Input {
+    pub fn create(dir: &Path, format: ClassAFormat) -> Result<Self, StoreError> {
+        Ok(match format {
+            ClassAFormat::Wide => Self::Wide(WideInput::create(dir)?),
+            ClassAFormat::Compact => Self::Compact(CompactInput::create(dir)?),
+        })
+    }
+
+    /// `floor` creates are named by a durable record. A wide tail below them
+    /// can still be backfilled from a legacy `seqsigwit`, so only the compact
+    /// table refuses here.
+    pub fn open_through(
+        dir: &Path,
+        format: ClassAFormat,
+        floor: u64,
+        keep_through: Option<u64>,
+    ) -> Result<Self, StoreError> {
+        Ok(match format {
+            ClassAFormat::Wide => Self::Wide(WideInput::open_through(dir, keep_through)?),
+            ClassAFormat::Compact => {
+                Self::Compact(CompactInput::open_through(dir, floor, keep_through)?)
+            }
+        })
+    }
+
+    pub fn loc(&self) -> &TableFile {
+        match self {
+            Self::Wide(t) => &t.loc,
+            Self::Compact(t) => &t.loc.loc,
+        }
+    }
+
+    pub fn body(&self) -> &TableFile {
+        match self {
+            Self::Wide(t) => &t.body,
+            Self::Compact(t) => &t.body,
+        }
+    }
+
+    pub fn files(&self) -> Vec<&TableFile> {
+        match self {
+            Self::Wide(t) => vec![&t.loc, &t.off, &t.body],
+            Self::Compact(t) => vec![&t.loc.loc, &t.loc.off, &t.body, &t.loc.ovf],
+        }
+    }
+
+    pub fn flush(&self) -> Result<(), StoreError> {
+        self.files().into_iter().try_for_each(TableFile::flush)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn pending_sync(&self) -> bool {
+        self.files().into_iter().any(TableFile::pending_sync)
+    }
+
+    pub fn count(&self) -> u64 {
+        match self {
+            Self::Wide(t) => t.count(),
+            Self::Compact(t) => t.count(),
+        }
+    }
+
+    /// `None` when the create is unstamped, which only wide rows can be.
+    pub fn n_in(&self, fk: Fk) -> Result<Option<u32>, StoreError> {
+        match self {
+            Self::Wide(t) => t.n_in(fk),
+            Self::Compact(t) => Ok(Some(t.edges(fk)?.len() as u32)),
+        }
+    }
+
+    /// Parent edges in vin order. `None` when unstamped.
+    pub fn edges(&self, fk: Fk) -> Result<Option<Vec<InputEdge>>, StoreError> {
+        match self {
+            Self::Wide(t) => t.edges(fk),
+            Self::Compact(t) => t.edges(fk).map(Some),
+        }
+    }
+
+    /// Parent edges for contiguous creates `first..=last` (1-based ids).
+    ///
+    /// Each covered locator window and the body span are one pread.
+    pub fn edges_span(
+        &self,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<Option<Vec<InputEdge>>>, StoreError> {
+        let mut plan = self.plan_edges_span(first, last)?;
+        for (off, buf) in plan.reads() {
+            self.loc().read_at(off, buf)?;
+        }
+        let (abs, len) = self.edges_body_read(&plan)?;
+        let mut body = vec![0u8; len as usize];
+        if len > 0 {
+            self.body().read_at(abs, &mut body)?;
+        }
+        self.decode_edges_span(&plan, &body)
+    }
+
+    /// Locator reads for [`Self::edges_span`] (no IO).
+    pub fn plan_edges_span(&self, first: u64, last: u64) -> Result<EdgesPlan, StoreError> {
+        if first == 0 || last < first {
+            return Err(StoreError::InvalidFk);
+        }
+        if last > self.count() {
+            return Err(StoreError::NotFound);
+        }
+        Ok(match self {
+            Self::Wide(t) => EdgesPlan::Wide(t.plan_edges_span(first, last)?),
+            Self::Compact(t) => EdgesPlan::Compact(t.plan_span(first, last)?),
+        })
+    }
+
+    /// Body read `(abs, len)` for a plan whose locator bytes are filled.
+    pub fn edges_body_read(&self, plan: &EdgesPlan) -> Result<(u64, u64), StoreError> {
+        match (self, plan) {
+            (Self::Wide(t), EdgesPlan::Wide(p)) => Ok(t.edges_body_read(p)),
+            (Self::Compact(t), EdgesPlan::Compact(p)) => t.span_body(p),
+            _ => Err(FORMAT_MISMATCH),
+        }
+    }
+
+    /// Edges per create of a filled plan and its body bytes.
+    pub fn decode_edges_span(
+        &self,
+        plan: &EdgesPlan,
+        body: &[u8],
+    ) -> Result<Vec<Option<Vec<InputEdge>>>, StoreError> {
+        match (self, plan) {
+            (Self::Wide(_), EdgesPlan::Wide(p)) => decode_wide_span(p, body),
+            (Self::Compact(t), EdgesPlan::Compact(p)) => {
+                Ok(t.decode_span(p, body)?.into_iter().map(Some).collect())
+            }
+            _ => Err(FORMAT_MISMATCH),
+        }
+    }
+
+    pub fn append(&self, txs: &[Vec<InputEdge>]) -> Result<(), StoreError> {
+        match self {
+            Self::Wide(t) => t.append(txs),
+            Self::Compact(t) => t.append(txs),
+        }
+    }
+
+    pub fn truncate_to_count(&self, new_count: u64) -> Result<(), StoreError> {
+        match self {
+            Self::Wide(t) => t.truncate_to_count(new_count),
+            Self::Compact(t) => t.truncate_to_count(new_count),
+        }
+    }
 }

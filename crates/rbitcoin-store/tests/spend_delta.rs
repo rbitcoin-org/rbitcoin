@@ -678,7 +678,7 @@ fn schema_29_upgrade_adoption_failure_and_schema_30_missing_delta() {
     std::fs::write(&path, bytes).unwrap();
     assert!(rbitcoin_store::Store::open_tiny(&d).is_err());
     assert_eq!(
-        rbitcoin_store::store::check_meta(&d).unwrap(),
+        rbitcoin_store::store::check_meta(&d).unwrap().schema,
         rbitcoin_primitives::SCHEMA_VERSION
     );
     assert!(!d.join("spend.pages.commit").exists() && !d.join("spend.pages").exists());
@@ -698,14 +698,14 @@ fn schema_29_upgrade_adoption_failure_and_schema_30_missing_delta() {
     }
     std::fs::write(delta_dir(&d), b"x").unwrap();
     assert!(rbitcoin_store::Store::open_tiny(&d).is_err());
-    assert_eq!(rbitcoin_store::store::check_meta(&d).unwrap(), 29);
+    assert_eq!(rbitcoin_store::store::check_meta(&d).unwrap().schema, 29);
     std::fs::remove_file(delta_dir(&d)).unwrap();
     drop(SpendPageLog::create(&d).unwrap());
     let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
     assert_eq!(s.spend_directory_slot(16).unwrap(), Some(slot));
     drop(s);
     assert_eq!(
-        rbitcoin_store::store::check_meta(&d).unwrap(),
+        rbitcoin_store::store::check_meta(&d).unwrap().schema,
         rbitcoin_primitives::SCHEMA_VERSION
     );
 
@@ -715,7 +715,7 @@ fn schema_29_upgrade_adoption_failure_and_schema_30_missing_delta() {
     {
         let s = rbitcoin_store::Store::open_tiny(&d).unwrap();
         assert_eq!(
-            rbitcoin_store::store::check_meta(&d).unwrap(),
+            rbitcoin_store::store::check_meta(&d).unwrap().schema,
             rbitcoin_primitives::SCHEMA_VERSION
         );
         let end = s.txs.spent.body_published_len();
@@ -801,7 +801,7 @@ fn an_upgrade_stopped_after_the_tip_hole_cut_adopts_again() {
     std::fs::write(delta_dir(&d), b"x").unwrap();
     assert!(rbitcoin_store::Store::open_tiny(&d).is_err());
     assert_eq!(
-        rbitcoin_store::store::check_meta(&d).unwrap(),
+        rbitcoin_store::store::check_meta(&d).unwrap().schema,
         29,
         "the tip hole cut published meta before the adoption"
     );
@@ -811,7 +811,7 @@ fn an_upgrade_stopped_after_the_tip_hole_cut_adopts_again() {
     assert_eq!(s.confirmed.tip_height(), Some(Height(15)));
     drop(s);
     assert_eq!(
-        rbitcoin_store::store::check_meta(&d).unwrap(),
+        rbitcoin_store::store::check_meta(&d).unwrap().schema,
         31,
         "the reopen publishes 31 after the adoption"
     );

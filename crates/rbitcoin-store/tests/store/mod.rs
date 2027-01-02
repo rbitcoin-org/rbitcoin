@@ -7,7 +7,7 @@ use rbitcoin_store::header_table::HeaderRecord;
 use rbitcoin_store::point_table::{self};
 use rbitcoin_store::scripthash::ScriptHashRecord;
 use rbitcoin_store::store::*;
-use rbitcoin_store::tx_table::{InputRecord, OutputRecord, TxRecord};
+use rbitcoin_store::tx_table::{InputParent, InputRecord, OutputRecord, TxRecord};
 use std::path::Path;
 
 mod legacy_rename_tests;
@@ -3229,7 +3229,7 @@ fn shutdown_flush_and_tip_trim_release_slab_prealloc() {
         &s.txs.body.body,
         &s.txs.seqsigwit.body,
         &s.txs.txids.file,
-        &s.txs.input.body,
+        s.txs.input.body(),
         &s.txs.txstat.body,
         &s.headers.body,
         &s.spenders.body,
@@ -3436,4 +3436,136 @@ fn publish_dir_bytes_for_gen_discards_stale_walk_after_invalidation() {
         42
     );
     assert_eq!(slot, Some((t0, 42)));
+}
+
+/// The encoding is picked when the datadir is created and read from `meta`
+/// after that, whatever layout opens it.
+#[test]
+fn class_a_format_is_fixed_when_the_datadir_is_created() {
+    let compact_meta = [&STORE_MAGIC[..], &32u16.to_le_bytes(), &[1]].concat();
+    let dir = tmp();
+    let compact = StoreLayout::tiny(dir.path()).with_class_a(ClassAFormat::Compact);
+    let parent = coinbase_item([1; 32], vec![OutputRecord::unspent(50, vec![0x51]); 5]);
+    let spend = InputRecord {
+        prev_txid: [1; 32],
+        parent: InputParent::Prevout {
+            create_fk: Fk(1),
+            vout: 4,
+        },
+        sequence: 7,
+        script_sig: vec![0x51],
+        witness: vec![vec![2; 9]],
+    };
+    let child = (
+        TxRecord {
+            txid: [2; 32],
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        vec![spend.clone()],
+        vec![OutputRecord::unspent(40, vec![0x52])],
+    );
+    let s = Store::create_layout(compact.clone()).unwrap();
+    s.put_tx_full_batch_indexed(&[parent, child], true).unwrap();
+    s.txs.sync_class_a_named(2).unwrap();
+    s.flush().unwrap();
+    drop(s);
+    assert_eq!(std::fs::read(dir.join("meta")).unwrap(), compact_meta);
+    // `input` is two bytes for the coinbase and the spend with its vout.
+    let input = std::fs::read(dir.join("input.body")).unwrap();
+    let at = rbitcoin_store::file::FILE_HEADER_LEN;
+    assert_eq!(input[at..at + 4], [0, 7, 1, 0]);
+
+    for _ in 0..2 {
+        let s = Store::open_tiny(&dir).unwrap();
+        assert_eq!(s.txs.class_a_format(), ClassAFormat::Compact);
+        assert_eq!(s.input_n_in(Fk(2)).unwrap(), Some(1));
+        let (tx, ins, _) = s.txs.get_full(Fk(2)).unwrap();
+        assert_eq!((tx.txid, tx.input_count), ([2; 32], 1));
+        assert_eq!(ins[0].parent, spend.parent);
+        assert_eq!(ins[0].witness, spend.witness);
+        let span = s.txs.get_full_span(1, 2).unwrap();
+        assert!(span[0].1[0].is_coinbase());
+        assert_eq!(span[1].1[0].parent, spend.parent);
+        drop(s);
+        assert_eq!(std::fs::read(dir.join("meta")).unwrap(), compact_meta);
+    }
+
+    let wide = tmp();
+    drop(Store::create_tiny(&wide).unwrap());
+    let wide_meta = std::fs::read(wide.join("meta")).unwrap();
+    assert_eq!(wide_meta.len(), 6, "older binaries wrote this");
+    let layout = StoreLayout::tiny(wide.path()).with_class_a(ClassAFormat::Compact);
+    let s = Store::open_or_create_layout(layout).unwrap();
+    assert_eq!(s.txs.class_a_format(), ClassAFormat::Wide);
+    drop(s);
+    assert_eq!(std::fs::read(wide.join("meta")).unwrap(), wide_meta);
+}
+
+/// Nothing else in a compact datadir holds the parent edges, so open refuses
+/// a lost `input` and creates no file in its place.
+#[test]
+fn compact_datadir_refuses_lost_input_files() {
+    let lost = tmp();
+    let s =
+        Store::create_layout(StoreLayout::tiny(lost.path()).with_class_a(ClassAFormat::Compact))
+            .unwrap();
+    let only = coinbase_item([3; 32], vec![OutputRecord::unspent(50, vec![0x51])]);
+    s.put_tx_full_batch_indexed(&[only], true).unwrap();
+    s.txs.sync_class_a_named(1).unwrap();
+    s.flush().unwrap();
+    drop(s);
+    for name in ["input.loc", "input.loc.ovf", "input.off", "input.body"] {
+        std::fs::remove_file(lost.join(name)).unwrap();
+    }
+    for _ in 0..2 {
+        let err = Store::open_tiny(&lost).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "corrupt record: invariant: input files missing"
+        );
+        assert!(!lost.join("input.loc").exists());
+    }
+
+    // An overflow file on its own is a partial stem, with creates or without.
+    let part = tmp();
+    let layout = StoreLayout::tiny(part.path()).with_class_a(ClassAFormat::Compact);
+    drop(Store::create_layout(layout).unwrap());
+    for name in ["input.loc", "input.off", "input.body"] {
+        std::fs::remove_file(part.join(name)).unwrap();
+    }
+    let err = Store::open_tiny(&part).err().unwrap();
+    assert_eq!(
+        err.to_string(),
+        "corrupt record: invariant: input stems partial"
+    );
+}
+
+/// A format this binary does not know is refused and left alone. So is the
+/// compact byte beside a schema an older binary opens.
+#[test]
+fn meta_with_another_class_a_format_is_refused() {
+    let dir = tmp();
+    drop(Store::create_tiny(&dir).unwrap());
+    // A schema an older binary opens cannot name the encoding.
+    let names = |schema: u16, format: &[u8]| {
+        let meta = [&STORE_MAGIC[..], &schema.to_le_bytes(), format].concat();
+        std::fs::write(dir.join("meta"), meta).unwrap();
+        Store::open_tiny(&dir).err().unwrap()
+    };
+    assert!(matches!(names(31, &[1]), StoreError::BadSchema(31)));
+    assert!(matches!(names(33, &[1]), StoreError::BadSchema(33)));
+    assert!(matches!(names(32, &[]), StoreError::BadSchema(32)));
+    assert!(matches!(names(32, &[2]), StoreError::Corrupt(_)));
+    assert!(matches!(names(32, &[1, 0]), StoreError::Corrupt(_)));
+
+    // Not the half-made first datadir that open replaces, even when empty.
+    let newer = tmp();
+    drop(Store::create_tiny(&newer).unwrap());
+    let newer_meta = [&STORE_MAGIC[..], &32u16.to_le_bytes(), &[2]].concat();
+    std::fs::write(newer.join("meta"), &newer_meta).unwrap();
+    assert!(Store::open_or_create_tiny(&newer).is_err());
+    assert_eq!(std::fs::read(newer.join("meta")).unwrap(), newer_meta);
 }

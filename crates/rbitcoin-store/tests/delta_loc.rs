@@ -66,7 +66,7 @@ fn pack_create_pair_past_u16_is_ok() {
 #[test]
 fn delta_loc_checkpoint_enospc_drops_the_ovf_row() {
     let dir = TempDir::labeled("delta-ovf-rewind").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let fat = 65536 * IDX_STRIDE;
     let mut starts = Vec::with_capacity(1024);
     let mut lens = Vec::with_capacity(1024);
@@ -98,7 +98,7 @@ fn delta_loc_checkpoint_enospc_drops_the_ovf_row() {
     assert_eq!(loc.count(), 1024);
     let path = dir.path().to_path_buf();
     drop(loc);
-    let loc = DeltaLoc::open(&path, "seqsigwit").unwrap();
+    let loc = DeltaLoc::open(&path, "seqsigwit", LocUnit::Stride8).unwrap();
     assert_eq!(
         loc.range_batch(&[Fk(1024)]).unwrap()[0],
         Some((FILE_HEADER_LEN as u64 + 1023 * 8, fat))
@@ -110,7 +110,7 @@ fn delta_loc_checkpoint_enospc_drops_the_ovf_row() {
 #[test]
 fn delta_loc_truncate_across_window_reopens_at_the_short_prefix() {
     let dir = TempDir::labeled("delta-window-crash").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let mut starts = Vec::with_capacity(1025);
     let mut lens = Vec::with_capacity(1025);
     let mut cursor = FILE_HEADER_LEN as u64;
@@ -136,7 +136,7 @@ fn delta_loc_truncate_across_window_reopens_at_the_short_prefix() {
     f.seek(SeekFrom::Start(8)).unwrap();
     f.write_all(&short.to_le_bytes()).unwrap();
     drop(f);
-    let loc = DeltaLoc::open(&path, "seqsigwit").expect("short prefix opens");
+    let loc = DeltaLoc::open(&path, "seqsigwit", LocUnit::Stride8).expect("short prefix opens");
     assert_eq!(loc.count(), 1023);
     let rows = loc
         .ovf_rows
@@ -155,7 +155,7 @@ fn delta_loc_truncate_across_window_reopens_at_the_short_prefix() {
 #[test]
 fn delta_loc_short_prefix_inside_a_window_drops_later_ovf_rows() {
     let dir = TempDir::labeled("delta-ovf-inside-window").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let fat = 65536 * IDX_STRIDE;
     let mut starts = Vec::with_capacity(10);
     let mut lens = Vec::with_capacity(10);
@@ -179,7 +179,7 @@ fn delta_loc_short_prefix_inside_a_window_drops_later_ovf_rows() {
     f.seek(SeekFrom::Start(8)).unwrap();
     f.write_all(&short.to_le_bytes()).unwrap();
     drop(f);
-    let loc = DeltaLoc::open(&path, "seqsigwit").expect("short prefix opens");
+    let loc = DeltaLoc::open(&path, "seqsigwit", LocUnit::Stride8).expect("short prefix opens");
     assert_eq!(loc.count(), 7);
     let rows = loc
         .ovf_rows
@@ -210,7 +210,7 @@ fn delta_loc_short_prefix_inside_a_window_drops_later_ovf_rows() {
 #[test]
 fn delta_loc_unreadable_slot_for_a_row_past_the_header_does_not_open() {
     let dir = TempDir::labeled("delta-loc-slot-read").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let fat = 65536 * IDX_STRIDE;
     loc.append(
         &[FILE_HEADER_LEN as u64, FILE_HEADER_LEN as u64 + 8],
@@ -230,7 +230,8 @@ fn delta_loc_unreadable_slot_for_a_row_past_the_header_does_not_open() {
         .unwrap();
     f.set_len(FILE_HEADER_LEN as u64).unwrap();
     drop(f);
-    let loc = DeltaLoc::open(&path, "seqsigwit").expect("a short overflow read is no row");
+    let loc = DeltaLoc::open(&path, "seqsigwit", LocUnit::Stride8)
+        .expect("a short overflow read is no row");
     assert_eq!(loc.count(), 2);
     drop(loc);
 
@@ -242,7 +243,7 @@ fn delta_loc_unreadable_slot_for_a_row_past_the_header_does_not_open() {
     drop(f);
     rbitcoin_store::io_handle::arm_fail_pread_len(2, 1);
     let disarm = rbitcoin_store::io_handle::FaultGuard::thread();
-    match DeltaLoc::open(&path, "seqsigwit") {
+    match DeltaLoc::open(&path, "seqsigwit", LocUnit::Stride8) {
         Err(StoreError::Io { .. }) => {}
         Ok(_) => panic!("an unreadable locator slot opened"),
         Err(other) => panic!("{other}"),
@@ -255,7 +256,8 @@ fn delta_loc_unreadable_slot_for_a_row_past_the_header_does_not_open() {
     );
     assert_eq!(logical, FILE_HEADER_LEN as u64 + 4);
 
-    let loc = DeltaLoc::open(&path, "seqsigwit").expect("a readable slot cuts the create");
+    let loc = DeltaLoc::open(&path, "seqsigwit", LocUnit::Stride8)
+        .expect("a readable slot cuts the create");
     assert_eq!(loc.count(), 1);
     let rows = loc
         .ovf_rows
@@ -268,7 +270,7 @@ fn delta_loc_unreadable_slot_for_a_row_past_the_header_does_not_open() {
 #[test]
 fn delta_loc_append_and_batch_order() {
     let dir = TempDir::labeled("delta-loc").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let starts: Vec<u64> = (0..4).map(|i| FILE_HEADER_LEN as u64 + i * 16).collect();
     loc.append(&starts, &[16, 16, 16, 16]).unwrap();
     assert_eq!(loc.count(), 4);
@@ -285,7 +287,7 @@ fn delta_loc_append_and_batch_order() {
 #[test]
 fn delta_loc_open_reads_the_next_window() {
     let dir = TempDir::labeled("delta-next-window").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let mut starts = Vec::with_capacity(1025);
     let mut lens = Vec::with_capacity(1025);
     let mut cursor = FILE_HEADER_LEN as u64;
@@ -296,7 +298,7 @@ fn delta_loc_open_reads_the_next_window() {
     }
     loc.append(&starts, &lens).unwrap();
     drop(loc);
-    let loc = DeltaLoc::open(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::open(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let start = FILE_HEADER_LEN as u64 + 1024 * 8;
     assert_eq!(loc.range_batch(&[Fk(1025)]).unwrap()[0], Some((start, 8)));
     let cps = loc.checkpoints.read().unwrap_or_else(|e| e.into_inner());
@@ -306,11 +308,11 @@ fn delta_loc_open_reads_the_next_window() {
 #[test]
 fn delta_loc_open_reads_the_overflow_row() {
     let dir = TempDir::labeled("delta-ovf-row").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let fat = 65536 * IDX_STRIDE;
     loc.append(&[FILE_HEADER_LEN as u64], &[fat]).unwrap();
     drop(loc);
-    let loc = DeltaLoc::open(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::open(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let rows = loc
         .ovf_rows
         .read()
@@ -323,10 +325,10 @@ fn delta_loc_open_reads_the_overflow_row() {
     );
 
     let ragged = TempDir::labeled("delta-ovf-ragged").unwrap();
-    let loc = DeltaLoc::create(ragged.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(ragged.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     loc.ovf.set_logical_len(FILE_HEADER_LEN as u64 + 4).unwrap();
     drop(loc);
-    let err = match DeltaLoc::open(ragged.path(), "seqsigwit") {
+    let err = match DeltaLoc::open(ragged.path(), "seqsigwit", LocUnit::Stride8) {
         Ok(_) => panic!("open accepted a ragged overflow file"),
         Err(err) => err,
     };
@@ -339,14 +341,14 @@ fn delta_loc_open_reads_the_overflow_row() {
 #[test]
 fn delta_loc_u16_overflow_and_missing() {
     let dir = TempDir::labeled("delta-ovf").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let fat = 65536 * IDX_STRIDE;
     loc.append(&[FILE_HEADER_LEN as u64], &[fat]).unwrap();
     let got = loc.range_batch(&[Fk(1)]).unwrap();
     assert_eq!(got[0], Some((FILE_HEADER_LEN as u64, fat)));
     drop(loc);
     std::fs::remove_file(dir.path().join("seqsigwit.loc.ovf")).unwrap();
-    let loc = DeltaLoc::open(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::open(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     match loc.range_batch(&[Fk(1)]) {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("overflow missing"), "{m}"),
         other => panic!("{other:?}"),
@@ -367,7 +369,7 @@ fn pack_u16_seqsigwit_overflow_at_512kib() {
 #[test]
 fn range_batch_returns_appended_spans() {
     let dir = TempDir::labeled("delta-range-typed").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let fat = 65536 * IDX_STRIDE;
     let mut starts = Vec::new();
     let mut lens = Vec::new();
@@ -388,25 +390,29 @@ fn range_batch_returns_appended_spans() {
     assert_eq!(rows[4], None);
 }
 
-/// Neighborhood of `strides_from_aligned_len` empty / unaligned / u32 cap.
+/// Neighborhood of `LocUnit::Stride8.count` empty / unaligned / u32 cap.
 #[test]
-fn strides_from_aligned_len_cells() {
-    assert!(strides_from_aligned_len(0).is_err());
-    assert!(strides_from_aligned_len(7).is_err());
-    assert_eq!(strides_from_aligned_len(8).unwrap(), 1);
-    assert_eq!(strides_from_aligned_len(16).unwrap(), 2);
+fn stride_unit_count_cells() {
+    assert!(LocUnit::Stride8.count(0).is_err());
+    assert!(LocUnit::Stride8.count(7).is_err());
+    assert_eq!(LocUnit::Stride8.count(8).unwrap(), 1);
+    assert_eq!(LocUnit::Stride8.count(16).unwrap(), 2);
     assert_eq!(
-        strides_from_aligned_len(u64::from(u32::MAX) * IDX_STRIDE).unwrap(),
+        LocUnit::Stride8
+            .count(u64::from(u32::MAX) * IDX_STRIDE)
+            .unwrap(),
         u32::MAX
     );
-    assert!(strides_from_aligned_len((u64::from(u32::MAX) + 1) * IDX_STRIDE).is_err());
+    assert!(LocUnit::Stride8
+        .count((u64::from(u32::MAX) + 1) * IDX_STRIDE)
+        .is_err());
 }
 
 /// Neighborhood of `DeltaLoc::append` consecutive-start check.
 #[test]
 fn delta_loc_stage_rejects_a_start_gap() {
     let dir = TempDir::labeled("delta-gap").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let a = FILE_HEADER_LEN as u64;
     let err = loc.append(&[a, a + 16], &[8, 8]).unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
@@ -430,7 +436,7 @@ fn v22_ovf_row(fk: u64) -> [u8; 12] {
 #[test]
 fn delta_loc_pin_missing_names_the_stem() {
     let dir = TempDir::labeled("delta-missing-stem").unwrap();
-    let loc = DeltaLoc::create(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::create(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let fat = 65536 * IDX_STRIDE;
     loc.append(&[FILE_HEADER_LEN as u64], &[fat]).unwrap();
     loc.ovf_rows.write().unwrap().clear();
@@ -441,7 +447,7 @@ fn delta_loc_pin_missing_names_the_stem() {
     );
     drop(loc);
     std::fs::remove_file(dir.path().join("seqsigwit.loc.ovf")).unwrap();
-    let loc = DeltaLoc::open(dir.path(), "seqsigwit").unwrap();
+    let loc = DeltaLoc::open(dir.path(), "seqsigwit", LocUnit::Stride8).unwrap();
     let err = loc.range_batch(&[Fk(1)]).unwrap_err();
     assert!(
         matches!(err, StoreError::Corrupt(m) if m.contains("seqsigwit.loc")),

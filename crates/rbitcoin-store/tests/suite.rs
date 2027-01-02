@@ -10,6 +10,7 @@ mod chain;
 mod class_a_tail;
 mod class_c_ahead;
 mod compact;
+mod compact_input;
 mod coord_io;
 mod create_loc;
 mod delta_loc;

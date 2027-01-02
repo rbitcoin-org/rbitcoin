@@ -1,7 +1,8 @@
 //! Shared delta-locator helpers: 1024-create windows, stride-8, overflow rows.
 //!
 //! [`CreateLoc`](crate::create_loc::CreateLoc) packs txout strides + `n_out`.
-//! [`DeltaLoc`] is the single-plane u16 sibling used by `seqsigwit.loc`.
+//! [`DeltaLoc`] is the single-plane u16 sibling used by `seqsigwit.loc` and
+//! the compact `input.loc`.
 
 use crate::error::StoreError;
 use crate::file::{
@@ -135,6 +136,18 @@ pub const SEQSIGWIT_OVF_HOLE: &str =
 pub const CREATE_OVF_MISSING: &str = "invariant: create.loc overflow missing";
 #[doc(hidden)]
 pub const SEQSIGWIT_OVF_MISSING: &str = "invariant: seqsigwit.loc overflow missing";
+const INPUT_OVF_HOLE: &str =
+    "Class A input.loc.ovf lost a synced row below the named creates; wipe the datadir and reindex";
+const INPUT_OVF_MISSING: &str = "invariant: input.loc overflow missing";
+
+/// `(row missing, synced row lost)` for a [`DeltaLoc`] stem.
+fn ovf_errors(stem: &str) -> (&'static str, &'static str) {
+    match stem {
+        "input" => (INPUT_OVF_MISSING, INPUT_OVF_HOLE),
+        _ => (SEQSIGWIT_OVF_MISSING, SEQSIGWIT_OVF_HOLE),
+    }
+}
+
 pub const CREATE_OVF_SLOT: u64 = 16;
 #[doc(hidden)]
 pub const CREATE_OVF_SLOT_V22: u64 = 12;
@@ -152,17 +165,6 @@ pub fn loc_within(id: u64) -> usize {
 #[inline]
 pub fn loc_file_off(id: u64, slot: u64) -> u64 {
     FILE_HEADER_LEN as u64 + (id - 1) * slot
-}
-
-pub fn strides_from_aligned_len(len: u64) -> Result<u32, StoreError> {
-    if len == 0 || !len.is_multiple_of(IDX_STRIDE) {
-        return Err(StoreError::Corrupt("invariant: loc body length"));
-    }
-    let s = len / IDX_STRIDE;
-    if s > u64::from(u32::MAX) {
-        return Err(StoreError::Corrupt("invariant: loc strides"));
-    }
-    Ok(s as u32)
 }
 
 #[doc(hidden)]
@@ -234,8 +236,35 @@ impl StagedDelta {
     }
 }
 
-/// Single-plane u16 delta locator (`seqsigwit.loc`: strides, `0` = overflow).
+/// What one count in a [`DeltaLoc`] slot covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocUnit {
+    /// Records start on 8-byte boundaries and are padded to them.
+    Stride8,
+    /// Records are packed end to end.
+    Byte,
+}
+
+impl LocUnit {
+    pub fn bytes(self) -> u64 {
+        match self {
+            Self::Stride8 => IDX_STRIDE,
+            Self::Byte => 1,
+        }
+    }
+
+    /// Units in a record of `len` bytes.
+    pub fn count(self, len: u64) -> Result<u32, StoreError> {
+        if len == 0 || !len.is_multiple_of(self.bytes()) {
+            return Err(StoreError::Corrupt("invariant: loc body length"));
+        }
+        u32::try_from(len / self.bytes()).map_err(|_| StoreError::Corrupt("invariant: loc strides"))
+    }
+}
+
+/// Single-plane u16 delta locator (`0` = overflow row).
 pub struct DeltaLoc {
+    pub unit: LocUnit,
     pub loc: TableFile,
     pub ovf: TableFile,
     pub off: TableFile,
@@ -246,27 +275,24 @@ pub struct DeltaLoc {
 }
 
 impl DeltaLoc {
-    pub fn create(dir: &Path, stem: &str) -> Result<Self, StoreError> {
+    pub fn create(dir: &Path, stem: &str, unit: LocUnit) -> Result<Self, StoreError> {
         let loc = create_loc_file(&dir.join(format!("{stem}.loc")), TableKind::DeltaLoc)?;
         let ovf = create_loc_file(&dir.join(format!("{stem}.loc.ovf")), TableKind::DeltaLoc)?;
         let off = create_loc_file(&dir.join(format!("{stem}.off")), TableKind::ArrayLink)?;
         Ok(Self {
+            unit,
             loc,
             ovf,
             off,
             checkpoints: RwLock::new(Vec::new()),
             ovf_rows: RwLock::new(Vec::new()),
             count: AtomicU64::new(0),
-            missing: if stem == "seqsigwit" {
-                SEQSIGWIT_OVF_MISSING
-            } else {
-                CREATE_OVF_MISSING
-            },
+            missing: ovf_errors(stem).0,
         })
     }
 
-    pub fn open(dir: &Path, stem: &str) -> Result<Self, StoreError> {
-        Self::open_above(dir, stem, 0, None)
+    pub fn open(dir: &Path, stem: &str, unit: LocUnit) -> Result<Self, StoreError> {
+        Self::open_above(dir, stem, unit, 0, None)
     }
 
     /// [`Self::open`] that refuses, before it cuts anything, to keep fewer
@@ -278,6 +304,21 @@ impl DeltaLoc {
     pub fn open_above(
         dir: &Path,
         stem: &str,
+        unit: LocUnit,
+        floor: u64,
+        keep_through: Option<u64>,
+    ) -> Result<Self, StoreError> {
+        let opened = Self::load_above(dir, stem, unit, floor, keep_through)?;
+        opened.truncate_to_count(opened.count())?;
+        Ok(opened)
+    }
+
+    /// [`Self::open_above`] before its cut. [`Self::count`] is what open
+    /// keeps, and [`Self::truncate_to_count`] fits the files to it.
+    pub(crate) fn load_above(
+        dir: &Path,
+        stem: &str,
+        unit: LocUnit,
         floor: u64,
         keep_through: Option<u64>,
     ) -> Result<Self, StoreError> {
@@ -313,20 +354,17 @@ impl DeltaLoc {
         } = load_u16_ovf(&ovf, keep_through)?;
         if let Some(k) = keep_through {
             let keys: Vec<u64> = ovf_rows.iter().map(|r| r.0).collect();
-            refuse_ovf_hole(&loc, &keys, &tail, k.min(full), false, SEQSIGWIT_OVF_HOLE)?;
+            refuse_ovf_hole(&loc, &keys, &tail, k.min(full), false, ovf_errors(stem).1)?;
         }
         let opened = Self {
+            unit,
             loc,
             ovf,
             off,
             checkpoints: RwLock::new(checkpoints),
             ovf_rows: RwLock::new(ovf_rows),
             count: AtomicU64::new(full),
-            missing: if stem == "seqsigwit" {
-                SEQSIGWIT_OVF_MISSING
-            } else {
-                CREATE_OVF_MISSING
-            },
+            missing: ovf_errors(stem).0,
         };
         // A short checkpoint is an unpublished append tail, including when
         // the prune sidecar already exists. The cut publishes locator length
@@ -336,7 +374,7 @@ impl DeltaLoc {
         }
         // Creates past `keep_through` lost their overflow rows above. A
         // range read decodes its whole window, so they go too.
-        opened.truncate_to_count(keep_through.map_or(count, |k| count.min(k)))?;
+        opened.forget_past(keep_through.map_or(count, |k| count.min(k)));
         // A row past the overflow header belongs to a create this file does not name.
         let last_ovf = opened
             .ovf_rows
@@ -349,9 +387,22 @@ impl DeltaLoc {
             unresolved_ovf_cut(&opened.loc, &opened.ovf, opened.count(), last_ovf, false)?
         {
             crate::tx_table::refuse_below_committed(cut, floor)?;
-            opened.truncate_to_count(cut)?;
+            opened.forget_past(cut);
         }
         Ok(opened)
+    }
+
+    /// Drop the creates past `count` from memory.
+    fn forget_past(&self, count: u64) {
+        self.checkpoints
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .truncate((count / LOC_WINDOW) as usize);
+        self.ovf_rows
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|r| r.0 <= count);
+        self.count.store(count, Ordering::Release);
     }
 
     pub fn count(&self) -> u64 {
@@ -370,32 +421,23 @@ impl DeltaLoc {
             self.loc.cut_to(header)?;
             self.loc.flush()?;
         }
-        self.checkpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.count.store(0, Ordering::Release);
-        self.fit_off_and_ovf(0)?;
-        Ok(())
+        self.forget_past(0);
+        self.fit_off_and_ovf(0)
     }
 
     pub fn truncate_to_count(&self, new_count: u64) -> Result<(), StoreError> {
         let cur = self.count.load(Ordering::Acquire);
         if new_count > cur {
-            return Err(StoreError::Corrupt("seqsigwit.loc truncate past count"));
+            return Err(StoreError::Corrupt("loc truncate past count"));
         }
         // Off and the overflow file never outlive the loc header.
         // Zero on the prune cut uses [`Self::truncate_to_zero_header_first`].
         self.fit_off_and_ovf(new_count)?;
-        if new_count == cur {
-            return Ok(());
+        let loc_end = FILE_HEADER_LEN as u64 + new_count * 2;
+        if self.loc.logical_len() != loc_end {
+            self.loc.cut_to(loc_end)?;
         }
-        self.loc.cut_to(FILE_HEADER_LEN as u64 + new_count * 2)?;
-        self.checkpoints
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .truncate((new_count / LOC_WINDOW) as usize);
-        self.count.store(new_count, Ordering::Release);
+        self.forget_past(new_count);
         Ok(())
     }
 
@@ -417,10 +459,6 @@ impl DeltaLoc {
         if self.ovf.logical_len() != ovf_end {
             self.ovf.cut_to(ovf_end)?;
         }
-        self.ovf_rows
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|r| r.0 <= new_count);
         Ok(())
     }
 
@@ -453,7 +491,7 @@ impl DeltaLoc {
         let mut new_offs: Vec<(u64, u64)> = Vec::new();
         for (i, (&start, &len)) in starts.iter().zip(aligned_lens.iter()).enumerate() {
             let fk = base + 1 + i as u64;
-            let strides = strides_from_aligned_len(len)?;
+            let strides = self.unit.count(len)?;
             if i + 1 < starts.len() && starts[i + 1] != start.saturating_add(len) {
                 return Err(StoreError::Corrupt("invariant: loc starts"));
             }
@@ -585,12 +623,14 @@ impl DeltaLoc {
                     } else {
                         u32::from(disk)
                     };
-                    ps[i + 1] = ps[i].saturating_add(u64::from(strides).saturating_mul(IDX_STRIDE));
+                    ps[i + 1] =
+                        ps[i].saturating_add(u64::from(strides).saturating_mul(self.unit.bytes()));
                 }
             } else {
                 for (i, row) in rows.iter().enumerate() {
                     let disk = le_u16!(row, 0);
-                    ps[i + 1] = ps[i].saturating_add(u64::from(disk).saturating_mul(IDX_STRIDE));
+                    ps[i + 1] =
+                        ps[i].saturating_add(u64::from(disk).saturating_mul(self.unit.bytes()));
                 }
             }
             for &(orig, id) in &plan.jobs[win.job_lo..win.job_hi] {
@@ -599,6 +639,37 @@ impl DeltaLoc {
             }
         }
         Ok(out)
+    }
+
+    /// Body offset after the first `count` records, which are packed end to
+    /// end. Refuses a checkpoint that is not where the window before it ends.
+    pub fn body_end(&self, count: u64) -> Result<u64, StoreError> {
+        if count == 0 {
+            return Ok(FILE_HEADER_LEN as u64);
+        }
+        let window = (count - 1) / LOC_WINDOW * LOC_WINDOW;
+        let mut fks = vec![Fk(count), Fk(window + 1)];
+        fks.extend((window > 0).then_some(Fk(window)));
+        let rows: Option<Vec<_>> = self.range_batch(&fks)?.into_iter().collect();
+        let rows = rows.ok_or(StoreError::NotFound)?;
+        let end = |(at, len): (u64, u64)| {
+            let end = at.checked_add(len).filter(|&end| end < u64::MAX);
+            end.ok_or(StoreError::Corrupt("invariant: loc end"))
+        };
+        let last = end(rows[0])?;
+        let mut in_order = match rows.get(2) {
+            Some(&before) => end(before)? == rows[1].0,
+            None => true,
+        };
+        // The next append starts the window that this checkpoint places.
+        if count.is_multiple_of(LOC_WINDOW) {
+            let cps = self.checkpoints.read().unwrap_or_else(|e| e.into_inner());
+            in_order &= cps.get((count / LOC_WINDOW - 1) as usize) == Some(&last);
+        }
+        if !in_order {
+            return Err(StoreError::Corrupt("invariant: loc checkpoint order"));
+        }
+        Ok(last)
     }
 
     /// Locator handle and path for a machine's reads.

@@ -45,6 +45,13 @@ Versions below are listed **newest → oldest** after the summary table.
 
 ---
 
+## v32 (compact datadirs only)
+
+A datadir created compact is stamped 32 and has a format byte after the schema
+in `meta`. `input` is one packed record per create with a byte locator, not 8 B
+an edge. Table files keep the schema-31 stamp. A wide datadir stays at 31 with
+a 6-byte `meta`, and no open turns one into the other.
+
 ## v31 (page-guard marks)
 
 No table rewrite. 31 means a page-guard mark may exist under `store/guard/`. Open rewrites 22–30 `meta` to 31, and a new store is created at 31. Files keep the stamp they were written with. A 30 binary refuses 31 `meta`, so it never opens a store with a mark it would ignore.
