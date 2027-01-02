@@ -584,6 +584,7 @@ Every answer waits for the pool to settle the same way (`chain view moved`).
 
 This is a Frigate remote-scanner.
 The scan key is session-only.
+The returned `address` starts `sp1q` on mainnet, `sprt1q` on regtest (as Sparrow and Frigate do) and `tsp1q` on signet and testnet.
 Historical + tip notifies go via the tweak index / keep window.
 `start` is a height, a closed range `"FROM-TO"`, or above 500,000,000 a Unix time.
 The scan starts at the last block whose header time is at least two hours before it.

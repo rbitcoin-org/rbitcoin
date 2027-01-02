@@ -121,7 +121,7 @@ async fn pin_silentpayments_1_6(stream: &mut TcpStream) {
         sp["result"]["address"]
             .as_str()
             .unwrap()
-            .starts_with("tsp1q"),
+            .starts_with("sprt1q"),
         "{sp}"
     );
     let note = read_notify(stream, "silentpayments history").await;
