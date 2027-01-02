@@ -65,5 +65,9 @@ path = "tests/listener_fd.rs"
 name = "sh_rebuild_read_errors"
 path = "tests/sh_rebuild_read_errors.rs"
 
+[[test]]
+name = "tip_accept_drain"
+path = "tests/tip_accept_drain.rs"
+
 [lints]
 workspace = true
