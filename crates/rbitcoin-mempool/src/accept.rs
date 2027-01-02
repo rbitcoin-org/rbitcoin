@@ -3153,6 +3153,7 @@ impl ActiveMempool {
         // so a TRUC sibling stays priced here.
         if prep.replacement != Replacement::ByPackage || sibling.is_some() {
             self.check_replacement_pays(
+                txid,
                 (admit_fee, weight),
                 parent_txids,
                 &ReplacedTxs {
@@ -3199,6 +3200,7 @@ impl ActiveMempool {
     /// goes up.
     fn check_replacement_pays(
         &self,
+        txid: Txid,
         own: (u64, u64),
         parents: &BTreeSet<Txid>,
         replaced: &ReplacedTxs<'_>,
@@ -3231,7 +3233,7 @@ impl ActiveMempool {
             };
             rbf_pays_for_replacement(own.0, own.1, old_fee)
                 && self.graph.replacement_improves_diagram(
-                    own_rate,
+                    (txid, own_rate),
                     parents,
                     replaced.all,
                     replaced.earlier,
@@ -3321,7 +3323,7 @@ impl ActiveMempool {
         if !higher_feerate((sat(fee), weight), (sat(parent_fee), parent_weight)) {
             return fail(PackageRbfFailure::FeerateNotAboveParent);
         }
-        let package = FeeFrac { fee, size: weight };
+        let package = (parent.txid, FeeFrac { fee, size: weight });
         let none = BTreeSet::new();
         if !self
             .graph

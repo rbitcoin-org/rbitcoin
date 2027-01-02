@@ -3499,7 +3499,7 @@ fn chain_ops_deprioritised_child_keeps_parent(ctx: &RpcContext, cbs: &mut TrueCo
 }
 
 /// A parent whose modified fee is negative chunks with the child that pays
-/// for it, ahead of a cheap sibling (Core ancestor-set candidate). With
+/// for it, ahead of a cheap sibling, as Core chunks it. With
 /// `-blockmintxfee` between the two, the template and `generate` take the
 /// parent and child and leave the sibling.
 fn chain_ops_deprioritised_parent_rides_child(ctx: &RpcContext, cbs: &mut TrueCoinbases) {

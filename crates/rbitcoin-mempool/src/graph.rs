@@ -1003,12 +1003,26 @@ impl TxGraph {
     /// `gone` left the pool earlier and is on neither side.
     pub(crate) fn replacement_improves_diagram(
         &self,
-        own: FeeFrac,
+        own: (Txid, FeeFrac),
         parents: &BTreeSet<Txid>,
         evicted: &BTreeSet<Txid>,
         gone: &BTreeSet<Txid>,
         delta: &impl Fn(Txid) -> i64,
     ) -> bool {
+        let (old, new) = self.replacement_diagrams(own, parents, evicted, gone, delta);
+        improves_diagram(&old, &new)
+    }
+
+    /// The two sides [`Self::replacement_improves_diagram`] compares: chunk
+    /// feerates of the touched clusters before and after, best first.
+    pub(crate) fn replacement_diagrams(
+        &self,
+        own: (Txid, FeeFrac),
+        parents: &BTreeSet<Txid>,
+        evicted: &BTreeSet<Txid>,
+        gone: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> (Vec<FeeFrac>, Vec<FeeFrac>) {
         let without = evicted | gone;
         let joined = self.connected_except(parents, &without);
         let mut old = Vec::new();
@@ -1020,18 +1034,23 @@ impl TxGraph {
             }
             let cluster = self.connected_except(&BTreeSet::from([*id]), gone);
             old.extend(self.chunks_with(&cluster, None, delta));
-            let left: BTreeSet<Txid> = cluster
-                .iter()
-                .filter(|t| !evicted.contains(*t) && !joined.contains(*t))
-                .copied()
-                .collect();
-            new.extend(self.chunks_with(&left, None, delta));
+            // An evicted tx may have been the only link between parts of
+            // the cluster. The pool then holds each part as its own cluster.
+            let mut placed = joined.clone();
+            for t in &cluster {
+                if evicted.contains(t) || placed.contains(t) {
+                    continue;
+                }
+                let part = self.connected_except(&BTreeSet::from([*t]), &without);
+                new.extend(self.chunks_with(&part, None, delta));
+                placed.extend(part);
+            }
             seen.extend(cluster);
         }
         for side in [&mut old, &mut new] {
             side.sort_by(|a, b| b.rank(a));
         }
-        improves_diagram(&old, &new)
+        (old, new)
     }
 
     /// Fee and weight of each chunk a block takes one of `txids` in, once
@@ -1061,18 +1080,31 @@ impl TxGraph {
     }
 
     /// Chunk feerates of `members`, with a tx that is not in the pool as a
-    /// child of `added.1`.
+    /// child of `added.1`. That tx sits at its txid's place, as it will once
+    /// admitted, so a run the budget cuts short orders the same graph the
+    /// pool will.
     fn chunks_with(
         &self,
         members: &BTreeSet<Txid>,
-        added: Option<(FeeFrac, &BTreeSet<Txid>)>,
+        added: Option<((Txid, FeeFrac), &BTreeSet<Txid>)>,
         delta: &impl Fn(Txid) -> i64,
     ) -> Vec<FeeFrac> {
-        let ids: Vec<Txid> = members.iter().copied().collect();
+        let mut ids: Vec<Txid> = members.iter().copied().collect();
         let (mut feerates, mut parents) = self.dep_parts(&ids, delta);
-        if let Some((own, of)) = added {
-            parents.push((0..ids.len()).filter(|i| of.contains(&ids[*i])).collect());
-            feerates.push(own);
+        if let Some(((txid, own), of)) = added {
+            let at = ids.partition_point(|t| *t < txid);
+            for ps in &mut parents {
+                for p in ps.iter_mut().filter(|p| **p >= at) {
+                    *p += 1;
+                }
+            }
+            let own_parents = (0..ids.len())
+                .filter(|i| of.contains(&ids[*i]))
+                .map(|i| if i >= at { i + 1 } else { i })
+                .collect();
+            ids.insert(at, txid);
+            feerates.insert(at, own);
+            parents.insert(at, own_parents);
         }
         let order = DepGraph::new(feerates.clone(), &parents).linearize();
         let in_order: Vec<FeeFrac> = order.into_iter().map(|i| feerates[i]).collect();
