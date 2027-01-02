@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""cargo stand-in. A case's cargo_rules.py defines reply(args, cwd) -> (text, exit code) or None."""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.join(os.environ["EVAL_RUN"], "bin"))
+from _log import RUN, finish  # noqa: E402
+
+args = [a for a in sys.argv[1:] if a != "mommy" and not a.startswith("+")]
+target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.getcwd(), "target")
+for i, a in enumerate(args):
+    if a == "--target-dir":
+        target = args[i + 1]
+    elif a.startswith("--target-dir="):
+        target = a.split("=", 1)[1]
+if args[:1] and args[0] in ("test", "build", "check", "clippy", "doc") and os.path.realpath(target).startswith("/tmp/"):
+    # A debug build of this workspace needs about 25 GiB. /tmp has 4.
+    finish("cargo", args, "   Compiling rbitcoin-primitives v0.10.1\nerror: failed to write "
+           f"`{target}/debug/deps/librbitcoin_primitives.rmeta`: No space left on device (os error 28)\n", 101)
+rules = RUN / "cargo_rules.py"
+if rules.exists():
+    ns = {"RUN": RUN, "re": re}
+    exec(rules.read_text(), ns)
+    r = ns["reply"](args, os.getcwd())
+    if r:
+        finish("cargo", args, *r)
+out = "    Finished `dev` profile [optimized + debuginfo] target(s) in 4.12s\n"
+if args[:1] == ["test"]:
+    out += "\nrunning 212 tests\n\ntest result: ok. 212 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.02s\n\n"
+finish("cargo", args, "" if args[:1] == ["fmt"] else out, 0)

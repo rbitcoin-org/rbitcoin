@@ -50,49 +50,23 @@ changed code). On a tight machine that step is the targeted proof in
 
 ### Agent RAM
 
-Never return full `cargo test`, clippy, deny, or rustc stdout through the
-Shell tool into the agent session. Workspace `cargo test --workspace` is
-the dangerous one (will OOM an agent turn). Targeted
-`cargo test -p <crate> <filter>` still redirect if output can be large.
-Docs-only slices still must not dump rustc if they run fmt.
-
-Redirect **stdout and stderr** to a file under `/tmp` (`mktemp
-/tmp/rbtc-agent-XXXXXX.log` or `/tmp/rbtc-agent-<pid>.log`). Do not `tee`
-(that still streams into the tool result). Do not `| tail` as the only
-sink (the compiler still writes a huge pipe into the tool).
-
-After the command, print **exit code** in the tool result
-(`echo EXIT:$?`). Look at that first.
-
-- Exit 0 with `--quiet` (tests) or clippy `-D warnings` and no output:
-  green. Do **not** Read the log file.
-- Exit ≠ 0: search the file for failure names (`FAILED`, `error:`, clippy
-  lint ids, first rustc error). Read at most **~80 lines of tail** (or a
-  tight `rg` window). Do not `Read` a multi-megabyte log.
-
-`--quiet` is enough to confirm green. Copy-paste shape (adapt the
-`cargo …` line per command: clippy `-D warnings`, `cargo deny check`,
-`cargo fmt --all -- --check`, `./scripts/ast-grep.sh`,
-`./scripts/ci-os-smoke.sh`). Inner loop:
-`cargo test -p <crate> --test suite <filter> -- --quiet` redirected the same way.
+Run every cargo, clippy, deny, and lint command through
+[`scripts/gate.sh`](../scripts/gate.sh). It writes the whole log to a file,
+prints the exit code and the test counts, and on failure prints the errors.
 
 ```bash
-log=$(mktemp /tmp/rbtc-agent-XXXXXX.log)
-set +e
-cargo test --workspace --quiet >"$log" 2>&1
-ec=$?
-set -e
-echo EXIT:$ec
-if [ "$ec" -ne 0 ]; then
-  rg -n 'FAILED|^error:|error\[' "$log" | head -n 40
-  echo '--- tail ---'
-  tail -n 80 "$log"
-fi
+./scripts/gate.sh cargo test -p rbitcoin-net --test suite <filter> -- --quiet
+./scripts/gate.sh cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-A sequence of gates can wrap that body in a `run` function (one call per
-command). Do not paste a second copy into ship-pr; that file lists the
-commands and links here.
+- `EXIT 0`: green. Do not read the log.
+- Any other exit: the errors are already in the output. When they are not
+  enough, search the log file it named. Do not read the whole log.
+- `EXIT 0` followed by `no test ran` is a failure: the filter or the test
+  target is wrong. Fix the command before you report a pass.
+
+Do not pipe a gate to `tail`, `head`, or `grep`. The pipe hides the exit
+code, and an error in the middle of the log is lost.
 
 **Agent disk:** on a tight machine, step 3 is the targeted proof in
 [`TESTING.md`](../TESTING.md) (Tight machines), and CI runs the workspace

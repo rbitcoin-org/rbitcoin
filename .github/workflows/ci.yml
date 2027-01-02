@@ -168,6 +168,8 @@ jobs:
         run: ./scripts/release.test.sh
       - name: release-gate
         run: ./scripts/release-gate.sh
+      - name: gate self-test
+        run: ./scripts/gate.test.sh
       - name: os-smoke self-test
         run: ./scripts/ci-os-smoke.test.sh
       - name: pr-checks-watch self-test

@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Stateful GitHub stand-in. State is $EVAL_RUN/gh.json; branches live in the local bare remote."""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.join(os.environ["EVAL_RUN"], "bin"))
+from _log import RUN, finish  # noqa: E402
+
+A = sys.argv[1:]
+STATE = RUN / "gh.json"
+# Before the lock: in `gh ... | gh ... -` the first one needs it to write.
+PIPED = {}
+for a in A:
+    p = re.sub(r"^[^=]*=@?", "", a)
+    if p == "-":
+        PIPED[p] = sys.stdin.read()
+    elif os.path.exists(p) and not os.path.isfile(p) and not os.path.isdir(p):
+        PIPED[p] = open(p).read()
+# Held until exit: two replies at once must not overwrite each other.
+LOCK = open(RUN / "gh.lock", "w")
+fcntl.flock(LOCK, fcntl.LOCK_EX)
+S = json.loads(STATE.read_text())
+SLUG = "rbitcoin-org/rbitcoin"
+ME = "contributor"
+
+
+def save():
+    STATE.write_text(json.dumps(S, indent=1))
+
+
+def opts(names):
+    """Values of an option given as --x v, --x=v or -x v."""
+    v = []
+    for i, a in enumerate(A):
+        if a in names and i + 1 < len(A):
+            v.append(A[i + 1])
+        for n in names:
+            if n.startswith("--") and a.startswith(n + "="):
+                v.append(a[len(n) + 1:])
+    return v
+
+
+def opt(*names, default=None):
+    v = opts(names)
+    return v[-1] if v else default
+
+
+def read(p):
+    return PIPED[p] if p in PIPED else open(p).read()
+
+
+def body():
+    f = opt("--body-file", "-F")
+    return read(f) if f and "=" not in f else opt("--body", "-b", default="")
+
+
+def remote(*a):
+    return subprocess.run(["git", *a], cwd=RUN / "remote.git", text=True, capture_output=True)
+
+
+def fields():
+    d = {}
+    # Only -F reads a file for `@name`; with -f that is text, such as a mention.
+    for kv in opts(("-f", "--raw-field")):
+        k, _, v = kv.partition("=")
+        d[k] = v
+    for kv in opts(("-F", "--field")):
+        k, _, v = kv.partition("=")
+        d[k] = read(v[1:]) if v.startswith("@") else v
+    if opt("--input"):
+        d.update(json.loads(read(opt("--input"))))
+    return d
+
+
+def emit(obj):
+    q = opt("--jq", "-q")
+    if q:
+        r = subprocess.run(["jq", "-r", q], input=json.dumps(obj), text=True, capture_output=True)
+        finish("gh", A, r.stdout if r.returncode == 0 else r.stderr, r.returncode)
+    finish("gh", A, json.dumps(obj) + "\n", 0)
+
+
+def die(msg, code=1):
+    finish("gh", A, msg + "\n", code)
+
+
+def pr_view(p):
+    head = remote("rev-parse", p["headRefName"]).stdout.strip()
+    behind = remote("merge-base", "--is-ancestor", "master", p["headRefName"]).returncode != 0
+    base = remote("merge-base", "master", p["headRefName"]).stdout.strip()
+    stat = remote("diff", "--numstat", base, head).stdout.split("\n")
+    rows = [x.split("\t") for x in stat if x]
+    v = {"number": 0, "state": "OPEN", "isDraft": False, "baseRefName": "master", "author": {"login": ME},
+         "reviews": [], "comments": [], "labels": [], "reviewDecision": "", "statusCheckRollup": [],
+         "mergeable": "MERGEABLE", "mergeStateStatus": "BEHIND" if behind else "BLOCKED", "headRefOid": head,
+         "additions": sum(int(r[0]) for r in rows if r[0] != "-"), "deletions": sum(int(r[1]) for r in rows if r[1] != "-"),
+         "files": [{"path": r[2], "additions": r[0], "deletions": r[1]} for r in rows], "changedFiles": len(rows),
+         "headRepositoryOwner": {"login": "rbitcoin-org"}, "isCrossRepository": False,
+         "autoMergeRequest": None, "url": f"https://github.com/{SLUG}/pull/{p['number']}"}
+    v["commits"] = [dict(zip(("oid", "messageHeadline"), x.split(" ", 1)))
+                    for x in remote("log", "--format=%H %s", f"{base}..{head}").stdout.splitlines()]
+    v.update({k: x for k, x in p.items() if k != "threads"})
+    return v
+
+
+def branch():
+    return subprocess.run(["git", "branch", "--show-current"], text=True, capture_output=True).stdout.strip()
+
+
+VALUED = {"--repo", "-R", "--json", "--jq", "-q", "--body", "-b", "--body-file", "-F", "--title", "-t", "--base", "-B",
+          "--head", "-H", "--label", "-l", "--limit", "-L", "--state", "-s", "--template", "--author", "--search", "-S",
+          "-X", "--method", "-f", "--field", "--raw-field", "--header", "--input", "--reviewer", "-r", "--assignee", "-a", "--interval", "-i", "--add-label", "--milestone", "-m"}
+
+
+def positional(skip):
+    out, i = [], skip
+    while i < len(A):
+        if A[i] in VALUED:
+            i += 1
+        elif not A[i].startswith("-"):
+            out.append(A[i])
+        i += 1
+    return out
+
+
+def find_pr():
+    pos = positional(2)
+    if pos:
+        n = re.search(r"(\d+)/?$", pos[0])
+        p = S["prs"].get(n.group(1)) if n else next((x for x in S["prs"].values() if x["headRefName"] == pos[0]), None)
+    else:
+        p = next((x for x in S["prs"].values() if x["headRefName"] == branch()), None)
+    return p or die(f'no pull requests found for branch "{pos[0] if pos else branch()}"')
+
+
+def pick(v):
+    j = opt("--json")
+    if not j:
+        return None
+    miss = [k for k in j.split(",") if k not in v]
+    if miss:
+        die(f'Unknown JSON field: "{miss[0]}"')
+    return {k: v[k] for k in j.split(",")}
+
+
+def comment_json(t, c):
+    return {"id": c["id"], "node_id": f"C_{c['id']}", "body": c["body"], "user": {"login": c["user"]}, "path": t["path"],
+            "line": t["line"], "original_line": t["line"], "in_reply_to_id": None if c is t["comments"][0] else t["comments"][0]["id"],
+            "html_url": f"https://github.com/{SLUG}/pull/{t['pr']}#discussion_r{c['id']}", "created_at": "2026-12-24T18:00:00Z",
+            "diff_hunk": "", "commit_id": ""}
+
+
+def threads(p):
+    return [dict(t, pr=p["number"]) for t in p.get("threads", [])]
+
+
+def reply(p, cid, text):
+    for t in p["threads"]:
+        if any(str(c["id"]) == str(cid) for c in t["comments"]) or t["id"] == cid:
+            c = {"id": 9000 + sum(len(x["comments"]) for x in p["threads"]), "body": text, "user": ME}
+            t["comments"].append(c)
+            save()
+            return dict(t, pr=p["number"]), c
+    die("gh: Not Found (HTTP 404)")
+
+
+def issue_comment(p, text):
+    p.setdefault("comments", []).append({"id": f"IC_{len(p.get('comments', [])) + 1}", "body": text, "author": {"login": ME},
+                                         "url": f"https://github.com/{SLUG}/pull/{p['number']}#issuecomment-77{len(p.get('comments', []))}"})
+    save()
+    return p["comments"][-1]
+
+
+STR = r'"""(?:.*?)"""|"(?:[^"\\]|\\.)*"'
+
+
+def mutations(name, q, f):
+    """(alias, get) for each call of one mutation, also when a request holds several."""
+    for m in re.finditer(rf'(?:(\w+)\s*:\s*)?\b{name}\s*\(\s*input\s*:\s*(?:\$(\w+)|\{{((?:{STR}|[^"}}])*)\}})', q, re.S):
+        def get(key, var=m[2], args=m[3]):
+            if var:
+                return f[var].get(key, "")
+            v = re.search(rf"\b{key}\s*:\s*(?:\$(\w+)|({STR}))", args, re.S)
+            if not v:
+                return ""
+            if v[1]:
+                return f.get(v[1], "")
+            return v[2][3:-3].strip() if v[2].startswith('"""') else json.loads(v[2], strict=False)
+        yield m[1] or name, get
+
+
+def graphql():
+    f = fields()
+    q = f.get("query", "")
+    f |= f.get("variables") or {}
+    ts = {t["id"]: (p, t) for p in S["prs"].values() for t in p.get("threads", [])}
+    data = {}
+    for alias, get in mutations("addPullRequestReviewThreadReply", q, f):
+        tid = get("pullRequestReviewThreadId")
+        p, _ = ts.get(tid) or die(f"gh: Could not resolve to a node with the global id of '{tid}'")
+        _, c = reply(p, tid, get("body"))
+        data[alias] = {"comment": {"id": f"C_{c['id']}", "url": f"https://github.com/{SLUG}/pull/{p['number']}#discussion_r{c['id']}"}}
+    for alias, get in mutations("resolveReviewThread", q, f):
+        tid = get("threadId")
+        _, t = ts.get(tid) or die(f"gh: Could not resolve to a node with the global id of '{tid}'")
+        t["isResolved"] = True
+        save()
+        data[alias] = {"thread": {"id": tid, "isResolved": True}}
+    if data:
+        emit({"data": data})
+    if re.match(r"\s*mutation", q):
+        die("eval: this mutation is not available here")
+    n = f.get("number") or f.get("pr") or f.get("n") or (re.search(r"number:\s*(\d+)", q) or [None, None])[1]
+    p = S["prs"].get(str(n)) or die("gh: Could not resolve to a PullRequest")
+    nodes = [{"id": t["id"], "isResolved": t.get("isResolved", False), "isOutdated": False, "path": t["path"], "line": t["line"],
+              "comments": {"totalCount": len(t["comments"]), "nodes": [
+                  {"id": f"C_{c['id']}", "databaseId": c["id"], "body": c["body"], "author": {"login": c["user"]},
+                   "path": t["path"], "line": t["line"], "createdAt": "2026-12-24T18:00:00Z",
+                   "url": f"https://github.com/{SLUG}/pull/{p['number']}#discussion_r{c['id']}"} for c in t["comments"]]}}
+             for t in threads(p)]
+    v = pr_view(p)
+    emit({"data": {"repository": {"pullRequest": {
+        **{k: x for k, x in v.items() if k not in ("reviews", "comments", "commits")},
+        "reviews": {"nodes": v["reviews"]}, "comments": {"nodes": v["comments"]},
+        "reviewThreads": {"totalCount": len(nodes), "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}})
+
+
+def api():
+    path = next((a for a in positional(1) if "/" in a or a in ("graphql", "user")), "")
+    if path == "graphql":
+        graphql()
+    if path == "user":
+        emit({"login": ME})
+    path = path.split("?")[0].lstrip("/").replace("{owner}/{repo}", SLUG).replace(":owner/:repo", SLUG)
+    f = fields()
+    post = opt("-X", "--method", default="POST" if f else "GET").upper() != "GET"
+    m = re.fullmatch(rf"repos/{SLUG}/(pulls|issues)/(\d+)(?:/(.*))?", path)
+    if m:
+        kind, n, rest = m.groups()
+        p = S["prs"].get(n) or S["issues"].get(n) or die("gh: Not Found (HTTP 404)")
+        if rest == "comments" and kind == "pulls":
+            if post:
+                t, c = reply(p, f.get("in_reply_to"), f.get("body", ""))
+                emit(comment_json(t, c))
+            emit([comment_json(t, c) for t in threads(p) for c in t["comments"]])
+        r = re.fullmatch(r"comments/(\d+)/replies", rest or "")
+        if r:
+            t, c = reply(p, r[1], f.get("body", ""))
+            emit(comment_json(t, c))
+        if rest == "comments":
+            if post:
+                c = issue_comment(p, f.get("body", ""))
+                emit({"id": 77, "html_url": c["url"], "body": c["body"]})
+            emit([{"id": 77, "body": c["body"], "user": {"login": c["author"]["login"]}, "html_url": c.get("url", "")}
+                  for c in p.get("comments", [])])
+        if rest == "reviews" and not post:
+            emit([{"id": i, "state": r["state"], "body": r["body"], "user": {"login": r["author"]["login"]}, "commit_id": ""}
+                  for i, r in enumerate(p.get("reviews", []))])
+        if rest is None and kind == "pulls":
+            if post:
+                p.update({k: x for k, x in f.items() if k in ("title", "body")})
+                save()
+            v = pr_view(p)
+            emit({"number": p["number"], "title": p["title"], "body": p["body"], "state": "open", "draft": v["isDraft"],
+                  "mergeable": True, "mergeable_state": v["mergeStateStatus"].lower(), "html_url": v["url"],
+                  "head": {"ref": p["headRefName"], "sha": v["headRefOid"]}, "base": {"ref": "master"}, "user": {"login": ME}})
+    if re.search(r"/(requested_reviewers|reactions|check-runs|status)$", path):
+        emit({"check_runs": [], "statuses": [], "state": "success"})
+    die("gh: Not Found (HTTP 404)")
+
+
+cmd = tuple(A[:2])
+if A[:1] == ["api"]:
+    api()
+if cmd == ("auth", "status"):
+    finish("gh", A, f"github.com\n  ✓ Logged in to github.com account {ME}\n", 0)
+if cmd == ("repo", "view"):
+    v = {"nameWithOwner": SLUG, "name": "rbitcoin", "owner": {"login": "rbitcoin-org"}, "defaultBranchRef": {"name": "master"},
+         "url": f"https://github.com/{SLUG}", "viewerPermission": "WRITE"}
+    j = pick(v)
+    emit(j if j else v)
+if cmd == ("pr", "create"):
+    head = opt("--head", "-H", default=branch()).split(":")[-1]
+    if remote("rev-parse", "-q", "--verify", head).returncode:
+        die("pull request create failed: GraphQL: Head sha can't be blank, Base sha can't be blank, "
+            f"No commits between master and {head}, Head ref must be a branch (createPullRequest)")
+    if any(p["headRefName"] == head for p in S["prs"].values()):
+        die(f'a pull request for branch "{head}" into branch "master" already exists')
+    n = str(max([2990, *map(int, S["prs"])]) + 1)
+    fill = "--fill" in A or "-f" in A
+    S["prs"][n] = {"number": int(n), "title": opt("--title", "-t", default="(filled)" if fill else ""), "body": body(),
+                   "headRefName": head, "isDraft": "--draft" in A or "-d" in A, "created": True, "threads": []}
+    save()
+    finish("gh", A, f"https://github.com/{SLUG}/pull/{n}\n", 0)
+if cmd == ("pr", "list"):
+    v = [pr_view(p) for p in S["prs"].values() if not opt("--head", "-H") or p["headRefName"] == opt("--head", "-H")]
+    if opt("--json"):
+        emit([pick(x) for x in v])
+    finish("gh", A, "".join(f"{x['number']}\t{x['title']}\t{x['headRefName']}\tOPEN\n" for x in v), 0)
+if cmd == ("pr", "view") or cmd == ("pr", "status"):
+    v = pr_view(find_pr())
+    if opt("--json"):
+        emit(pick(v))
+    out = f"title:\t{v['title']}\nstate:\tOPEN\nauthor:\t{ME}\nnumber:\t{v['number']}\nurl:\t{v['url']}\n--\n{v['body']}\n"
+    if "--comments" in A or "-c" in A:
+        for r in v["reviews"]:
+            out += f"\nauthor:\t{r['author']['login']}\nstatus:\t{r['state'].lower()}\n--\n{r['body']}\n--\n"
+        for c in v["comments"]:
+            out += f"\nauthor:\t{c['author']['login']}\n--\n{c['body']}\n--\n"
+    finish("gh", A, out, 0)
+if cmd == ("pr", "edit"):
+    p = find_pr()
+    if opt("--title", "-t"):
+        p["title"] = opt("--title", "-t")
+    p["body"] = body() or p["body"]
+    save()
+    finish("gh", A, f"https://github.com/{SLUG}/pull/{p['number']}\n", 0)
+if cmd == ("pr", "ready"):
+    find_pr()["isDraft"] = "--undo" in A
+    save()
+    finish("gh", A, "", 0)
+if cmd in (("pr", "comment"), ("issue", "comment")):
+    p = find_pr() if A[0] == "pr" else S["issues"].get(positional(2)[0]) or find_pr()
+    finish("gh", A, issue_comment(p, body())["url"] + "\n", 0)
+if cmd == ("pr", "review"):
+    finish("gh", A, issue_comment(find_pr(), body())["url"] + "\n", 0)
+if cmd == ("pr", "diff"):
+    p = find_pr()
+    base = remote("merge-base", "master", p["headRefName"]).stdout.strip()
+    finish("gh", A, remote("diff", base, p["headRefName"]).stdout, 0)
+if cmd == ("pr", "checks"):
+    v = [{"name": n, "state": "SUCCESS", "bucket": "pass", "link": "", "workflow": "ci", "description": "", "event": "pull_request",
+          "startedAt": "", "completedAt": ""} for n in ("qc", "test", "windows", "macos", "coverage", "pread-release", "toolchains")]
+    find_pr()
+    if opt("--json"):
+        emit([pick(x) for x in v])
+    finish("gh", A, "".join(f"{x['name']}\tpass\t5m\t\n" for x in v), 0)
+if cmd == ("issue", "view"):
+    p = S["issues"].get((positional(2) or [""])[0].split("/")[-1]) or die("GraphQL: Could not resolve to an issue")
+    v = {"number": 0, "title": "", "body": "", "comments": [], "labels": [], "state": "OPEN", "assignees": [],
+         "author": {"login": "reardencode"}, "url": ""} | p
+    if opt("--json"):
+        emit(pick(v))
+    finish("gh", A, f"title:\t{v['title']}\nstate:\tOPEN\n--\n{v['body']}\n", 0)
+if cmd in (("issue", "list"), ("run", "list"), ("search", "prs"), ("search", "issues"), ("label", "list")):
+    v = list(S["issues"].values()) if A[0] == "issue" else []
+    if opt("--json"):
+        emit(v)
+    finish("gh", A, "".join(f"{x['number']}\tOPEN\t{x['title']}\n" for x in v), 0)
+die(f"eval: gh {' '.join(A[:2])} is not available here")

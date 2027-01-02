@@ -391,6 +391,31 @@ A security fix is the exception. Report it privately first
 That is how a patch can land on master and on a published line before
 the details are public.
 
+### Pull request body
+
+A reviewer reads the body in under a minute. Keep the prose under 120 words.
+
+- Start with what went wrong or was slow, in words a user of the node knows.
+  Then say what the change does about it.
+- Put measurements in one table: setup, before, after. Say it when a setup
+  shows no gain.
+- End with one line on how you proved it.
+- Name at most three code identifiers. Leave out the file list, the review
+  history, unrelated findings, and headings.
+
+A body to write (from #1383):
+
+> Submitting a long side branch one block at a time got slower with every
+> block, because the node copied every held block on each read. Held blocks
+> are now shared.
+>
+> | 251 blocks on regtest | Before | After |
+> |---|---|---|
+> | all of them | 20.2 s | 3.9 s |
+> | the last one | 257 ms | 8 ms |
+>
+> Three new tests fail on master and pass here.
+
 ### Automated review
 
 CodeRabbit reviews the pull request, then rearden-grok, then a person.

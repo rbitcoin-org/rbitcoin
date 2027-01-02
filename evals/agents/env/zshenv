@@ -1,0 +1,3 @@
+# Optional shell setup for agents. Copy these lines to ~/.zshenv to use them.
+# An unmatched glob is passed on as text, as bash does, and `===` is a word.
+[[ -o interactive ]] || setopt no_nomatch no_equals
